@@ -22,6 +22,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
@@ -91,8 +92,9 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             return;
         }
         ClusterState state = clusters.state();
+        long arrival = System.nanoTime();
         // The tables are read on the get pool, never on the thread that took the request.
-        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> serve(mget, state, layout, listener));
+        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> serve(mget, state, layout, arrival, 0, listener));
     }
 
     /**
@@ -139,12 +141,25 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
     }
 
     /**
-     * Answer a multi-get from the tables as {@code layout} has it: here, but
-     * for the items of default-mode shards whose primary is on another node,
-     * which go there as one multi-get per node, each item's answer filling
-     * its slot.
+     * Answer a multi-get that arrived at {@code arrival} from the tables as
+     * {@code layout} has it: here, but for the items of default-mode shards
+     * whose primary is on another node, and on the hosted service of
+     * proxy-mode indices another node writes
+     * ({@link InfinoGetActionFilter#proxyReadsAtWriter}), which go there as
+     * one multi-get per node, each item's answer filling its slot. A read
+     * that would reach a table inside the hosted service's read window of a
+     * commit it must see is run again once the window has passed, holding
+     * no thread meanwhile; after {@link InfinoGetActionFilter#VISIBILITY_WAITS}
+     * such waits the items read here answer 503.
      */
-    private <Response extends ActionResponse> void serve(MultiGetRequest mget, ClusterState state, Layout layout, ActionListener<Response> listener) {
+    private <Response extends ActionResponse> void serve(
+        MultiGetRequest mget,
+        ClusterState state,
+        Layout layout,
+        long arrival,
+        int waits,
+        ActionListener<Response> listener
+    ) {
         MultiGetItemResponse[] responses = new MultiGetItemResponse[mget.getItems().size()];
         Map<DiscoveryNode, List<Integer>> elsewhere = new LinkedHashMap<>();
         boolean[] here = new boolean[responses.length];
@@ -153,12 +168,14 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                 MultiGetRequest.Item item = mget.getItems().get(i);
                 Exception failed = layout.failed()[i];
                 IndexMetadata md = failed == null ? layout.indices().get(item.index()) : null;
-                if (md != null && InfinoPlugin.inDefaultMode(md.getSettings())) {
+                boolean defaultMode = md != null && InfinoPlugin.inDefaultMode(md.getSettings());
+                if (md != null && (defaultMode || InfinoGetActionFilter.proxyReadsAtWriter())) {
                     InfinoGetActionFilter.Route route = InfinoGetActionFilter.route(
                         state,
-                        InfinoGetActionFilter.shardOf(md, item.id(), item.routing())
+                        defaultMode ? InfinoGetActionFilter.shardOf(md, item.id(), item.routing()) : new ShardId(md.getIndex(), 0)
                     );
-                    failed = route.failure();
+                    // A proxy-mode item with no writer to go to is read here, after a whole read window.
+                    failed = defaultMode ? route.failure() : null;
                     if (route.node() != null) {
                         elsewhere.computeIfAbsent(route.node(), k -> new ArrayList<>()).add(i);
                         continue;
@@ -170,9 +187,23 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                 }
                 here[i] = true;
             }
-            serveHere(mget, layout, here, responses);
+            serveHere(mget, layout, here, responses, arrival);
+        } catch (InfinoReadWindow.NotYetVisible wait) {
+            if (waits >= InfinoGetActionFilter.VISIBILITY_WAITS) {
+                listener.onFailure(
+                    new InfinoNative.InfinoException(InfinoGetActionFilter.WRITES_KEEP_LANDING + "an item of the mget", RestStatus.SERVICE_UNAVAILABLE)
+                );
+                return;
+            }
+            InfinoServices.forkAfter(
+                ThreadPool.Names.GET,
+                wait.nanos,
+                listener::onFailure,
+                () -> serve(mget, state, layout, arrival, waits + 1, listener)
+            );
+            return;
         } catch (Exception e) {
-            log.warn("[infino] mget of {} items failed", mget.getItems().size(), e);
+            InfinoGetActionFilter.logFailure(log, e, "[infino] mget of {} items failed", mget.getItems().size());
             listener.onFailure(e);
             return;
         }
@@ -231,8 +262,12 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
         }
     }
 
-    /** Answer the items {@code here} marks into {@code responses}, from the tables as {@code layout} has them. */
-    private void serveHere(MultiGetRequest mget, Layout layout, boolean[] here, MultiGetItemResponse[] responses) {
+    /**
+     * Answer the items {@code here} marks into {@code responses}, from the
+     * tables as {@code layout} has them, for a multi-get that arrived at
+     * {@code arrival}.
+     */
+    private void serveHere(MultiGetRequest mget, Layout layout, boolean[] here, MultiGetItemResponse[] responses, long arrival) {
         Map<String, IndexMetadata> indices = layout.indices();
         // One fetch per table, over all of its ids: through the document
         // rule when the security plugin has one for this user. An index in
@@ -282,22 +317,23 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                             InfinoEngine.shardReads(table),
                             new LinkedHashSet<>(e.getValue()),
                             mget.realtime(),
-                            InfinoGetActionFilter.docReader(table, access)
+                            InfinoGetActionFilter.docReader(table, access, arrival)
                         )
                     );
                 } catch (InfinoNative.InfinoException failure) {
                     tableFailed.put(table, failure);
                 }
             } else {
-                docsOf.put(table, InfinoGetActionFilter.proxyDocs(indices.get(indexOfTable.get(table)), table, e.getValue(), access));
+                docsOf.put(table, InfinoGetActionFilter.proxyDocs(indices.get(indexOfTable.get(table)), table, e.getValue(), access, arrival));
             }
         }
         // The ignored fields of each proxy-mode table's ids, read once per
-        // table; a default-mode read sees a pending write's (see reads).
+        // table as its documents were; a default-mode read sees a pending
+        // write's (see reads).
         Map<String, Map<String, List<String>>> ignoredOf = new HashMap<>();
         for (Map.Entry<String, List<String>> e : idsByTable.entrySet()) {
             if (!defaultTables.contains(e.getKey())) {
-                ignoredOf.put(e.getKey(), InfinoNative.ignoredOf(e.getKey(), e.getValue()));
+                ignoredOf.put(e.getKey(), InfinoGetActionFilter.proxyIgnoredOf(indices.get(indexOfTable.get(e.getKey())), e.getKey(), e.getValue()));
             }
         }
         // What each index's mapping keeps of a document's _source, read once per index.

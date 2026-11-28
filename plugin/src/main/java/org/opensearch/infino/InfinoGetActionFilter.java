@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
@@ -72,7 +73,10 @@ import java.util.function.Supplier;
  * {@code preference}. A get that is not realtime finds only what the latest
  * refresh made visible, and reports the latest write of what it finds (see
  * {@link #numbers}). A proxy-mode document carries the sequence number the
- * table stored with it, at version 1 (see {@link InfinoDocumentVersion}).
+ * table stored with it, at version 1 (see {@link InfinoDocumentVersion}). On
+ * the hosted service a proxy-mode get goes to the node that writes the table
+ * too: only that node knows when it last committed each document, and so
+ * whether a read of it must wait out the read window ({@link InfinoReadWindow}).
  */
 public class InfinoGetActionFilter implements ActionFilter {
 
@@ -87,6 +91,12 @@ public class InfinoGetActionFilter implements ActionFilter {
      * lands while they are read (see {@link #reads}).
      */
     private static final int READ_TRIES = 3;
+    /**
+     * How many times a read is run again after waiting for a commit to
+     * become visible on the hosted service ({@link InfinoReadWindow}) before
+     * it answers 503, which the client tries again.
+     */
+    static final int VISIBILITY_WAITS = 3;
 
     private final Supplier<ClusterService> clusterService;
     private final Supplier<IndexNameExpressionResolver> resolver;
@@ -128,59 +138,73 @@ public class InfinoGetActionFilter implements ActionFilter {
             listener.onFailure(InfinoSearchChecks.storedFieldRefused(stored, index.getIndex().getName()));
             return;
         }
+        long arrival = System.nanoTime();
         boolean defaultMode = InfinoPlugin.inDefaultMode(index.getSettings());
-        if (defaultMode) {
-            Route route = route(state, shardOf(index, get.id(), get.routing()));
-            if (route.failure() != null) {
-                listener.onFailure(route.failure());
+        @SuppressWarnings("unchecked")
+        ActionListener<GetResponse> answer = (ActionListener<GetResponse>) listener;
+        if (defaultMode || proxyReadsAtWriter()) {
+            Route route = route(state, defaultMode ? shardOf(index, get.id(), get.routing()) : new ShardId(index.getIndex(), 0));
+            if (route.node() != null) {
+                forward(route.node(), GetAction.INSTANCE, get, answer);
                 return;
             }
-            if (route.node() != null) {
-                @SuppressWarnings("unchecked")
-                ActionListener<GetResponse> answer = (ActionListener<GetResponse>) listener;
-                forward(route.node(), GetAction.INSTANCE, get, answer);
+            // A proxy-mode get with no writer to go to (no active primary, or it moved since the
+            // get was sent here) is read here, after a whole read window (proxyUntilVisible).
+            if (route.failure() != null && defaultMode) {
+                listener.onFailure(route.failure());
                 return;
             }
         }
         // The table is read on the get pool, never on the thread that took the request.
-        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> {
-            try {
-                // The document as the security plugin lets this user see it: under a
-                // document rule it is looked up through the rule, and its source is
-                // cut to the fields the user may read.
-                InfinoAccess access = InfinoAccess.reading(index.getIndex().getName(), "get");
-                String table = tables.ensureForDocument(index, get.id(), get.routing());
-                if (get.refresh()) {
-                    refresh(index, table);
-                }
-                InfinoNative.Doc doc;
-                InfinoEngine.WrittenNumbers written = null;
-                Exception conflict;
-                if (defaultMode) {
-                    Read read = reads(InfinoEngine.shardReads(table), List.of(get.id()), get.realtime(), docReader(table, access)).get(get.id());
-                    if (read.failure() != null) {
-                        listener.onFailure(read.failure());
-                        return;
-                    }
-                    doc = read.doc();
-                    written = read.written();
-                    // A found document is at the version its shard reports.
-                    conflict = doc == null
-                        ? null
-                        : versionConflict(shardOf(index, get.id(), get.routing()), get.id(), get.versionType(), get.version(), written.version());
-                } else {
-                    doc = proxyDocs(index, table, List.of(get.id()), access).get(get.id());
-                    // A found document is at the version its writes report for every document.
-                    conflict = doc == null
-                        ? null
-                        : versionConflict(new ShardId(index.getIndex(), 0), get.id(), get.versionType(), get.version(), InfinoDocumentVersion.VERSION);
-                }
-                if (conflict != null) {
-                    listener.onFailure(conflict);
+        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> serve(get, index, defaultMode, arrival, 0, answer));
+    }
+
+    /**
+     * Answer {@code get} of {@code index} from its table, for a get that
+     * arrived at {@code arrival}. A read that would reach the table inside
+     * the hosted service's read window of a commit it must see is run again
+     * once the window has passed, on a scheduled task, so no thread of the
+     * {@code get} pool sleeps; after {@link #VISIBILITY_WAITS} such waits it
+     * answers 503.
+     */
+    private void serve(GetRequest get, IndexMetadata index, boolean defaultMode, long arrival, int waits, ActionListener<GetResponse> listener) {
+        try {
+            // The document as the security plugin lets this user see it: under a
+            // document rule it is looked up through the rule, and its source is
+            // cut to the fields the user may read.
+            InfinoAccess access = InfinoAccess.reading(index.getIndex().getName(), "get");
+            String table = tables.ensureForDocument(index, get.id(), get.routing());
+            if (get.refresh() && waits == 0) {
+                refresh(index, table);
+            }
+            InfinoNative.Doc doc;
+            InfinoEngine.WrittenNumbers written = null;
+            Exception conflict;
+            if (defaultMode) {
+                Read read = reads(InfinoEngine.shardReads(table), List.of(get.id()), get.realtime(), docReader(table, access, arrival)).get(get.id());
+                if (read.failure() != null) {
+                    listener.onFailure(read.failure());
                     return;
                 }
-                @SuppressWarnings("unchecked")
-                Response response = (Response) new GetResponse(
+                doc = read.doc();
+                written = read.written();
+                // A found document is at the version its shard reports.
+                conflict = doc == null
+                    ? null
+                    : versionConflict(shardOf(index, get.id(), get.routing()), get.id(), get.versionType(), get.version(), written.version());
+            } else {
+                doc = proxyDocs(index, table, List.of(get.id()), access, arrival).get(get.id());
+                // A found document is at the version its writes report for every document.
+                conflict = doc == null
+                    ? null
+                    : versionConflict(new ShardId(index.getIndex(), 0), get.id(), get.versionType(), get.version(), InfinoDocumentVersion.VERSION);
+            }
+            if (conflict != null) {
+                listener.onFailure(conflict);
+                return;
+            }
+            listener.onResponse(
+                new GetResponse(
                     result(
                         index.getIndex().getName(),
                         get.id(),
@@ -192,13 +216,47 @@ public class InfinoGetActionFilter implements ActionFilter {
                         routingOf(index, doc),
                         ignoredOf(index, table, get.id(), doc, defaultMode || get.realtime())
                     )
-                );
-                listener.onResponse(response);
-            } catch (Exception e) {
-                log.warn("[infino] get of {} from {} failed", get.id(), get.index(), e);
-                listener.onFailure(e);
+                )
+            );
+        } catch (InfinoReadWindow.NotYetVisible wait) {
+            if (waits >= VISIBILITY_WAITS) {
+                listener.onFailure(new InfinoNative.InfinoException(WRITES_KEEP_LANDING + get.id(), RestStatus.SERVICE_UNAVAILABLE));
+                return;
             }
-        });
+            InfinoServices.forkAfter(
+                ThreadPool.Names.GET,
+                wait.nanos,
+                listener::onFailure,
+                () -> serve(get, index, defaultMode, arrival, waits + 1, listener)
+            );
+        } catch (Exception e) {
+            logFailure(log, e, "[infino] get of {} from {} failed", get.id(), get.index());
+            listener.onFailure(e);
+        }
+    }
+
+    /**
+     * Log a failed read: at {@code debug} when it answers 503, which the
+     * client tries again and which a takeover answers many of in a row;
+     * otherwise at {@code warn}.
+     */
+    static void logFailure(Logger log, Exception e, String message, Object... params) {
+        if (ExceptionsHelper.status(e) == RestStatus.SERVICE_UNAVAILABLE) {
+            log.debug(new ParameterizedMessage(message, params), e);
+        } else {
+            log.warn(new ParameterizedMessage(message, params), e);
+        }
+    }
+
+    /**
+     * Whether a proxy-mode get or multi-get is answered on the node that
+     * writes the table: on the hosted service, where only that node knows
+     * when it last committed each document, and so how long a read of one
+     * must wait for the commit to become visible ({@link InfinoReadWindow}).
+     * Elsewhere every node reads the table's latest commit.
+     */
+    static boolean proxyReadsAtWriter() {
+        return InfinoReadWindow.active();
     }
 
     /** The shard of a default-mode {@code index} that holds {@code id}, written with {@code routing} (null for none). */
@@ -307,21 +365,23 @@ public class InfinoGetActionFilter implements ActionFilter {
      * rule the rows are read through the rule, which sees only what the
      * table holds, so a pending write of those ids is committed first
      * ({@link InfinoEngine#commitForRead}); the skeleton is not refreshed.
-     * On the hosted service the rule's read waits out the read window since
-     * this node's last commit to the table, as every read of committed rows
-     * does ({@link InfinoEngine#currentDocs}).
+     * On the hosted service the rule's read waits until this node's latest
+     * commit of those ids is visible ({@link InfinoEngine#untilVisible}); any
+     * other read takes a write committed within the read window from memory
+     * ({@link InfinoEngine#currentDocs}). {@code arrival} is when the read
+     * arrived.
      */
-    static Function<Collection<String>, Map<String, InfinoNative.Doc>> docReader(String table, InfinoAccess access) {
+    static Function<Collection<String>, Map<String, InfinoNative.Doc>> docReader(String table, InfinoAccess access, long arrival) {
         if (access.restrictsDocuments()) {
             return ids -> {
                 if (ids.stream().anyMatch(id -> InfinoEngine.pending(table, id) != null)) {
                     InfinoEngine.commitForRead(table, ids);
                 }
-                InfinoNative.awaitVisible(table);
+                InfinoReadWindow.require(InfinoEngine.untilVisible(table, ids, arrival));
                 return restrictedDocs(table, ids, access, !InfinoEngine.readsEveryCommit(table));
             };
         }
-        return ids -> InfinoEngine.currentDocs(table, ids);
+        return ids -> InfinoEngine.currentDocs(table, ids, arrival);
     }
 
     /**
@@ -431,13 +491,13 @@ public class InfinoGetActionFilter implements ActionFilter {
      * under: in default mode a write its shard has acknowledged and not yet
      * committed counts when {@code realtime}, as a stock get reads the
      * translog, and otherwise only what the latest refresh made visible; in
-     * proxy mode an acknowledged write is in the table, visible to searches,
-     * already, and a read sees it from any node ({@link #proxyDocs}).
+     * proxy mode an acknowledged write has committed to the table, and a
+     * read sees it from any node ({@link #proxyDocs}).
      * Null when it is missing or deleted.
      */
     static InfinoNative.Doc docOf(IndexMetadata index, String table, String id, boolean realtime) {
         if (!InfinoPlugin.inDefaultMode(index.getSettings())) {
-            return proxyDocs(index, table, List.of(id), InfinoAccess.NONE).get(id);
+            return proxyDocs(index, table, List.of(id), InfinoAccess.NONE, System.nanoTime()).get(id);
         }
         return realtime ? InfinoEngine.currentDoc(table, id) : InfinoEngine.refreshedDoc(table, id);
     }
@@ -446,19 +506,46 @@ public class InfinoGetActionFilter implements ActionFilter {
      * Proxy-mode documents of {@code ids} in {@code table}, by id, for a get
      * or multi-get, realtime or not, as {@code access} lets the user see
      * them: as of the writer's last commit. Proxy mode has no refresh to
-     * wait for, as an acknowledged write is in the table already. A node
+     * wait for, as an acknowledged write has committed to the table. A node
      * other than the one writing the table reads its latest commit, since
      * its own view may trail that node's commits, and would miss a document
      * written moments ago or report the sequence number of a write before
      * the latest ({@link #proxyReadsEveryCommit}); so does a read through a
-     * document rule (which the security plugin sends as not realtime).
+     * document rule (which the security plugin sends as not realtime). On
+     * the hosted service a read inside the read window of a commit may be
+     * answered from before it, the latest commit included, so a read of an
+     * id this node committed within the window waits for the rest of it
+     * (by throwing {@link InfinoReadWindow.NotYetVisible}), as does every
+     * read just after this node took the table over, or on a node that does
+     * not write it ({@link #proxyUntilVisible}). {@code arrival} is when the
+     * read arrived: it need not see a commit made after.
      */
-    static Map<String, InfinoNative.Doc> proxyDocs(IndexMetadata index, String table, Collection<String> ids, InfinoAccess access) {
+    static Map<String, InfinoNative.Doc> proxyDocs(IndexMetadata index, String table, Collection<String> ids, InfinoAccess access, long arrival) {
+        InfinoReadWindow.require(proxyUntilVisible(index, table, ids, arrival, System.nanoTime()));
         boolean everyCommit = proxyReadsEveryCommit(index, table);
         if (access.restrictsDocuments()) {
             return restrictedDocs(table, ids, access, !everyCommit);
         }
         return InfinoEngine.committedDocs(table, ids, everyCommit);
+    }
+
+    /**
+     * Nanoseconds from {@code now} until a proxy-mode read of {@code ids} in
+     * {@code index}'s {@code table}, which arrived at {@code arrival}, sees
+     * every commit acknowledged before it on the hosted service: this node's
+     * latest commit of any of the ids made by then
+     * ({@link InfinoReadWindow#untilVisible}), and any commit another node
+     * made ({@link InfinoEngine#untilOthersVisible}); zero or less when it
+     * does already, or the read window does not apply.
+     */
+    static long proxyUntilVisible(IndexMetadata index, String table, Collection<String> ids, long arrival, long now) {
+        if (!InfinoReadWindow.active()) {
+            return 0;
+        }
+        return Math.max(
+            InfinoReadWindow.untilVisible(table, ids, arrival, now),
+            InfinoEngine.untilOthersVisible(new ShardId(index.getIndex(), 0), arrival, now)
+        );
     }
 
     /**
@@ -518,13 +605,23 @@ public class InfinoGetActionFilter implements ActionFilter {
     /**
      * The paths of the fields the mapper ignored in a found document, which a
      * stock get reports as {@code _ignored}: a realtime default-mode read sees
-     * a pending write's; none when it was not found or ignored none.
+     * a pending write's; a proxy-mode read off the writer reads the table's
+     * latest commit, as its document is read ({@link #proxyDocs}); none when
+     * it was not found or ignored none.
      */
     static List<String> ignoredOf(IndexMetadata index, String table, String id, InfinoNative.Doc doc, boolean realtime) {
         if (doc == null) {
             return List.of();
         }
-        return realtime && InfinoPlugin.inDefaultMode(index.getSettings()) ? InfinoEngine.currentIgnored(table, id) : InfinoNative.ignoredOf(table, id);
+        if (InfinoPlugin.inDefaultMode(index.getSettings())) {
+            return realtime ? InfinoEngine.currentIgnored(table, id) : InfinoNative.ignoredOf(table, id);
+        }
+        return proxyIgnoredOf(index, table, List.of(id)).getOrDefault(id, List.of());
+    }
+
+    /** The ignored fields of proxy-mode {@code ids} in {@code index}'s {@code table}, by id, read as {@link #proxyDocs} reads their documents. */
+    static Map<String, List<String>> proxyIgnoredOf(IndexMetadata index, String table, Collection<String> ids) {
+        return InfinoNative.ignoredOf(table, ids, !proxyReadsEveryCommit(index, table));
     }
 
     /**

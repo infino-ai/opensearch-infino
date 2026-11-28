@@ -840,6 +840,11 @@ public final class InfinoNative {
         readWindowNanos = window.nanos();
     }
 
+    /** How long a hosted read may trail a write, in nanoseconds ({@link InfinoPlugin#PLATFORM_READ_WINDOW}). */
+    static long readWindowNanos() {
+        return readWindowNanos;
+    }
+
     /**
      * Note a write to {@code name}. On the hosted service a read may be
      * answered from a snapshot taken before it, for up to the read window;
@@ -1444,6 +1449,7 @@ public final class InfinoNative {
         } finally {
             InfinoRequestCache.changed(name);
             WRITTEN.remove(name); // nothing of it is left to see
+            InfinoReadWindow.dropped(name);
         }
     }
 
@@ -2406,13 +2412,20 @@ public final class InfinoNative {
         return ignoredOf(name, List.of(id)).getOrDefault(id, List.of());
     }
 
+    /** {@link #ignoredOf(String, Collection, boolean)} through the node's own view of the table. */
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+        return ignoredOf(name, ids, false);
+    }
+
     /**
      * {@link #ignoredOf(String, String)} for each of these ids that has any,
      * by id: through the id column's term index as {@link #existingOsids}
      * finds ids, and only over rows that hold the column; none when the
-     * table holds no such column.
+     * table holds no such column. As of the table's latest commit when
+     * {@code latest} ({@link #latestRows}): for a node that may not have read
+     * the last commit another node made.
      */
-    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids, boolean latest) {
         if (ids.isEmpty() || InfinoQueryTranslator.ignoredColumn(columns(name)) == null) {
             return Map.of();
         }
@@ -2437,7 +2450,7 @@ public final class InfinoNative {
         }
         Map<String, List<String>> out = new HashMap<>();
         for (String sql : statements) {
-            for (Map<String, Object> row : sqlRows(sql)) {
+            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
                 List<String> paths = InfinoIgnored.split(row.get(InfinoQueryTranslator.IGNORED));
                 if (id != null && wanted.contains(id.toString()) && !paths.isEmpty()) {

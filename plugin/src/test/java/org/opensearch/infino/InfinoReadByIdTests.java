@@ -126,7 +126,7 @@ public class InfinoReadByIdTests extends OpenSearchTestCase {
             assertEquals(new InfinoNative.Doc("{}", 3, null), InfinoGetActionFilter.docOf(md, "os_logs", "1", realtime));
             assertEquals(
                 Map.of("1", new InfinoNative.Doc("{}", 3, null)),
-                InfinoGetActionFilter.proxyDocs(md, "os_logs", List.of("1"), InfinoAccess.NONE)
+                InfinoGetActionFilter.proxyDocs(md, "os_logs", List.of("1"), InfinoAccess.NONE, System.nanoTime())
             );
             assertEquals("realtime=" + realtime, List.of("infino_get_docs_latest", "infino_get_docs_latest"), bridge.reads);
         }

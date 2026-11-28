@@ -12,6 +12,7 @@ import org.opensearch.common.inject.Inject;
 import org.opensearch.common.inject.Injector;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -181,6 +183,43 @@ public final class InfinoServices extends AbstractLifecycleComponent {
                 onFailure.accept(e);
             }
         });
+    }
+
+    /**
+     * {@code work} on {@code pool} once {@code delayNanos} have passed, in the
+     * caller's thread context, holding no thread while it waits; a failure
+     * to run it, or of it, goes to {@code onFailure}. Without a thread pool
+     * (a unit test), the caller's thread sleeps and runs it.
+     */
+    static void forkAfter(String pool, long delayNanos, Consumer<Exception> onFailure, Runnable work) {
+        ThreadPool pools = threadPool;
+        if (pools == null) {
+            try {
+                TimeUnit.NANOSECONDS.sleep(delayNanos);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                onFailure.accept(e);
+                return;
+            }
+            work.run();
+            return;
+        }
+        AbstractRunnable task = new AbstractRunnable() {
+            @Override
+            protected void doRun() {
+                work.run();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                onFailure.accept(e);
+            }
+        };
+        try {
+            pools.schedule(task, TimeValue.timeValueNanos(delayNanos), pool);
+        } catch (Exception e) {
+            task.onRejection(e); // the node is closing
+        }
     }
 
     /**

@@ -14,8 +14,6 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.ReaderManager;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.Directory;
-import org.opensearch.common.settings.Settings;
-import org.opensearch.common.unit.TimeValue;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -32,6 +30,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -347,7 +346,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             assertEquals(new InfinoNative.Doc("{}", 3, "r"), doc);
             assertEquals(List.of("infino_get_docs_latest [d1]"), calls);
             calls.clear();
-            Map<String, InfinoNative.Doc> docs = InfinoEngine.currentDocs("not_held_here", List.of("d1", "d2"));
+            Map<String, InfinoNative.Doc> docs = InfinoEngine.currentDocs("not_held_here", List.of("d1", "d2"), System.nanoTime());
             assertEquals(Map.of("d1", new InfinoNative.Doc("{}", 3, "r")), docs);
             assertEquals("one call for both ids", List.of("infino_get_docs_latest [d1, d2]"), calls);
         } finally {
@@ -355,46 +354,60 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         }
     }
 
-    /** The read window of the hosted-like table in {@link #testARealtimeReadOfACommittedWriteWaitsOutTheReadWindow}. */
-    private static final TimeValue HOSTED_READ_WINDOW = TimeValue.timeValueMillis(300);
+    /** The read window of the hosted-like tables below. */
+    private static final long HOSTED_READ_WINDOW = TimeUnit.SECONDS.toNanos(1);
+    private static final long MS = TimeUnit.MILLISECONDS.toNanos(1);
+
+    /** A batch holding one write of each of {@code ids}, with source {@code {"n":n}} and sequence number {@code n}. */
+    private static InfinoEngine.Batch batchOf(long n, String... ids) {
+        InfinoEngine.Batch b = new InfinoEngine.Batch();
+        for (String id : ids) {
+            b.add(id, InfinoEngine.Base.PRESENT, new InfinoEngine.Version(n, true, "{\"n\":" + n + "}", null, -1, null));
+        }
+        return b;
+    }
 
     /**
      * On the hosted service a read inside the read window after a commit may
      * be answered from before it. A write commits as it is synced, before any
-     * refresh, so once it has left the batch a get reads its row from the
-     * table, while its numbers come from the skeleton: read inside the
-     * window, the row of the write before would go out with the numbers of
-     * this one, and a write conditioned on them would overwrite this one
-     * unseen. The fake table answers the older row until the window has
-     * passed since the commit; the read waits it out and finds the new row.
+     * refresh, so once it has left the batch a get would read its row from
+     * the table while its numbers come from the skeleton, pairing the row of
+     * the write before with the numbers of this one. So a write committed
+     * within the window is read from memory, the newest commit's first, and
+     * with no wait; a pending write comes before both; once the window has
+     * passed, the table is read. A document written over and over is read
+     * from memory each time, never from the table, however often it is.
      */
-    public void testARealtimeReadOfACommittedWriteWaitsOutTheReadWindow() {
-        String table = "hosted_window";
-        long committedAt = System.nanoTime();
-        InfinoLib bridge = (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
-            switch (method.getName()) {
-                case "infino_open_with":
-                    return new Memory(1);
-                case "infino_get_docs":
-                case "infino_get_docs_latest":
-                    boolean inWindow = System.nanoTime() - committedAt < HOSTED_READ_WINDOW.nanos();
-                    return string("{\"docs\":{\"d1\":{\"source\":\"" + (inWindow ? "{\\\"n\\\":1}" : "{\\\"n\\\":2}") + "\",\"seq\":0}}}");
-                default:
-                    return null;
-            }
-        });
-        InfinoNative.useLib(bridge);
-        InfinoNative.readWindow(HOSTED_READ_WINDOW);
-        try {
-            InfinoNative.wrote(table, committedAt);
-            Map<String, InfinoNative.Doc> docs = InfinoEngine.currentDocs(table, List.of("d1"));
-            assertEquals("{\"n\":2}", docs.get("d1").source());
-            assertTrue(System.nanoTime() - committedAt >= HOSTED_READ_WINDOW.nanos());
-        } finally {
-            InfinoNative.awaitVisible(table);
-            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
-            InfinoNative.useLib(null);
+    public void testAWriteCommittedWithinTheReadWindowIsReadFromMemory() {
+        InfinoReadWindow.Recent<InfinoEngine.Batch> recent = new InfinoReadWindow.Recent<>();
+        long at = System.nanoTime();
+        for (int n = 1; n <= 5; n++) {
+            recent.add(at + n * 200 * MS, batchOf(n, "hot"), HOSTED_READ_WINDOW);
         }
+        recent.add(at + 1100 * MS, batchOf(9, "other"), HOSTED_READ_WINDOW);
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        long now = at + 1150 * MS;
+        assertEquals("{\"n\":5}", InfinoEngine.unseen(open, null, recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("{\"n\":9}", InfinoEngine.unseen(open, null, recent, "other", now, HOSTED_READ_WINDOW).source());
+        assertNull("committed before the window: the table has it", InfinoEngine.unseen(open, null, recent, "cold", now, HOSTED_READ_WINDOW));
+        assertEquals("the one committing", "{\"n\":6}", InfinoEngine.unseen(open, batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("a pending write", "{\"n\":7}", InfinoEngine.unseen(batchOf(7, "hot"), batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertNull("the window has passed", InfinoEngine.unseen(open, null, recent, "hot", at + 2001 * MS, HOSTED_READ_WINDOW));
+    }
+
+    /**
+     * A get through a document rule reads only the table, so it waits for
+     * the latest commit of the ids it reads to become visible, and only for
+     * that: a commit of another document keeps it from nothing.
+     */
+    public void testARuleReadWaitsForTheLatestCommitOfItsIdsOnly() {
+        InfinoReadWindow.Recent<InfinoEngine.Batch> recent = new InfinoReadWindow.Recent<>();
+        long now = System.nanoTime();
+        recent.add(now - 700 * MS, batchOf(1, "d1"), HOSTED_READ_WINDOW);
+        recent.add(now - 100 * MS, batchOf(2, "d2"), HOSTED_READ_WINDOW);
+        assertEquals(300 * MS, InfinoEngine.untilCommittedVisible(recent, List.of("d1"), now, HOSTED_READ_WINDOW));
+        assertEquals(900 * MS, InfinoEngine.untilCommittedVisible(recent, List.of("d1", "d2"), now, HOSTED_READ_WINDOW));
+        assertTrue(InfinoEngine.untilCommittedVisible(recent, List.of("d3"), now, HOSTED_READ_WINDOW) <= 0);
     }
 
     /**
