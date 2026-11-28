@@ -58,6 +58,24 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
     private static final int RUN_NAME = 8;
     /** How long the clients may take on one index, together. */
     private static final long TIMEOUT_MINUTES = 5;
+    /**
+     * The least share of the documents sent that the bulks acknowledge; a
+     * run whose writes all failed would otherwise pass, its count matching
+     * nothing acknowledged. About half are refused by design, as stock
+     * refuses them: a field's values change type, so a value whose field
+     * another document mapped with another type first does not fit.
+     */
+    private static final double MIN_ACKED_SHARE = 0.3;
+    /**
+     * The most documents of an index answered 429: their fields kept moving
+     * while they were mapped, or the bridge still refused them as not mapped
+     * yet on every try. A client sends them again, but they should be rare.
+     */
+    private static final double MAX_RETRYABLE_SHARE = 0.01;
+    /** The status of a document a client should send again. */
+    private static final int TOO_MANY_REQUESTS = 429;
+    /** The status of a document the mapper refuses for a value its field cannot take, as stock refuses it. */
+    private static final int BAD_REQUEST = 400;
 
     public void testConcurrentFirstWritesLeaveTheIndexHealthy() throws Exception {
         String run = randomAlphaOfLength(RUN_NAME).toLowerCase(Locale.ROOT);
@@ -104,6 +122,51 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
         call("DELETE", "/" + index, null);
     }
 
+    /**
+     * The writes of one id in a bulk land in the bulk's order when one of
+     * them is an update that adds a field: the update is sent again once its
+     * field is mapped, and the later writes of its id wait to go with it,
+     * after it, rather than land first. Stock leaves a document an update
+     * created and a later item deleted gone, and a document indexed after an
+     * update as the index request wrote it.
+     */
+    public void testLaterWritesOfAnIdWaitForAnUpdateThatAddsAField() throws Exception {
+        String index = "dyn_order_" + randomAlphaOfLength(RUN_NAME).toLowerCase(Locale.ROOT);
+        call(
+            "PUT",
+            "/" + index,
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"proxy\",\"number_of_shards\":1,\"number_of_replicas\":0},"
+                + "\"mappings\":{\"dynamic\":true}}"
+        );
+        String script = "\"script\":{\"source\":\"ctx._source.note = params.v\",\"params\":{\"v\":\"wool coat\"}}";
+        Map<String, Object> answer = call(
+            "POST",
+            "/" + index + "/_bulk?refresh=true",
+            "{\"update\":{\"_id\":\"x\"}}\n{" + script + ",\"upsert\":{\"n\":1}}\n{\"delete\":{\"_id\":\"x\"}}\n"
+        );
+        assertEquals(answer.toString(), false, answer.get("errors"));
+        assertEquals(index + ": the update created x and the delete after it removed it", 0, hitsOf(index, "x").size());
+
+        call("PUT", "/" + index + "/_doc/y?refresh=true", "{\"n\":1}");
+        answer = call(
+            "POST",
+            "/" + index + "/_bulk?refresh=true",
+            "{\"update\":{\"_id\":\"y\"}}\n{" + script.replace("note", "remark") + "}\n{\"index\":{\"_id\":\"y\"}}\n{\"n\":2}\n"
+        );
+        assertEquals(answer.toString(), false, answer.get("errors"));
+        List<Map<String, Object>> hits = hitsOf(index, "y");
+        assertEquals(1, hits.size());
+        assertEquals(index + ": the index after the update wrote y", Map.of("n", 2), hits.get(0).get("_source"));
+        call("DELETE", "/" + index, null);
+    }
+
+    /** The hits of the document {@code id} in {@code index}: none, or one. */
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> hitsOf(String index, String id) throws Exception {
+        Map<String, Object> found = call("POST", "/" + index + "/_search", "{\"query\":{\"ids\":{\"values\":[\"" + id + "\"]}}}");
+        return (List<Map<String, Object>>) ((Map<String, Object>) found.get("hits")).get("hits");
+    }
+
     private void assertHealthyAfterConcurrentFirstWrites(String index, int trial, boolean arrays) throws Exception {
         call(
             "PUT",
@@ -112,6 +175,8 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
                 + "\"mappings\":{\"dynamic\":true}}"
         );
         AtomicInteger acked = new AtomicInteger();
+        AtomicInteger retryable = new AtomicInteger();
+        AtomicInteger otherwise = new AtomicInteger();
         AtomicInteger sparseAcked = new AtomicInteger();
         ExecutorService clients = Executors.newFixedThreadPool(CLIENTS);
         try {
@@ -161,6 +226,10 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
                                 if (sparse.get(i)) {
                                     sparseAcked.incrementAndGet();
                                 }
+                            } else if (((Number) item.get("status")).intValue() == TOO_MANY_REQUESTS) {
+                                retryable.incrementAndGet();
+                            } else if (((Number) item.get("status")).intValue() != BAD_REQUEST) {
+                                otherwise.incrementAndGet();
                             }
                         }
                     }
@@ -173,6 +242,11 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
         } finally {
             clients.shutdownNow();
         }
+        int sent = CLIENTS * BULKS_PER_CLIENT * DOCS_PER_BULK;
+        logger.info("{}: {} of {} documents acknowledged, {} answered 429, {} with another error", index, acked.get(), sent, retryable.get(), otherwise.get());
+        assertEquals(index + ": every refusal is the mapper's, as stock's, or a 429", 0, otherwise.get());
+        assertTrue(index + ": " + acked.get() + " of " + sent + " documents acknowledged", acked.get() >= MIN_ACKED_SHARE * sent);
+        assertTrue(index + ": " + retryable.get() + " of " + sent + " documents answered 429", retryable.get() <= MAX_RETRYABLE_SHARE * sent);
         call("POST", "/" + index + "/_refresh", null);
         // A table the mapping cannot be applied to answers every request with a 500.
         Map<String, Object> count = call("GET", "/" + index + "/_count", null);
