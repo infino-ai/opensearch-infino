@@ -2362,7 +2362,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /** A match_phrase_prefix's pattern over {@code words} on a column, as the translator writes it. */
     private static String phrasePrefixLike(String column, String... words) {
-        return "regexp_like(" + column + ", '" + InfinoQueryTranslator.phrasePrefixPattern(List.of(words)).replace("'", "''") + "', 'i')";
+        String first = "(?i:" + words[0].replace(".", "\\.") + ")";
+        return "(regexp_like(" + column + ", '" + first.replace("'", "''") + "') AND regexp_like(" + column + ", '"
+            + InfinoQueryTranslator.phrasePrefixPattern(List.of(words)).replace("'", "''") + "'))";
     }
 
     /**
@@ -2407,7 +2409,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"O''Reilly\"', 'and')) AND " + phrasePrefixLike("\"message\"", "O'Reilly", "bo") + ")",
             translate(QueryBuilders.matchPhrasePrefixQuery("message", "O'Reilly bo")).where()
         );
-        assertTrue(InfinoQueryTranslator.phrasePrefixPattern(List.of("filebeat", "7.10")).endsWith("7\\.10"));
+        assertTrue(InfinoQueryTranslator.phrasePrefixPattern(List.of("filebeat", "7.10")).endsWith("(?i:7\\.10)"));
+        // Only the words ignore case, and no class spans every word character: the engine compiles
+        // the pattern for each batch of rows, and such a class costs several times the rest.
+        String pattern = InfinoQueryTranslator.phrasePrefixPattern(List.of("my", "dash"));
+        assertFalse(pattern, pattern.contains("\\w") || pattern.contains("\\p{Alphabetic}") || pattern.startsWith("(?i)"));
         // No word: zero_terms_query decides, none by default.
         assertEquals("1=0", translate(QueryBuilders.matchPhrasePrefixQuery("message", "-- !")).where());
         assertEquals(
@@ -2432,7 +2438,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         Map<String, Column> cols = columns();
         cols.put("message[]", Column.list("message[]", "str"));
         String where = InfinoQueryTranslator.translate(QueryBuilders.matchPhrasePrefixQuery("message", "disk fu"), cols, TABLE, NOW).where();
-        assertTrue(where, where.startsWith("(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"disk\"', 'and')) AND ((\"message[]\" IS NULL AND regexp_like(\"message\", "));
+        assertTrue(where, where.startsWith("(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"disk\"', 'and')) AND ((\"message[]\" IS NULL AND (regexp_like(\"message\", "));
         assertTrue(where, where.contains("unnest("));
         // One word cannot span two values joined by a space.
         assertEquals(
@@ -2553,14 +2559,13 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /**
      * Whether the translator's pattern for {@code words} finds a match in {@code text}, read by
-     * Java's regular expressions with the engine's flags: Unicode classes, without regard to case.
-     * Java names two of the pattern's Unicode properties with an {@code Is} before them.
+     * Java's regular expressions as the engine reads it: Unicode classes and word boundaries, and
+     * Unicode case where the pattern ignores case. Java names the emoji property with an
+     * {@code Is} before it.
      */
     private static boolean patternFinds(List<String> words, String text) {
-        String regex = InfinoQueryTranslator.phrasePrefixPattern(words)
-            .replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}")
-            .replace("\\p{Alphabetic}", "\\p{IsAlphabetic}");
-        return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
+        String regex = InfinoQueryTranslator.phrasePrefixPattern(words).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}");
+        return Pattern.compile(regex, Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
     }
 
     /** What stock refuses (a field that is not a text one) or the table would read otherwise is refused, never answered. */

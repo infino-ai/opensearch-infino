@@ -2854,12 +2854,11 @@ final class InfinoQueryTranslator {
     private static final String DIGIT_JOINERS = ",;\u037E\u0589\u060C\u060D\u066C\u07F8\u2044\uFE10\uFE14\uFE50\uFE54\uFF0C\uFF1B.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
 
     /**
-     * What a pattern reads as part of a word, inside a character class: a
-     * word character, and a format control such as a soft hyphen or a
+     * A format control, inside a character class: a soft hyphen or a
      * zero-width joiner, which UAX #29 reads through ({@code my}, a soft
-     * hyphen and {@code dash} are one token).
+     * hyphen and {@code dash} are one token), so it never parts two words.
      */
-    private static final String WORD_OR_FORMAT = "\\w\\p{Cf}";
+    private static final String FORMAT = "\\p{Cf}";
 
     /**
      * What the standard tokenizer makes a token of though a pattern's
@@ -2868,8 +2867,11 @@ final class InfinoQueryTranslator {
      */
     private static final String EMOJI = "\\p{Extended_Pictographic}\\x{1F1E6}-\\x{1F1FF}\\x{1F3FB}-\\x{1F3FF}";
 
-    /** A character that may stand at either end of the run between two words: one no token holds. */
-    private static final String GAP_EDGE = "[^" + WORD_OR_FORMAT + EMOJI + "]";
+    /**
+     * A character of the run between two words, where a boundary before it
+     * makes it one no word holds: no format control and no emoji.
+     */
+    private static final String GAP_CHAR = "[^" + FORMAT + EMOJI + "]";
 
     /**
      * A match_phrase_prefix, as stock builds it on a text field: the words
@@ -2927,18 +2929,28 @@ final class InfinoQueryTranslator {
             }
         }
         if (words.size() == 1) {
-            return regexpLike(quoteIdent(c.name()), phrasePrefixPattern(words));
+            return phrasePrefixMatches(quoteIdent(c.name()), words);
         }
         if (q.slop() > 0) {
             throw new IllegalArgumentException("[infino] match_phrase_prefix with slop over several words is not served: the token index finds the words adjacent only");
         }
         List<String> leading = words.subList(0, words.size() - 1);
-        String run = phrasePrefixPattern(words);
-        String inOneValue = anyValue(c, v -> regexpLike(v, run));
+        String inOneValue = anyValue(c, v -> phrasePrefixMatches(v, words));
         if (inOneValue == null) {
             return null;
         }
         return "(" + textClause(c.name(), phrase(String.join(" ", leading)), "and", false) + " AND " + inOneValue + ")";
+    }
+
+    /**
+     * Whether a column expression holds {@code words} as {@link #phrasePrefixPattern}
+     * finds them. The first word alone, a plain run of characters, goes
+     * first: the regular-expression engine looks such a run up quickly, and
+     * the engine reads the full pattern only on the rows it leaves, which
+     * are all a match can be in.
+     */
+    private static String phrasePrefixMatches(String value, List<String> words) {
+        return "(" + regexpMatches(value, quoteWord(words.get(0))) + " AND " + regexpMatches(value, phrasePrefixPattern(words)) + ")";
     }
 
     /**
@@ -3022,6 +3034,14 @@ final class InfinoQueryTranslator {
      * none (a letter of another script, a combining mark, a format control),
      * is read as joined, so where the two differ the table misses a hit
      * rather than adds one. Each word is one {@link #phrasePrefixWord} takes.
+     *
+     * <p>The engine compiles the pattern again for each batch of rows it
+     * reads, and a character class over all of Unicode's word characters
+     * costs several times what the rest of the pattern does to compile. So
+     * the pattern names what no word holds by a word boundary ({@code \b}
+     * where a word character meets another, {@code \B} where it does not)
+     * beside a small class, never by a class such as {@code [^\w]}; and only
+     * the words are read without regard to case, not the classes.
      */
     static String phrasePrefixPattern(List<String> words) {
         String first = words.get(0);
@@ -3037,30 +3057,36 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * Where a token starts, before a word whose first character is of class
-     * {@code start}: the start of the text; a character no word holds that
-     * is no joiner to it; or such a joiner with no character of the word's
-     * kind (nor a mark or format control, which UAX #29 reads through)
-     * before it.
+     * Where a token starts, before a word whose first character, a word
+     * character, is of class {@code start}: the start of the text; a
+     * character that is no word character (the boundary says so), no format
+     * control and no joiner to the word; or such a joiner, with the start of
+     * the text before it, a character that is no word character (no boundary
+     * between it and the joiner), or a word character of another kind than
+     * the word's first. That kind is a digit or {@code _} before a letter, a
+     * letter or {@code _} before a digit; the letters are ASCII only, so
+     * {@code é.10} misses a hit stock finds ({@code 10} starts a token there).
      */
     private static String tokenStart(int start) {
-        String joiners = joiners(start, start);
-        String breaks = "[^" + WORD_OR_FORMAT + classChars(joiners) + "]";
+        String joiners = classChars(joiners(start, start));
+        String breaks = "[^" + joiners + FORMAT + "]\\b";
         if (joiners.isEmpty()) {
             return "(?:^|" + breaks + ")";
         }
-        String kind = start == LETTER ? "\\p{Alphabetic}" : "\\p{N}";
-        return "(?:^|" + breaks + "|(?:^|[^" + kind + "\\p{M}\\p{Cf}])[" + classChars(joiners) + "])";
+        String otherKind = start == LETTER ? "[\\p{Nd}\\p{Pc}]" : "[A-Za-z\\p{Pc}]";
+        return "(?:^|" + breaks + "|(?:^|[^" + FORMAT + "]\\B|" + otherKind + ")[" + joiners + "])";
     }
 
     /**
-     * The run between two adjacent words: two or more characters no token
-     * holds, any of them but the ends an {@code _}; or one, which is none of
-     * {@code joiners}.
+     * The run between two adjacent words, after a word that ends in a word
+     * character: two or more characters no token holds, any of them but the
+     * ends an {@code _} (each other one no word character: a boundary before
+     * the first, none between two such, one on each side of an {@code _});
+     * or one, which is none of {@code joiners}.
      */
     private static String wordGap(String joiners) {
-        String single = joiners.isEmpty() ? GAP_EDGE : "[^" + WORD_OR_FORMAT + EMOJI + classChars(joiners) + "]";
-        return "(?:" + GAP_EDGE + "(?:" + GAP_EDGE + "|_)*" + GAP_EDGE + "|" + single + ")";
+        String single = "[^" + FORMAT + EMOJI + classChars(joiners) + "]";
+        return "(?:\\b" + GAP_CHAR + "(?:\\B" + GAP_CHAR + "|\\b_+\\b" + GAP_CHAR + ")+|\\b" + single + ")";
     }
 
     /** {@code chars} for a pattern's character class: the ASCII ones as they are, any other as an escape. */
@@ -3073,14 +3099,17 @@ final class InfinoQueryTranslator {
         return out.toString();
     }
 
-    /** A {@link #phrasePrefixWord} as a pattern of itself: a {@code .} escaped, a character past ASCII as an escape. */
+    /**
+     * A {@link #phrasePrefixWord} as a pattern of itself, read without regard
+     * to case: a {@code .} escaped, a character past ASCII as an escape.
+     */
     private static String quoteWord(String word) {
-        StringBuilder out = new StringBuilder();
+        StringBuilder out = new StringBuilder("(?i:");
         for (int i = 0; i < word.length(); i++) {
             char ch = word.charAt(i);
             out.append(ch == '.' ? "\\." : classChars(String.valueOf(ch)));
         }
-        return out.toString();
+        return out.append(')').toString();
     }
 
     /** The words Lucene's standard tokenizer makes of {@code text}, in order. */
@@ -3727,12 +3756,13 @@ final class InfinoQueryTranslator {
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
     private static String termPattern(String value, String regex, boolean openEnd) {
-        return regexpLike(value, "\\b" + regex + (openEnd ? "" : "\\b"));
+        String bounded = "\\b" + regex + (openEnd ? "" : "\\b");
+        return "regexp_like(" + value + ", " + literal(bounded) + ", 'i')";
     }
 
-    /** Whether a column expression holds a match of {@code regex} anywhere, read without regard to case. */
-    private static String regexpLike(String value, String regex) {
-        return "regexp_like(" + value + ", " + literal(regex) + ", 'i')";
+    /** Whether a column expression holds a match of {@code regex} anywhere, case as the pattern's own flags say. */
+    private static String regexpMatches(String value, String regex) {
+        return "regexp_like(" + value + ", " + literal(regex) + ")";
     }
 
     /**
