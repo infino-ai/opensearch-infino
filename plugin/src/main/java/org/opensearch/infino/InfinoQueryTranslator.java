@@ -2839,11 +2839,37 @@ final class InfinoQueryTranslator {
     private static final String STANDARD_ANALYZER = "standard";
 
     /**
-     * What may stand between two adjacent words of a text: a run of
-     * characters that are no part of a word. An emoji is a word to the
-     * standard tokenizer, so it parts two words, never joins them.
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two letters (MidLetter, MidNumLet and the single quote):
+     * {@code my:dash}, {@code a·b}, {@code my.dashboard} and {@code o'reilly}
+     * are each one token to Lucene's standard tokenizer and to the engine's.
      */
-    private static final String WORD_GAP = "[^\\w\\p{Extended_Pictographic}]+";
+    private static final String LETTER_JOINERS = ":\u00B7\u0387\u055F\u05F4\u2027\uFE13\uFE55\uFF1A.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two digits (MidNum, MidNumLet and the single quote):
+     * {@code 1,000} and {@code 7.10.2} are each one token.
+     */
+    private static final String DIGIT_JOINERS = ",;\u037E\u0589\u060C\u060D\u066C\u07F8\u2044\uFE10\uFE14\uFE50\uFE54\uFF0C\uFF1B.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * What a pattern reads as part of a word, inside a character class: a
+     * word character, and a format control such as a soft hyphen or a
+     * zero-width joiner, which UAX #29 reads through ({@code my}, a soft
+     * hyphen and {@code dash} are one token).
+     */
+    private static final String WORD_OR_FORMAT = "\\w\\p{Cf}";
+
+    /**
+     * What the standard tokenizer makes a token of though a pattern's
+     * {@code \w} does not hold it, inside a character class: an emoji, a
+     * flag's regional indicators and a skin tone.
+     */
+    private static final String EMOJI = "\\p{Extended_Pictographic}\\x{1F1E6}-\\x{1F1FF}\\x{1F3FB}-\\x{1F3FF}";
+
+    /** A character that may stand at either end of the run between two words: one no token holds. */
+    private static final String GAP_EDGE = "[^" + WORD_OR_FORMAT + EMOJI + "]";
 
     /**
      * A match_phrase_prefix, as stock builds it on a text field: the words
@@ -2859,7 +2885,9 @@ final class InfinoQueryTranslator {
      * otherwise: an analyzer other than the standard one, a slop over
      * several words (the token index finds the words adjacent only), or a
      * word the engine's analyzer and Lucene's may split apart (any but ASCII
-     * letters, digits and underscores, {@link #phrasePrefixWord}). Stock reads the last word as
+     * letters and digits joined as UAX #29 joins them, {@link #phrasePrefixWord}).
+     * The pattern finds the words where the standard tokenizer would
+     * ({@link #phrasePrefixPattern}). Stock reads the last word as
      * at most {@code max_expansions} of the words the shard's index holds
      * that start with it, the first in each segment's order; the table has
      * no such order, so it reads every word that does.
@@ -2894,21 +2922,19 @@ final class InfinoQueryTranslator {
                         + field
                         + "] is not served for the word ["
                         + w
-                        + "]: only words of ASCII letters, digits and underscores are read as stock reads them"
+                        + "]: only words of ASCII letters and digits, with _ . ' : , ; inside, are read as stock reads them"
                 );
             }
         }
-        String last = words.get(words.size() - 1);
         if (words.size() == 1) {
-            // A word of ASCII letters, digits and underscores holds no character a pattern reads otherwise.
-            return termPattern(c, last, true);
+            return regexpLike(quoteIdent(c.name()), phrasePrefixPattern(words));
         }
         if (q.slop() > 0) {
             throw new IllegalArgumentException("[infino] match_phrase_prefix with slop over several words is not served: the token index finds the words adjacent only");
         }
         List<String> leading = words.subList(0, words.size() - 1);
-        String run = String.join(WORD_GAP, leading) + WORD_GAP + last;
-        String inOneValue = anyValue(c, v -> termPattern(v, run, true));
+        String run = phrasePrefixPattern(words);
+        String inOneValue = anyValue(c, v -> regexpLike(v, run));
         if (inOneValue == null) {
             return null;
         }
@@ -2917,19 +2943,148 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether a word of a match_phrase_prefix is one token to both analyzers,
-     * so the table finds it where stock does: a word {@link #oneToken} takes,
-     * or one with underscores in it. Lucene's tokenizer and the engine's both
-     * keep an underscore inside a word ({@code my_dash} is one token to each,
-     * the UAX #29 rule for a connector such as {@code _}), and a pattern
-     * reads it as a word character too, so {@code \bdash} does not start
-     * inside {@code my_dashboard}, as stock's prefix does not.
+     * so the table finds it where stock does: ASCII letters and digits, with
+     * {@code _} or a character of {@link #LETTER_JOINERS} or
+     * {@link #DIGIT_JOINERS} inside, starting and ending with a letter, a
+     * digit or {@code _}, and no longer than {@link #MAX_TOKEN_CHARS}. The
+     * word is one Lucene made, so a joiner in it stands where UAX #29 keeps
+     * it ({@code 7.10}, {@code o'reilly}); the engine's tokenizer follows the
+     * same rules, so it keeps the word whole too. A letter outside ASCII may
+     * be split otherwise by the two ({@code café} is refused).
      */
     static boolean phrasePrefixWord(String word) {
-        return oneToken(word.replace('_', 'a'));
+        if (word.isEmpty() || word.length() > MAX_TOKEN_CHARS) {
+            return false;
+        }
+        if (wordClass(word.charAt(0)) == 0 || wordClass(word.charAt(word.length() - 1)) == 0) {
+            return false;
+        }
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            if (wordClass(ch) == 0 && LETTER_JOINERS.indexOf(ch) < 0 && DIGIT_JOINERS.indexOf(ch) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** {@link #wordClass} of an ASCII letter. */
+    private static final int LETTER = 1;
+    /** {@link #wordClass} of an ASCII digit. */
+    private static final int DIGIT = 2;
+    /** {@link #wordClass} of {@code _}, which UAX #29 joins to letters, digits and itself. */
+    private static final int CONNECTOR = 3;
+
+    /** The UAX #29 class of a character a {@link #phrasePrefixWord} may start or end with, or 0 for any other. */
+    private static int wordClass(char ch) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            return LETTER;
+        }
+        if (ch >= '0' && ch <= '9') {
+            return DIGIT;
+        }
+        return ch == '_' ? CONNECTOR : 0;
+    }
+
+    /**
+     * The characters that keep a word whole when one stands alone between
+     * a character of class {@code before} and one of class {@code after}:
+     * the letter joiners between two letters, the digit joiners between two
+     * digits, none otherwise ({@code x.10} is two tokens, {@code 10:30} too).
+     */
+    private static String joiners(int before, int after) {
+        if (before == LETTER && after == LETTER) {
+            return LETTER_JOINERS;
+        }
+        if (before == DIGIT && after == DIGIT) {
+            return DIGIT_JOINERS;
+        }
+        return "";
+    }
+
+    /**
+     * A pattern that finds {@code words} where the standard tokenizer makes
+     * them adjacent tokens, the last one only the start of a token. Lucene
+     * reads a word by UAX #29, where a {@code \b} would not do:
+     * <ul>
+     *   <li>the first word starts a token: at the start, after a character
+     *   no word holds, or after a joiner that has no letter (or digit, as the
+     *   word starts) before it. {@code dash} does not start a token in
+     *   {@code my.dashboard}, nor {@code 10} in {@code 7.10.2}, nor
+     *   {@code 000} in {@code 1,000}; {@code 30} does in {@code 10:30};</li>
+     *   <li>between two words stands a run of characters no token holds: a
+     *   joiner alone between the two ends ({@code my.dash}) keeps them one
+     *   word; an emoji, a flag or a skin tone is a token, so it parts them;
+     *   and an {@code _} is dropped inside the run ({@code my _ dash}), but
+     *   joins the word it touches ({@code my_ dash}).</li>
+     * </ul>
+     * A character UAX #29 may join a word to, though a pattern reads it as
+     * none (a letter of another script, a combining mark, a format control),
+     * is read as joined, so where the two differ the table misses a hit
+     * rather than adds one. Each word is one {@link #phrasePrefixWord} takes.
+     */
+    static String phrasePrefixPattern(List<String> words) {
+        String first = words.get(0);
+        StringBuilder out = new StringBuilder(tokenStart(wordClass(first.charAt(0)))).append(quoteWord(first));
+        for (int i = 1; i < words.size(); i++) {
+            String before = words.get(i - 1);
+            String word = words.get(i);
+            int end = wordClass(before.charAt(before.length() - 1));
+            int start = wordClass(word.charAt(0));
+            out.append(wordGap(joiners(end, start))).append(quoteWord(word));
+        }
+        return out.toString();
+    }
+
+    /**
+     * Where a token starts, before a word whose first character is of class
+     * {@code start}: the start of the text; a character no word holds that
+     * is no joiner to it; or such a joiner with no character of the word's
+     * kind (nor a mark or format control, which UAX #29 reads through)
+     * before it.
+     */
+    private static String tokenStart(int start) {
+        String joiners = joiners(start, start);
+        String breaks = "[^" + WORD_OR_FORMAT + classChars(joiners) + "]";
+        if (joiners.isEmpty()) {
+            return "(?:^|" + breaks + ")";
+        }
+        String kind = start == LETTER ? "\\p{Alphabetic}" : "\\p{N}";
+        return "(?:^|" + breaks + "|(?:^|[^" + kind + "\\p{M}\\p{Cf}])[" + classChars(joiners) + "])";
+    }
+
+    /**
+     * The run between two adjacent words: two or more characters no token
+     * holds, any of them but the ends an {@code _}; or one, which is none of
+     * {@code joiners}.
+     */
+    private static String wordGap(String joiners) {
+        String single = joiners.isEmpty() ? GAP_EDGE : "[^" + WORD_OR_FORMAT + EMOJI + classChars(joiners) + "]";
+        return "(?:" + GAP_EDGE + "(?:" + GAP_EDGE + "|_)*" + GAP_EDGE + "|" + single + ")";
+    }
+
+    /** {@code chars} for a pattern's character class: the ASCII ones as they are, any other as an escape. */
+    private static String classChars(String chars) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < chars.length(); i++) {
+            char ch = chars.charAt(i);
+            out.append(ch < 0x80 ? String.valueOf(ch) : String.format(Locale.ROOT, "\\x{%04X}", (int) ch));
+        }
+        return out.toString();
+    }
+
+    /** A {@link #phrasePrefixWord} as a pattern of itself: a {@code .} escaped, a character past ASCII as an escape. */
+    private static String quoteWord(String word) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            out.append(ch == '.' ? "\\." : classChars(String.valueOf(ch)));
+        }
+        return out.toString();
     }
 
     /** The words Lucene's standard tokenizer makes of {@code text}, in order. */
-    private static List<String> standardWords(String text) {
+    static List<String> standardWords(String text) {
         List<String> words = new ArrayList<>();
         try (StandardTokenizer tokenizer = new StandardTokenizer()) {
             CharTermAttribute term = tokenizer.addAttribute(CharTermAttribute.class);
@@ -3572,8 +3727,12 @@ final class InfinoQueryTranslator {
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
     private static String termPattern(String value, String regex, boolean openEnd) {
-        String bounded = "\\b" + regex + (openEnd ? "" : "\\b");
-        return "regexp_like(" + value + ", " + literal(bounded) + ", 'i')";
+        return regexpLike(value, "\\b" + regex + (openEnd ? "" : "\\b"));
+    }
+
+    /** Whether a column expression holds a match of {@code regex} anywhere, read without regard to case. */
+    private static String regexpLike(String value, String regex) {
+        return "regexp_like(" + value + ", " + literal(regex) + ", 'i')";
     }
 
     /**
