@@ -31,8 +31,11 @@ public class InfinoReadWindowTests extends OpenSearchTestCase {
     /** The read window these tests run under. */
     private static final long WINDOW = TimeUnit.SECONDS.toNanos(1);
     private static final long MS = TimeUnit.MILLISECONDS.toNanos(1);
-    /** How long the scheduled read in {@link #testAWaitHoldsNoGetThread} waits. */
-    private static final long DELAY = 300 * MS;
+    /**
+     * How long the scheduled read in {@link #testAWaitHoldsNoGetThread} waits:
+     * not a whole number of milliseconds, which the scheduler would round down.
+     */
+    private static final long DELAY = 300 * MS + MS / 2;
     /** How long a scheduling call may take and still have held no thread through the wait. */
     private static final long RETURNS_WITHIN = 100 * MS;
 

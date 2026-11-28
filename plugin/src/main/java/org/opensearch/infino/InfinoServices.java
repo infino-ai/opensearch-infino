@@ -216,7 +216,9 @@ public final class InfinoServices extends AbstractLifecycleComponent {
             }
         };
         try {
-            pools.schedule(task, TimeValue.timeValueNanos(delayNanos), pool);
+            // The scheduler counts whole milliseconds and drops the rest, so the
+            // delay is rounded up: run early, a wait would find time still left.
+            pools.schedule(task, TimeValue.timeValueMillis(TimeUnit.NANOSECONDS.toMillis(delayNanos) + 1), pool);
         } catch (Exception e) {
             task.onRejection(e); // the node is closing
         }
