@@ -137,7 +137,9 @@ final class InfinoDynamicMapping {
      * test) or no local index service, nothing is mapped. {@code made} holds,
      * by slot, the document an update made when it was written before and
      * refused for a field not mapped yet ({@link NotMappedYet}): its new
-     * fields are mapped too.
+     * fields are mapped too. The waits for this node to apply a mapping end
+     * at {@code deadline} (by {@link System#nanoTime}), when the documents go
+     * on under the mapping the cluster state then holds ({@link #awaitMappings}).
      */
     static void apply(
         BulkRequest bulk,
@@ -145,6 +147,7 @@ final class InfinoDynamicMapping {
         Map<String, IndexMetadata> infino,
         BulkItemResponse[] answered,
         Map<Integer, String> made,
+        long deadline,
         ActionListener<Map<String, IndexMetadata>> then
     ) {
         ClusterService clusters = InfinoServices.clusterService();
@@ -185,7 +188,7 @@ final class InfinoDynamicMapping {
             then.onResponse(infino);
             return;
         }
-        round(docs, false, new HashSet<>(), new IdentityHashMap<>(), bulk, infino, answered, clusters, indices, updates, then);
+        round(docs, false, new HashSet<>(), new IdentityHashMap<>(), bulk, infino, answered, deadline, clusters, indices, updates, then);
     }
 
     /**
@@ -217,6 +220,7 @@ final class InfinoDynamicMapping {
         BulkRequest bulk,
         Map<String, IndexMetadata> infino,
         BulkItemResponse[] answered,
+        long deadline,
         ClusterService clusters,
         IndicesService indices,
         MappingUpdatedAction updates,
@@ -236,7 +240,7 @@ final class InfinoDynamicMapping {
             IndexService service = md == null ? null : indices.indexService(md.getIndex());
             if (service == null) {
                 // Not on the node that writes the table: nothing to parse against.
-                log.debug("[infino] no index service for {} here; its new fields are typed by the table", doc.index());
+                log.debug("[infino] no index service for {} here: its new fields are not mapped here, and the bridge refuses a document the table has no column for as not mapped yet", doc.index());
                 continue;
             }
             MapperService mappers = service.mapperService();
@@ -287,7 +291,7 @@ final class InfinoDynamicMapping {
             if (applied(clusters.state(), checked)) {
                 then.onResponse(current(clusters.state(), infino));
             } else {
-                awaitMappings(checked, bulk.timeout(), clusters, then, () -> then.onResponse(current(clusters.state(), infino)));
+                awaitMappings(checked, deadline, clusters, infino, then, () -> then.onResponse(current(clusters.state(), infino)));
             }
             return;
         }
@@ -298,10 +302,11 @@ final class InfinoDynamicMapping {
         }
         Runnable sentAll = () -> awaitMappings(
             sent,
-            bulk.timeout(),
+            deadline,
             clusters,
+            infino,
             then,
-            () -> round(waiting, true, single, rounds, bulk, infino, answered, clusters, indices, updates, then)
+            () -> round(waiting, true, single, rounds, bulk, infino, answered, deadline, clusters, indices, updates, then)
         );
         for (Map.Entry<String, Mapping> e : byIndex.entrySet()) {
             String index = e.getKey();
@@ -609,14 +614,20 @@ final class InfinoDynamicMapping {
     /**
      * Wait until this node's cluster state holds, for each index in
      * {@code atLeast}, a mapping at least that version, then run
-     * {@code next} on the write pool; past {@code timeout}, fail. An update
-     * is acknowledged once the cluster manager has published it, not once
-     * this node applied it, so the bulk waits for that as a stock shard does.
+     * {@code next} on the write pool. An update is acknowledged once the
+     * cluster manager has published it, not once this node applied it, so
+     * the bulk waits for that as a stock shard does. Past {@code deadline}
+     * (by {@link System#nanoTime}) the documents go on under the mapping the
+     * cluster state holds then, the bulk's whole rather than failed: the
+     * bridge refuses a document that gives a value to a field its table has
+     * no column for yet ({@link NotMappedYet}), so only such a document is
+     * answered with a retryable refusal, and every other one is written.
      */
     private static void awaitMappings(
         Map<String, Long> atLeast,
-        TimeValue timeout,
+        long deadline,
         ClusterService clusters,
+        Map<String, IndexMetadata> infino,
         ActionListener<Map<String, IndexMetadata>> then,
         Runnable next
     ) {
@@ -629,8 +640,17 @@ final class InfinoDynamicMapping {
             onWritePool.run();
             return;
         }
+        Runnable goOn = () -> {
+            log.debug("[infino] this node did not apply the mapping of {} before the bulk's timeout; its documents go on under the mapping it holds", versions.keySet());
+            InfinoServices.fork(ThreadPool.Names.WRITE, then::onFailure, () -> then.onResponse(current(clusters.state(), infino)));
+        };
+        long left = deadline - System.nanoTime();
+        if (left <= 0) {
+            goOn.run();
+            return;
+        }
         ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
+        ClusterStateObserver observer = new ClusterStateObserver(clusters, TimeValue.timeValueNanos(left), log, context);
         observer.waitForNextChange(new ClusterStateObserver.Listener() {
             @Override
             public void onNewClusterState(ClusterState state) {
@@ -644,7 +664,7 @@ final class InfinoDynamicMapping {
 
             @Override
             public void onTimeout(TimeValue waited) {
-                then.onFailure(new IllegalStateException("[infino] timed out after [" + waited + "] waiting for the mapping update of " + versions.keySet()));
+                goOn.run();
             }
         }, state -> applied(state, versions));
     }

@@ -1613,29 +1613,56 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         ActionListener<BulkResponse> client
     ) {
         long start = System.nanoTime();
+        // Every try's waits for a mapping end at the bulk's own timeout, counted from its start.
+        long deadline = start + bulk.timeout().nanos();
         ActionListener<BulkResponse> listener = refreshing(bulk.getRefreshPolicy(), answered, infino.values(), tables, client);
-        write(bulk, concrete, infino, answered, Map.of(), NOT_MAPPED_TRIES, writes, tables, start, listener);
+        Attempt attempt = (part, partConcrete, partAnswered, made, then) -> InfinoServices.fork(ThreadPool.Names.WRITE, then::onFailure, () -> {
+            // The fields the documents add are mapped first, as a shard maps them, so
+            // each table is declared from the mapping that holds them before its rows land.
+            BulkItemResponse[] items = partAnswered.clone();
+            InfinoDynamicMapping.apply(
+                part,
+                partConcrete,
+                infino,
+                items,
+                made,
+                deadline,
+                ActionListener.wrap(mapped -> stageAndSubmit(part, partConcrete, mapped, items, writes, tables, then, start), then::onFailure)
+            );
+        });
+        write(bulk, concrete, answered, Map.of(), NOT_MAPPED_TRIES, start, attempt, listener);
     }
 
     /**
-     * One try of {@link #serve}: map the documents' new fields, write the
-     * items, and send again those refused for a field not mapped yet while
-     * {@code tries} allows, each in its own slot. {@code made} holds, by slot,
-     * the document an update made on the try before ({@link InfinoDynamicMapping#apply}).
+     * One try of a bulk's items ({@link #serve}): their new fields mapped
+     * first, then written, each item answered in its slot of {@code bulk},
+     * or the whole failed. {@code answered} holds the items answered before
+     * any write, and {@code made}, by slot, the document an update made on
+     * the try before ({@link InfinoDynamicMapping#apply}).
      */
-    private static void write(
+    @FunctionalInterface
+    interface Attempt {
+        void write(BulkRequest bulk, List<String> concrete, BulkItemResponse[] answered, Map<Integer, String> made, ActionListener<BulkResponse> listener);
+    }
+
+    /**
+     * Write {@code bulk} by {@code attempt}, and send again, as a bulk of
+     * their own in their order, the items refused for a field not mapped yet
+     * ({@link InfinoDynamicMapping.NotMappedYet}) while {@code tries} allows;
+     * each answer goes back to its item's slot. Past the last try such an
+     * item is answered with that refusal, a 429 the client sends again.
+     */
+    static void write(
         BulkRequest bulk,
         List<String> concrete,
-        Map<String, IndexMetadata> infino,
         BulkItemResponse[] answered,
         Map<Integer, String> made,
         int tries,
-        InfinoWriter writes,
-        InfinoTables tables,
         long start,
+        Attempt attempt,
         ActionListener<BulkResponse> listener
     ) {
-        ActionListener<BulkResponse> again = ActionListener.wrap(response -> {
+        attempt.write(bulk, concrete, answered, made, ActionListener.wrap(response -> {
             BulkItemResponse[] items = response.getItems();
             List<Integer> slots = new ArrayList<>();
             Map<Integer, String> documents = new HashMap<>();
@@ -1662,29 +1689,14 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             write(
                 partOf(bulk, slots),
                 partConcrete,
-                infino,
                 new BulkItemResponse[slots.size()],
                 documents,
                 tries - 1,
-                writes,
-                tables,
                 start,
+                attempt,
                 slotted(bulk, concrete, slots, items, new AtomicInteger(1), start, listener)
             );
-        }, listener::onFailure);
-        InfinoServices.fork(ThreadPool.Names.WRITE, again::onFailure, () -> {
-            // The fields the documents add are mapped first, as a shard maps them, so
-            // each table is declared from the mapping that holds them before its rows land.
-            BulkItemResponse[] items = answered.clone();
-            InfinoDynamicMapping.apply(
-                bulk,
-                concrete,
-                infino,
-                items,
-                made,
-                ActionListener.wrap(mapped -> stageAndSubmit(bulk, concrete, mapped, items, writes, tables, again, start), again::onFailure)
-            );
-        });
+        }, listener::onFailure));
     }
 
     /**
