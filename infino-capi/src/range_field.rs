@@ -154,6 +154,15 @@ pub(crate) fn column(path: &str, end: &str) -> String {
     format!("{path}.{end}")
 }
 
+/// The path of the range field whose column is `column` ([`column`]), or
+/// `column` itself when it is no such column.
+pub(crate) fn field_of(column: &str) -> &str {
+    [FROM, TO]
+        .into_iter()
+        .find_map(|end| column.strip_suffix(end).and_then(|p| p.strip_suffix('.')))
+        .unwrap_or(column)
+}
+
 /// One end of a range, as its column holds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Bound {

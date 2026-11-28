@@ -1080,3 +1080,163 @@ teardown:
   - length: { aggregations.h.buckets: 1 }
   - match: { aggregations.h.buckets.0.key_as_string: "2016-01-02T00:00:00.000Z" }
   - match: { aggregations.h.buckets.0.doc_count: 1 }
+
+---
+"A range field added to an index that holds documents serves the documents written after it, as on stock":
+  # The documents written before the mapping update hold no range, so they read as
+  # having none, and only the second shard is empty when the field is added: both
+  # shards serve the field. Only a table whose documents hold the field without its
+  # columns (one written before range fields had columns) is refused until reindexed.
+  - do:
+      indices.create:
+        index: rga_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_luc
+        body:
+          - index: { _id: o0, routing: x0 }
+          - { "k": "o0" }
+          - index: { _id: o1, routing: x0 }
+          - { "k": "o1" }
+  - do:
+      indices.put_mapping:
+        index: rga_luc
+        body: { properties: { span: { type: date_range } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_luc
+        body:
+          - index: { _id: n0, routing: x0 }
+          - { "k": "n0", "span": { "gte": "2016-01-01", "lt": "2016-01-03" } }
+          - index: { _id: n1, routing: x1 }
+          - { "k": "n1", "span": { "gte": "2016-01-02", "lte": "2016-01-02" } }
+          - index: { _id: n2, routing: x1 }
+          - { "k": "n2" }
+  - do:
+      indices.create:
+        index: rga_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_prx
+        body:
+          - index: { _id: o0, routing: x0 }
+          - { "k": "o0" }
+          - index: { _id: o1, routing: x0 }
+          - { "k": "o1" }
+  - do:
+      indices.put_mapping:
+        index: rga_prx
+        body: { properties: { span: { type: date_range } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_prx
+        body:
+          - index: { _id: n0, routing: x0 }
+          - { "k": "n0", "span": { "gte": "2016-01-01", "lt": "2016-01-03" } }
+          - index: { _id: n1, routing: x1 }
+          - { "k": "n1", "span": { "gte": "2016-01-02", "lte": "2016-01-02" } }
+          - index: { _id: n2, routing: x1 }
+          - { "k": "n2" }
+  - do:
+      indices.create:
+        index: rga_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_def
+        body:
+          - index: { _id: o0, routing: x0 }
+          - { "k": "o0" }
+          - index: { _id: o1, routing: x0 }
+          - { "k": "o1" }
+  - do:
+      indices.put_mapping:
+        index: rga_def
+        body: { properties: { span: { type: date_range } } }
+  - do:
+      bulk:
+        refresh: true
+        index: rga_def
+        body:
+          - index: { _id: n0, routing: x0 }
+          - { "k": "n0", "span": { "gte": "2016-01-01", "lt": "2016-01-03" } }
+          - index: { _id: n1, routing: x1 }
+          - { "k": "n1", "span": { "gte": "2016-01-02", "lte": "2016-01-02" } }
+          - index: { _id: n2, routing: x1 }
+          - { "k": "n2" }
+  - do:
+      search: { index: rga_luc, body: { sort: [ { k: asc } ], query: { range: { span: { gte: "2016-01-02", lte: "2016-01-02" } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n0 }
+  - match: { hits.hits.1._id: n1 }
+  - do:
+      search: { index: rga_luc, body: { size: 0, query: { exists: { field: span } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: rga_luc, body: { sort: [ { k: asc } ], query: { bool: { must_not: [ { exists: { field: span } } ] } } } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - match: { hits.hits.1._id: o0 }
+  - match: { hits.hits.2._id: o1 }
+  - do:
+      search: { index: rga_luc, body: { size: 0, aggs: { h: { date_histogram: { field: span, calendar_interval: day } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2016-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2016-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - do:
+      search: { index: rga_prx, body: { sort: [ { k: asc } ], query: { range: { span: { gte: "2016-01-02", lte: "2016-01-02" } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n0 }
+  - match: { hits.hits.1._id: n1 }
+  - do:
+      search: { index: rga_prx, body: { size: 0, query: { exists: { field: span } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: rga_prx, body: { sort: [ { k: asc } ], query: { bool: { must_not: [ { exists: { field: span } } ] } } } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - match: { hits.hits.1._id: o0 }
+  - match: { hits.hits.2._id: o1 }
+  - do:
+      search: { index: rga_prx, body: { size: 0, aggs: { h: { date_histogram: { field: span, calendar_interval: day } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2016-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2016-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - do:
+      search: { index: rga_def, body: { sort: [ { k: asc } ], query: { range: { span: { gte: "2016-01-02", lte: "2016-01-02" } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n0 }
+  - match: { hits.hits.1._id: n1 }
+  - do:
+      search: { index: rga_def, body: { size: 0, query: { exists: { field: span } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: rga_def, body: { sort: [ { k: asc } ], query: { bool: { must_not: [ { exists: { field: span } } ] } } } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - match: { hits.hits.1._id: o0 }
+  - match: { hits.hits.2._id: o1 }
+  - do:
+      search: { index: rga_def, body: { size: 0, aggs: { h: { date_histogram: { field: span, calendar_interval: day } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2016-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2016-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }

@@ -142,8 +142,9 @@ final class InfinoRangeField {
         Column from = cols.get(declared.path() + "." + FROM);
         Column to = cols.get(declared.path() + "." + TO);
         if (from == null || to == null) {
-            // An attached table, or one that held documents before range fields had columns: its
-            // rows written then would read as having no range, so the field is refused, not read.
+            // An attached table, or one whose documents held the field before range fields had
+            // columns: those rows would read as having no range, so the field is refused, not read.
+            // A field added to a table whose rows never held it has its columns.
             throw new IllegalArgumentException(
                 "[infino] a query on [" + field + "], a field of type [" + declared.type() + "], is not served: the table keeps it in _source only."
                     + " An index written before range fields were kept as columns is served once it is reindexed into a new index"

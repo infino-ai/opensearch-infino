@@ -2789,26 +2789,35 @@ fn declare_table(
                 }
                 return Ok(json!({ "created": false, "added": 0 }));
             }
-            // A range field's two ends are added only to a table that holds no
-            // row yet. A table with rows lacks them because its documents were
-            // written before range fields had columns (or before the field was
-            // mapped): its rows would read as having no range, and a query or
-            // histogram would leave them out without a word. Without the
-            // columns the plugin refuses the field, and documents written
-            // later keep it in `_source` only, until the index is reindexed.
-            let ends_missing = mapped
+            // A range field's two ends are added unless a row already holds the
+            // field in its source. Such rows were written while the table kept
+            // no columns for it (by a build before range fields had columns):
+            // they would read as having no range, and a query or histogram
+            // would leave them out without a word. Without the columns the
+            // plugin refuses the field, and documents written later keep it in
+            // `_source` only, until the index is reindexed. Rows that do not
+            // hold the field have no range in it, as stock reads documents
+            // written before a field was mapped, so a field a mapping update
+            // adds to an index that holds documents gains its columns.
+            let mut checked: Vec<&str> = Vec::new();
+            let mut refused: Vec<&str> = Vec::new();
+            for f in mapped
                 .iter()
-                .any(|f| f.range_end && schema.field_with_name(&f.path).is_err());
-            let holds_rows = ends_missing
-                && table
-                    .count_where(&[lit(true)])
-                    .map_err(|e| e.to_string())?
-                    .first()
-                    .is_some_and(|n| *n > 0);
+                .filter(|f| f.range_end && schema.field_with_name(&f.path).is_err())
+            {
+                let field = range_field::field_of(&f.path);
+                if checked.contains(&field) {
+                    continue;
+                }
+                checked.push(field);
+                if rows_hold_field(bridge, name, field)? {
+                    refused.push(field);
+                }
+            }
             let mut patches: Vec<FieldPatch> = mapped
                 .iter()
                 .filter(|f| schema.field_with_name(&f.path).is_err())
-                .filter(|f| !(f.range_end && holds_rows))
+                .filter(|f| !(f.range_end && refused.contains(&range_field::field_of(&f.path))))
                 .map(|f| {
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
@@ -2893,6 +2902,34 @@ fn declare_table(
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Whether a row of table `name` holds the field at `path` in its source: a
+/// key of the field's last name at any depth, or a dotted key ending in it,
+/// followed by its value. It reads more than the field (a key of that name
+/// under another object counts too), never less, so a field it answers no for
+/// has no value in any row. A name a source could spell with escapes (any
+/// character but a letter, a digit, `_`, `-` or `@`) is taken as held by any
+/// row. The read stops at the first row that holds it.
+fn rows_hold_field(bridge: &Bridge, name: &str, path: &str) -> Result<bool, String> {
+    let path = path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path);
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    let table = name.replace('"', "\"\"");
+    let plain = !leaf.is_empty()
+        && leaf
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@'));
+    // The name's characters mean themselves in a pattern and in a SQL string,
+    // so it goes in as written.
+    let sql = if plain {
+        format!(
+            r#"SELECT 1 AS held FROM "{table}" WHERE regexp_like("{SOURCE}", '"([^"\\]*\.)?{leaf}"\s*:') LIMIT 1"#
+        )
+    } else {
+        format!(r#"SELECT 1 AS held FROM "{table}" LIMIT 1"#)
+    };
+    let batches = bridge.conn.query_sql(&sql).map_err(|e| e.to_string())?;
+    Ok(batches.iter().any(|b| b.num_rows() > 0))
 }
 
 /// Create the table from an OpenSearch mapping, or add the mapped fields an
@@ -14460,42 +14497,81 @@ mod tests {
         close(h);
     }
 
-    /// A table that already holds rows when a range field is declared gains
-    /// no columns for it: its rows were written before range fields had
-    /// columns (or before the field was mapped), so they would read as having
-    /// no range, and a query or histogram would leave them out without a
-    /// word. Documents written later keep the field in `_source` only, and
-    /// the plugin refuses the field until the index is reindexed. A table
-    /// with no row yet gains the two columns (#314).
+    /// The columns of the table behind `h` under the range field `path`.
+    fn range_columns(h: *mut Bridge, path: &str) -> Vec<String> {
+        let prefix = format!("{path}.");
+        columns(h)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .filter(|n| n.starts_with(&prefix) || *n == path)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A table whose rows already hold a range field in their source when the
+    /// field is declared gains no columns for it: those rows were written
+    /// while the table kept no columns for the field (by a build before range
+    /// fields had columns), so they would read as having no range, and a
+    /// query or histogram would leave them out without a word. Documents
+    /// written later keep the field in `_source` only, and the plugin refuses
+    /// the field until the index is reindexed. The field is found however
+    /// the source spells its key: spaced, under its object, or dotted.
     #[test]
-    fn a_table_that_holds_rows_gains_no_range_columns() {
+    fn rows_that_hold_a_range_field_keep_it_without_columns() {
+        let docs = [
+            ("r", r#"{"k":"b","r":[{"gte":2,"lte":3},{"gt":7}]}"#),
+            ("r", "{\"k\":\"b\",\n  \"r\" :\t{\"gte\":2}}"),
+            ("o.r", r#"{"k":"b","o":{"r":{"gte":2}}}"#),
+            ("o.r", r#"{"k":"b","o.r":{"gte":2}}"#),
+        ];
+        for (path, doc) in docs {
+            let h = open_storage();
+            // Under `dynamic: false` the field is kept in the source alone, as
+            // an older build kept a range field.
+            let loose = r#"{"dynamic":false,"properties":{"k":{"type":"keyword"}}}"#;
+            assert!(ensure(h, loose).contains("\"created\":true"));
+            assert_eq!(index(h, &[("b", doc)])["ok"], 1);
+            let mapping = if path == "r" {
+                r#"{"dynamic":false,"properties":{"k":{"type":"keyword"},"r":{"type":"long_range"}}}"#
+            } else {
+                r#"{"dynamic":false,"properties":{"k":{"type":"keyword"},"o":{"properties":{"r":{"type":"long_range"}}}}}"#
+            };
+            assert!(ensure(h, mapping).contains("\"added\":0"), "{doc}: {}", ensure(h, mapping));
+            assert!(range_columns(h, path).is_empty(), "{doc}: {}", columns(h));
+            let later = r#"{"k":"c","r":{"gte":5},"o":{"r":{"gte":5}}}"#;
+            assert_eq!(index(h, &[("c", later)])["ok"], 1);
+            assert_eq!(get(h, "c"), later);
+            assert!(range_columns(h, path).is_empty(), "{doc}: {}", columns(h));
+            assert_eq!(sql(h, "SELECT COUNT(*) AS c FROM logs"), json!([{"c": 2}]));
+            close(h);
+        }
+    }
+
+    /// A range field a mapping update adds to a table that holds rows gains
+    /// its two columns when no row holds the field: those rows have no range
+    /// in it, as stock reads documents written before a field was mapped,
+    /// and documents written later are served. A value that spells the
+    /// field's name is no key of it. A table with no row yet gains the
+    /// columns too.
+    #[test]
+    fn a_range_field_added_to_a_table_that_holds_rows_gains_its_columns() {
         let h = open_storage();
-        let range = |names: &Value| {
-            names
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|c| c["name"].as_str())
-                .filter(|n| n.starts_with("r.") || *n == "r")
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
         assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
-        assert_eq!(index(h, &[("a", r#"{"k":"a"}"#)])["ok"], 1);
+        assert_eq!(index(h, &[("a", r#"{"k":"r"}"#)])["ok"], 1);
         let mapping = r#"{"properties":{"k":{"type":"keyword"},"r":{"type":"long_range"}}}"#;
-        assert!(ensure(h, mapping).contains("\"added\":0"), "{}", ensure(h, mapping));
-        assert!(range(&columns(h)).is_empty(), "{}", columns(h));
-        let doc = r#"{"k":"b","r":[{"gte":2,"lte":3},{"gt":7}]}"#;
-        assert_eq!(index(h, &[("b", doc)])["ok"], 1);
-        assert_eq!(get(h, "b"), doc);
-        assert!(range(&columns(h)).is_empty(), "{}", columns(h));
-        assert_eq!(sql(h, "SELECT COUNT(*) AS c FROM logs"), json!([{"c": 2}]));
+        assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
+        assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
+        assert_eq!(index(h, &[("b", r#"{"k":"b","r":{"gte":2,"lte":3}}"#)])["ok"], 1);
+        let rows = sql(h, r#"SELECT osid, "r.from" AS f, "r.to" AS t FROM logs ORDER BY osid"#);
+        assert_eq!(rows, json!([{"osid": "a", "f": null, "t": null}, {"osid": "b", "f": 2, "t": 3}]));
         close(h);
         // Declared before any row is written, the field gets its two columns.
         let h = open_storage();
         assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
         assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
-        assert_eq!(range(&columns(h)), ["r.from", "r.to"]);
+        assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
         close(h);
     }
 
