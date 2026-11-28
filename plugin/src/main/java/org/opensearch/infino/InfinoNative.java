@@ -1573,9 +1573,9 @@ public final class InfinoNative {
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
-     * try types it afresh. It marks a 429 too, for a document the bridge
-     * refused because its table's mapping does not hold one of its fields
-     * yet ({@link #notMappedYet}): nothing of it was written either.
+     * try types it afresh. A document the bridge refused because its
+     * table's mapping does not hold one of its fields yet carries no status
+     * and is found by its reason ({@link #notMappedYet}).
      */
     public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema) {}
 

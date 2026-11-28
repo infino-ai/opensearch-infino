@@ -4075,11 +4075,6 @@ fn conform_doc(
 /// plugin reads a refusal by this start.
 const NOT_MAPPED_YET: &str = "not mapped yet: ";
 
-/// The status a document refused as [`not_mapped_yet`] is reported under
-/// when the caller does not try it again itself: too many requests, which a
-/// client sends again.
-const NOT_MAPPED_YET_STATUS: u16 = 429;
-
 /// Why a document is refused for a value at `path`, which its table has no
 /// column for and its mapping does not hold yet ([`NOT_MAPPED_YET`]).
 fn not_mapped_yet(path: &str) -> String {
@@ -5391,9 +5386,8 @@ struct NotTaken {
     /// weighs; None for any other failure.
     mismatched: Option<String>,
     /// Whether it was refused for a column its batch's schemas lacked
-    /// ([`Recheck`]), or for a field its table's mapping does not hold yet
-    /// ([`not_mapped_yet`]): nothing of it was stored, so a later commit
-    /// need not look its id up, as after a rate limit.
+    /// ([`Recheck`]): the service stored nothing of it, so a later
+    /// commit need not look its id up, as after a rate limit.
     stale_schema: bool,
 }
 
@@ -5725,16 +5719,10 @@ fn append_prepared(
     for (b, p) in prepared.iter_mut().enumerate() {
         // Refused by the columns before conversion, as every try would be;
         // except a document whose field the table's mapping does not hold
-        // yet, which a later try writes, and which nothing was written of.
+        // yet, which a later try writes once it does. The plugin reads that
+        // refusal by its reason ([`NOT_MAPPED_YET`]).
         for (i, why) in &p.failed {
-            if is_not_mapped_yet(why) {
-                failed.push(NotTaken {
-                    stale_schema: true,
-                    ..NotTaken::new(b, *i, why.clone(), false, Some(NOT_MAPPED_YET_STATUS))
-                });
-            } else {
-                failed.push(NotTaken::new(b, *i, why.clone(), true, None));
-            }
+            failed.push(NotTaken::new(b, *i, why.clone(), !is_not_mapped_yet(why), None));
         }
         if let Some(seqs) = seqs.get(b) {
             if let Err(why) = stamp_seqs(p, seqs) {
@@ -7802,6 +7790,9 @@ mod tests {
     const WRITABLE_DIR: u32 = 0o755;
     /// How long a test waits for a service that may never answer.
     const SHORT_WAIT: Duration = Duration::from_millis(300);
+    /// Where the plugin's side of the bridge lives, from this crate's root:
+    /// it keeps its own copy of the reasons it reads refusals by.
+    const PLUGIN_NATIVE_SOURCE: &str = "../plugin/src/main/java/org/opensearch/infino/InfinoNative.java";
 
     /// How many catalogs [`open_logs`] has made in this process: part of
     /// each one's directory name, since tests running at once can read the
@@ -9543,8 +9534,8 @@ mod tests {
             let reason = f["reason"].as_str().unwrap();
             assert!(is_not_mapped_yet(reason) && reason.contains(&format!("[{path}]")), "{f}");
             assert_eq!(f["permanent"], false, "{f}");
-            assert_eq!(f["status"], NOT_MAPPED_YET_STATUS, "{f}");
-            assert_eq!(f["stale_schema"], true, "{f}");
+            assert_eq!(f["status"], Value::Null, "{f}");
+            assert_eq!(f["stale_schema"], false, "{f}");
         }
         let held = columns(h).to_string();
         for path in ["t_a", "x.h1.k2", "none", "empty", "nulls", "quiet.q"] {
@@ -9609,6 +9600,19 @@ mod tests {
         assert!(!off.maps_new("n"));
         let disabled = Indexed::of(&json!({"_mapped_first": true, "enabled": false}));
         assert!(!disabled.maps_new("n"));
+    }
+
+    /// The plugin finds a refusal of [`not_mapped_yet`] by the start of its
+    /// reason, from its own copy of [`NOT_MAPPED_YET`]. The two must match:
+    /// were one renamed alone, a document the plugin should map and send
+    /// again would reach the client as a refusal it does not retry.
+    #[test]
+    fn the_plugin_finds_a_not_mapped_yet_refusal_by_the_same_start() {
+        let java = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
+            .expect("the plugin's InfinoNative.java");
+        let declared = format!("static final String NOT_MAPPED_YET = \"{NOT_MAPPED_YET}\";");
+        assert!(java.contains(&declared), "InfinoNative.java does not declare: {declared}");
+        assert!(is_not_mapped_yet(&not_mapped_yet("a.b")));
     }
 
     /// A keyword field gets an index without positions, at creation and when
