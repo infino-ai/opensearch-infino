@@ -1027,21 +1027,29 @@ public class InfinoAggregationProcessor {
 
         /** A field the index does not map: no value in any document, of the type the aggregation reads. */
         static Source unmapped(String field, SqlType type) {
-            String nothing = switch (type) {
+            return new Source(nothing(type), type, "[" + field + "]" + UNMAPPED, null);
+        }
+
+        /** No value, of {@code type}: what an unmapped field reads. */
+        private static String nothing(SqlType type) {
+            return switch (type) {
                 case DATE -> "arrow_cast(NULL, '" + UNMAPPED_DATE_TYPE + "')";
                 case STRING -> "CAST(NULL AS VARCHAR)";
                 case BOOL -> "CAST(NULL AS BOOLEAN)";
                 case INT -> "CAST(NULL AS BIGINT)";
                 default -> "CAST(NULL AS DOUBLE)";
             };
-            return new Source(nothing, type, "[" + field + "]" + UNMAPPED, null);
         }
 
         private static final String UNMAPPED = " (unmapped)";
 
-        /** Whether this is a field the index does not map, with no {@code missing} value standing in. */
+        /**
+         * Whether this is a field the index does not map, with no {@code missing}
+         * value standing in: it reads no value at all, as no other source does
+         * (one with a stand-in, under a filter or not, reads the stand-in).
+         */
         boolean unmappedField() {
-            return label.endsWith(UNMAPPED) && expr.startsWith("COALESCE(") == false;
+            return label.endsWith(UNMAPPED) && expr.equals(nothing(type));
         }
 
         /** This source where {@code predicate} holds and no value elsewhere: what a metric under a filter reads. */
@@ -1888,7 +1896,8 @@ public class InfinoAggregationProcessor {
             }
             String keyExpr = c.expr();
             Filtering filtering = null;
-            if (t.includeExclude() != null) {
+            // On a field the index does not map, stock reads no values and builds no filter, so it is no test.
+            if (t.includeExclude() != null && !c.unmappedField()) {
                 // A key the include/exclude drops is no key: the level sees no
                 // value there, so it takes no bucket and counts as other to no
                 // one, as stock never collects the term.

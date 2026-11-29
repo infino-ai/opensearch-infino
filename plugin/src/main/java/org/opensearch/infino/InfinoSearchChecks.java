@@ -32,6 +32,7 @@ import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilde
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
@@ -151,8 +152,8 @@ final class InfinoSearchChecks {
     );
 
     /**
-     * Read every terms aggregation's regular expression include/exclude over a
-     * string field as each shard of stock reads it, under the index's
+     * Read every terms aggregation's regular expression include/exclude over
+     * strings ({@link #readsStrings}) as each shard of stock reads it, under the index's
      * {@code index.max_regex_length}: a pattern past it, one this release's
      * Lucene cannot parse, or one too complex to determinize fails with
      * stock's own exception.
@@ -162,13 +163,31 @@ final class InfinoSearchChecks {
             if (agg instanceof TermsAggregationBuilder terms
                 && terms.includeExclude() != null
                 && terms.includeExclude().isRegexBased()
-                && terms.script() == null
-                && field(properties, terms.field()) instanceof Map<String, Object> mapped
-                && NON_STRING_TYPES.contains(String.valueOf(mapped.get("type"))) == false) {
+                && readsStrings(terms, properties)) {
                 terms.includeExclude().convertToStringFilter(DocValueFormat.RAW, IndexSettings.MAX_REGEX_LENGTH_SETTING.get(settings));
             }
             checkIncludeExclude(agg.getSubAggregations(), settings, properties);
         }
+    }
+
+    /**
+     * Whether stock reads a terms aggregation's values as strings, and so
+     * builds its regular expression include/exclude under the index's
+     * length limit: a field mapped to a string type (a value script
+     * included), or else a script or a {@code missing} value of no other
+     * value type. A field the index does not map, with no {@code missing},
+     * has no values, and stock builds no filter for it.
+     */
+    private static boolean readsStrings(TermsAggregationBuilder terms, Map<String, Object> properties) {
+        if (terms.field() != null) {
+            if (field(properties, terms.field()) instanceof Map<String, Object> mapped) {
+                return NON_STRING_TYPES.contains(String.valueOf(mapped.get("type"))) == false;
+            }
+            if (terms.missing() == null) {
+                return false;
+            }
+        }
+        return terms.userValueTypeHint() == null || terms.userValueTypeHint() == ValueType.STRING;
     }
 
     private static void aggregationQueries(Collection<AggregationBuilder> aggregations, List<QueryBuilder> all) {

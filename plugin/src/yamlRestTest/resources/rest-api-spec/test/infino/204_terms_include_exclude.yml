@@ -1233,6 +1233,95 @@
         index: tie2_def
         body: {"size": 0, "aggs": {"a": {"terms": {"field": "host", "include": "a\\.b.*"}}}}
   - length: { aggregations.a.buckets: 1 }
+  # A script's strings, and a missing value over a field the index does not
+  # map, are read under the same limit.
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"script": {"lang": "painless", "source": "doc['host'].value"}, "include": "abcdefghij.*"}}}}
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"script": {"lang": "painless", "source": "doc['host'].value"}, "include": "abcdefghij.*"}}}}
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"script": {"lang": "painless", "source": "doc['host'].value"}, "include": "abcdefghij.*"}}}}
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "abcdefghij.*"}}}}
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "abcdefghij.*"}}}}
+  - do:
+      catch: /index.max_regex_length/
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "abcdefghij.*"}}}}
+  # A field the index does not map has no values, so its include is no filter
+  # at all, a pattern Lucene cannot read included; with a missing value the
+  # include tests that value.
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "exclude": "a{"}}}}
+  - length: { aggregations.a.buckets: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "exclude": "a{"}}}}
+  - length: { aggregations.a.buckets: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "exclude": "a{"}}}}
+  - length: { aggregations.a.buckets: 0 }
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "ab.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: abc }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "ab.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: abc }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": "ab.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: abc }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": ["abc"]}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": ["abc"]}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"field": "nofield", "missing": "abc", "include": ["abc"]}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.doc_count: 11 }
   - do:
       indices.delete:
         index: tie2_luc,tie2_px,tie2_def

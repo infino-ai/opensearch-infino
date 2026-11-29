@@ -217,6 +217,8 @@ final class InfinoIncludeExclude {
         }
         String inc = in == null ? null : in.anchored();
         String exc = out == null ? null : out.anchored();
+        // No limit on the length here (stock skips the check for 0): the index's
+        // index.max_regex_length is checked before, as a shard checks it (InfinoSearchChecks).
         IncludeExclude.StringFilter strings = new IncludeExclude(include, exclude).convertToStringFilter(DocValueFormat.RAW, 0);
         return new KeyFilter(key -> {
             List<String> ands = new ArrayList<>();
