@@ -1306,3 +1306,285 @@
   - do:
       catch: bad_request
       count: { index: "aosh_a_prx,aosh_b_prx", body: { query: { script: { script: "doc['_index'].value == 'aosh_a_prx'" } } } }
+
+---
+"Over several indices, a long some documents give several values and a float with one, a Lucene twin":
+  # The float index sorts first, so the list column is in the second table only; both orders are asked.
+  - do:
+      indices.create:
+        index: aolt_f_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: float } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_f_luc
+        body:
+          - index: { _id: "1" }
+          - { user: u2, n: 1.5 }
+          - index: { _id: "2" }
+          - { user: u3, n: 4.5 }
+  - do:
+      indices.create:
+        index: aolt_l_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_l_luc
+        body:
+          - index: { _id: "1" }
+          - { user: u1, n: [ 1, 2 ] }
+          - index: { _id: "2" }
+          - { user: u2, n: 3 }
+          - index: { _id: "3" }
+          - { user: u1, n: [ 10, 20, 30 ] }
+  - do:
+      search:
+        index: "aolt_f_luc,aolt_l_luc"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
+  - do:
+      search:
+        index: "aolt_l_luc,aolt_f_luc"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
+
+---
+"Over several indices, a long some documents give several values and a float with one, a default mode":
+  # The float index sorts first, so the list column is in the second table only; both orders are asked.
+  - do:
+      indices.create:
+        index: aolt_f_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: float } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_f_def
+        body:
+          - index: { _id: "1" }
+          - { user: u2, n: 1.5 }
+          - index: { _id: "2" }
+          - { user: u3, n: 4.5 }
+  - do:
+      indices.create:
+        index: aolt_l_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_l_def
+        body:
+          - index: { _id: "1" }
+          - { user: u1, n: [ 1, 2 ] }
+          - index: { _id: "2" }
+          - { user: u2, n: 3 }
+          - index: { _id: "3" }
+          - { user: u1, n: [ 10, 20, 30 ] }
+  - do:
+      search:
+        index: "aolt_f_def,aolt_l_def"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
+  - do:
+      search:
+        index: "aolt_l_def,aolt_f_def"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
+
+---
+"Over several indices, a long some documents give several values and a float with one, a proxy mode":
+  # The float index sorts first, so the list column is in the second table only; both orders are asked.
+  - do:
+      indices.create:
+        index: aolt_f_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: float } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_f_prx
+        body:
+          - index: { _id: "1" }
+          - { user: u2, n: 1.5 }
+          - index: { _id: "2" }
+          - { user: u3, n: 4.5 }
+  - do:
+      indices.create:
+        index: aolt_l_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { user: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        index: aolt_l_prx
+        body:
+          - index: { _id: "1" }
+          - { user: u1, n: [ 1, 2 ] }
+          - index: { _id: "2" }
+          - { user: u2, n: 3 }
+          - index: { _id: "3" }
+          - { user: u1, n: [ 10, 20, 30 ] }
+  - do:
+      search:
+        index: "aolt_f_prx,aolt_l_prx"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
+  - do:
+      search:
+        index: "aolt_l_prx,aolt_f_prx"
+        body:
+          size: 0
+          aggs:
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+            mx: { max: { field: n } }
+            vc: { value_count: { field: n } }
+            t: { terms: { field: n, size: 20 } }
+            u: { terms: { field: user }, aggs: { c: { cardinality: { field: user } }, s: { sum: { field: n } }, mx: { max: { field: n } } } }
+  - match: { aggregations.s.value: 72.0 }
+  - match: { aggregations.mn.value: 1.0 }
+  - match: { aggregations.mx.value: 30.0 }
+  - match: { aggregations.vc.value: 8 }
+  - length: { aggregations.t.buckets: 8 }
+  - match: { aggregations.t.buckets.0.key: 1.0 }
+  - match: { aggregations.t.buckets.1.key: 1.5 }
+  - match: { aggregations.t.buckets.7.key: 30.0 }
+  - length: { aggregations.u.buckets: 3 }
+  - match: { aggregations.u.buckets.0.key: u1 }
+  - match: { aggregations.u.buckets.0.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.key: u2 }
+  - match: { aggregations.u.buckets.0.s.value: 63.0 }
+  - match: { aggregations.u.buckets.0.mx.value: 30.0 }
+  - match: { aggregations.u.buckets.1.doc_count: 2 }
+  - match: { aggregations.u.buckets.1.s.value: 4.5 }
+  - match: { aggregations.u.buckets.1.mx.value: 3.0 }
