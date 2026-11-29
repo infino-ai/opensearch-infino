@@ -859,6 +859,36 @@
   - do:
       count: { index: ixfl_luc, body: { query: { query_string: { query: "slow -ixfl_luc", fields: [ msg, _index ] } } } }
   - match: { count: 0 }
+  # A run of words with no operator between them is one value on _index, which names no index;
+  # a word next to an operator, a boost or a wildcard stands alone, and so does every word of a
+  # simple_query_string.
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "ixfl_luc other_index", default_field: _index } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "_index:(ixfl_luc other_index)" } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "ixfl_luc fast", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "ixfl_luc fast", fields: [ msg, _index ], default_operator: AND } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "ixfl_luc fast -disk", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "fast ixfl_luc OR other_index", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "ixfl_luc^2 fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { query_string: { query: "other_index ixfl_luc*", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_luc, body: { query: { simple_query_string: { query: "ixfl_luc fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
   # _index among the fields, matching nothing, leaves the ranking to the text field.
   - do:
       search: { index: ixfl_luc, body: { query: { multi_match: { query: slow, fields: [ msg, _index ] } } } }
@@ -923,6 +953,36 @@
   - do:
       count: { index: ixfl_def, body: { query: { query_string: { query: "slow -ixfl_def", fields: [ msg, _index ] } } } }
   - match: { count: 0 }
+  # A run of words with no operator between them is one value on _index, which names no index;
+  # a word next to an operator, a boost or a wildcard stands alone, and so does every word of a
+  # simple_query_string.
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "ixfl_def other_index", default_field: _index } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "_index:(ixfl_def other_index)" } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "ixfl_def fast", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "ixfl_def fast", fields: [ msg, _index ], default_operator: AND } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "ixfl_def fast -disk", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "fast ixfl_def OR other_index", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "ixfl_def^2 fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_def, body: { query: { query_string: { query: "other_index ixfl_def*", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_def, body: { query: { simple_query_string: { query: "ixfl_def fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
   # _index among the fields, matching nothing, leaves the ranking to the text field.
   - do:
       search: { index: ixfl_def, body: { query: { multi_match: { query: slow, fields: [ msg, _index ] } } } }
@@ -987,6 +1047,36 @@
   - do:
       count: { index: ixfl_prx, body: { query: { query_string: { query: "slow -ixfl_prx", fields: [ msg, _index ] } } } }
   - match: { count: 0 }
+  # A run of words with no operator between them is one value on _index, which names no index;
+  # a word next to an operator, a boost or a wildcard stands alone, and so does every word of a
+  # simple_query_string.
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "ixfl_prx other_index", default_field: _index } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "_index:(ixfl_prx other_index)" } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "ixfl_prx fast", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "ixfl_prx fast", fields: [ msg, _index ], default_operator: AND } } } }
+  - match: { count: 0 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "ixfl_prx fast -disk", fields: [ msg, _index ] } } } }
+  - match: { count: 1 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "fast ixfl_prx OR other_index", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "ixfl_prx^2 fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { query_string: { query: "other_index ixfl_prx*", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
+  - do:
+      count: { index: ixfl_prx, body: { query: { simple_query_string: { query: "ixfl_prx fast", fields: [ msg, _index ] } } } }
+  - match: { count: 3 }
   # _index among the fields, matching nothing, leaves the ranking to the text field.
   - do:
       search: { index: ixfl_prx, body: { query: { multi_match: { query: slow, fields: [ msg, _index ] } } } }

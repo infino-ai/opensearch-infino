@@ -3018,7 +3018,7 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         List<String> targets = queryTargets(fields, defaultField);
-        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op);
+        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, !simple);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
@@ -3464,7 +3464,13 @@ final class InfinoQueryTranslator {
                 throw new InfinoLuceneQuery.Malformed("[" + query + "] asks for proximity on [\"" + t.text() + "\"], which the token index does not serve; a phrase matches adjacent terms");
             }
             if (t.field() == null) {
-                return textOnFields(targets, t.text(), op, positive, t.quoted(), true);
+                // A word of a run is one value with the run's other words on _index, which names no index.
+                List<String> fields = t.run() ? targets.stream().filter(f -> !InfinoIndexField.NAME.equals(f)).toList() : targets;
+                return textOnFields(fields, t.text(), op, positive, t.quoted(), true);
+            }
+            if (t.run() && InfinoIndexField.NAME.equals(t.field())) {
+                // _index:(a b) is the one value "a b", and no index's name has a space in it.
+                return NONE;
             }
             return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted()));
         }
@@ -3535,7 +3541,9 @@ final class InfinoQueryTranslator {
      * text; the clauses are then read one by one, each word matching the
      * index's name as a lone term does. Where no word is the name,
      * {@code _index} matches none of them and the engine query is the
-     * whole answer, ranked.
+     * whole answer, ranked. A word of a run of bare words is no lone term:
+     * stock reads the run as one value on {@code _index}, which names no
+     * index ({@link InfinoLuceneQuery.Term#run}).
      */
     private boolean composable(Bool b, List<String> targets) {
         if (!targets.contains(InfinoIndexField.NAME)) {
@@ -3543,7 +3551,7 @@ final class InfinoQueryTranslator {
         }
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
             for (Node n : group) {
-                if (n instanceof Term t && t.field() == null && onIndex(t.text(), false)) {
+                if (n instanceof Term t && t.field() == null && !t.run() && onIndex(t.text(), false)) {
                     return false;
                 }
             }
