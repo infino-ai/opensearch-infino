@@ -367,6 +367,71 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A batch's updates read the documents they merge into in one call: the
+     * updates of ids the table holds, and nothing else. An id the read no
+     * longer finds stands at no document, so its update meets no base.
+     */
+    public void testABatchReadsItsUpdatesBasesInOneCall() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("gone", null, true, false, update, List.of()),
+            new InfinoWriter.Write("new", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "gone", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            return Map.of("u1", new InfinoNative.Doc("{\"b\":1}", 1, null), "u2", new InfinoNative.Doc("{\"b\":2}", 2, null));
+        });
+        assertEquals(List.of(Set.of("u1", "u2", "gone")), reads);
+        assertEquals("{\"b\":1}", bases.base("u1"));
+        assertEquals("{\"b\":2}", bases.base("u2"));
+        assertTrue(bases.read("gone"));
+        assertNull(bases.base("gone"));
+        assertFalse(bases.read("new"));
+        assertFalse(bases.read("replaced"));
+    }
+
+    /**
+     * A batch whose read of its updates' bases fails fails only those
+     * updates, each with the read's failure, as each failed alone when it
+     * read its own base; the read is not tried again id by id. The rest of
+     * the batch is written.
+     */
+    public void testAFailedReadOfTheBasesFailsOnlyTheUpdates() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        InfinoNative.InfinoException refused = new InfinoNative.InfinoException("rate limit exceeded", RestStatus.TOO_MANY_REQUESTS);
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            throw refused;
+        });
+        assertEquals(List.of(Set.of("u1", "u2")), reads);
+        for (String id : List.of("u1", "u2")) {
+            assertTrue(bases.read(id));
+            assertSame(refused, expectThrows(InfinoNative.InfinoException.class, () -> bases.base(id)));
+        }
+        assertFalse(bases.read("replaced"));
+    }
+
+    /** A batch with no update of a document the table holds reads no base at all. */
+    public void testABatchWithoutUpdatesReadsNoBases() {
+        List<InfinoWriter.Write> writes = List.of(new InfinoWriter.Write("d", "{}", true, false));
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("d"), ids -> {
+            throw new AssertionError("read " + ids);
+        });
+        assertTrue(bases.ids().isEmpty());
+        assertNull(bases.failure());
+    }
+
+    /**
      * A bulk whose batch cannot be prepared because the hosted service could
      * not be reached or did not answer in time has each write answered with
      * 503 and the bridge's reason, which a client retries; before, it was a
