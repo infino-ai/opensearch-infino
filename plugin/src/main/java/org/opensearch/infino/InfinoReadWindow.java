@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
+import java.util.function.ToLongFunction;
 
 /**
  * What a read by id needs of the hosted service's read window
@@ -18,7 +19,8 @@ import java.util.function.BiFunction;
  * commit, a read may be answered from a snapshot taken before it. A read of
  * a document the table holds must therefore not reach the table inside the
  * window of a commit that wrote that document. Default mode keeps what its
- * commits wrote in memory for the window and reads it from there
+ * commits wrote in memory for the window, up to a bound past which a commit
+ * waits the window out instead, and reads it from there
  * ({@link InfinoEngine}); proxy mode records which ids each of this node's
  * appends and deletes wrote ({@link #committed}), and a get of one of them
  * waits for the rest of the window. A wait holds no thread: the read is
@@ -108,12 +110,25 @@ final class InfinoReadWindow {
     /**
      * The commits made within the read window, oldest first, each with what
      * it {@code carried}; a commit is dropped once the window has passed
-     * since it.
+     * since it. What each carries is weighed ({@code weigh}), so the kept
+     * total can be capped ({@link #addNow(Object, long, long)}).
      */
     static final class Recent<T> {
-        private record Commit<T>(long at, T carried) {}
+        private record Commit<T>(long at, T carried, long weight) {}
 
         private final ArrayDeque<Commit<T>> commits = new ArrayDeque<>();
+        private final ToLongFunction<T> weigh;
+        /** The total weight of {@link #commits}. */
+        private long weight = 0;
+
+        /** Commits whose carried values weigh nothing: nothing caps them. */
+        Recent() {
+            this(t -> 0L);
+        }
+
+        Recent(ToLongFunction<T> weigh) {
+            this.weigh = weigh;
+        }
 
         /**
          * Add a commit made just now, dropping those whose {@code window} has
@@ -124,10 +139,29 @@ final class InfinoReadWindow {
             add(System.nanoTime(), carried, window);
         }
 
+        /**
+         * {@link #addNow(Object, long)}, unless the commits kept would then
+         * weigh more than {@code cap}: then nothing is added, and false is
+         * returned for the caller to wait the window out instead.
+         */
+        synchronized boolean addNow(T carried, long window, long cap) {
+            long now = System.nanoTime();
+            prune(now, window);
+            long w = weigh.applyAsLong(carried);
+            if (weight + w > cap) {
+                return false;
+            }
+            commits.addLast(new Commit<>(now, carried, w));
+            weight += w;
+            return true;
+        }
+
         /** Add a commit made at {@code at}, no earlier than any added before, dropping those whose {@code window} has passed by then. */
         synchronized void add(long at, T carried, long window) {
             prune(at, window);
-            commits.addLast(new Commit<>(at, carried));
+            long w = weigh.applyAsLong(carried);
+            commits.addLast(new Commit<>(at, carried, w));
+            weight += w;
         }
 
         /**
@@ -147,9 +181,31 @@ final class InfinoReadWindow {
             return null;
         }
 
+        /**
+         * Drop the commits whose {@code window} has passed at {@code now}:
+         * nanoseconds until the oldest left is dropped, or -1 when none is
+         * left.
+         */
+        synchronized long dropExpired(long now, long window) {
+            prune(now, window);
+            Commit<T> oldest = commits.peekFirst();
+            return oldest == null ? -1 : Math.max(1, oldest.at() + window - now);
+        }
+
+        /** Drop every commit. */
+        synchronized void clear() {
+            commits.clear();
+            weight = 0;
+        }
+
+        /** What the commits kept weigh together. */
+        synchronized long weight() {
+            return weight;
+        }
+
         private void prune(long now, long window) {
             while (!commits.isEmpty() && commits.peekFirst().at() + window - now <= 0) {
-                commits.pollFirst();
+                weight -= commits.pollFirst().weight();
             }
         }
     }

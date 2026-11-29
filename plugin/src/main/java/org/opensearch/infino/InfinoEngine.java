@@ -185,6 +185,15 @@ public class InfinoEngine extends InternalEngine {
      * table rather than piling up in memory.
      */
     private static final int MAX_PENDING_BATCHES = 4;
+    /**
+     * Source bytes of the commits a shard keeps in memory for the hosted
+     * service's read window ({@link #recent}). A commit that would take the
+     * kept total past this is not kept: it stays the one committing, which
+     * reads see, until every read of the table sees it.
+     */
+    private static final long MAX_RECENT_BYTES = Long.getLong("infino.engine.read_window.bytes", MAX_BATCH_BYTES);
+    /** {@link #MAX_RECENT_BYTES}, which a test may lower. */
+    private static volatile long maxRecentBytes = MAX_RECENT_BYTES;
     /** Locks over ids that order each id's skeleton write with its record in the batch. */
     private static final int ID_LOCK_STRIPES = 1024;
     /** Skeleton readers whose covered sequence number is remembered; a search on an older one sees no stamped row. */
@@ -570,9 +579,13 @@ public class InfinoEngine extends InternalEngine {
      * read may not see in the table yet: a realtime read, an update's merge
      * and a terms lookup read their writes from here instead
      * ({@link #latestUnseen}). Kept only while the read window applies
-     * ({@link InfinoReadWindow#active}).
+     * ({@link InfinoReadWindow#active}), up to {@link #MAX_RECENT_BYTES}, and
+     * dropped once the window has passed by a scheduled task
+     * ({@link #dropRecent}), whether or not anything reads the shard again.
      */
-    private final InfinoReadWindow.Recent<Batch> recent = new InfinoReadWindow.Recent<>();
+    private final InfinoReadWindow.Recent<Batch> recent = new InfinoReadWindow.Recent<>(b -> b.bytes);
+    /** Whether a task to drop {@link #recent}'s expired batches is scheduled. */
+    private final AtomicBoolean recentDropQueued = new AtomicBoolean();
     /**
      * The ids this primary created that the latest skeleton reader may not
      * hold yet, with their creation's sequence number: a later write of one
@@ -693,6 +706,7 @@ public class InfinoEngine extends InternalEngine {
     /** This node no longer holds a copy of {@code shard}. */
     static void forgetCopy(ShardId shard) {
         COPIES.remove(shard);
+        COPY_SINCE.remove(shard);
         TOOK_OVER.remove(shard);
         SKELETON_COMPLETE.remove(shard);
     }
@@ -1361,6 +1375,7 @@ public class InfinoEngine extends InternalEngine {
             next.cancel();
         }
         BY_TABLE.remove(table, this);
+        recent.clear();
         super.close();
     }
 
@@ -1529,7 +1544,7 @@ public class InfinoEngine extends InternalEngine {
         long bytes;
         synchronized (batchLock) {
             waiting = batch.size() + (committing == null ? 0 : committing.size());
-            bytes = batch.bytes + (committing == null ? 0 : committing.bytes);
+            bytes = batch.bytes + (committing == null ? 0 : committing.bytes) + recent.weight();
         }
         if (waiting >= (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS || bytes >= MAX_PENDING_BATCHES * MAX_BATCH_BYTES) {
             throw new OpenSearchRejectedExecutionException(
@@ -2072,7 +2087,7 @@ public class InfinoEngine extends InternalEngine {
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
             // misses its writes. A batch returned whole goes back to wait, as it is.
-            recent.addNow(b, InfinoReadWindow.window());
+            keepForReadWindow(b, InfinoReadWindow.window());
         }
         InfinoNative.forgetSources(table, w.touched());
         if (!w.touched().isEmpty() && readsLatest) {
@@ -2082,6 +2097,66 @@ public class InfinoEngine extends InternalEngine {
         }
         log.debug("[infino] engine committed {} writes and {} deletes to {} in {} ms", w.writes(), w.deletes(), table, (System.nanoTime() - start) / 1_000_000L);
         return w.retry();
+    }
+
+    /**
+     * Keep committed batch {@code b} in memory for the read {@code window}
+     * ({@link #recent}), and have it dropped once the window has passed.
+     * When the batches kept would then hold more than
+     * {@link #MAX_RECENT_BYTES}, {@code b} is not kept: the commit waits out
+     * the window instead, with {@code b} still the batch committing, which
+     * reads see, so a burst of large commits slows to one window each rather
+     * than holding their sources on the heap.
+     */
+    private void keepForReadWindow(Batch b, long window) {
+        if (recent.addNow(b, window, maxRecentBytes)) {
+            dropRecentAfter(window);
+            return;
+        }
+        log.debug("[infino] a commit of {} bytes to {} waits out the read window rather than staying in memory", b.bytes, table);
+        long until = System.nanoTime() + window;
+        long left;
+        while ((left = until - System.nanoTime()) > 0) {
+            LockSupport.parkNanos(left);
+        }
+    }
+
+    /** Drop {@link #recent}'s expired batches after {@code delayNanos}, unless a drop is scheduled already. */
+    private void dropRecentAfter(long delayNanos) {
+        if (recentDropQueued.compareAndSet(false, true) == false) {
+            return;
+        }
+        try {
+            config().getThreadPool()
+                .schedule(this::dropRecent, TimeValue.timeValueMillis(TimeUnit.NANOSECONDS.toMillis(delayNanos) + 1), ThreadPool.Names.GENERIC);
+        } catch (OpenSearchRejectedExecutionException e) {
+            recentDropQueued.set(false); // the node is closing; close() clears the batches
+            log.debug("[infino] dropping the read window's batches of {} was not scheduled", shardId, e);
+        }
+    }
+
+    /**
+     * Drop {@link #recent}'s batches whose read window has passed, and
+     * schedule the next drop while any is left: a shard that is only
+     * searched after a load would otherwise keep its last window's batches
+     * until its next commit or read by id.
+     */
+    private void dropRecent() {
+        recentDropQueued.set(false);
+        long next = recent.dropExpired(System.nanoTime(), InfinoReadWindow.window());
+        if (next > 0 && leaseRefreshStopped == false) {
+            dropRecentAfter(next);
+        }
+    }
+
+    /** For tests: the source bytes of the batches kept for the read window ({@link #recent}). */
+    long keptForReadWindow() {
+        return recent.weight();
+    }
+
+    /** For tests: keep at most {@code bytes} of source for the read window; a negative value restores the default. */
+    static void maxRecentBytes(long bytes) {
+        maxRecentBytes = bytes < 0 ? MAX_RECENT_BYTES : bytes;
     }
 
     /**
