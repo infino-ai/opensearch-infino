@@ -667,7 +667,9 @@ public class InfinoAggregationProcessor {
      * does not serve. A field of {@code numbers}, read as doubles, is refused
      * only to an aggregation keyed on each kind's exact value. A field of
      * {@code apart}, which the tables do not map to one column, is refused
-     * to every aggregation.
+     * to every aggregation. A range field in every table is left to
+     * {@link InfinoRangeField}, which reads each table's ranges; one that
+     * some tables map as a range and others do not is refused.
      */
     private static void refuseMixed(
         Collection<AggregationBuilder> builders,
@@ -692,6 +694,21 @@ public class InfinoAggregationProcessor {
             for (String field : fields) {
                 if (InfinoIndexField.NAME.equals(field)) {
                     continue;
+                }
+                int ranged = 0;
+                for (Plan p : plans) {
+                    if (InfinoNative.rangeField(p.table(), field) != null) {
+                        ranged++;
+                    }
+                }
+                if (ranged == plans.size()) {
+                    // A range field has no column of its own; InfinoRangeField reads every table's ranges.
+                    continue;
+                }
+                if (ranged > 0) {
+                    throw new Unsupported(
+                        "aggregation [" + b.getName() + "] on [" + field + "] over several indices that map it as different types is not served"
+                    );
                 }
                 for (Plan p : plans) {
                     refuseUnserved("aggregation [" + b.getName() + "]", p.table(), field);
@@ -864,7 +881,20 @@ public class InfinoAggregationProcessor {
                 }
                 Column c = InfinoSearch.columnFor(cols, field);
                 if (c == null) {
-                    continue; // no table maps it: read as no value
+                    // A range field has no column of its own: its bounds' columns are read.
+                    Column from = cols.get(field + "." + InfinoRangeField.FROM);
+                    Column to = cols.get(field + "." + InfinoRangeField.TO);
+                    if (from == null || to == null) {
+                        return false; // not told apart here (an alias of a range field, or no table maps it)
+                    }
+                    for (Column bound : List.of(from, to)) {
+                        read.add(bound.name());
+                        Column boundList = InfinoQueryTranslator.listOf(cols, bound);
+                        if (boundList != null) {
+                            read.add(boundList.name());
+                        }
+                    }
+                    continue;
                 }
                 read.add(c.name());
                 Column list = c.isList() ? null : InfinoQueryTranslator.listOf(cols, c);
