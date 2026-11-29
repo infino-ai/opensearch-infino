@@ -6651,11 +6651,13 @@ const HOSTED_ROWS_PER_STATEMENT: usize = 500;
 /// On a hosted connection every lookup by id is a request to the service,
 /// and the service limits how many requests an account makes a second. Read
 /// one id at a time, as [`row_in`] reads, a page of a few hundred hits made
-/// a few hundred requests at once, and the service refused it with 429. A
-/// statement over the ids reads the whole id column where a lookup reads
-/// one id's postings, but it does so on the service, in one request. An
-/// error when a read fails, so a failed read is never taken for a missing
-/// document.
+/// a few hundred requests at once, and the service refused it with 429. The
+/// statement does not scan the id column: the engine prunes the superfiles
+/// whose term index holds none of the ids, reads the rows of each id's
+/// postings in the rest, and checks the `IN` on those rows alone, so its cost
+/// follows the ids asked for, not the rows the table holds, as a lookup's
+/// does. An error when a read fails, so a failed read is never taken for a
+/// missing document.
 fn hosted_rows(
     table: &Supertable,
     sql: &Connection,
