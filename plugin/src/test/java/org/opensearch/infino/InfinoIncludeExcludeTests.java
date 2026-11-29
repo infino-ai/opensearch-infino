@@ -26,7 +26,10 @@ import java.util.regex.Pattern;
 
 public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
-    /** Patterns read the same by Lucene and by the translation, quirks included. */
+    /**
+     * Patterns read the same by Lucene and by the translation, quirks
+     * included, or refused where this release's Lucene reads them otherwise.
+     */
     private static final List<String> PATTERNS = List.of(
         "",
         ".*",
@@ -147,25 +150,34 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
     private static void assertSameLanguage(String pattern, List<String> subjects) {
         if (luceneReads(pattern) == false) {
-            // Lucene refuses it, so stock answers a 400; the translation refuses it too.
-            expectThrows(IllegalArgumentException.class, () -> InfinoIncludeExclude.anchored(pattern));
+            // This release's Lucene refuses it, so stock answers a 400; the key test refuses it too.
+            expectThrows(IllegalArgumentException.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
             return;
         }
-        String translated;
+        KeyFilter f;
         try {
-            translated = InfinoIncludeExclude.anchored(pattern);
+            f = filter(Map.of("include", pattern), KeyType.KEYWORD);
         } catch (Unsupported e) {
-            return; // a construct the engine's patterns have no counterpart for, refused by name
+            // A construct the engine's patterns have no counterpart for, or one
+            // this release's Lucene reads otherwise (~ on Lucene 9), refused by name.
+            return;
         }
-        // The engine's dialect and Java's agree on everything the translation writes.
+        if (f.test() == null) {
+            // It keeps every string, so it is no test and nothing is translated.
+            for (String subject : subjects) {
+                assertTrue("[" + pattern + "] on [" + subject + "]", lucene(pattern, subject));
+            }
+            return;
+        }
+        // Served: the engine's dialect and Java's agree on everything the translation writes.
+        String translated = InfinoIncludeExclude.anchored(pattern);
         Pattern p = Pattern.compile(translated);
         for (String subject : subjects) {
             assertEquals("[" + pattern + "] as [" + translated + "] on [" + subject + "]", lucene(pattern, subject), p.matcher(subject).matches());
         }
         // The key test serves it, with stock's own filter keeping what Lucene keeps.
-        KeyFilter f = filter(Map.of("include", pattern), KeyType.KEYWORD);
         for (String subject : subjects) {
-            boolean kept = f.test() == null || f.strings().accept(new BytesRef(subject));
+            boolean kept = f.strings().accept(new BytesRef(subject));
             assertEquals("[" + pattern + "] on [" + subject + "]", lucene(pattern, subject), kept);
         }
     }

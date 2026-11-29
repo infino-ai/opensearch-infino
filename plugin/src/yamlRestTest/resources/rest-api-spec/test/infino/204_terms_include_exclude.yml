@@ -620,6 +620,152 @@
   - match: { aggregations.a.buckets.0.doc_count: 1 }
   - match: { aggregations.a.sum_other_doc_count: 0 }
 
+  # Under a query the pattern runs in the table's statement, not over the
+  # column's value counts: Dashboards' request with a time range on.
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "query": {"range": {"ts": {"lte": "2026-01-05"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "query": {"range": {"ts": {"lte": "2026-01-05"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "query": {"range": {"ts": {"lte": "2026-01-05"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-04"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 4 }
+  - match: { aggregations.a.buckets.0.key: "a b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.buckets.1.key: "a\"q" }
+  - match: { aggregations.a.buckets.1.doc_count: 1 }
+  - match: { aggregations.a.buckets.2.key: "a/b" }
+  - match: { aggregations.a.buckets.2.doc_count: 1 }
+  - match: { aggregations.a.buckets.3.key: "a_b" }
+  - match: { aggregations.a.buckets.3.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-04"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 4 }
+  - match: { aggregations.a.buckets.0.key: "a b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.buckets.1.key: "a\"q" }
+  - match: { aggregations.a.buckets.1.doc_count: 1 }
+  - match: { aggregations.a.buckets.2.key: "a/b" }
+  - match: { aggregations.a.buckets.2.doc_count: 1 }
+  - match: { aggregations.a.buckets.3.key: "a_b" }
+  - match: { aggregations.a.buckets.3.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-04"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 4 }
+  - match: { aggregations.a.buckets.0.key: "a b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.buckets.1.key: "a\"q" }
+  - match: { aggregations.a.buckets.1.doc_count: 1 }
+  - match: { aggregations.a.buckets.2.key: "a/b" }
+  - match: { aggregations.a.buckets.2.doc_count: 1 }
+  - match: { aggregations.a.buckets.3.key: "a_b" }
+  - match: { aggregations.a.buckets.3.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-02"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "ä.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "ä-umlaut" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-02"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "ä.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "ä-umlaut" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "query": {"range": {"ts": {"gte": "2026-01-02"}}}, "aggs": {"a": {"terms": {"size": 20, "field": "host", "include": "ä.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "ä-umlaut" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+
+  # And on a field documents give several values, read per value.
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a\\.b.*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a.b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+
+  - do:
+      search:
+        index: tie2_luc
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a-b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_px
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a-b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: tie2_def
+        body: {"size": 0, "aggs": {"a": {"terms": {"size": 20, "field": "tags", "include": "a(-|_|/| |\\\").*"}}}}
+  - length: { aggregations.a.buckets: 1 }
+  - match: { aggregations.a.buckets.0.key: "a-b" }
+  - match: { aggregations.a.buckets.0.doc_count: 1 }
+  - match: { aggregations.a.sum_other_doc_count: 0 }
+
   # A pattern on a field documents give several values.
   - do:
       search:
