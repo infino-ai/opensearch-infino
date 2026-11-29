@@ -258,16 +258,11 @@ final class InfinoSkeletonAdopter {
         );
         IndexMetadata md = shard.indexSettings().getIndexMetadata();
         long rows = retrier.call("counting its rows", () -> tableRows(table));
-        long docs;
-        try (Engine.Searcher searcher = shard.acquireSearcher("infino_skeleton")) {
-            docs = searcher.getIndexReader().numDocs();
-        }
-        if (docs >= rows) {
-            InfinoEngine.rebuildWalked(shardId);
-            InfinoEngine.skeletonComplete(shardId);
-            return;
-        }
-        log.info("[infino] rebuilding the skeleton of {}: {} documents for {} rows of table {}", shardId, docs, rows, table);
+        // Every start walks the whole table: no count of the skeleton's
+        // documents can say it lacks no row. Lucene counts each nested object
+        // as a document of its own, and a document whose row the table no
+        // longer holds still counts.
+        log.info("[infino] rebuilding the skeleton of {}: walking the {} rows of table {}", shardId, rows, table);
         // A row written with a routing value keeps it; a table that never
         // had one has no column for it.
         boolean routed = retrier.call("reading its columns", () -> columnsOf(table)).containsKey(InfinoQueryTranslator.ROUTING);

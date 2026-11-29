@@ -59,6 +59,19 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
     private static final int PIPELINE_ROWS = 50;
     private static final String FINAL_PIPELINE = "emr9_final";
     /**
+     * The table of the nested test's indices, its rows, the nested documents
+     * each row holds, and the rows written again while the rebuild is held:
+     * enough that the skeleton's Lucene documents outnumber the table's rows.
+     */
+    private static final String NESTED_TABLE = "emr10_rows";
+    private static final int NESTED_ROWS = 20;
+    private static final int NESTED_ITEMS = 3;
+    private static final int NESTED_REWRITTEN = 6;
+    /** The nested test's fields. */
+    private static final String NESTED_FIELDS = "\"n\":{\"type\":\"long\"},\"items\":{\"type\":\"nested\",\"properties\":{\"k\":{\"type\":\"keyword\"}}}";
+    /** The fields of every other test's indices. */
+    private static final String FIELDS = "\"n\":{\"type\":\"long\"}";
+    /**
      * The system property naming the test node's log: the build sets it,
      * since the test security manager lets a test read the one file it names.
      */
@@ -279,6 +292,63 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
     }
 
     /**
+     * A skeleton can hold as many Lucene documents as the table has rows and
+     * still lack rows: each nested object is a Lucene document of its own.
+     * Here rows written again while the rebuild is held give the skeleton
+     * more Lucene documents than the table has rows. The rebuild still walks
+     * the table, brings back every other row with its engine id, and a write
+     * of one of those ids then replaces its row rather than adding a second.
+     */
+    @SuppressWarnings("unchecked")
+    public void testARebuildWalksTheTableHoweverManyDocumentsTheSkeletonCounts() throws Exception {
+        createIndex("emr10_old", false, NESTED_TABLE, 1, "", NESTED_FIELDS);
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 0; i < NESTED_ROWS; i++) {
+            bulk.append("{\"index\":{\"_index\":\"emr10_old\",\"_id\":\"q").append(i).append("\"}}\n");
+            bulk.append(nestedDoc(i)).append("\n");
+        }
+        assertEquals(false, call("POST", "/_bulk?refresh=true", bulk.toString()).get("errors"));
+        Map<String, Object> before = rowIds("emr10_old");
+        assertEquals(NESTED_ROWS, before.size());
+        call("DELETE", "/emr10_old", null);
+
+        call("PUT", "/_cluster/settings", "{\"persistent\":{\"" + PAUSED + "\":true}}");
+        try {
+            createIndex("emr10", true, NESTED_TABLE, 1, "", NESTED_FIELDS);
+            for (int i = 0; i < NESTED_REWRITTEN; i++) {
+                call("PUT", "/emr10/_doc/q" + i + "?refresh=true", nestedDoc(i));
+                before.remove("q" + i);
+            }
+            Map<String, Object> index = (Map<String, Object>) callList("GET", "/_cat/indices/emr10?format=json&h=docs.count", null).get(0);
+            assertEquals(String.valueOf(NESTED_REWRITTEN * (1 + NESTED_ITEMS)), index.get("docs.count"));
+            assertTrue("the skeleton counts more documents than the table has rows", NESTED_REWRITTEN * (1 + NESTED_ITEMS) > NESTED_ROWS);
+        } finally {
+            call("PUT", "/_cluster/settings", "{\"persistent\":{\"" + PAUSED + "\":null}}");
+        }
+
+        assertBusy(() -> {
+            Map<String, Object> hits = (Map<String, Object>) call("POST", "/emr10/_search", "{\"size\":" + (NESTED_ROWS + 1) + "}").get("hits");
+            assertEquals(NESTED_ROWS, ((List<?>) hits.get("hits")).size());
+        }, REBUILD_SECONDS, TimeUnit.SECONDS);
+        Map<String, Object> after = rowIds("emr10");
+        assertEquals(NESTED_ROWS, after.size());
+        assertTrue("the rows not written again keep their engine ids", after.entrySet().containsAll(before.entrySet()));
+        String last = "q" + (NESTED_ROWS - 1);
+        call("PUT", "/emr10/_doc/" + last + "?refresh=true", nestedDoc(NESTED_ROWS - 1));
+        assertEquals("a write of a rebuilt id replaces its row", NESTED_ROWS, rowIds("emr10").size());
+        call("DELETE", "/emr10", null);
+    }
+
+    /** Row {@code i} of the nested test: {@link #NESTED_ITEMS} nested objects. */
+    private static String nestedDoc(int i) {
+        StringBuilder items = new StringBuilder();
+        for (int j = 0; j < NESTED_ITEMS; j++) {
+            items.append(j == 0 ? "" : ",").append("{\"k\":\"k").append(i).append('-').append(j).append("\"}");
+        }
+        return "{\"n\":" + i + ",\"items\":[" + items + "]}";
+    }
+
+    /**
      * The test node's log says, since byte {@code from}, that no operation of
      * a shard's history was written to {@code table} on a restart or a
      * reopening, and that the table refused none: a rebuild's creates are
@@ -341,6 +411,11 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
 
     /** {@code settings} adds index settings, each led by a comma. */
     private void createIndex(String index, boolean rebuilt, String table, int shards, String settings) throws IOException {
+        createIndex(index, rebuilt, table, shards, settings, FIELDS);
+    }
+
+    /** {@code fields} are the mapping's properties, without their braces. */
+    private void createIndex(String index, boolean rebuilt, String table, int shards, String settings, String fields) throws IOException {
         call(
             "PUT",
             "/" + index,
@@ -353,7 +428,9 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
                 + ",\"number_of_replicas\":0"
                 + settings
                 + "},"
-                + "\"mappings\":{\"properties\":{\"n\":{\"type\":\"long\"}}}}"
+                + "\"mappings\":{\"properties\":{"
+                + fields
+                + "}}}"
         );
     }
 }
