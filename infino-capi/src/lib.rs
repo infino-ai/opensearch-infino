@@ -123,6 +123,11 @@ const MULTI_VALUE_SEPARATOR: &str = " ";
 /// The longest UTF-8 encoding a `keyword` value may have, as Lucene bounds
 /// one term.
 const MAX_TERM_BYTES: usize = 32766;
+/// The most bytes [`infino_value_counts`] carries across, its values and
+/// counts as the engine holds them: a `keyword` value may be up to
+/// [`MAX_TERM_BYTES`], so a cap on the number of values alone still lets
+/// gigabytes through.
+const MAX_VALUE_COUNTS_BYTES: usize = 32 << 20;
 /// The most UTF-8 bytes one UTF-16 unit encodes: a character in the Basic
 /// Multilingual Plane is one unit in at most three bytes, one outside it two
 /// units in four. A string has at least a third as many units as bytes.
@@ -7514,8 +7519,9 @@ fn predicate_parser() -> &'static SessionContext {
 /// name, null for the rows without one) and `count(*)`, with no statement.
 /// The engine reads them from the table's statistics when those count every
 /// row exactly, and runs the grouped count otherwise. `null` when there are
-/// more than `max_rows` of them, so a column of many values is not carried
-/// across whole to a caller that would not use them.
+/// more than `max_rows` of them, or they hold more than
+/// [`MAX_VALUE_COUNTS_BYTES`], so a column of many or long values is not
+/// carried across whole to a caller that would not use them.
 #[no_mangle]
 pub unsafe extern "C" fn infino_value_counts(
     h: *mut Bridge,
@@ -7537,21 +7543,33 @@ pub unsafe extern "C" fn infino_value_counts(
         };
         let max = max_rows.max(0) as usize;
         match table.value_counts(column) {
-            Ok(b) if b.num_rows() > max => out_string("null".to_string()),
+            Ok(b) if past_value_counts_bound(std::slice::from_ref(&b), max) => {
+                out_string("null".to_string())
+            }
             Ok(b) => out_string(batches_to_json(&[b])),
             // Where the engine's own count fails (the hosted service's does,
             // on a count it declares non-null and gives null), the grouped
             // count as a statement gives the same rows.
             Err(e) => match conn.conn.query_sql(&grouped_count(name, column, Some(max))) {
-                Ok(b) if b.iter().map(RecordBatch::num_rows).sum::<usize>() > max => {
-                    out_string("null".to_string())
-                }
+                Ok(b) if past_value_counts_bound(&b, max) => out_string("null".to_string()),
                 Ok(b) => out_string(batches_to_json(&b)),
                 Err(_) => err_json(&e.to_string()),
             },
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Whether value counts are more than [`infino_value_counts`] carries
+/// across: more than `max_rows` rows, or more than
+/// [`MAX_VALUE_COUNTS_BYTES`].
+fn past_value_counts_bound(batches: &[RecordBatch], max_rows: usize) -> bool {
+    batches.iter().map(RecordBatch::num_rows).sum::<usize>() > max_rows
+        || batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum::<usize>()
+            > MAX_VALUE_COUNTS_BYTES
 }
 
 /// The `top` most frequent values of a keyword column over the whole table,
@@ -8623,6 +8641,23 @@ mod tests {
             counted(&sql(h, grouped_sql), "level", "n")
         );
         close(h);
+    }
+
+    /// Value counts are bounded by their bytes as well as their rows: two
+    /// values of the longest a keyword may hold are few, but a few thousand
+    /// of them are not.
+    #[test]
+    fn value_counts_are_bounded_by_bytes_too() {
+        const FEW_ROWS: usize = 2;
+        let counts = |rows: usize| {
+            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+            let values = StringArray::from(vec!["x".repeat(MAX_TERM_BYTES); rows]);
+            RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap()
+        };
+        assert!(!past_value_counts_bound(&[counts(FEW_ROWS)], FEW_ROWS));
+        assert!(past_value_counts_bound(&[counts(FEW_ROWS)], FEW_ROWS - 1));
+        let long = MAX_VALUE_COUNTS_BYTES / MAX_TERM_BYTES + 1;
+        assert!(past_value_counts_bound(&[counts(long)], usize::MAX));
     }
 
     fn value_counts_top(h: *mut Bridge, column: &str, top: c_int) -> Value {
