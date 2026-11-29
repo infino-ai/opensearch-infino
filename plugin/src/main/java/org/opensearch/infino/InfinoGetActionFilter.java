@@ -155,8 +155,11 @@ public class InfinoGetActionFilter implements ActionFilter {
                 return;
             }
         }
-        // The table is read on the get pool, never on the thread that took the request.
-        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> serve(get, index, defaultMode, arrival, 0, answer));
+        // The table is read on the get pool, never on the thread that took the request. A
+        // refresh first may wait out the hosted service's read window: that get goes on the
+        // generic pool, which grows with demand, so it holds no thread of the get pool.
+        String pool = get.refresh() ? ThreadPool.Names.GENERIC : ThreadPool.Names.GET;
+        InfinoServices.fork(pool, listener::onFailure, () -> serve(get, index, defaultMode, arrival, 0, answer));
     }
 
     /**

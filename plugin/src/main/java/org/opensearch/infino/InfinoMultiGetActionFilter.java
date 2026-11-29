@@ -94,7 +94,10 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
         ClusterState state = clusters.state();
         long arrival = System.nanoTime();
         // The tables are read on the get pool, never on the thread that took the request.
-        InfinoServices.fork(ThreadPool.Names.GET, listener::onFailure, () -> serve(mget, state, layout, arrival, 0, listener));
+        // A refresh first may wait out the hosted service's read window: on the
+        // generic pool, which grows with demand, never holding a thread of the get pool.
+        String pool = mget.refresh() ? ThreadPool.Names.GENERIC : ThreadPool.Names.GET;
+        InfinoServices.fork(pool, listener::onFailure, () -> serve(mget, state, layout, arrival, 0, listener));
     }
 
     /**
@@ -150,7 +153,8 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
      * that would reach a table inside the hosted service's read window of a
      * commit it must see is run again once the window has passed, holding
      * no thread meanwhile; after {@link InfinoGetActionFilter#VISIBILITY_WAITS}
-     * such waits the items read here answer 503.
+     * such waits the items of a table that would still wait answer 503,
+     * each alone, and the other items are answered.
      */
     private <Response extends ActionResponse> void serve(
         MultiGetRequest mget,
@@ -187,8 +191,10 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                 }
                 here[i] = true;
             }
-            serveHere(mget, layout, here, responses, arrival);
+            serveHere(mget, layout, here, responses, arrival, mget.refresh() && waits == 0, waits >= InfinoGetActionFilter.VISIBILITY_WAITS);
         } catch (InfinoReadWindow.NotYetVisible wait) {
+            // The last try answers a table that would still wait with 503 for its items
+            // (serveHere); a wait from anywhere else then fails the multi-get, as before.
             if (waits >= InfinoGetActionFilter.VISIBILITY_WAITS) {
                 listener.onFailure(
                     new InfinoNative.InfinoException(InfinoGetActionFilter.WRITES_KEEP_LANDING + "an item of the mget", RestStatus.SERVICE_UNAVAILABLE)
@@ -265,9 +271,22 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
     /**
      * Answer the items {@code here} marks into {@code responses}, from the
      * tables as {@code layout} has them, for a multi-get that arrived at
-     * {@code arrival}.
+     * {@code arrival}; each table is refreshed first when {@code refresh}.
+     * A table that would be read inside the read window of a commit it must
+     * see stops the multi-get to run again later
+     * ({@link InfinoReadWindow.NotYetVisible}), but on the {@code lastTry},
+     * when its items answer 503 alone, as items of a shard that cannot
+     * answer do.
      */
-    private void serveHere(MultiGetRequest mget, Layout layout, boolean[] here, MultiGetItemResponse[] responses, long arrival) {
+    private void serveHere(
+        MultiGetRequest mget,
+        Layout layout,
+        boolean[] here,
+        MultiGetItemResponse[] responses,
+        long arrival,
+        boolean refresh,
+        boolean lastTry
+    ) {
         Map<String, IndexMetadata> indices = layout.indices();
         // One fetch per table, over all of its ids: through the document
         // rule when the security plugin has one for this user. An index in
@@ -292,7 +311,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             IndexMetadata md = indices.get(item.index());
             String table = tables.ensureForDocument(md, item.id(), item.routing());
             tableOfItem[i] = table;
-            if (mget.refresh() && refreshed.add(table)) {
+            if (refresh && refreshed.add(table)) {
                 InfinoGetActionFilter.refresh(md, table);
             }
             idsByTable.computeIfAbsent(table, k -> new ArrayList<>()).add(item.id());
@@ -322,9 +341,15 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                     );
                 } catch (InfinoNative.InfinoException failure) {
                     tableFailed.put(table, failure);
+                } catch (InfinoReadWindow.NotYetVisible wait) {
+                    tableFailed.put(table, stillWaiting(wait, lastTry, indexOfTable.get(table)));
                 }
             } else {
-                docsOf.put(table, InfinoGetActionFilter.proxyDocs(indices.get(indexOfTable.get(table)), table, e.getValue(), access, arrival));
+                try {
+                    docsOf.put(table, InfinoGetActionFilter.proxyDocs(indices.get(indexOfTable.get(table)), table, e.getValue(), access, arrival));
+                } catch (InfinoReadWindow.NotYetVisible wait) {
+                    tableFailed.put(table, stillWaiting(wait, lastTry, indexOfTable.get(table)));
+                }
             }
         }
         // The ignored fields of each proxy-mode table's ids, read once per
@@ -332,7 +357,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
         // write's (see reads).
         Map<String, Map<String, List<String>>> ignoredOf = new HashMap<>();
         for (Map.Entry<String, List<String>> e : idsByTable.entrySet()) {
-            if (!defaultTables.contains(e.getKey())) {
+            if (!defaultTables.contains(e.getKey()) && !tableFailed.containsKey(e.getKey())) {
                 ignoredOf.put(e.getKey(), InfinoGetActionFilter.proxyIgnoredOf(indices.get(indexOfTable.get(e.getKey())), e.getKey(), e.getValue()));
             }
         }
@@ -384,5 +409,21 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             );
             responses[i] = new MultiGetItemResponse(get, null);
         }
+    }
+
+    /**
+     * What the items of a table of {@code index} that would still wait out
+     * the read window answer on the multi-get's {@code lastTry}: 503, which
+     * the client tries again; before it, {@code wait} goes on up, and the
+     * multi-get runs again after it.
+     */
+    private static Exception stillWaiting(InfinoReadWindow.NotYetVisible wait, boolean lastTry, String index) {
+        if (lastTry == false) {
+            throw wait;
+        }
+        return new InfinoNative.InfinoException(
+            InfinoGetActionFilter.WRITES_KEEP_LANDING + "a document of [" + index + "]",
+            RestStatus.SERVICE_UNAVAILABLE
+        );
     }
 }
