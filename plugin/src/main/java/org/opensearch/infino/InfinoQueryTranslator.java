@@ -3136,10 +3136,10 @@ final class InfinoQueryTranslator {
     private static final Pattern QUERY_WORD_EDGES = Pattern.compile("^[-+!(\"]+|(?:[)\"]*[\\^~][0-9.]*)?[)\"]*$");
 
     /**
-     * The farthest from the epoch, either way, a date in a statement may be,
-     * in milliseconds: the engine compares a date literal as nanoseconds in a
-     * long, which reach from 1677 to 2262. A word read as a date past it (a
-     * long id read as epoch milliseconds) fails the statement.
+     * The farthest from the epoch, either way, a date written as text in a
+     * statement may be, in milliseconds: the engine reads a date literal as
+     * nanoseconds in a long, which reach from 1677 to 2262. A date past it is
+     * written as its milliseconds ({@link #instantLiteral}).
      */
     private static final long COMPARABLE_MILLIS = Long.MAX_VALUE / 1_000_000L;
 
@@ -3588,9 +3588,10 @@ final class InfinoQueryTranslator {
             return !ip(t) || value.indexOf('/') >= 0 || InetAddresses.isInetAddress(value);
         }
         if (t.isNumeric()) {
-            if (wholeNumbers(t)) {
+            if (wholeNumbers(t) && !InfinoNative.intFields(table).contains(fieldOf(t.name()))) {
                 // A long field reads a term as a whole number in its range ("7d" is none); a
-                // decimal it reads too, and matches nothing.
+                // decimal it reads too, and matches nothing. An integer, short or byte field
+                // reads it as a double first, as the number fields below do ("7d" is 7).
                 BigDecimal d = decimal(value);
                 return d != null && (d.stripTrailingZeros().scale() > 0 || fitsLong(d));
             }
@@ -3617,19 +3618,12 @@ final class InfinoQueryTranslator {
      * in {@code zone} (UTC when null). A value the field's type cannot read
      * ({@code timeout} on a number field) is null when the query is
      * {@link #lenient}, so the field adds nothing, and otherwise refused, as
-     * stock fails the request. A date the table cannot compare
-     * ({@link #COMPARABLE_MILLIS}: a long id read as epoch milliseconds) is
-     * null too: stock's date field matches no document there, without an error.
+     * stock fails the request.
      */
     private String exactValue(String field, Column c, String value, ZoneId zone) {
         Column t = c.element();
         if (readable(t, value)) {
             if (t.isTimestamp()) {
-                Long fromMillis = dateMillis(value, t.dateFormat(), false, zone, nowMillis);
-                Long toMillis = dateMillis(value, t.dateFormat(), true, zone, nowMillis);
-                if (!comparableDate(fromMillis) || !comparableDate(toMillis)) {
-                    return null;
-                }
                 String from = dateLiteral(value, t.dateFormat(), false, zone);
                 String to = dateLiteral(value, t.dateFormat(), true, zone);
                 return anyValue(c, v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")");
@@ -3644,9 +3638,19 @@ final class InfinoQueryTranslator {
         );
     }
 
-    /** Whether a statement can compare a date of {@code millis} ({@link #COMPARABLE_MILLIS}); a date not read is left to the caller. */
-    private static boolean comparableDate(Long millis) {
-        return millis == null || (millis >= -COMPARABLE_MILLIS && millis <= COMPARABLE_MILLIS);
+    /**
+     * A date column's literal for the instant {@code millis}: the instant as
+     * text, which the statement reads as nanoseconds, or, for a date outside
+     * {@link #COMPARABLE_MILLIS} (before 1677 or after 2262, a long id read as
+     * epoch milliseconds among them), the milliseconds themselves, which the
+     * column holds and compares at any date.
+     */
+    private static String instantLiteral(long millis) {
+        if (millis >= -COMPARABLE_MILLIS && millis <= COMPARABLE_MILLIS) {
+            return literal(Instant.ofEpochMilli(millis).toString());
+        }
+        // In UTC, as a date column of the plugin's is: a literal with no zone does not compare with it.
+        return "arrow_cast(" + millis + ", 'Timestamp(Millisecond, Some(\"UTC\"))')";
     }
 
     /** Whether stock reads a query string over exactly one field: one named, with no pattern. */
@@ -4670,7 +4674,7 @@ final class InfinoQueryTranslator {
      * as OpenSearch refuses it, rather than matching nothing.
      */
     private String dateBound(Object value, String format, boolean roundUp, ZoneId zone) {
-        return literal(Instant.ofEpochMilli(dateBoundMillis(value, format, roundUp, zone, nowMillis)).toString());
+        return instantLiteral(dateBoundMillis(value, format, roundUp, zone, nowMillis));
     }
 
     /**
@@ -4716,6 +4720,6 @@ final class InfinoQueryTranslator {
     private String dateLiteral(Object value, String format, boolean roundUp, ZoneId zone) {
         Long at = dateMillis(value, format, roundUp, zone, nowMillis);
         // The column holds milliseconds; a rounded-up bound ends in .999.
-        return at == null ? null : literal(Instant.ofEpochMilli(at).toString());
+        return at == null ? null : instantLiteral(at);
     }
 }

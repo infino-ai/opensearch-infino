@@ -2186,6 +2186,189 @@ teardown:
   - match: { hits.hits.2._id: "4" }
 
 ---
+"An integer field reads a word as a double, and a date past 2262 is compared as any other":
+  # Stock's integer, short and byte fields read a word as Java reads a double,
+  # so 7d is 7 there, while a long field reads no number in it. A date past
+  # 2262, which the table holds, is found by a date word, a term and a range.
+  - do:
+      indices.create:
+        index: dfi_luc
+        body: { settings: {"index.infino.enabled": false, "number_of_shards": 1, "number_of_replicas": 0}, mappings: {"properties": {"message": {"type": "text"}, "code": {"type": "integer"}, "small": {"type": "short"}, "tiny": {"type": "byte"}, "lg": {"type": "long"}, "ts": {"type": "date"}}} }
+  - do:
+      indices.create:
+        index: dfi_prx
+        body: { settings: {"index.infino.enabled": true, "index.infino.mode": "proxy", "number_of_shards": 1, "number_of_replicas": 0}, mappings: {"properties": {"message": {"type": "text"}, "code": {"type": "integer"}, "small": {"type": "short"}, "tiny": {"type": "byte"}, "lg": {"type": "long"}, "ts": {"type": "date"}}} }
+  - do:
+      indices.create:
+        index: dfi_def
+        body: { settings: {"index.infino.enabled": true, "number_of_shards": 1, "number_of_replicas": 0}, mappings: {"properties": {"message": {"type": "text"}, "code": {"type": "integer"}, "small": {"type": "short"}, "tiny": {"type": "byte"}, "lg": {"type": "long"}, "ts": {"type": "date"}}} }
+  - do:
+      bulk:
+        refresh: true
+        index: dfi_luc
+        body:
+          - index: { _id: "1" }
+          - {"message": "far", "code": 7, "small": 7, "tiny": 7, "lg": 8, "ts": "3000-01-01T00:00:00Z"}
+          - index: { _id: "2" }
+          - {"message": "near", "code": 8, "small": 8, "tiny": 8, "lg": 7, "ts": "2026-10-24T10:00:00Z"}
+  - do:
+      bulk:
+        refresh: true
+        index: dfi_prx
+        body:
+          - index: { _id: "1" }
+          - {"message": "far", "code": 7, "small": 7, "tiny": 7, "lg": 8, "ts": "3000-01-01T00:00:00Z"}
+          - index: { _id: "2" }
+          - {"message": "near", "code": 8, "small": 8, "tiny": 8, "lg": 7, "ts": "2026-10-24T10:00:00Z"}
+  - do:
+      bulk:
+        refresh: true
+        index: dfi_def
+        body:
+          - index: { _id: "1" }
+          - {"message": "far", "code": 7, "small": 7, "tiny": 7, "lg": 8, "ts": "3000-01-01T00:00:00Z"}
+          - index: { _id: "2" }
+          - {"message": "near", "code": 8, "small": 8, "tiny": 8, "lg": 7, "ts": "2026-10-24T10:00:00Z"}
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"multi_match": {"query": "7d"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"multi_match": {"query": "7d"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"multi_match": {"query": "7d"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"multi_match": {"query": "7"}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"multi_match": {"query": "7"}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"multi_match": {"query": "7"}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"multi_match": {"query": "7.5"}}}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"multi_match": {"query": "7.5"}}}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"multi_match": {"query": "7.5"}}}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"multi_match": {"query": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"multi_match": {"query": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"multi_match": {"query": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"query_string": {"query": "3000-01-01", "lenient": true}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"query_string": {"query": "3000-01-01", "lenient": true}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"query_string": {"query": "3000-01-01", "lenient": true}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"term": {"ts": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"term": {"ts": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"term": {"ts": "3000-01-01"}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"range": {"ts": {"gte": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"range": {"ts": {"gte": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"range": {"ts": {"gte": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: dfi_luc
+        body: {"query": {"range": {"ts": {"lt": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: dfi_prx
+        body: {"query": {"range": {"ts": {"lt": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: dfi_def
+        body: {"query": {"range": {"ts": {"lt": "2999-01-01"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
 "Discover's default requests answer as stock, in DQL and in Lucene mode":
   - skip:
       features: allowed_warnings

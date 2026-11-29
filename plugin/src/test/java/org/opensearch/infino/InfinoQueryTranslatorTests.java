@@ -1608,12 +1608,41 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(translate(QueryBuilders.multiMatchQuery("7.0")).where().contains("\"status\" = 7"));
         String id = translate(QueryBuilders.multiMatchQuery("1234567890123456789")).where();
         assertTrue(id, id.contains("\"status\" = 1234567890123456789"));
-        assertFalse(id, id.contains("@timestamp"));
+        // Read as epoch milliseconds it is a date past 2262, compared as the milliseconds the column holds.
+        assertTrue(id, id.contains("\"@timestamp\" >= arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        // So is a date word past 2262, and a range reaching there.
+        String far = translate(QueryBuilders.multiMatchQuery("3000-01-01")).where();
+        assertTrue(far, far.contains("\"@timestamp\" >= arrow_cast(32503680000000, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        assertTrue(far, far.contains("\"@timestamp\" <= arrow_cast(32503766399999, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        String range = translate(QueryBuilders.rangeQuery("@timestamp").gte("2999-01-01")).where();
+        assertTrue(range, range.contains("\"@timestamp\" >= arrow_cast("));
         // A term on a long keeps every digit too, given as text or as a number.
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", "1234567890123456789")).where());
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", 1234567890123456789L)).where());
         // A date the table compares is still read as one.
         assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" >="));
+    }
+
+    /**
+     * An integer, short or byte field reads a word as a double first, as
+     * stock's field does, so {@code 7d} is 7 there; a long field next to it
+     * still reads no number in it.
+     */
+    public void testAnIntegerFieldReadsAWordAsADouble() {
+        String table = "os_ints_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"code\":{\"type\":\"integer\"},\"small\":{\"type\":\"short\"},\"status\":{\"type\":\"long\"}}}", true);
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("code", new Column("code", "i64", false, false));
+        cols.put("small", new Column("small", "i64", false, false));
+        cols.put("status", new Column("status", "i64", false, false));
+        cols.put("message", new Column("message", "str", true, false));
+        for (String word : List.of("7d", "7f", "7D", "7.0")) {
+            String where = InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery(word), cols, table, NOW, InfinoQueryTranslatorTests::aRowMatches)
+                .where();
+            assertTrue(word + " -> " + where, where.contains("\"code\" = 7"));
+            assertTrue(word + " -> " + where, where.contains("\"small\" = 7"));
+            assertEquals(word + " -> " + where, word.equals("7.0"), where.contains("\"status\" = 7"));
+        }
     }
 
     /**
