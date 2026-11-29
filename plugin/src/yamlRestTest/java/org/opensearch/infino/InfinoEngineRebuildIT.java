@@ -63,7 +63,7 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
      * each row holds, and the rows written again while the rebuild is held:
      * enough that the skeleton's Lucene documents outnumber the table's rows.
      */
-    private static final String NESTED_TABLE = "emr10_rows";
+    private static final String NESTED_TABLE = "emr20_rows";
     private static final int NESTED_ROWS = 20;
     private static final int NESTED_ITEMS = 3;
     private static final int NESTED_REWRITTEN = 6;
@@ -301,25 +301,25 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
      */
     @SuppressWarnings("unchecked")
     public void testARebuildWalksTheTableHoweverManyDocumentsTheSkeletonCounts() throws Exception {
-        createIndex("emr10_old", false, NESTED_TABLE, 1, "", NESTED_FIELDS);
+        createIndex("emr20_old", false, NESTED_TABLE, 1, "", NESTED_FIELDS);
         StringBuilder bulk = new StringBuilder();
         for (int i = 0; i < NESTED_ROWS; i++) {
-            bulk.append("{\"index\":{\"_index\":\"emr10_old\",\"_id\":\"q").append(i).append("\"}}\n");
+            bulk.append("{\"index\":{\"_index\":\"emr20_old\",\"_id\":\"q").append(i).append("\"}}\n");
             bulk.append(nestedDoc(i)).append("\n");
         }
         assertEquals(false, call("POST", "/_bulk?refresh=true", bulk.toString()).get("errors"));
-        Map<String, Object> before = rowIds("emr10_old");
+        Map<String, Object> before = rowIds("emr20_old");
         assertEquals(NESTED_ROWS, before.size());
-        call("DELETE", "/emr10_old", null);
+        call("DELETE", "/emr20_old", null);
 
         call("PUT", "/_cluster/settings", "{\"persistent\":{\"" + PAUSED + "\":true}}");
         try {
-            createIndex("emr10", true, NESTED_TABLE, 1, "", NESTED_FIELDS);
+            createIndex("emr20", true, NESTED_TABLE, 1, "", NESTED_FIELDS);
             for (int i = 0; i < NESTED_REWRITTEN; i++) {
-                call("PUT", "/emr10/_doc/q" + i + "?refresh=true", nestedDoc(i));
+                call("PUT", "/emr20/_doc/q" + i + "?refresh=true", nestedDoc(i));
                 before.remove("q" + i);
             }
-            Map<String, Object> index = (Map<String, Object>) callList("GET", "/_cat/indices/emr10?format=json&h=docs.count", null).get(0);
+            Map<String, Object> index = (Map<String, Object>) callList("GET", "/_cat/indices/emr20?format=json&h=docs.count", null).get(0);
             assertEquals(String.valueOf(NESTED_REWRITTEN * (1 + NESTED_ITEMS)), index.get("docs.count"));
             assertTrue("the skeleton counts more documents than the table has rows", NESTED_REWRITTEN * (1 + NESTED_ITEMS) > NESTED_ROWS);
         } finally {
@@ -327,16 +327,16 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
         }
 
         assertBusy(() -> {
-            Map<String, Object> hits = (Map<String, Object>) call("POST", "/emr10/_search", "{\"size\":" + (NESTED_ROWS + 1) + "}").get("hits");
+            Map<String, Object> hits = (Map<String, Object>) call("POST", "/emr20/_search", "{\"size\":" + (NESTED_ROWS + 1) + "}").get("hits");
             assertEquals(NESTED_ROWS, ((List<?>) hits.get("hits")).size());
         }, REBUILD_SECONDS, TimeUnit.SECONDS);
-        Map<String, Object> after = rowIds("emr10");
+        Map<String, Object> after = rowIds("emr20");
         assertEquals(NESTED_ROWS, after.size());
         assertTrue("the rows not written again keep their engine ids", after.entrySet().containsAll(before.entrySet()));
         String last = "q" + (NESTED_ROWS - 1);
-        call("PUT", "/emr10/_doc/" + last + "?refresh=true", nestedDoc(NESTED_ROWS - 1));
-        assertEquals("a write of a rebuilt id replaces its row", NESTED_ROWS, rowIds("emr10").size());
-        call("DELETE", "/emr10", null);
+        call("PUT", "/emr20/_doc/" + last + "?refresh=true", nestedDoc(NESTED_ROWS - 1));
+        assertEquals("a write of a rebuilt id replaces its row", NESTED_ROWS, rowIds("emr20").size());
+        call("DELETE", "/emr20", null);
     }
 
     /** Row {@code i} of the nested test: {@link #NESTED_ITEMS} nested objects. */
