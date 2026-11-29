@@ -48,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -66,11 +67,17 @@ import java.util.function.Supplier;
  * one, the index's searches miss the rows written before the rebuild.
  *
  * <p>When the shard's primary starts (or a replica takes over as primary),
- * the shard's table is read a page at a time in id order, and every row the
- * skeleton lacks is created through the cluster's own write path, from the
- * row's own source, so each of the shard's copies gets it as it gets any
- * write, routed by the routing value the row was written with when it was
- * written with one. No ingest pipeline runs on them, a final or a system
+ * the shard's table is walked a page of ids at a time in id order, and every
+ * row the skeleton lacks is created through the cluster's own write path,
+ * from the row's own source, so each of the shard's copies gets it as it
+ * gets any write, routed by the routing value the row was written with when
+ * it was written with one. Every start walks the whole table: no count of
+ * the skeleton's documents can say it lacks no row, since Lucene counts each
+ * nested object as a document of its own and a document whose row the table
+ * no longer holds still counts. The walk reads ids alone, and the sources
+ * only of the rows the skeleton lacks ({@link #BATCH_BYTES} of them at a
+ * time), so a walk that finds the skeleton whole, or lacking a few rows,
+ * reads the table's id column and not its sources. No ingest pipeline runs on them, a final or a system
  * one included: the row went through those when it was written. The table
  * already holds these rows, so no copy's engine writes them to the table.
  * The primary's engine takes a create as the rebuild's when this node's
@@ -155,8 +162,19 @@ final class InfinoSkeletonAdopter {
      * {@link #claim}), so a client's write never is.
      */
     private static final Map<ShardId, Map<String, String>> IN_FLIGHT = new ConcurrentHashMap<>();
-    /** Rows read from the table per page. */
-    private static final int PAGE_ROWS = 10_000;
+    /** Ids read from the table per page: a page holds ids and routing values, not sources. */
+    static final int ID_PAGE_ROWS = 100_000;
+    /**
+     * About how many bytes of sources the rebuild reads, holds and sends as
+     * one bulk at a time: the sources of a page of rows held at once would
+     * take a gigabyte of heap at 100 KB a document, and every shard of a
+     * node may rebuild at once.
+     */
+    static final long BATCH_BYTES = 32L * 1024 * 1024;
+    /** The rows of the first batch, before the rebuild has seen how long the table's sources are. */
+    static final int FIRST_BATCH_ROWS = 100;
+    /** The most rows of a batch, however short their sources: the ids one statement names. */
+    static final int MAX_BATCH_ROWS = 10_000;
     /** The count's alias in the row-count statement. */
     private static final String COUNT_ALIAS = "n";
     /** Rows of each kind a walk names in its log, beyond which it only counts them. */
@@ -258,28 +276,40 @@ final class InfinoSkeletonAdopter {
         );
         IndexMetadata md = shard.indexSettings().getIndexMetadata();
         long rows = retrier.call("counting its rows", () -> tableRows(table));
-        // Every start walks the whole table: no count of the skeleton's
-        // documents can say it lacks no row. Lucene counts each nested object
-        // as a document of its own, and a document whose row the table no
-        // longer holds still counts.
         log.info("[infino] rebuilding the skeleton of {}: walking the {} rows of table {}", shardId, rows, table);
         // A row written with a routing value keeps it; a table that never
         // had one has no column for it.
         boolean routed = retrier.call("reading its columns", () -> columnsOf(table)).containsKey(InfinoQueryTranslator.ROUTING);
-        long created = 0;
         // Rows of this shard the skeleton has no document for, which a write of this shard may name.
         Named leftOut = new Named();
         // Rows no write of this shard can name: no id, or an id that routes to another shard.
         Named unreachable = new Named();
+        Batches batches = new Batches(
+            shardId,
+            table,
+            leftOut,
+            retrier,
+            ids -> InfinoNative.docs(table, ids, null),
+            ids -> InfinoNative.existingOsidsLatest(table, ids),
+            batch -> createMissing(
+                shardId,
+                table,
+                batch,
+                leftOut,
+                retrier,
+                InfinoSkeletonAdopter::run,
+                ids -> InfinoNative.existingOsidsLatest(table, ids)
+            )
+        );
+        long pages = 0;
         String after = null;
         while (true) {
-            String sql = pageSql(table, after, routed);
-            List<Map<String, Object>> page = retrier.call("reading a page of its rows", () -> InfinoNative.sqlRows(sql));
-            Map<String, Row> missing = new LinkedHashMap<>();
+            String sql = idPageSql(table, after, routed);
+            List<Map<String, Object>> page = retrier.call("reading a page of its ids", () -> InfinoNative.sqlRows(sql));
+            pages++;
             try (Engine.Searcher searcher = shard.acquireSearcher("infino_skeleton")) {
                 for (Map<String, Object> row : page) {
                     Object id = row.get(InfinoQueryTranslator.OSID);
-                    Object source = row.get(InfinoQueryTranslator.SOURCE);
                     if (id == null) {
                         unreachable.add("a row", "has no id");
                         continue;
@@ -293,31 +323,17 @@ final class InfinoSkeletonAdopter {
                         unreachable.add(after, "routes to another shard by its id and keeps no routing value");
                         continue;
                     }
-                    if (searcher.count(new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId(after)))) > 0) {
-                        continue;
-                    }
-                    if (source == null) {
-                        leftOut.add(after, "has no source");
-                    } else {
-                        missing.put(after, new Row(source.toString(), routing));
+                    if (searcher.count(new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId(after)))) == 0) {
+                        batches.lacks(after, routing);
                     }
                 }
             }
-            if (!missing.isEmpty()) {
-                created += createMissing(
-                    shardId,
-                    table,
-                    missing,
-                    leftOut,
-                    retrier,
-                    InfinoSkeletonAdopter::run,
-                    ids -> InfinoNative.existingOsidsLatest(table, ids)
-                );
-            }
-            if (page.size() < PAGE_ROWS) {
+            batches.createFull();
+            if (page.size() < ID_PAGE_ROWS) {
                 break;
             }
         }
+        batches.createAll();
         // The whole table is walked. A row left out keeps the skeleton
         // incomplete: taken as whole, it would let a client's write of a
         // left-out row's id be appended as a new row beside the table's.
@@ -347,10 +363,13 @@ final class InfinoSkeletonAdopter {
             );
         }
         log.info(
-            "[infino] rebuilt the skeleton of {}: created {} documents from table {}, trying {} failed requests again",
+            "[infino] rebuilt the skeleton of {}: created {} documents from table {}, reading {} pages of ids and {} batches of "
+                + "sources, trying {} failed requests again",
             shardId,
-            created,
+            batches.created,
             table,
+            pages,
+            batches.read,
             retrier.retried()
         );
     }
@@ -387,6 +406,128 @@ final class InfinoSkeletonAdopter {
 
     /** A row the skeleton lacks: its source, and the routing value it was written with (null for none). */
     record Row(String source, String routing) {}
+
+    /**
+     * The rows a walk found the skeleton lacking, by id with the routing
+     * value each was written with, and what creates their documents: the
+     * rows' sources are read a batch at a time, a batch holding about
+     * {@link #BATCH_BYTES} of them ({@link #nextRows}), and each batch is
+     * created as one bulk. A row the table no longer holds when its source
+     * is read was deleted since its id was: it needs no document. One the
+     * table still holds with no source is left out.
+     */
+    static final class Batches {
+        private final ShardId shardId;
+        private final String table;
+        private final Named leftOut;
+        private final Retrier retrier;
+        private final Function<List<String>, Map<String, InfinoNative.Doc>> docs;
+        private final Function<List<String>, Set<String>> kept;
+        private final Function<Map<String, Row>, Long> create;
+        private final LinkedHashMap<String, String> lacking = new LinkedHashMap<>();
+        /** The rows and the bytes of source read so far, which size the next batch. */
+        private long rowsRead;
+        private long bytesRead;
+        /** The documents created, and the batches of sources read. */
+        long created;
+        long read;
+
+        /**
+         * {@code docs} reads the documents of some ids from the table (an id
+         * it does not hold, or holds with no source, absent), {@code kept}
+         * says which of some ids the table holds, and {@code create} creates
+         * the documents of a batch, answering how many it created.
+         */
+        Batches(
+            ShardId shardId,
+            String table,
+            Named leftOut,
+            Retrier retrier,
+            Function<List<String>, Map<String, InfinoNative.Doc>> docs,
+            Function<List<String>, Set<String>> kept,
+            Function<Map<String, Row>, Long> create
+        ) {
+            this.shardId = shardId;
+            this.table = table;
+            this.leftOut = leftOut;
+            this.retrier = retrier;
+            this.docs = docs;
+            this.kept = kept;
+            this.create = create;
+        }
+
+        /** The skeleton lacks the row of {@code id}, written with {@code routing} (null for none). */
+        void lacks(String id, String routing) {
+            lacking.put(id, routing);
+        }
+
+        /** Create the documents of each full batch of the rows found lacking so far. */
+        void createFull() {
+            while (lacking.size() >= nextRows()) {
+                createBatch();
+            }
+        }
+
+        /** Create the documents of every row found lacking. */
+        void createAll() {
+            while (!lacking.isEmpty()) {
+                createBatch();
+            }
+        }
+
+        /**
+         * The rows of the next batch: about {@link #BATCH_BYTES} of source at
+         * the mean length of the sources read so far, at least one and at
+         * most {@link #MAX_BATCH_ROWS}; {@link #FIRST_BATCH_ROWS} before any.
+         */
+        int nextRows() {
+            if (rowsRead == 0 || bytesRead == 0) {
+                return FIRST_BATCH_ROWS;
+            }
+            long perRow = Math.max(1, bytesRead / rowsRead);
+            return (int) Math.max(1, Math.min(MAX_BATCH_ROWS, BATCH_BYTES / perRow));
+        }
+
+        private void createBatch() {
+            List<String> ids = new ArrayList<>(Math.min(nextRows(), lacking.size()));
+            Map<String, String> routings = new HashMap<>();
+            Iterator<Map.Entry<String, String>> it = lacking.entrySet().iterator();
+            for (int n = nextRows(); n > 0 && it.hasNext(); n--) {
+                Map.Entry<String, String> e = it.next();
+                ids.add(e.getKey());
+                routings.put(e.getKey(), e.getValue());
+                it.remove();
+            }
+            Map<String, InfinoNative.Doc> found = retrier.call("reading the sources of the rows the skeleton lacks", () -> docs.apply(ids));
+            read++;
+            Map<String, Row> missing = new LinkedHashMap<>();
+            List<String> absent = new ArrayList<>();
+            long bytes = 0;
+            for (String id : ids) {
+                InfinoNative.Doc doc = found.get(id);
+                if (doc == null) {
+                    absent.add(id);
+                } else {
+                    missing.put(id, new Row(doc.source(), routings.get(id)));
+                    bytes += doc.source().length();
+                }
+            }
+            rowsRead += missing.size();
+            bytesRead += bytes;
+            if (!absent.isEmpty()) {
+                Set<String> held = retrier.call("reading which of its rows are kept", () -> kept.apply(absent));
+                for (String id : absent) {
+                    if (held.contains(id)) {
+                        leftOut.add(id, "has no source");
+                    }
+                }
+            }
+            if (!missing.isEmpty()) {
+                created += create.apply(missing);
+            }
+            log.debug("[infino] the skeleton rebuild of {} read {} sources ({} bytes) of table {}", shardId, missing.size(), bytes, table);
+        }
+    }
 
     /**
      * The walks of the table running on this node, one per shard, each with
@@ -465,13 +606,16 @@ final class InfinoSkeletonAdopter {
         return out.isEmpty() ? 0 : InfinoAggregationProcessor.asLong(out.get(0).get(COUNT_ALIAS));
     }
 
-    /** One page of the table's ids, sources and (when {@code routed}) routing values in id order, after {@code after} (null for the first). */
-    private static String pageSql(String table, String after, boolean routed) {
+    /**
+     * One page of the table's ids and (when {@code routed}) routing values in
+     * id order, after {@code after} (null for the first). No source: the
+     * rows of a page in id order lie all through the table, so a page that
+     * names the source reads about the whole of the table's sources.
+     */
+    static String idPageSql(String table, String after, boolean routed) {
         String osid = InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.OSID);
         return "SELECT "
             + osid
-            + ", "
-            + InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.SOURCE)
             + (routed ? ", " + InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.ROUTING) : "")
             + " FROM "
             + InfinoQueryTranslator.quoteIdent(table)
@@ -479,7 +623,7 @@ final class InfinoSkeletonAdopter {
             + " ORDER BY "
             + osid
             + " LIMIT "
-            + PAGE_ROWS;
+            + ID_PAGE_ROWS;
     }
 
     /**

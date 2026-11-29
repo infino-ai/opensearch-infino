@@ -83,6 +83,14 @@ public class InfinoSkeletonAdopterTests extends OpenSearchTestCase {
     /** How long a test's run of failures lasts, under its give-up time. */
     private static final long SHORT_FAILING_MILLIS = 2 * 60_000L;
 
+    /** Rows of short sources, and their length, in the batch test: more than a batch of them holds. */
+    private static final int SHORT_ROWS = 25_000;
+    private static final int SHORT_SOURCE = 200;
+    /** Rows of long sources in the batch test, and how many of them a batch holds. */
+    private static final int LONG_ROWS = 1_000;
+    private static final int LONG_ROWS_PER_BATCH = 256;
+    /** The characters of a batch test's source around its value. */
+    private static final int SOURCE_FRAME = "{\"b\":\"\"}".length();
     /** Rows left out past those a walk's log names. */
     private static final int MORE_ROWS = 3;
     private static final ShardId SHARD = new ShardId(new Index("logs", "uuid"), 0);
@@ -459,6 +467,118 @@ public class InfinoSkeletonAdopterTests extends OpenSearchTestCase {
         assertEquals(InfinoSkeletonAdopter.NAMED_ROWS + MORE_ROWS, rows.count);
         assertTrue(rows.toString(), rows.toString().startsWith("r0 (refused), r1 (refused), "));
         assertTrue(rows.toString(), rows.toString().endsWith("r" + (InfinoSkeletonAdopter.NAMED_ROWS - 1) + " (refused), and " + MORE_ROWS + " more"));
+    }
+
+    public void testAPageOfIdsNamesNoSource() {
+        String page = InfinoSkeletonAdopter.idPageSql("t", "k9", true);
+        assertFalse(page, page.contains(InfinoQueryTranslator.SOURCE));
+        assertTrue(page, page.contains(InfinoQueryTranslator.ROUTING));
+        assertTrue(page, page.endsWith(" LIMIT " + InfinoSkeletonAdopter.ID_PAGE_ROWS));
+        assertFalse(InfinoSkeletonAdopter.idPageSql("t", null, false).contains(InfinoQueryTranslator.ROUTING));
+    }
+
+    /**
+     * Sources are read only for the rows the skeleton lacks, a batch at a
+     * time, and a batch holds about {@link InfinoSkeletonAdopter#BATCH_BYTES}
+     * of them once the rebuild has seen how long they are: a few small ones
+     * to begin, as many as a batch may hold of short ones, fewer of long ones.
+     */
+    public void testABatchHoldsAboutItsBytesOfSources() {
+        assertEquals(
+            "short sources: a few to begin, then as many as a batch may hold",
+            List.of(
+                InfinoSkeletonAdopter.FIRST_BATCH_ROWS,
+                InfinoSkeletonAdopter.MAX_BATCH_ROWS,
+                InfinoSkeletonAdopter.MAX_BATCH_ROWS,
+                SHORT_ROWS - InfinoSkeletonAdopter.FIRST_BATCH_ROWS - 2 * InfinoSkeletonAdopter.MAX_BATCH_ROWS
+            ),
+            batchSizes(SHORT_ROWS, SHORT_SOURCE)
+        );
+        int longSource = (int) (InfinoSkeletonAdopter.BATCH_BYTES / LONG_ROWS_PER_BATCH);
+        assertEquals(
+            "long sources: a batch's worth of bytes",
+            List.of(
+                InfinoSkeletonAdopter.FIRST_BATCH_ROWS,
+                LONG_ROWS_PER_BATCH,
+                LONG_ROWS_PER_BATCH,
+                LONG_ROWS_PER_BATCH,
+                LONG_ROWS - InfinoSkeletonAdopter.FIRST_BATCH_ROWS - 3 * LONG_ROWS_PER_BATCH
+            ),
+            batchSizes(LONG_ROWS, longSource)
+        );
+        String huge = "x".repeat((int) InfinoSkeletonAdopter.BATCH_BYTES + 1);
+        InfinoSkeletonAdopter.Batches batches = new InfinoSkeletonAdopter.Batches(
+            SHARD,
+            "t",
+            new InfinoSkeletonAdopter.Named(),
+            new Fake().retrier,
+            ids -> Map.of(ids.get(0), new InfinoNative.Doc(huge, 0, null)),
+            ids -> Set.of(),
+            batch -> (long) batch.size()
+        );
+        batches.lacks("huge", null);
+        batches.createAll();
+        assertEquals("after a source longer than a batch, a batch reads one row", 1, batches.nextRows());
+    }
+
+    /**
+     * The rows of each batch whose sources a walk reads, created as one
+     * bulk each, for {@code rows} lacking rows whose sources are
+     * {@code length} long, found one at a time.
+     */
+    private static List<Integer> batchSizes(int rows, int length) {
+        String source = "{\"b\":\"" + "x".repeat(length - SOURCE_FRAME) + "\"}";
+        List<Integer> read = new ArrayList<>();
+        List<Integer> created = new ArrayList<>();
+        InfinoSkeletonAdopter.Batches batches = new InfinoSkeletonAdopter.Batches(SHARD, "t", new InfinoSkeletonAdopter.Named(), new Fake().retrier, ids -> {
+            read.add(ids.size());
+            Map<String, InfinoNative.Doc> docs = new LinkedHashMap<>();
+            for (String id : ids) {
+                docs.put(id, new InfinoNative.Doc(source, 0, null));
+            }
+            return docs;
+        }, ids -> Set.of(), batch -> {
+            created.add(batch.size());
+            return (long) batch.size();
+        });
+        for (int i = 0; i < rows; i++) {
+            batches.lacks("r" + i, null);
+            batches.createFull();
+        }
+        batches.createAll();
+        assertEquals(rows, batches.created);
+        assertEquals("each batch read is created as one bulk", read, created);
+        return read;
+    }
+
+    /**
+     * A row the table no longer holds when its source is read was deleted
+     * after its id was: it needs no document. One the table holds with no
+     * source is left out.
+     */
+    public void testARowGoneBeforeItsSourceIsReadIsNotLeftOut() {
+        InfinoSkeletonAdopter.Named leftOut = new InfinoSkeletonAdopter.Named();
+        Map<String, InfinoSkeletonAdopter.Row> created = new LinkedHashMap<>();
+        InfinoSkeletonAdopter.Batches batches = new InfinoSkeletonAdopter.Batches(
+            SHARD,
+            "t",
+            leftOut,
+            new Fake().retrier,
+            ids -> Map.of("kept", new InfinoNative.Doc(ROW, 0, "r")),
+            ids -> Set.copyOf(ids.contains("bare") ? List.of("bare") : List.of()),
+            batch -> {
+                created.putAll(batch);
+                return (long) batch.size();
+            }
+        );
+        batches.lacks("kept", "r");
+        batches.lacks("deleted", null);
+        batches.lacks("bare", null);
+        batches.createAll();
+        assertEquals(Map.of("kept", new InfinoSkeletonAdopter.Row(ROW, "r")), created);
+        assertEquals(1, leftOut.count);
+        assertEquals("bare (has no source)", leftOut.toString());
+        assertEquals(1, batches.read);
     }
 
     public void testItemsThatKeepFailingGiveUpRatherThanLoop() {
