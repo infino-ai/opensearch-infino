@@ -325,11 +325,12 @@ public class InfinoAggregationProcessor {
     /** Most distinct values a background is read whole for (see {@link #wholeTableBackground}). */
     private static final int MAX_BACKGROUND_VALUES = 10_000;
     /**
-     * Columns, by table and column, whose value counts came back past
-     * {@link #MAX_BACKGROUND_VALUES} lately. The engine counts every value
-     * before the bridge sees there are too many, so a background on such a
-     * column is read by the statements alone until the entry expires, rather
-     * than paying that count again on every request.
+     * Columns, by table, column and the most values asked for, whose value
+     * counts came back past that many, or too long to carry across, lately
+     * ({@link #narrowValueCounts}).
+     * The engine counts every value before the bridge sees there are too
+     * many, so a read of such a column is left to the statements until the
+     * entry expires, rather than paying that count again on every request.
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -360,13 +361,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         String column = s.source.column();
-        String wide = s.table + "\u0000" + column;
-        if (WIDE_COLUMNS.get(wide) != null) {
-            return null;
-        }
-        List<Map<String, Object>> rows = InfinoNative.valueCounts(s.table, column, MAX_BACKGROUND_VALUES);
+        List<Map<String, Object>> rows = narrowValueCounts(s.table, column, MAX_BACKGROUND_VALUES);
         if (rows == null) {
-            WIDE_COLUMNS.put(wide, Boolean.TRUE);
             return null;
         }
         long size = 0;
@@ -383,6 +379,24 @@ public class InfinoAggregationProcessor {
         bg.counts.putAll(counts);
         bg.complete = true;
         return bg;
+    }
+
+    /**
+     * A column's value counts ({@link InfinoNative#valueCounts}) when it has
+     * at most {@code maxRows} values; null when it has more (or they are too
+     * long to carry across, {@link InfinoNative#valueCounts}), and without
+     * asking the engine again while {@link #WIDE_COLUMNS} remembers it so.
+     */
+    private static List<Map<String, Object>> narrowValueCounts(String table, String column, int maxRows) {
+        String wide = table + "\u0000" + column + "\u0000" + maxRows;
+        if (WIDE_COLUMNS.get(wide) != null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = InfinoNative.valueCounts(table, column, maxRows);
+        if (rows == null) {
+            WIDE_COLUMNS.put(wide, Boolean.TRUE);
+        }
+        return rows;
     }
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
@@ -525,6 +539,9 @@ public class InfinoAggregationProcessor {
             }
             if (total == null) {
                 total = own == null ? null : totalFromTopTerms(spec, own);
+            } else if (own != null) {
+                // The total is known; a later filtered level still reads its kept groups so.
+                filteredTopTerms(spec, own);
             }
             if (total == null) {
                 total = counter.get();
@@ -4683,9 +4700,10 @@ public class InfinoAggregationProcessor {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
             return null;
         }
-        if (!(spec instanceof Grouped level) || !level.terms || level.minDocCount > 1 || level.source.multi() || termsOrder(level) == null) {
+        if (!picksTopTerms(spec)) {
             return null;
         }
+        Grouped level = (Grouped) spec;
         List<Grouped> chain = List.of(level);
         String picked = levelInner(chain, 0, q.from(), q.where(), "", true);
         Long filteredTotal = filteredValueCounts(level, q, picked);
@@ -4788,6 +4806,26 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * Whether {@code spec} is a top terms level whose buckets are picked from
+     * its groups, read ahead and summed to the request's total
+     * ({@link #totalFromTopTerms}).
+     */
+    private static boolean picksTopTerms(Spec spec) {
+        return spec instanceof Grouped level && level.terms && level.minDocCount <= 1 && !level.source.multi() && termsOrder(level) != null;
+    }
+
+    /**
+     * {@link #filteredValueCounts} for a top terms level of a request whose
+     * total is already known, so the level picks its kept groups from the
+     * column's value counts as the first level does; nothing for any other.
+     */
+    private void filteredTopTerms(Spec spec, Translation q) {
+        if (spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
+            filteredValueCounts(level, q, levelInner(List.of(level), 0, q.from(), q.where(), "", true));
+        }
+    }
+
+    /**
      * The request's total and a filtered terms level's groups over the whole
      * table, read from its column's value counts and kept by stock's own
      * include/exclude filter here, rather than by a statement that tests the
@@ -4801,7 +4839,8 @@ public class InfinoAggregationProcessor {
      * <p>Only for a request that does not filter the table, over a level with
      * no metrics whose key is a keyword column it may filter so
      * ({@link Filtering#column}). Null otherwise, and when the column has
-     * more than {@link #MAX_VALUES_FILTERED_HERE} values, for the level's own
+     * more than {@link #MAX_VALUES_FILTERED_HERE} values or they are too long
+     * to carry across ({@link InfinoNative#valueCounts}), for the level's own
      * statement to filter them.
      */
     private Long filteredValueCounts(Grouped level, Translation q, String picked) {
@@ -4813,7 +4852,7 @@ public class InfinoAggregationProcessor {
             return null;
         }
         String column = level.filtering.column();
-        List<Map<String, Object>> counts = InfinoNative.valueCounts(q.table(), column, MAX_VALUES_FILTERED_HERE);
+        List<Map<String, Object>> counts = narrowValueCounts(q.table(), column, MAX_VALUES_FILTERED_HERE);
         if (counts == null) {
             return null;
         }
