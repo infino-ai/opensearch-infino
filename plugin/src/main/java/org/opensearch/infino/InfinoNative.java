@@ -2291,7 +2291,9 @@ public final class InfinoNative {
      * value (under the column's name, null for the rows without one) with its
      * count under {@link #VALUE_COUNT}. The engine reads them from the table's
      * statistics when those count every row exactly, and runs the grouped
-     * count otherwise. Null when there are more than {@code maxRows}.
+     * count otherwise. Null when there are more than {@code maxRows}, or
+     * they hold more than the bridge carries across (32 MiB), as long values
+     * may.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
         init();
