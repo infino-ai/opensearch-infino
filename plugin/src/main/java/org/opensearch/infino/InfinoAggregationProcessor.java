@@ -67,6 +67,7 @@ import org.opensearch.search.aggregations.bucket.range.InternalDateRange;
 import org.opensearch.search.aggregations.bucket.range.InternalRange;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregator;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.LongTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
@@ -179,6 +180,14 @@ public class InfinoAggregationProcessor {
      * about fifteen hundred.
      */
     private static final int MAX_GROUPS_PICKED_HERE = 1_000;
+
+    /**
+     * The most distinct values of a keyword column read across to be kept by
+     * a terms level's include/exclude here ({@link #filteredValueCounts});
+     * past it the level's statement tests the pattern instead.
+     */
+    private static final int MAX_VALUES_FILTERED_HERE = 100_000;
+
     /** The alias the request's total takes when it is read beside the root metrics. */
     private static final String TOTAL_ALIAS = "request_total";
     /** Parent buckets a nested grouped level is restricted to; past this the key list is not worth a predicate. */
@@ -319,11 +328,12 @@ public class InfinoAggregationProcessor {
     /** Most distinct values a background is read whole for (see {@link #wholeTableBackground}). */
     private static final int MAX_BACKGROUND_VALUES = 10_000;
     /**
-     * Columns, by table and column, whose value counts came back past
-     * {@link #MAX_BACKGROUND_VALUES} lately. The engine counts every value
-     * before the bridge sees there are too many, so a background on such a
-     * column is read by the statements alone until the entry expires, rather
-     * than paying that count again on every request.
+     * Columns, by table, column and the most values asked for, whose value
+     * counts came back past that many, or too long to carry across, lately
+     * ({@link #narrowValueCounts}).
+     * The engine counts every value before the bridge sees there are too
+     * many, so a read of such a column is left to the statements until the
+     * entry expires, rather than paying that count again on every request.
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -354,13 +364,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         String column = s.source.column();
-        String wide = s.table + "\u0000" + column;
-        if (WIDE_COLUMNS.get(wide) != null) {
-            return null;
-        }
-        List<Map<String, Object>> rows = InfinoNative.valueCounts(s.table, column, MAX_BACKGROUND_VALUES);
+        List<Map<String, Object>> rows = narrowValueCounts(s.table, column, MAX_BACKGROUND_VALUES);
         if (rows == null) {
-            WIDE_COLUMNS.put(wide, Boolean.TRUE);
             return null;
         }
         long size = 0;
@@ -377,6 +382,24 @@ public class InfinoAggregationProcessor {
         bg.counts.putAll(counts);
         bg.complete = true;
         return bg;
+    }
+
+    /**
+     * A column's value counts ({@link InfinoNative#valueCounts}) when it has
+     * at most {@code maxRows} values; null when it has more (or they are too
+     * long to carry across, {@link InfinoNative#valueCounts}), and without
+     * asking the engine again while {@link #WIDE_COLUMNS} remembers it so.
+     */
+    private static List<Map<String, Object>> narrowValueCounts(String table, String column, int maxRows) {
+        String wide = table + "\u0000" + column + "\u0000" + maxRows;
+        if (WIDE_COLUMNS.get(wide) != null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = InfinoNative.valueCounts(table, column, maxRows);
+        if (rows == null) {
+            WIDE_COLUMNS.put(wide, Boolean.TRUE);
+        }
+        return rows;
     }
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
@@ -519,6 +542,9 @@ public class InfinoAggregationProcessor {
             }
             if (total == null) {
                 total = own == null ? null : totalFromTopTerms(spec, own);
+            } else if (own != null) {
+                // The total is known; a later filtered level still reads its kept groups so.
+                filteredTopTerms(spec, own);
             }
             if (total == null) {
                 total = counter.get();
@@ -1036,21 +1062,29 @@ public class InfinoAggregationProcessor {
 
         /** A field the index does not map: no value in any document, of the type the aggregation reads. */
         static Source unmapped(String field, SqlType type) {
-            String nothing = switch (type) {
+            return new Source(nothing(type), type, "[" + field + "]" + UNMAPPED, null);
+        }
+
+        /** No value, of {@code type}: what an unmapped field reads. */
+        private static String nothing(SqlType type) {
+            return switch (type) {
                 case DATE -> "arrow_cast(NULL, '" + UNMAPPED_DATE_TYPE + "')";
                 case STRING -> "CAST(NULL AS VARCHAR)";
                 case BOOL -> "CAST(NULL AS BOOLEAN)";
                 case INT -> "CAST(NULL AS BIGINT)";
                 default -> "CAST(NULL AS DOUBLE)";
             };
-            return new Source(nothing, type, "[" + field + "]" + UNMAPPED, null);
         }
 
         private static final String UNMAPPED = " (unmapped)";
 
-        /** Whether this is a field the index does not map, with no {@code missing} value standing in. */
+        /**
+         * Whether this is a field the index does not map, with no {@code missing}
+         * value standing in: it reads no value at all, as no other source does
+         * (one with a stand-in, under a filter or not, reads the stand-in).
+         */
         boolean unmappedField() {
-            return label.endsWith(UNMAPPED) && expr.startsWith("COALESCE(") == false;
+            return label.endsWith(UNMAPPED) && expr.equals(nothing(type));
         }
 
         /** This source where {@code predicate} holds and no value elsewhere: what a metric under a filter reads. */
@@ -1826,6 +1860,14 @@ public class InfinoAggregationProcessor {
      */
     record HistKey(double interval, double offset, boolean keyed, DocValueFormat format, double min, double max) {}
 
+    /**
+     * A terms level's include/exclude ({@code filter}, which keeps some keys
+     * only). {@code column} is the keyword column the key is when its values
+     * may be read and kept outside a statement: no document gives the field
+     * several values and no missing value stands in; null otherwise.
+     */
+    record Filtering(InfinoIncludeExclude.KeyFilter filter, String column) {}
+
     /** A grouped bucket level: terms, date_histogram or histogram. */
     static final class Grouped extends BucketSpec {
         final Source source;
@@ -1837,6 +1879,8 @@ public class InfinoAggregationProcessor {
         final String orderTemplate;
         final DateKey date;
         final HistKey hist;
+        /** A terms level's include/exclude; null for none, or for one that keeps every key. */
+        final Filtering filtering;
         /**
          * A loose range on the level's column that every row with a key
          * passes, so the engine can skip the files that hold none (a date
@@ -1856,24 +1900,8 @@ public class InfinoAggregationProcessor {
             long minDocCount,
             String orderTemplate,
             DateKey date,
-            HistKey hist
-        ) {
-            this(b, leaves, child, source, keyExpr, keyKind, terms, size, minDocCount, orderTemplate, date, hist, null);
-        }
-
-        private Grouped(
-            AggregationBuilder b,
-            Leaves leaves,
-            BucketSpec child,
-            Source source,
-            String keyExpr,
-            KeyKind keyKind,
-            boolean terms,
-            int size,
-            long minDocCount,
-            String orderTemplate,
-            DateKey date,
             HistKey hist,
+            Filtering filtering,
             String within
         ) {
             super(b, leaves, child);
@@ -1886,6 +1914,7 @@ public class InfinoAggregationProcessor {
             this.orderTemplate = orderTemplate;
             this.date = date;
             this.hist = hist;
+            this.filtering = filtering;
             this.within = within;
             // A level's top hits are a window over the documents partitioned by its key,
             // which a document with several values would stand in once per value.
@@ -1910,10 +1939,6 @@ public class InfinoAggregationProcessor {
             long now
         ) {
             Source c = sourceOf(t, cols, table, now);
-            if (t.includeExclude() != null) {
-                // Read as Lucene reads them (its regular expressions, its partitions), which the table does not.
-                throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude, which is not served");
-            }
             if (t.size() > MAX_TERMS_SIZE) {
                 throw new Unsupported("aggregation [" + t.getName() + "] asks for " + t.size() + " buckets; at most " + MAX_TERMS_SIZE + " are served");
             }
@@ -1921,12 +1946,54 @@ public class InfinoAggregationProcessor {
             if (c.masked() && kind != KeyKind.STR && kind != KeyKind.BOOL) {
                 throw masked(t, c); // a numeric or date key would be the value itself
             }
+            String keyExpr = c.expr();
+            Filtering filtering = null;
+            // On a field the index does not map, stock reads no values and builds no filter, so it is no test.
+            if (t.includeExclude() != null && !c.unmappedField()) {
+                // A key the include/exclude drops is no key: the level sees no
+                // value there, so it takes no bucket and counts as other to no
+                // one, as stock never collects the term.
+                if (c.masked()) {
+                    throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude over " + c.label() + ", a field masked for this user, which is not served");
+                }
+                if (t.format() != null) {
+                    throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude with a format, which is not served");
+                }
+                InfinoIncludeExclude.KeyFilter f = InfinoIncludeExclude.keyTest(t.getName(), bodyOf(t, TermsAggregationBuilder.NAME), keyType(t, cols, kind));
+                if (f.test() != null) {
+                    if (c.multi()) {
+                        // The key is read per value, under the field's own name (groupStatement).
+                        keyExpr = "CASE WHEN " + f.test().apply(c.expr()) + " THEN " + c.expr() + " END";
+                        filtering = new Filtering(f, null);
+                    } else {
+                        boolean bare = c.column() != null && c.expr().equals(quoteIdent(c.column()));
+                        filtering = new Filtering(f, bare && f.strings() != null ? c.column() : null);
+                        c = c.where(f.test().apply(c.expr()));
+                        keyExpr = c.expr();
+                    }
+                }
+            }
             String order = orderClause(t.order(), leaves.metrics());
             if (order == null) {
                 throw new Unsupported("aggregation [" + t.getName() + "] has an order the table cannot sort by: " + t.order());
             }
             long minDocCount = shardOfMany ? Math.min(t.shardMinDocCount(), t.minDocCount()) : t.minDocCount();
-            return new Grouped(t, leaves, child, c, c.expr(), kind, true, shardSize(t), minDocCount, order, null, null);
+            return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, null, null, filtering, null);
+        }
+
+        /** How a terms level's include/exclude values are read against its key of {@code kind}: an ip field's as addresses. */
+        private static InfinoIncludeExclude.KeyType keyType(TermsAggregationBuilder t, Map<String, Column> cols, KeyKind kind) {
+            return switch (kind) {
+                case STR -> {
+                    Column col = t.field() == null || t.script() != null ? null : InfinoSearch.columnFor(cols, t.field());
+                    InfinoNative.FieldType type = col == null ? null : col.element().fieldType();
+                    yield type != null && type.isIp() ? InfinoIncludeExclude.KeyType.IP : InfinoIncludeExclude.KeyType.KEYWORD;
+                }
+                case BOOL -> InfinoIncludeExclude.KeyType.BOOLEAN;
+                case LONG -> InfinoIncludeExclude.KeyType.LONG;
+                case DOUBLE -> InfinoIncludeExclude.KeyType.DOUBLE;
+                case DATE -> InfinoIncludeExclude.KeyType.DATE;
+            };
         }
 
         /**
@@ -2032,7 +2099,7 @@ public class InfinoAggregationProcessor {
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
-            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, within);
+            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
 
         static Grouped histogram(
@@ -2086,7 +2153,7 @@ public class InfinoAggregationProcessor {
                 : h.format() == null ? DocValueFormat.RAW
                 : new DocValueFormat.Decimal(h.format());
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), format, h.minBound(), h.maxBound());
-            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist);
+            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, null);
         }
 
         /** How a histogram reads a range field's values, given the field and the most buckets one request may build. */
@@ -4846,11 +4913,16 @@ public class InfinoAggregationProcessor {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
             return null;
         }
-        if (!(spec instanceof Grouped level) || !level.terms || level.minDocCount > 1 || level.source.multi() || termsOrder(level) == null) {
+        if (!picksTopTerms(spec)) {
             return null;
         }
+        Grouped level = (Grouped) spec;
         List<Grouped> chain = List.of(level);
         String picked = levelInner(chain, 0, q.from(), q.where(), "", true);
+        Long filteredTotal = filteredValueCounts(level, q, picked);
+        if (filteredTotal != null) {
+            return filteredTotal;
+        }
         if (!readsValueCounts(level, q)) {
             Long fusedTotal = fusedTopTerms(level, q, picked);
             if (fusedTotal != null) {
@@ -4943,6 +5015,78 @@ public class InfinoAggregationProcessor {
         readAhead.put(picked, groups);
         fusedKeyedTotals.put(picked, keyed);
         fused.put(s, new Fused(q.from(), q.where(), rows));
+        return total;
+    }
+
+    /**
+     * Whether {@code spec} is a top terms level whose buckets are picked from
+     * its groups, read ahead and summed to the request's total
+     * ({@link #totalFromTopTerms}).
+     */
+    private static boolean picksTopTerms(Spec spec) {
+        return spec instanceof Grouped level && level.terms && level.minDocCount <= 1 && !level.source.multi() && termsOrder(level) != null;
+    }
+
+    /**
+     * {@link #filteredValueCounts} for a top terms level of a request whose
+     * total is already known, so the level picks its kept groups from the
+     * column's value counts as the first level does; nothing for any other.
+     */
+    private void filteredTopTerms(Spec spec, Translation q) {
+        if (spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
+            filteredValueCounts(level, q, levelInner(List.of(level), 0, q.from(), q.where(), "", true));
+        }
+    }
+
+    /**
+     * The request's total and a filtered terms level's groups over the whole
+     * table, read from its column's value counts and kept by stock's own
+     * include/exclude filter here, rather than by a statement that tests the
+     * pattern on every row: the engine counts a keyword column's values from
+     * its term index, so only the column's distinct values cross. The groups
+     * kept are read ahead for the level to pick its buckets from
+     * ({@link #pickTopTerms}), with their rows as its keyed total, so
+     * {@code sum_other_doc_count} counts the kept groups left out, as the
+     * statement would; every row, kept or not, counts toward the total.
+     *
+     * <p>Only for a request that does not filter the table, over a level with
+     * no metrics whose key is a keyword column it may filter so
+     * ({@link Filtering#column}). Null otherwise, and when the column has
+     * more than {@link #MAX_VALUES_FILTERED_HERE} values or they are too long
+     * to carry across ({@link InfinoNative#valueCounts}), for the level's own
+     * statement to filter them.
+     */
+    private Long filteredValueCounts(Grouped level, Translation q, String picked) {
+        if (level.filtering == null
+            || level.filtering.column() == null
+            || q.principal() != null
+            || !InfinoQueryTranslator.ALL.equals(q.where())
+            || !level.metrics.isEmpty()) {
+            return null;
+        }
+        String column = level.filtering.column();
+        List<Map<String, Object>> counts = narrowValueCounts(q.table(), column, MAX_VALUES_FILTERED_HERE);
+        if (counts == null) {
+            return null;
+        }
+        IncludeExclude.StringFilter keep = level.filtering.filter().strings();
+        long total = 0;
+        long keyedTotal = 0;
+        List<Map<String, Object>> kept = new ArrayList<>();
+        for (Map<String, Object> row : counts) {
+            long count = asLong(row.get(InfinoNative.VALUE_COUNT));
+            total += count;
+            Object key = row.get(column);
+            if (key != null && keep.accept(new BytesRef(key.toString()))) {
+                Map<String, Object> group = new HashMap<>();
+                group.put("k0", key);
+                group.put("doc_count", count);
+                kept.add(group);
+                keyedTotal += count;
+            }
+        }
+        readAhead.put(picked, kept);
+        fusedKeyedTotals.put(picked, keyedTotal);
         return total;
     }
 
