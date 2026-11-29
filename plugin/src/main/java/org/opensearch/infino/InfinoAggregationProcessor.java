@@ -201,6 +201,9 @@ public class InfinoAggregationProcessor {
     private static final String UNMAPPED_DATE_TYPE = "Timestamp(ms, \"UTC\")";
     /** How bucket keys are printed when the request names no format. */
     private static final String DEFAULT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
+
+    /** An hour in milliseconds: what a daylight-saving change adds to a date bucket at most. */
+    private static final long HOUR_MILLIS = 3_600_000L;
     /** The t-digest compression OpenSearch uses when the request names none. */
     private static final double DEFAULT_TDIGEST_COMPRESSION = 100.0;
     /** A percentiles metric's significant digits when it uses the t-digest method, not HDR. */
@@ -218,7 +221,7 @@ public class InfinoAggregationProcessor {
     /** Stand-in for a missing key in a tuple's string form. */
     private static final String NULL_KEY = "\u0000";
     /** The column of {@link #unionOf} naming which shard's table a row came from. */
-    private static final String SHARD_COLUMN = "_infino_shard";
+    static final String SHARD_COLUMN = "_infino_shard";
     /** The alias of {@link #unionOf}'s relation. */
     private static final String UNION_ALIAS = "_infino_shards";
     /** The alias of a significant_terms level's background rows. */
@@ -493,7 +496,7 @@ public class InfinoAggregationProcessor {
         List<Spec> specs = new ArrayList<>();
         int position = 0;
         for (AggregationBuilder b : builders) {
-            specs.add(Spec.of(b, plan.cols(), plan.table(), predicates, plan.access(), position++, shardSized, plan.nowMillis()));
+            specs.add(Spec.of(b, plan.cols(), plan.table(), tables, predicates, plan.access(), position++, shardSized, plan.nowMillis()));
         }
         // A metric over a field some document gives several values reads each
         // document's figures over them, joined in once for the whole request.
@@ -689,14 +692,18 @@ public class InfinoAggregationProcessor {
      * over the rows keys every value a document has.
      */
     static String valuesRelation(String from, Collection<Source> multi) {
-        String relation = from;
+        String relation = aliasable(from);
         List<String> done = new ArrayList<>();
         for (Source s : multi) {
             if (done.contains(s.expr())) {
                 continue;
             }
-            relation = "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
-                + done.size() + ")";
+            InfinoRangeField.Samples samples = s.values().samples();
+            relation = samples != null
+                // A range field has no column of its own: its values are read beside the row's columns.
+                ? samples.relation(relation, s.expr(), VALUE_LAYER + done.size())
+                : "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
+                    + done.size() + ")";
             done.add(s.expr());
         }
         return relation;
@@ -729,9 +736,18 @@ public class InfinoAggregationProcessor {
             + valuesRelation(from, multi) + " " + VALUE_ROWS + " WHERE " + where;
         String documents = metrics.isEmpty()
             ? ""
-            : " JOIN " + from + " " + BUCKET_DOCS + " ON " + BUCKET_DOCS + "." + InfinoQueryTranslator.OSID + " = " + BUCKET_KEYS + "." + BUCKET_DOC;
+            : " JOIN " + aliasable(from) + " " + BUCKET_DOCS + " ON " + BUCKET_DOCS + "." + InfinoQueryTranslator.OSID + " = " + BUCKET_KEYS + "." + BUCKET_DOC;
         return "SELECT " + String.join(", ", keys) + ", COUNT(*) AS doc_count" + tail + " FROM (" + perDocument + ") " + BUCKET_KEYS + documents + " GROUP BY "
             + positions + having;
+    }
+
+    /**
+     * {@code from} as a relation an alias may follow: a table as it is, and
+     * anything else, such as {@link #unionOf}'s relation, which carries an
+     * alias of its own, read through a subquery.
+     */
+    static String aliasable(String from) {
+        return from.startsWith("\"") ? from : "(SELECT * FROM " + from + ")";
     }
 
     // ---- servability (shared with the hit path's plan) ----
@@ -740,7 +756,7 @@ public class InfinoAggregationProcessor {
     static void check(Collection<AggregationBuilder> builders, Plan plan) {
         int position = 0;
         for (AggregationBuilder b : builders) {
-            Spec.of(b, plan.cols(), plan.table(), predicates(plan), plan.access(), position++, false, plan.nowMillis());
+            Spec.of(b, plan.cols(), plan.table(), List.of(plan.table()), predicates(plan), plan.access(), position++, false, plan.nowMillis());
         }
     }
 
@@ -790,12 +806,14 @@ public class InfinoAggregationProcessor {
          * {@link Unsupported} reason; {@code shardOfMany} as the processor's,
          * {@code now} the time {@code now} means in the request;
          * {@code predicates} turns an aggregation's own query into a
-         * predicate over the relation the aggregations read.
+         * predicate over the relation the aggregations read; {@code tables}
+         * are the tables that relation reads, {@code table} first.
          */
         static Spec of(
             AggregationBuilder b,
             Map<String, Column> cols,
             String table,
+            List<String> tables,
             Function<QueryBuilder, String> predicates,
             InfinoAccess access,
             int index,
@@ -823,7 +841,7 @@ public class InfinoAggregationProcessor {
             List<BucketSpec> children = new ArrayList<>();
             int i = 0;
             for (AggregationBuilder sub : b.getSubAggregations()) {
-                Spec s = of(sub, cols, table, predicates, access, i++, shardOfMany, now);
+                Spec s = of(sub, cols, table, tables, predicates, access, i++, shardOfMany, now);
                 if (s instanceof Metric m) {
                     metrics.add(m);
                 } else if (s instanceof TopHits t) {
@@ -838,10 +856,10 @@ public class InfinoAggregationProcessor {
                 return Grouped.terms(t, cols, table, leaves, child, shardOfMany, now);
             }
             if (b instanceof DateHistogramAggregationBuilder dh) {
-                return Grouped.dateHistogram(dh, cols, table, leaves, child, now);
+                return Grouped.dateHistogram(dh, cols, table, tables, leaves, child, now);
             }
             if (b instanceof HistogramAggregationBuilder h) {
-                return Grouped.histogram(h, cols, table, leaves, child, now);
+                return Grouped.histogram(h, cols, table, tables, leaves, child, now);
             }
             if (b instanceof FilterAggregationBuilder f) {
                 return Explicit.filter(f, predicates, leaves, child);
@@ -1085,7 +1103,16 @@ public class InfinoAggregationProcessor {
      * field from each document's own figures over its values, which
      * {@link #perDocument} joins in under {@link #figure}.
      */
-    record Values(String field, String list, boolean listOnly, String table) {
+    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples) {
+        Values(String field, String list, boolean listOnly, String table) {
+            this(field, list, listOnly, table, null);
+        }
+
+        /** A range field's values as a histogram reads them ({@link InfinoRangeField#samples}): no list of its own. */
+        static Values ofRanges(InfinoRangeField.Samples samples) {
+            return new Values(samples.range().field, null, false, samples.range().table, samples);
+        }
+
         /** A document's figure over its values, as the column {@link #perDocument} names it. */
         String figure(String what) {
             return quoteIdent(field + PER_DOCUMENT + what);
@@ -1810,6 +1837,12 @@ public class InfinoAggregationProcessor {
         final String orderTemplate;
         final DateKey date;
         final HistKey hist;
+        /**
+         * A loose range on the level's column that every row with a key
+         * passes, so the engine can skip the files that hold none (a date
+         * histogram's hard bounds); null when there is none.
+         */
+        final String within;
 
         private Grouped(
             AggregationBuilder b,
@@ -1825,6 +1858,24 @@ public class InfinoAggregationProcessor {
             DateKey date,
             HistKey hist
         ) {
+            this(b, leaves, child, source, keyExpr, keyKind, terms, size, minDocCount, orderTemplate, date, hist, null);
+        }
+
+        private Grouped(
+            AggregationBuilder b,
+            Leaves leaves,
+            BucketSpec child,
+            Source source,
+            String keyExpr,
+            KeyKind keyKind,
+            boolean terms,
+            int size,
+            long minDocCount,
+            String orderTemplate,
+            DateKey date,
+            HistKey hist,
+            String within
+        ) {
             super(b, leaves, child);
             this.source = source;
             this.keyExpr = keyExpr;
@@ -1835,6 +1886,7 @@ public class InfinoAggregationProcessor {
             this.orderTemplate = orderTemplate;
             this.date = date;
             this.hist = hist;
+            this.within = within;
             // A level's top hits are a window over the documents partitioned by its key,
             // which a document with several values would stand in once per value.
             if (source.multi() && !leaves.hits().isEmpty()) {
@@ -1899,15 +1951,35 @@ public class InfinoAggregationProcessor {
             DateHistogramAggregationBuilder dh,
             Map<String, Column> cols,
             String table,
+            List<String> tables,
             Leaves leaves,
             BucketSpec child,
             long now
         ) {
-            Source c = sourceOf(dh, cols, table, now);
+            ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
+            // The hard bounds as epoch milliseconds, read by the request's format, else the field's.
+            InfinoRangeField.Declared declared = dh.field() == null || dh.script() != null ? null : InfinoNative.rangeField(table, dh.field());
+            Column column = dh.field() == null ? null : InfinoSearch.columnFor(cols, dh.field());
+            String boundsFormat = dh.format() != null ? dh.format()
+                : declared != null ? declared.format()
+                : column == null ? null
+                : column.dateFormat();
+            Long hardMin = dateBound(dh, "min", boundsFormat, tz, now);
+            Long hardMax = dateBound(dh, "max", boundsFormat, tz, now);
+            Source c = rangeSource(dh, cols, table, tables, now, (ranges, maxBuckets) -> {
+                if (ranges.kind != InfinoRangeField.Kind.DATE) {
+                    throw new Unsupported("aggregation [" + dh.getName() + "] needs a date value, [" + dh.field() + "] is of type [" + ranges.type + "]");
+                }
+                double step = narrowestBucketMillis(dh.getFixedInterval(), dh.getCalendarInterval(), tz);
+                // As stock: each range is cut to the hard bounds, both kept, and counts in every bucket what is left reaches.
+                Double low = hardMin == null ? null : (double) hardMin;
+                Double high = hardMax == null ? null : (double) hardMax;
+                long perBucket = (long) Math.ceil(widestBucketMillis(dh.getFixedInterval(), dh.getCalendarInterval()) / step);
+                return ranges.samples(dh.getName(), step, low, high, (maxBuckets + 1) * perBucket, maxBuckets);
+            });
             if (c.masked()) {
                 throw masked(dh, c);
             }
-            ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
             // Bounds in epoch milliseconds (what dashboards send) say where the request's dates fall.
             LongBounds span = dh.extendedBounds();
             DateExpr expr = dateExpr(
@@ -1920,6 +1992,32 @@ public class InfinoAggregationProcessor {
                 span == null ? null : span.getMin(),
                 span == null ? null : span.getMax()
             );
+            String within = null;
+            if ((hardMin != null || hardMax != null) && declared == null && c.column() != null && c.isTimestamp() && !c.multi() && dh.missing() == null) {
+                // A key is never above its value, and a value is below the bucket after its key's:
+                // a row whose key the bounds keep is inside this range, on the column itself.
+                Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
+                List<String> loose = new ArrayList<>();
+                if (hardMin != null) {
+                    loose.add(c.expr() + " >= " + timestampLiteral(hardMin));
+                }
+                if (hardMax != null) {
+                    loose.add(c.expr() + " < " + timestampLiteral(prepared.nextRoundingValue(prepared.round(hardMax - 1))));
+                }
+                within = String.join(" AND ", loose);
+            }
+            if ((hardMin != null || hardMax != null) && declared == null) {
+                // As stock: a bucket is kept when its key is at the lower hard bound or after,
+                // and before the upper one. A range field's ranges are cut to the bounds instead.
+                List<String> inside = new ArrayList<>();
+                if (hardMin != null) {
+                    inside.add(expr.keyExpr() + " >= " + timestampLiteral(hardMin));
+                }
+                if (hardMax != null) {
+                    inside.add(expr.keyExpr() + " < " + timestampLiteral(hardMax));
+                }
+                expr = new DateExpr("CASE WHEN " + String.join(" AND ", inside) + " THEN " + expr.keyExpr() + " END", expr.rounding());
+            }
             DocValueFormat format = dateFormat(dh.format(), c, tz);
             LongBounds bounds = null;
             if (dh.extendedBounds() != null) {
@@ -1934,11 +2032,27 @@ public class InfinoAggregationProcessor {
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
-            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null);
+            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, within);
         }
 
-        static Grouped histogram(HistogramAggregationBuilder h, Map<String, Column> cols, String table, Leaves leaves, BucketSpec child, long now) {
-            Source c = sourceOf(h, cols, table, now);
+        static Grouped histogram(
+            HistogramAggregationBuilder h,
+            Map<String, Column> cols,
+            String table,
+            List<String> tables,
+            Leaves leaves,
+            BucketSpec child,
+            long now
+        ) {
+            DoubleBounds hardBounds = histBounds(h, Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            Source c = rangeSource(h, cols, table, tables, now, (ranges, maxBuckets) -> {
+                // Every bucket is the interval wide: one value per interval reaches each.
+                // As stock: each range is cut to the hard bounds, both kept.
+                double interval = h.interval();
+                Double low = hardBounds == null ? null : hardBounds.getMin();
+                Double high = hardBounds == null ? null : hardBounds.getMax();
+                return ranges.samples(h.getName(), interval, low, high, maxBuckets + 1, maxBuckets);
+            });
             if (c.masked()) {
                 throw masked(h, c);
             }
@@ -1946,7 +2060,8 @@ public class InfinoAggregationProcessor {
             if (h.order() != null && !InternalOrder.isKeyOrder(h.order())) {
                 throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by key");
             }
-            DoubleBounds hard = histBounds(h, Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            DoubleBounds hard = hardBounds;
+            boolean ranged = c.values() != null && c.values().samples() != null;
             if (hard != null) {
                 checkInside(hard, histBounds(h, Histogram.EXTENDED_BOUNDS_FIELD.getPreferredName()));
                 // As stock: a bucket is kept when its start, before the offset is added back,
@@ -1959,7 +2074,8 @@ public class InfinoAggregationProcessor {
                 if (hard.getMax() != null) {
                     inside.add(start + " <= " + hard.getMax());
                 }
-                if (!inside.isEmpty()) {
+                // A range field's ranges are cut to the bounds instead, as stock cuts them.
+                if (!inside.isEmpty() && !ranged) {
                     keyExpr = "CASE WHEN " + String.join(" AND ", inside) + " THEN " + keyExpr + " END";
                 }
             }
@@ -1971,6 +2087,101 @@ public class InfinoAggregationProcessor {
                 : new DocValueFormat.Decimal(h.format());
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), format, h.minBound(), h.maxBound());
             return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist);
+        }
+
+        /** How a histogram reads a range field's values, given the field and the most buckets one request may build. */
+        @FunctionalInterface
+        interface RangeSampling {
+            InfinoRangeField.Samples of(InfinoRangeField ranges, long maxBuckets);
+        }
+
+        /**
+         * What a histogram reads ({@link #sourceOf}), or for a range field
+         * ({@link InfinoRangeField}) the values {@code sampling} reads from
+         * each document's ranges, so the document counts once in each bucket
+         * a range of it reaches, as stock counts it. Over several
+         * {@code tables} read as one relation, every table's ranges are read.
+         */
+        static Source rangeSource(
+            ValuesSourceAggregationBuilder<?> b,
+            Map<String, Column> cols,
+            String table,
+            List<String> tables,
+            long now,
+            RangeSampling sampling
+        ) {
+            InfinoRangeField ranges = b.field() == null || b.script() != null ? null : InfinoRangeField.of(table, cols, b.field());
+            if (ranges == null) {
+                return sourceOf(b, cols, table, now);
+            }
+            ranges = ranges.over(tables, InfinoNative::columns);
+            if (b.missing() != null) {
+                throw new Unsupported("aggregation [" + b.getName() + "] has [missing] over the range field [" + b.field() + "], which is not served");
+            }
+            InfinoRangeField.Samples samples = sampling.of(ranges, InfinoSearch.maxBuckets());
+            SqlType type = ranges.kind == InfinoRangeField.Kind.DATE ? SqlType.DATE : SqlType.FLOAT;
+            return new Source(quoteIdent(b.field()), type, "[" + b.field() + "]", null, null, ranges.format, Values.ofRanges(samples), null);
+        }
+
+        /**
+         * A date histogram's hard bound {@code end} ({@code min} or
+         * {@code max}) as epoch milliseconds, a date read by {@code format};
+         * null when none is given. The builder keeps its bounds without a
+         * getter for one given as a date, so they are read back from its own
+         * JSON form.
+         */
+        private static Long dateBound(DateHistogramAggregationBuilder dh, String end, String format, ZoneId tz, long now) {
+            Object bounds = bodyOf(dh, DateHistogramAggregationBuilder.NAME).get(Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            if (!(bounds instanceof Map<?, ?> m) || m.get(end) == null) {
+                return null;
+            }
+            Object v = m.get(end);
+            if (v instanceof Number n) {
+                return n.longValue();
+            }
+            DocValueFormat read = new DocValueFormat.DateTime(
+                DateFormatter.forPattern(format != null ? format : DEFAULT_DATE_FORMAT),
+                tz,
+                DateFieldMapper.Resolution.MILLISECONDS
+            );
+            return read.parseLong(v.toString(), false, () -> now);
+        }
+
+        /**
+         * The narrowest bucket a date histogram makes at its interval, in
+         * milliseconds: a fixed interval is its length and a calendar one
+         * its shortest unit (a month of 28 days), halved in a zone other
+         * than UTC, where a daylight-saving change shortens a bucket by up to
+         * half its unit.
+         */
+        static double narrowestBucketMillis(DateHistogramInterval fixed, DateHistogramInterval calendar, ZoneId tz) {
+            double ms = fixed != null ? fixed.estimateMillis() : calendarMillis(calendar, true);
+            boolean zoned = !ZoneOffset.UTC.equals(tz) && !"UTC".equals(tz.getId());
+            return zoned ? ms / 2 : ms;
+        }
+
+        /** The widest bucket a date histogram makes at its interval, in milliseconds, a daylight-saving change's hour included. */
+        static double widestBucketMillis(DateHistogramInterval fixed, DateHistogramInterval calendar) {
+            double ms = fixed != null ? fixed.estimateMillis() : calendarMillis(calendar, false);
+            return ms + HOUR_MILLIS;
+        }
+
+        /** A calendar interval's shortest ({@code shortest}) or longest unit in milliseconds. */
+        private static double calendarMillis(DateHistogramInterval calendar, boolean shortest) {
+            String unit = calendar == null ? null : calendarUnit(calendar);
+            if (unit == null) {
+                throw new Unsupported("date_histogram names no interval served over a range field");
+            }
+            long day = 86_400_000L;
+            return switch (unit) {
+                case "minute" -> 60_000L;
+                case "hour" -> HOUR_MILLIS;
+                case "day" -> day;
+                case "week" -> 7 * day;
+                case "month" -> (shortest ? 28 : 31) * day;
+                case "quarter" -> (shortest ? 90 : 92) * day;
+                default -> (shortest ? 365 : 366) * day;
+            };
         }
 
         /**
@@ -2411,6 +2622,19 @@ public class InfinoAggregationProcessor {
         String docPredicate(Object key) {
             if (!source.multi()) {
                 return rowPredicate(key);
+            }
+            InfinoRangeField.Samples samples = source.values().samples();
+            if (samples != null) {
+                // A document's range reaches the bucket.
+                if (key == null) {
+                    return samples.noValue();
+                }
+                if (date != null) {
+                    long start = asLong(key);
+                    return samples.reaching(start, date.rounding().prepareForUnknown().nextRoundingValue(start));
+                }
+                double low = asDouble(key, 0.0);
+                return samples.reaching(low, low + hist.interval());
             }
             if (key == null) {
                 return source.noValue();
@@ -4002,6 +4226,12 @@ public class InfinoAggregationProcessor {
             cursor = g.child;
         }
         BucketSpec leafChild = cursor;
+        for (Grouped level : chain) {
+            InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
+            if (samples != null) {
+                samples.refuseWide(from, where);
+            }
+        }
 
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
@@ -4573,7 +4803,7 @@ public class InfinoAggregationProcessor {
         List<String> keyCols = levelKeyCols(chain, i);
         List<Source> multi = levelMultiKeys(chain, i);
         String metrics = level.metrics.isEmpty() ? "" : metricColumns(level.metrics);
-        String keep = present ? " AND " + presence(level.keyExpr, level.source) : "";
+        String keep = (present ? " AND " + presence(level.keyExpr, level.source) : "") + (level.within == null ? "" : " AND " + level.within);
         String having = level.minDocCount > 1 ? " HAVING COUNT(*) >= " + level.minDocCount : "";
         return groupStatement(keyCols, metrics, from, where + restriction + keep, multi, having);
     }
