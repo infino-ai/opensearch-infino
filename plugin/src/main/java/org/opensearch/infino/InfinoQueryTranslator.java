@@ -256,11 +256,14 @@ final class InfinoQueryTranslator {
      * (infino-ai/infino#1540), see {@link #liveTargets}.
      */
     record ValueRanking(TextClause text, List<String> values, List<Column> columns, String match, boolean best) {
-        /** What a hit adds where {@link #values} match it: 1 where any does under {@code best}, else 1 for each. */
-        List<Bonus> bonuses() {
+        /**
+         * What a hit adds where {@link #values} match it: 1 where any does under {@code best}, else 1 for each.
+         * {@code table} is the table the hits are read from ({@link #matchBonus}).
+         */
+        List<Bonus> bonuses(String table) {
             List<Bonus> out = new ArrayList<>();
             for (List<String> each : best ? List.of(values) : values.stream().map(List::of).toList()) {
-                out.add(new Bonus("CASE WHEN (" + String.join(" OR ", each) + ") THEN " + scoreLiteral(VALUE_MATCH_SCORE) + " ELSE 0.0 END", List.of(VALUE_MATCH_SCORE)));
+                out.add(matchBonus("(" + String.join(" OR ", each) + ")", VALUE_MATCH_SCORE, table, "infino_value" + out.size()));
             }
             return List.copyOf(out);
         }
@@ -738,7 +741,7 @@ final class InfinoQueryTranslator {
         if (valueRanking != null) {
             if (principal == null && across == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
                 // The text column's BM25 and a value match, combined as stock's dis_max combines its fields.
-                return new Scoring(valueRanking.text(), offset[0], valueRanking.bonuses(), false, false, false, null, valueRanking.best());
+                return new Scoring(valueRanking.text(), offset[0], valueRanking.bonuses(table), false, false, false, null, valueRanking.best());
             }
             // Beside another scoring clause the hits no longer score by this one alone.
             unscored[0] = true;
@@ -1142,14 +1145,8 @@ final class InfinoQueryTranslator {
             if (p == null) {
                 return false;
             }
-            if (joinsAfterRanking(p)) {
-                // The rows it matches, read in a filter and joined to the hits by id.
-                String alias = "infino_match" + bonuses.size();
-                String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + p + ") AS " + alias + " ON " + OSID
-                    + " = " + alias + ".infino_hit";
-                bonuses.add(new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join));
-            } else if (!NONE.equals(p)) {
-                bonuses.add(new Bonus("CASE WHEN " + p + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w)));
+            if (!NONE.equals(p)) {
+                bonuses.add(matchBonus(p, w, table, "infino_match" + bonuses.size()));
             }
             return true;
         }
@@ -1337,6 +1334,22 @@ final class InfinoQueryTranslator {
         }
         expr.append(" ELSE 0.0 END");
         return new Bonus(expr.toString(), List.copyOf(byScore.keySet()));
+    }
+
+    /**
+     * The bonus {@code w} where {@code predicate} matches a hit. A predicate
+     * the engine applies above a ranked search ({@link #joinsAfterRanking}:
+     * a subquery by id, such as a list field's values, it plans only in a
+     * filter) is read in one over {@code table} and joined to the hits by
+     * id, as {@code alias}.
+     */
+    static Bonus matchBonus(String predicate, double w, String table, String alias) {
+        if (joinsAfterRanking(predicate)) {
+            String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + predicate + ") AS " + alias + " ON " + OSID
+                + " = " + alias + ".infino_hit";
+            return new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join);
+        }
+        return new Bonus("CASE WHEN " + predicate + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w));
     }
 
     /** A score as a SQL number: plain digits, never an exponent. */

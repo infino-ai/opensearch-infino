@@ -119,7 +119,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: dfs_luc,dfs_prx,dfs_def,dfr_luc,dfr_prx,dfr_def,dfm_luc,dfm_prx,dfm_def,dft_luc,dft_prx,dft_def,dfz_luc,dfz_prx,dfz_def,dfb_luc,dfb_prx,dfb_def,dfn_luc,dfn_prx,dfn_def
+        index: dfs_luc,dfs_prx,dfs_def,dfr_luc,dfr_prx,dfr_def,dfm_luc,dfm_prx,dfm_def,dft_luc,dft_prx,dft_def,dfz_luc,dfz_prx,dfz_def,dfb_luc,dfb_prx,dfb_def,dfn_luc,dfn_prx,dfn_def,dfa_luc,dfa_prx,dfa_def
         ignore_unavailable: true
 
 ---
@@ -2964,3 +2964,175 @@ teardown:
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: "3" }
   - match: { hits.hits.1._id: "6" }
+
+---
+"A keyword field holding a list ranks beside a text field, with no field named":
+  # A list's values are read through a lookup by id, which the table answers in
+  # a filter but not inside a score: a hit's match on the list is joined to the
+  # ranked hits by id, so it scores as any keyword match does. Before, such a
+  # query failed with a 500 on any index with a list of keywords.
+  - do:
+      indices.create:
+        index: dfa_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              message: { type: text }
+              tags: { type: keyword }
+              "@timestamp": { type: date }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: dfa_luc, _id: "1" }
+          - { message: "disk full", tags: [ prod, canary ], "@timestamp": "2026-10-24T10:01:00Z" }
+          - index: { _index: dfa_luc, _id: "2" }
+          - { message: "canary deploy ok", tags: [ prod ], "@timestamp": "2026-10-24T10:02:00Z" }
+          - index: { _index: dfa_luc, _id: "3" }
+          - { message: "all good", tags: [ eu, us ], "@timestamp": "2026-10-24T10:03:00Z" }
+          - index: { _index: dfa_luc, _id: "4" }
+          - { message: "retry", tags: canary, "@timestamp": "2026-10-24T10:04:00Z" }
+  - do:
+      indices.create:
+        index: dfa_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              message: { type: text }
+              tags: { type: keyword }
+              "@timestamp": { type: date }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: dfa_prx, _id: "1" }
+          - { message: "disk full", tags: [ prod, canary ], "@timestamp": "2026-10-24T10:01:00Z" }
+          - index: { _index: dfa_prx, _id: "2" }
+          - { message: "canary deploy ok", tags: [ prod ], "@timestamp": "2026-10-24T10:02:00Z" }
+          - index: { _index: dfa_prx, _id: "3" }
+          - { message: "all good", tags: [ eu, us ], "@timestamp": "2026-10-24T10:03:00Z" }
+          - index: { _index: dfa_prx, _id: "4" }
+          - { message: "retry", tags: canary, "@timestamp": "2026-10-24T10:04:00Z" }
+  - do:
+      indices.create:
+        index: dfa_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              message: { type: text }
+              tags: { type: keyword }
+              "@timestamp": { type: date }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: dfa_def, _id: "1" }
+          - { message: "disk full", tags: [ prod, canary ], "@timestamp": "2026-10-24T10:01:00Z" }
+          - index: { _index: dfa_def, _id: "2" }
+          - { message: "canary deploy ok", tags: [ prod ], "@timestamp": "2026-10-24T10:02:00Z" }
+          - index: { _index: dfa_def, _id: "3" }
+          - { message: "all good", tags: [ eu, us ], "@timestamp": "2026-10-24T10:03:00Z" }
+          - index: { _index: dfa_def, _id: "4" }
+          - { message: "retry", tags: canary, "@timestamp": "2026-10-24T10:04:00Z" }
+  - do:
+      search:
+        index: dfa_luc
+        body: { query: { query_string: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_prx
+        body: { query: { query_string: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_def
+        body: { query: { query_string: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_luc
+        body: { query: { multi_match: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_prx
+        body: { query: { multi_match: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_def
+        body: { query: { multi_match: { query: canary } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_luc
+        body: { query: { query_string: { query: canary, fields: [ message, tags ] } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_prx
+        body: { query: { query_string: { query: canary, fields: [ message, tags ] } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
+  - do:
+      search:
+        index: dfa_def
+        body: { query: { query_string: { query: canary, fields: [ message, tags ] } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "4" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "2" }
