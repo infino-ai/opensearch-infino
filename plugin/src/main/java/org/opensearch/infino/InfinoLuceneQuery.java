@@ -77,6 +77,43 @@ final class InfinoLuceneQuery {
     }
 
     /**
+     * Whether a clause of {@code n}, at any depth, names no field and so
+     * searches the query's default fields; the fields the other clauses
+     * name are added to {@code named}. {@code *} and {@code *:*} name none
+     * and search none: they match every document.
+     */
+    static boolean searchesDefaultFields(Node n, List<String> named) {
+        String field;
+        if (n instanceof Bool b) {
+            boolean any = false;
+            for (List<Node> clauses : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node c : clauses) {
+                    any |= searchesDefaultFields(c, named);
+                }
+            }
+            return any;
+        } else if (n instanceof Term t) {
+            field = t.field();
+        } else if (n instanceof Wildcard w) {
+            field = w.field();
+        } else if (n instanceof Regex r) {
+            field = r.field();
+        } else if (n instanceof Range r) {
+            if ("*".equals(r.field()) && r.from() == null && r.to() == null) {
+                return false; // *:* inside a larger query
+            }
+            field = r.field();
+        } else {
+            return false;
+        }
+        if (field == null) {
+            return true;
+        }
+        named.add(field);
+        return false;
+    }
+
+    /**
      * The tree of a whole query string, and whether Lucene reads it as a
      * clause list of one required clause: a lone clause with {@code +}
      * ({@code +alpha}, {@code +(alpha beta)}) is a list where the same
