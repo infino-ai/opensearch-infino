@@ -81,7 +81,6 @@ search/30_limits/Regexp length limit  # [bug] the error message differs from sto
 # --- Gaps: tests that need a feature Infino does not have yet. Remove the entry when the feature lands.
 # Derived from the stock tests' own requests, checked against what the query and aggregation translators serve;
 # the inventory is in the parent issue (https://github.com/infino-ai/opensearch-infino/issues/51).
-get/90_versions/*  # [gap:proxy] proxy mode keeps no per-document version, so a get with a version is checked against version 1
 index/80_geo_point/*  # [gap] not served: query geo_shape
 index/90_flat_object/Supported queries  # [gap] not served: query terms_set
 index/92_flat_object_support_doc_values/*  # [gap] not served: query fuzzy
@@ -235,14 +234,6 @@ search/240_date_nanos/date_nanos requires dates after 1970 and before 2262  # [g
 scroll/20_keep_alive/Max keep alive  # [gap:proxy] the plugin does not make stock's check: a scroll over search.max_keep_alive is accepted (https://github.com/infino-ai/opensearch-infino/issues/57)
 search.aggregation/230_composite/Invalid Composite aggregation  # [gap:proxy] the plugin does not make stock's check: a composite under a parent aggregation, which stock rejects, is answered (https://github.com/infino-ai/opensearch-infino/issues/57)
 
-# --- Proxy mode keeps no per-document version
-index/20_optype/Optype  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-index/30_cas/Compare And Swap Sequence Numbers  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-delete/10_basic/Basic  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-delete/11_shard_header/*  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-update/10_doc/Partial document  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-update/11_shard_header/*  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
-update/13_legacy_doc/*  # [gap:proxy] proxy mode keeps no per-document _version, so every write reports 1 (https://github.com/infino-ai/opensearch-infino/issues/57)
 
 # --- Scrolls are not point-in-time
 scroll/10_basic/Basic scroll  # [gap:proxy] a scroll is not a point-in-time snapshot: a document indexed after it opens shows in its later pages (https://github.com/infino-ai/opensearch-infino/issues/57)
@@ -320,10 +311,6 @@ search.aggregation/80_typed_keys/Test typed keys parameter for terms and top_hit
 search.aggregation/80_typed_keys_unsigned/Test typed keys parameter for terms and top_hits aggregation  # [gap:proxy] not served: top_hits sorted by a field without a column
 
 # --- Proxy mode refuses these up front
-delete/25_external_version/*  # [gap:proxy] proxy mode refuses external versioning
-delete/26_external_gte_version/*  # [gap:proxy] proxy mode refuses external versioning
-index/35_external_version/*  # [gap:proxy] proxy mode refuses external versioning
-index/36_external_gte_version/*  # [gap:proxy] proxy mode refuses external versioning
 index/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
 create/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
 get/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
@@ -331,7 +318,6 @@ get_source/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
 exists/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
 mget/40_routing/Routing  # [gap:proxy] proxy mode keeps no routing
 delete/30_routing/Routing  # [gap:proxy] proxy mode keeps no routing
-search/110_field_collapsing/*  # [gap:proxy] the setup indexes with version_type: external, which proxy mode refuses
 search/160_exists_query/Test exists query on _routing field  # [gap:proxy] exists on _routing: proxy mode keeps no routing
 
 # --- Cluster: tests that fail on the same cluster without the plugin (security plugin enabled, one node).

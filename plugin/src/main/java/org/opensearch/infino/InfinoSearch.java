@@ -486,6 +486,18 @@ public final class InfinoSearch {
         }
     }
 
+    /** The ids of the first {@code end} rows of a page, in order. */
+    static List<String> pageIds(List<Map<String, Object>> rows, int end) {
+        List<String> ids = new ArrayList<>(end);
+        for (int i = 0; i < end; i++) {
+            Object id = rows.get(i).get(InfinoQueryTranslator.OSID);
+            if (id != null) {
+                ids.add(id.toString());
+            }
+        }
+        return ids;
+    }
+
     /** One scripted field of the request: its name and its expression, selected under {@code alias}. */
     record ScriptedField(String name, String expr, String alias) {}
 
@@ -1378,6 +1390,11 @@ public final class InfinoSearch {
         // in the fields' order, with no score: its hits' scores are read
         // apart (see scoresBesideSort), for the rows a window can hold.
         boolean tracked = scoresBesideSort(plan, source);
+        // The version each hit's row stores, read in one probe for the page when the request
+        // asks for versions; a table that keeps none (an attached one) reports 1.
+        Map<String, InfinoNative.Stored> versions = version && InfinoNative.columns(plan.table()).containsKey(InfinoQueryTranslator.VER)
+            ? InfinoNative.stored(plan.table(), pageIds(rows, end), false)
+            : Map.of();
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
         int unsourced = 0;
@@ -1430,10 +1447,11 @@ public final class InfinoSearch {
             if (!Float.isNaN(weighed)) {
                 maxScore = Float.isNaN(maxScore) ? weighed : Math.max(maxScore, weighed);
             }
-            // The sequence number the document was written under, and the version
-            // and primary term the table reports (see InfinoDocumentVersion).
+            // The sequence number and version the document was written under, and the
+            // primary term the table reports (see InfinoDocumentVersion).
             if (version) {
-                h.version(InfinoDocumentVersion.VERSION);
+                InfinoNative.Stored at = versions.get(id.toString());
+                h.version(at == null ? InfinoDocumentVersion.VERSION : at.version());
             }
             if (seqNoAndPrimaryTerm) {
                 h.setSeqNo(
