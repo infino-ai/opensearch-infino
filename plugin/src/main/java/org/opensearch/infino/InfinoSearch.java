@@ -1363,6 +1363,7 @@ public final class InfinoSearch {
         List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
         List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
         InfinoMappingSource stored = withSource || !fetchFields.isEmpty() ? InfinoMappingSource.of(mapping(index)) : InfinoMappingSource.WHOLE;
+        InfinoRangeFetch ranges = fetchFields.isEmpty() || index == null ? InfinoRangeFetch.NONE : InfinoRangeFetch.of(mapping(index));
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
@@ -1456,7 +1457,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, docValueFields, fetchFields, plan.cols(), ignoredFields);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, plan.cols(), ignoredFields);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2521,6 +2522,7 @@ public final class InfinoSearch {
         InfinoMappingSource stored = (withSource || !fetchFields.isEmpty()) && index != null
             ? InfinoMappingSource.of(mapping(index))
             : InfinoMappingSource.WHOLE;
+        InfinoRangeFetch ranges = fetchFields.isEmpty() || index == null ? InfinoRangeFetch.NONE : InfinoRangeFetch.of(mapping(index));
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
@@ -2549,7 +2551,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, docValueFields, fetchFields, cols, ignoredFields);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2622,12 +2624,39 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
+        fillRequested(h, src, stored, InfinoRangeFetch.NONE, docValueFields, fetchFields, cols, ignored);
+    }
+
+    /**
+     * {@link #fillRequested} over a mapping with range fields ({@code
+     * ranges}): {@code fields} gives each range field as stock's range value
+     * fetcher reads it from the source ({@link InfinoRangeFetch}), never the
+     * leaves of its bounds.
+     */
+    static void fillRequested(
+        SearchHit h,
+        String src,
+        InfinoMappingSource stored,
+        InfinoRangeFetch ranges,
+        List<FieldAndFormat> docValueFields,
+        List<FieldAndFormat> fetchFields,
+        Map<String, Column> cols,
+        List<String> ignored
+    ) {
         Map<String, Object> flat = docValueFields.isEmpty() ? null : withoutIgnored(flat(src), ignored);
         if (flat != null) {
             fillFields(h, flat, docValueFields, cols, true);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
-            fillFields(h, flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored), fetchFields, cols, false);
+            String kept = stored.kept(src);
+            Map<String, Object> fetched = flat != null && stored.whole() ? new LinkedHashMap<>(flat) : withoutIgnored(flat(kept), ignored);
+            if (!ranges.isEmpty()) {
+                fetched.keySet().removeIf(ranges::covers);
+            }
+            fillFields(h, fetched, fetchFields, cols, false);
+            if (!ranges.isEmpty()) {
+                ranges.fill(h, XContentHelper.convertToMap(new BytesArray(kept), true, MediaTypeRegistry.JSON).v2(), fetchFields, ignored);
+            }
         }
     }
 

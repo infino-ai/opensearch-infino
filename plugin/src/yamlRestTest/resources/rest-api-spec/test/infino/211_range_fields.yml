@@ -866,7 +866,7 @@ teardown:
   - match: { hits.hits.0._id: d2 }
 
 ---
-"A terms query with many values reads them in one pass, and fields on a range field is refused":
+"A terms query with many values reads them in one pass, and fields on a range field reads it from the source":
   - do:
       search: { index: rgf_luc, body: { size: 10, sort: [ { k: asc } ], query: { terms: { r: [ 5, 1250000, 2000000, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15, -16, -17 ] } } } }
   - match: { hits.total.value: 3 }
@@ -889,11 +889,12 @@ teardown:
       search: { index: rgf_luc, body: { query: { ids: { values: [ d0 ] } }, fields: [ r ], _source: false } }
   - match: { hits.hits.0.fields.r.0.gte: 1000000 }
   - do:
-      catch: /fields \[r\] reaches \[r\], a field of type \[long_range\], which is not served/
       search: { index: rgf_prx, body: { query: { ids: { values: [ d0 ] } }, fields: [ r ], _source: false } }
+  - match: { hits.hits.0.fields.r.0.gte: 1000000 }
   - do:
-      catch: /fields \[\*\] reaches \[/
       search: { index: rgf_def, body: { query: { ids: { values: [ d0 ] } }, fields: [ "*" ], _source: false } }
+  - match: { hits.hits.0.fields.r.0.gte: 1000000 }
+  - match: { hits.hits.0.fields.ip.0: "10.0.0.0/8" }
   - do:
       search: { index: rgf_def, body: { size: 0, query: { ids: { values: [ d0 ] } }, fields: [ r ] } }
   - match: { hits.total.value: 1 }

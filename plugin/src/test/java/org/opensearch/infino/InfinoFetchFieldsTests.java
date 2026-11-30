@@ -93,25 +93,69 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().fetchField("count_without_dv"), PROPERTIES);
     }
 
-    public void testFieldsReachingARangeFieldIsRefused() {
-        Map<String, Object> properties = Map.of(
-            "r",
-            Map.of("type", "long_range"),
-            "o",
-            Map.of("properties", Map.of("span", Map.of("type", "date_range"))),
-            "k",
-            Map.of("type", "keyword")
-        );
-        for (String field : List.of("r", "*", "r.*", "o.span", "o.*")) {
+    /** A long_range, a date_range under an object, an ip_range, and a keyword. */
+    private static final Map<String, Object> RANGES = Map.of(
+        "r",
+        Map.of("type", "long_range"),
+        "o",
+        Map.of("properties", Map.of("span", Map.of("type", "date_range"))),
+        "ip",
+        Map.of("type", "ip_range"),
+        "k",
+        Map.of("type", "keyword")
+    );
+
+    public void testAFormatOnARangeFieldThatIsNotADateIsRefused() {
+        for (String field : List.of("r", "*", "ip")) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field), properties)
+                () -> InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field, "epoch_millis"), RANGES)
             );
-            assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] fields [" + field + "] reaches ["));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] fields [" + field + "] with format [epoch_millis] reaches ["));
         }
-        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("k"), properties);
+        // Without a format, or on a date_range, a range field is served.
+        for (String field : List.of("r", "*", "r.*", "o.span", "o.*", "ip")) {
+            InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field), RANGES);
+        }
+        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("o.*", "epoch_millis"), RANGES);
         // A search that returns no hits fetches no fields.
-        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("r").size(0), properties);
+        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("r", "epoch_millis").size(0), RANGES);
+    }
+
+    public void testRangeFieldsAreReadFromTheSourceAsStockGivesThem() {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            "{\"k\":\"a\",\"r\":[{\"gte\":1,\"lt\":5},{\"gt\":7}],\"o\":{\"span\":{\"gte\":\"2016-01-01\"}},\"ip\":\"10.0.0.0/8\"}",
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.of(RANGES),
+            List.of(),
+            List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis")),
+            Map.of(),
+            List.of()
+        );
+        assertEquals(List.of("a"), h.field("k").getValues());
+        assertEquals(List.of(Map.of("gte", 1L, "lt", 5L), Map.of("gt", 7L)), h.field("r").getValues());
+        assertEquals(List.of(Map.of("gte", "1451606400000")), h.field("o.span").getValues());
+        assertEquals(List.of("10.0.0.0/8"), h.field("ip").getValues());
+        assertNull(h.field("r.gte"));
+        assertNull(h.field("o.span.gte"));
+        assertEquals(4, h.getDocumentFields().size());
+    }
+
+    public void testAnIgnoredRangeFieldAndOneTheSourceLacksGiveNothing() {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            "{\"r\":{\"gte\":1}}",
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.of(RANGES),
+            List.of(),
+            List.of(field("*")),
+            Map.of(),
+            List.of("r")
+        );
+        assertTrue(h.getDocumentFields().isEmpty());
     }
 
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {

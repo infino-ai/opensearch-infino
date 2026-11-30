@@ -44,7 +44,6 @@ import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -270,44 +269,35 @@ final class InfinoSearchChecks {
     }
 
     /**
-     * A {@code fields} entry, by name or pattern, reaching a range field:
-     * stock answers each range parsed from the source, its bounds formatted
-     * by the field's type, where the source read flattened would give its
-     * bounds as fields of their own. Refused until it is served, when the
-     * request returns hits.
+     * A {@code fields} entry with a {@code format}, by name or pattern,
+     * reaching a range field that is not a {@code date_range}: stock's
+     * range fetcher has no date format to apply it to and fails the request.
+     * Refused before the search runs, when the request returns hits. A
+     * range field reached without a format is served ({@link InfinoRangeFetch}).
      */
     static void checkRangeFetchFields(SearchSourceBuilder source, Map<String, Object> properties) {
         if (source.fetchFields() == null || source.fetchFields().isEmpty() || source.size() == 0) {
             return;
         }
-        Map<String, String> ranges = new LinkedHashMap<>();
-        rangeFields("", properties, ranges);
+        InfinoRangeFetch ranges = InfinoRangeFetch.of(properties);
         for (FieldAndFormat f : source.fetchFields()) {
-            for (Map.Entry<String, String> range : ranges.entrySet()) {
-                String path = range.getKey();
-                // A pattern reaching the range's own bounds, as the flattened source names them, is refused too.
-                if (Regex.simpleMatch(f.field, path) || Regex.simpleMatch(f.field, path + ".gte") || Regex.simpleMatch(f.field, path + ".lt")
-                    || Regex.simpleMatch(f.field, path + ".gt") || Regex.simpleMatch(f.field, path + ".lte")) {
-                    throw new IllegalArgumentException(
-                        "[infino] fields [" + f.field + "] reaches [" + path + "], a field of type [" + range.getValue() + "], which is not served"
-                    );
-                }
-            }
-        }
-    }
-
-    /** The range fields under {@code prefix} of {@code properties}, by path, each with its type. */
-    @SuppressWarnings("unchecked")
-    private static void rangeFields(String prefix, Map<String, Object> properties, Map<String, String> out) {
-        for (Map.Entry<String, Object> e : properties.entrySet()) {
-            if (!(e.getValue() instanceof Map<?, ?> m)) {
+            if (f.format == null) {
                 continue;
             }
-            String path = prefix + e.getKey();
-            if (m.get("type") instanceof String type && InfinoRangeField.TYPES.contains(type)) {
-                out.put(path, type);
-            } else if (m.get("properties") instanceof Map<?, ?> children) {
-                rangeFields(path + ".", (Map<String, Object>) children, out);
+            for (Map.Entry<String, InfinoRangeFetch.Field> range : ranges.fields().entrySet()) {
+                if (range.getValue().formatter() == null && Regex.simpleMatch(f.field, range.getKey())) {
+                    throw new IllegalArgumentException(
+                        "[infino] fields ["
+                            + f.field
+                            + "] with format ["
+                            + f.format
+                            + "] reaches ["
+                            + range.getKey()
+                            + "], a field of type ["
+                            + range.getValue().type()
+                            + "], which takes no format"
+                    );
+                }
             }
         }
     }
