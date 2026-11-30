@@ -13,6 +13,8 @@ import org.opensearch.index.mapper.ParseContext;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.StoredFieldsContext;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
@@ -122,13 +124,30 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("r", "epoch_millis").size(0), RANGES);
     }
 
+    public void testAFormatOnARangeFieldThatIsNotADateInTopHitsIsRefused() {
+        TopHitsAggregationBuilder topHits = AggregationBuilders.topHits("top").fetchField("r", "epoch_millis");
+        SearchSourceBuilder nested = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.terms("by").field("k").subAggregation(topHits));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.checkRangeFetchFields(nested, RANGES));
+        assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] fields [r] with format [epoch_millis] reaches [r]"));
+        // A date_range takes a format, and top_hits of size 0 fetches no fields.
+        InfinoSearchChecks.checkRangeFetchFields(
+            new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("top").fetchField("o.span", "epoch_millis")),
+            RANGES
+        );
+        InfinoSearchChecks.checkRangeFetchFields(
+            new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("top").size(0).fetchField("r", "epoch_millis")),
+            RANGES
+        );
+    }
+
     public void testRangeFieldsAreReadFromTheSourceAsStockGivesThem() {
         SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
         InfinoSearch.fillRequested(
             h,
             "{\"k\":\"a\",\"r\":[{\"gte\":1,\"lt\":5},{\"gt\":7}],\"o\":{\"span\":{\"gte\":\"2016-01-01\"}},\"ip\":\"10.0.0.0/8\"}",
             InfinoMappingSource.WHOLE,
-            InfinoRangeFetch.of(RANGES),
+            InfinoRangeFetch.of(RANGES).requested(List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis"))),
             List.of(),
             List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis")),
             Map.of(),
@@ -149,7 +168,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             h,
             "{\"r\":{\"gte\":1}}",
             InfinoMappingSource.WHOLE,
-            InfinoRangeFetch.of(RANGES),
+            InfinoRangeFetch.of(RANGES).requested(List.of(field("*"))),
             List.of(),
             List.of(field("*")),
             Map.of(),

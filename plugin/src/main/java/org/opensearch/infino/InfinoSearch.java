@@ -1363,7 +1363,9 @@ public final class InfinoSearch {
         List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
         List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
         InfinoMappingSource stored = withSource || !fetchFields.isEmpty() ? InfinoMappingSource.of(mapping(index)) : InfinoMappingSource.WHOLE;
-        InfinoRangeFetch ranges = fetchFields.isEmpty() || index == null ? InfinoRangeFetch.NONE : InfinoRangeFetch.of(mapping(index));
+        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null
+            ? InfinoRangeFetch.Requested.NONE
+            : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
@@ -2522,7 +2524,9 @@ public final class InfinoSearch {
         InfinoMappingSource stored = (withSource || !fetchFields.isEmpty()) && index != null
             ? InfinoMappingSource.of(mapping(index))
             : InfinoMappingSource.WHOLE;
-        InfinoRangeFetch ranges = fetchFields.isEmpty() || index == null ? InfinoRangeFetch.NONE : InfinoRangeFetch.of(mapping(index));
+        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null
+            ? InfinoRangeFetch.Requested.NONE
+            : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
@@ -2624,20 +2628,21 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        fillRequested(h, src, stored, InfinoRangeFetch.NONE, docValueFields, fetchFields, cols, ignored);
+        fillRequested(h, src, stored, InfinoRangeFetch.Requested.NONE, docValueFields, fetchFields, cols, ignored);
     }
 
     /**
      * {@link #fillRequested} over a mapping with range fields ({@code
-     * ranges}): {@code fields} gives each range field as stock's range value
-     * fetcher reads it from the source ({@link InfinoRangeFetch}), never the
-     * leaves of its bounds.
+     * ranges}, what the request's {@code fields} reaches of them, resolved
+     * once for the request): {@code fields} gives each range field as stock's
+     * range value fetcher reads it from the source ({@link InfinoRangeFetch}),
+     * never the leaves of its bounds. The kept source is parsed once for both.
      */
     static void fillRequested(
         SearchHit h,
         String src,
         InfinoMappingSource stored,
-        InfinoRangeFetch ranges,
+        InfinoRangeFetch.Requested ranges,
         List<FieldAndFormat> docValueFields,
         List<FieldAndFormat> fetchFields,
         Map<String, Column> cols,
@@ -2648,15 +2653,17 @@ public final class InfinoSearch {
             fillFields(h, flat, docValueFields, cols, true);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
-            String kept = stored.kept(src);
-            Map<String, Object> fetched = flat != null && stored.whole() ? new LinkedHashMap<>(flat) : withoutIgnored(flat(kept), ignored);
-            if (!ranges.isEmpty()) {
-                fetched.keySet().removeIf(ranges::covers);
+            if (ranges.isEmpty()) {
+                fillFields(h, flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored), fetchFields, cols, false);
+                return;
             }
+            Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
+            Map<String, Object> fetched = new LinkedHashMap<>();
+            flatten("", kept, fetched);
+            fetched = withoutIgnored(fetched, ignored);
+            fetched.keySet().removeIf(ranges::covers);
             fillFields(h, fetched, fetchFields, cols, false);
-            if (!ranges.isEmpty()) {
-                ranges.fill(h, XContentHelper.convertToMap(new BytesArray(kept), true, MediaTypeRegistry.JSON).v2(), fetchFields, ignored);
-            }
+            ranges.fill(h, kept, ignored);
         }
     }
 

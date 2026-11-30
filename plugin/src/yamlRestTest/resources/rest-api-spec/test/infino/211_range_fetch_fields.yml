@@ -211,3 +211,51 @@ teardown:
   - do:
       catch: /fields \[\*\] with format \[epoch_millis\] reaches \[/
       search: { index: rff_def, body: { _source: false, fields: [ { field: "*", format: epoch_millis } ] } }
+
+---
+"A top_hits aggregation's fields gives range fields as stock does":
+  - do:
+      search: { index: rff_luc, body: { size: 0, aggs: { t: { top_hits: { size: 1, sort: [ { k: asc } ], _source: false, fields: [ "*", { field: dr, format: epoch_millis } ] } } } } }
+  - match:
+      aggregations.t.hits.hits.0.fields:
+        k: [ d0 ]
+        lr: [ { gte: 1000000, lte: 1600000 } ]
+        ir: [ { gt: 1, lte: 5 } ]
+        dr: [ { gte: "1451606400000", lt: "1451692800000" } ]
+        dm: [ { gte: "2016-01-01" } ]
+        ip: [ "10.0.0.0/8" ]
+        o.span: [ { gte: 3 } ]
+  - do:
+      search: { index: rff_prx, body: { size: 0, aggs: { t: { top_hits: { size: 1, sort: [ { k: asc } ], _source: false, fields: [ "*", { field: dr, format: epoch_millis } ] } } } } }
+  - match:
+      aggregations.t.hits.hits.0.fields:
+        k: [ d0 ]
+        lr: [ { gte: 1000000, lte: 1600000 } ]
+        ir: [ { gt: 1, lte: 5 } ]
+        dr: [ { gte: "1451606400000", lt: "1451692800000" } ]
+        dm: [ { gte: "2016-01-01" } ]
+        ip: [ "10.0.0.0/8" ]
+        o.span: [ { gte: 3 } ]
+  - do:
+      search: { index: rff_def, body: { size: 0, aggs: { t: { top_hits: { size: 1, sort: [ { k: asc } ], _source: false, fields: [ "*", { field: dr, format: epoch_millis } ] } } } } }
+  - match:
+      aggregations.t.hits.hits.0.fields:
+        k: [ d0 ]
+        lr: [ { gte: 1000000, lte: 1600000 } ]
+        ir: [ { gt: 1, lte: 5 } ]
+        dr: [ { gte: "1451606400000", lt: "1451692800000" } ]
+        dm: [ { gte: "2016-01-01" } ]
+        ip: [ "10.0.0.0/8" ]
+        o.span: [ { gte: 3 } ]
+
+---
+"A format on a range field that is not a date in a top_hits aggregation's fields fails, as on stock":
+  - do:
+      catch: /./
+      search: { index: rff_luc, body: { size: 0, aggs: { by: { terms: { field: k }, aggs: { t: { top_hits: { size: 1, fields: [ { field: lr, format: epoch_millis } ] } } } } } } }
+  - do:
+      catch: /fields \[lr\] with format \[epoch_millis\] reaches \[lr\], a field of type \[long_range\], which takes no format/
+      search: { index: rff_prx, body: { size: 0, aggs: { by: { terms: { field: k }, aggs: { t: { top_hits: { size: 1, fields: [ { field: lr, format: epoch_millis } ] } } } } } } }
+  - do:
+      catch: /fields \[lr\] with format \[epoch_millis\] reaches \[lr\], a field of type \[long_range\], which takes no format/
+      search: { index: rff_def, body: { size: 0, aggs: { by: { terms: { field: k }, aggs: { t: { top_hits: { size: 1, fields: [ { field: lr, format: epoch_millis } ] } } } } } } }

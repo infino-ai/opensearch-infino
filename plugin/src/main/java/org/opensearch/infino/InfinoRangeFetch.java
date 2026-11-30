@@ -58,15 +58,18 @@ final class InfinoRangeFetch {
 
     /**
      * A range field as stock's field type holds it: its type, its date
-     * formatter (null for a type that is not a date), whether it coerces, and
-     * the source path its values are read at (an alias reads its target's).
+     * formatter and the date math parser built from it (both null for a type
+     * that is not a date), whether it coerces, and the source path its values
+     * are read at (an alias reads its target's).
      */
-    record Field(String type, RangeType rangeType, DateFormatter formatter, boolean coerce, String sourcePath) {
+    record Field(String type, RangeType rangeType, DateFormatter formatter, DateMathParser parser, boolean coerce, String sourcePath) {
 
-        /** The field's values in {@code source}, the request's {@code format} (null for none) applied to a date. */
-        List<Object> values(Map<String, Object> source, String format) {
-            DateFormatter printer = format == null ? formatter : DateFormatter.forPattern(format).withLocale(formatter.locale());
-            DateMathParser parser = formatter == null ? null : formatter.toDateMathParser();
+        /**
+         * The field's values in {@code source}, a date's bounds printed by
+         * {@code printer} (the field's own formatter, or the one the request
+         * names, compiled once for the request by {@link #requested}).
+         */
+        List<Object> values(Map<String, Object> source, DateFormatter printer) {
             Object found = XContentMapValues.extractValue(sourcePath, source, null);
             if (found == null) {
                 return List.of();
@@ -80,14 +83,14 @@ final class InfinoRangeFetch {
                 if (value instanceof List<?> list) {
                     queue.addAll(list);
                 } else {
-                    values.add(parsed(value, parser, printer));
+                    values.add(parsed(value, printer));
                 }
             }
             return values;
         }
 
         /** One range as stock gives it back: its bounds by the names the source gives them, parsed and formatted. */
-        private Object parsed(Object value, DateMathParser parser, DateFormatter printer) {
+        private Object parsed(Object value, DateFormatter printer) {
             if (!(value instanceof Map<?, ?> range)) {
                 // Only an ip_range takes a range written as one value, a CIDR block.
                 Tuple<InetAddress, Integer> block = InetAddresses.parseCidr(value.toString());
@@ -168,17 +171,12 @@ final class InfinoRangeFetch {
         }
         // The index's coerce default only decides what a document may hold; a value it took parses the same either way.
         boolean coerce = XContentMapValues.nodeBooleanValue(mapping.get(COERCE), COERCE, true);
-        return new Field(type, rangeType, formatter, coerce, path);
+        return new Field(type, rangeType, formatter, formatter == null ? null : formatter.toDateMathParser(), coerce, path);
     }
 
     /** Whether the mapping has no range field. */
     boolean isEmpty() {
         return fields.isEmpty();
-    }
-
-    /** The range fields and the aliases naming them, by full path. */
-    Map<String, Field> fields() {
-        return fields;
     }
 
     /** Whether {@code path}, a leaf of the source, is a range field's value or one of its bounds. */
@@ -192,22 +190,85 @@ final class InfinoRangeFetch {
         return false;
     }
 
+    /** One range field a request's {@code fields} reaches: the name it shows under, the field, and the printer of its dates. */
+    private record Reached(String name, Field field, DateFormatter printer) {}
+
     /**
-     * Each range field {@code fetchFields} reaches, by name or pattern, on
-     * the hit under {@code fields}, read from {@code source} as stock reads
-     * it. A field with no value in the source is left out, and so is one the
-     * mapper ignored ({@code ignored}, by path), as stock leaves them out.
+     * The range fields {@code fetchFields} reaches, by name or pattern, in
+     * the request's order, each with its date printer compiled once for the
+     * request. A {@code format} reaching a range field that is not a {@code
+     * date_range} is refused: stock's range fetcher has no date format to
+     * apply it to and fails the request.
      */
-    void fill(SearchHit h, Map<String, Object> source, List<FieldAndFormat> fetchFields, List<String> ignored) {
+    Requested requested(List<FieldAndFormat> fetchFields) {
+        if (fields.isEmpty() || fetchFields == null || fetchFields.isEmpty()) {
+            return new Requested(this, List.of());
+        }
+        List<Reached> reached = new ArrayList<>();
         for (FieldAndFormat f : fetchFields) {
             for (Map.Entry<String, Field> e : fields.entrySet()) {
-                String name = e.getKey();
-                if (!Regex.simpleMatch(f.field, name) || ignored.contains(name)) {
+                if (!Regex.simpleMatch(f.field, e.getKey())) {
                     continue;
                 }
-                List<Object> values = e.getValue().values(source, f.format);
+                Field field = e.getValue();
+                if (f.format != null && field.formatter() == null) {
+                    throw new IllegalArgumentException(
+                        "[infino] fields ["
+                            + f.field
+                            + "] with format ["
+                            + f.format
+                            + "] reaches ["
+                            + e.getKey()
+                            + "], a field of type ["
+                            + field.type()
+                            + "], which takes no format"
+                    );
+                }
+                DateFormatter printer = f.format == null ? field.formatter() : DateFormatter.forPattern(f.format).withLocale(field.formatter().locale());
+                reached.add(new Reached(e.getKey(), field, printer));
+            }
+        }
+        return new Requested(this, reached);
+    }
+
+    /** What one request's {@code fields} reaches of a mapping's range fields ({@link #requested}). */
+    static final class Requested {
+
+        /** A request over a mapping with no range fields. */
+        static final Requested NONE = new Requested(InfinoRangeFetch.NONE, List.of());
+
+        private final InfinoRangeFetch mapping;
+        private final List<Reached> reached;
+
+        private Requested(InfinoRangeFetch mapping, List<Reached> reached) {
+            this.mapping = mapping;
+            this.reached = reached;
+        }
+
+        /** Whether the mapping has no range field, so a hit's source needs no range handling. */
+        boolean isEmpty() {
+            return mapping.isEmpty();
+        }
+
+        /** Whether {@code path}, a leaf of the source, is a range field's value or one of its bounds. */
+        boolean covers(String path) {
+            return mapping.covers(path);
+        }
+
+        /**
+         * Each reached range field on the hit under {@code fields}, read from
+         * {@code source} as stock reads it. A field with no value in the
+         * source is left out, and so is one the mapper ignored ({@code
+         * ignored}, by path), as stock leaves them out.
+         */
+        void fill(SearchHit h, Map<String, Object> source, List<String> ignored) {
+            for (Reached r : reached) {
+                if (ignored.contains(r.name())) {
+                    continue;
+                }
+                List<Object> values = r.field().values(source, r.printer());
                 if (!values.isEmpty()) {
-                    h.setDocumentField(name, new DocumentField(name, values));
+                    h.setDocumentField(r.name(), new DocumentField(r.name(), values));
                 }
             }
         }
