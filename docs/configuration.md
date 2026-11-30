@@ -109,6 +109,6 @@ curl -sk -u "admin:$OPENSEARCH_ADMIN_PASSWORD" -X PUT https://localhost:9200/pag
   }'
   ```
 
-  A word is then found only in those fields, as on any index with that setting. With `index.infino.search.window.max` set, a count whose query reaches a keyword, number or date field this way (no fields, or a pattern such as `*` in `fields`) is held to the span as a listing is.
+  A word is then found only in those fields, as on any index with that setting. With `index.infino.search.window.max` set, a count whose query reaches a keyword, number or date field this way (no fields, or a pattern such as `*` in `fields`) is held to the span as a listing is. A query string that matches everything (`*`) or whose every clause names its field (`level:error`) reaches no field this way, so its count is answered over any span.
 
 The [index settings](#index-settings) table gives each in full. They suit an [attached](#attaching-to-an-existing-table) table that a visitor searches through the node.
