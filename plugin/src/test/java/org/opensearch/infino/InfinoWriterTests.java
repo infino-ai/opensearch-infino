@@ -23,6 +23,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -365,6 +367,71 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A batch's updates read the documents they merge into in one call: the
+     * updates of ids the table holds, and nothing else. An id the read no
+     * longer finds stands at no document, so its update meets no base.
+     */
+    public void testABatchReadsItsUpdatesBasesInOneCall() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("gone", null, true, false, update, List.of()),
+            new InfinoWriter.Write("new", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "gone", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            return Map.of("u1", new InfinoNative.Doc("{\"b\":1}", 1, null), "u2", new InfinoNative.Doc("{\"b\":2}", 2, null));
+        });
+        assertEquals(List.of(Set.of("u1", "u2", "gone")), reads);
+        assertEquals("{\"b\":1}", bases.base("u1"));
+        assertEquals("{\"b\":2}", bases.base("u2"));
+        assertTrue(bases.read("gone"));
+        assertNull(bases.base("gone"));
+        assertFalse(bases.read("new"));
+        assertFalse(bases.read("replaced"));
+    }
+
+    /**
+     * A batch whose read of its updates' bases fails fails only those
+     * updates, each with the read's failure, as each failed alone when it
+     * read its own base; the read is not tried again id by id. The rest of
+     * the batch is written.
+     */
+    public void testAFailedReadOfTheBasesFailsOnlyTheUpdates() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        InfinoNative.InfinoException refused = new InfinoNative.InfinoException("rate limit exceeded", RestStatus.TOO_MANY_REQUESTS);
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            throw refused;
+        });
+        assertEquals(List.of(Set.of("u1", "u2")), reads);
+        for (String id : List.of("u1", "u2")) {
+            assertTrue(bases.read(id));
+            assertSame(refused, expectThrows(InfinoNative.InfinoException.class, () -> bases.base(id)));
+        }
+        assertFalse(bases.read("replaced"));
+    }
+
+    /** A batch with no update of a document the table holds reads no base at all. */
+    public void testABatchWithoutUpdatesReadsNoBases() {
+        List<InfinoWriter.Write> writes = List.of(new InfinoWriter.Write("d", "{}", true, false));
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("d"), ids -> {
+            throw new AssertionError("read " + ids);
+        });
+        assertTrue(bases.ids().isEmpty());
+        assertNull(bases.failure());
+    }
+
+    /**
      * A bulk whose batch cannot be prepared because the hosted service could
      * not be reached or did not answer in time has each write answered with
      * 503 and the bridge's reason, which a client retries; before, it was a
@@ -622,6 +689,47 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             } finally {
                 InfinoNative.useLib(null);
             }
+        }
+    }
+
+    /**
+     * On the hosted service, a proxy-mode append and its deletes record the
+     * ids they wrote for the read window, before the bulk is answered: a get
+     * of one of them waits out the window, and a get of any other id of the
+     * table does not.
+     */
+    public void testACommitOnTheHostedServiceRecordsTheIdsItWrote() {
+        String table = "writer_window_ids";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]");
+            case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+            case "infino_append_prepared" -> nativeString("{\"ok\":1,\"failed\":[]}");
+            case "infino_delete_osids" -> 0;
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        InfinoNative.configure(InfinoNative.Target.hosted("https://service.example", "logs", "ik_x"));
+        InfinoNative.readWindow(TimeValue.timeValueSeconds(1));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            List<InfinoWriter.Outcome> outcomes = List.of(
+                generated(0, "g1"),
+                new InfinoWriter.Outcome(1, new DeleteRequest("i", "old"), new InfinoWriter.Write("old", null, true), null)
+            );
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            long now = System.nanoTime();
+            assertTrue("the appended id", InfinoReadWindow.untilVisible(table, Set.of("g1"), now, now) > 0);
+            assertTrue("the deleted id", InfinoReadWindow.untilVisible(table, Set.of("old"), now, now) > 0);
+            assertTrue("an id the bulk did not write", InfinoReadWindow.untilVisible(table, Set.of("other"), now, now) <= 0);
+        } finally {
+            InfinoReadWindow.dropped(table);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
         }
     }
 

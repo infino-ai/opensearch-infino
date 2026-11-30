@@ -48,6 +48,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -672,6 +673,68 @@ public final class InfinoWriter {
     }
 
     /**
+     * The documents a batch's updates merge into ({@link #updateBases}): the
+     * ids the batch read, each to its source (null for an id the read no
+     * longer finds), or the failure of that read.
+     */
+    record UpdateBases(Set<String> ids, Map<String, String> sources, InfinoNative.InfinoException failure) {
+        /** Whether the batch read this id's base, so its update takes it from here rather than reading it alone. */
+        boolean read(String id) {
+            return ids.contains(id);
+        }
+
+        /**
+         * The source this id stands at, null for an id the read no longer
+         * finds. Throws the read's failure, so a failed read fails only the
+         * updates that needed it, as each update's own read did; the rest of
+         * the batch is written.
+         */
+        String base(String id) {
+            if (failure != null) {
+                throw failure;
+            }
+            return sources.get(id);
+        }
+    }
+
+    /**
+     * The documents the updates among {@code writes} merge into: each update's
+     * id the table holds ({@code existed}) to its source, read by {@code read}
+     * in one call for them all. An update whose id is not among them reads its
+     * base on its own. One call for the batch rather than one an update: on a
+     * hosted account each call is a request the service counts against the
+     * account's rate, and a bulk of a thousand updates read one at a time was
+     * refused with 429. On a local table the bridge still looks each id up
+     * through the id column's index, side by side, so there the one call
+     * saves nothing but is no slower. A read that fails is kept, not thrown
+     * ({@link UpdateBases#base}), and is not tried again id by id, which
+     * would only add requests to an account already refused.
+     */
+    static UpdateBases updateBases(Collection<Write> writes, Set<String> existed, Function<Set<String>, Map<String, InfinoNative.Doc>> read) {
+        Set<String> ids = new HashSet<>();
+        for (Write w : writes) {
+            if (w.update() != null && existed.contains(w.id())) {
+                ids.add(w.id());
+            }
+        }
+        Map<String, String> sources = new HashMap<>();
+        if (ids.isEmpty()) {
+            return new UpdateBases(ids, sources, null);
+        }
+        Map<String, InfinoNative.Doc> docs;
+        try {
+            docs = read.apply(ids);
+        } catch (InfinoNative.InfinoException e) {
+            return new UpdateBases(ids, sources, e);
+        }
+        for (String id : ids) {
+            InfinoNative.Doc doc = docs.get(id);
+            sources.put(id, doc == null ? null : doc.source());
+        }
+        return new UpdateBases(ids, sources, null);
+    }
+
+    /**
      * Write the batch: the rows of ids the table already holds replace
      * those rows in the same mutation as the append (so a failed write
      * leaves the old rows), ids whose last write is a delete are tombstoned
@@ -704,6 +767,8 @@ public final class InfinoWriter {
         }
         Set<String> existed;
         Map<String, Long> stored;
+        // The document each update's id stands at in the table, read for all the batch's updates at once.
+        UpdateBases bases;
         boolean latest;
         long latestSet;
         try {
@@ -739,6 +804,16 @@ public final class InfinoWriter {
                 stored = Map.of();
                 existed = latest ? InfinoNative.existingOsidsLatest(table, lookups) : InfinoNative.existingOsids(table, lookups);
             }
+            List<Write> writes = new ArrayList<>();
+            for (Staged s : staged) {
+                for (Outcome o : s.waiter().outcomes()) {
+                    if (o.write() != null) {
+                        writes.add(o.write());
+                    }
+                }
+            }
+            final boolean readLatest = latest;
+            bases = updateBases(writes, existed, ids -> InfinoNative.docsOf(table, ids, readLatest));
         } catch (RuntimeException e) {
             // The handles never reached the engine: released here, once.
             for (Staged s : staged) {
@@ -795,6 +870,7 @@ public final class InfinoWriter {
                             // append writes its id.
                             try {
                                 String base = documents.containsKey(w.id()) ? documents.get(w.id()) : current == null ? null
+                                    : bases.read(w.id()) ? bases.base(w.id())
                                     : latest ? InfinoNative.getSourceLatest(table, w.id())
                                     : InfinoNative.getSourceFresh(table, w.id());
                                 String document = null;
@@ -916,6 +992,8 @@ public final class InfinoWriter {
         } finally {
             // A read after the write must see the table, not a prefetched copy.
             InfinoNative.forgetSources(table, last.keySet());
+            // And on the hosted service, not a snapshot from before the append.
+            InfinoReadWindow.committed(table, new HashSet<>(last.keySet()));
         }
         Map<String, InfinoNative.PreparedFailure> refused = appended.refused();
         if (latest && appended.committed()) {
@@ -941,7 +1019,12 @@ public final class InfinoWriter {
             return new Applied(refused, written, Set.copyOf(tombstones), notSent);
         }
         if (!tombstones.isEmpty()) {
-            int rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            int rc;
+            try {
+                rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            } finally {
+                InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+            }
             if (rc != 0) {
                 RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
                 log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
