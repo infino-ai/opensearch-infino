@@ -11,7 +11,10 @@
 # a cardinality is refused with both types named: stock counts each kind's
 # values apart, which one answer over the rows read as one cannot do. A
 # .keyword sub-field one index has and another index's plain field of the
-# same name is refused too, as the union reads one column per name.
+# same name is refused too, as the union reads one column per name. The
+# last cases follow a failed index further, as stock does: a scroll's later
+# pages leave it out, a repeated request reports its failure again, and a
+# search that does not take a partial answer fails whole.
 ---
 "Panels over a mapped and a dynamically mapped index, a Lucene twin":
   - skip:
@@ -661,3 +664,453 @@
   - match: { aggregations.s.value: 5.5 }
   - match: { aggregations.p.values.0\.0: 5.0 }
   - match: { aggregations.p.values.100\.0: 6.0 }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, a Lucene twin":
+  - do:
+      indices.create:
+        index: amp_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_luc, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_luc, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_luc, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_luc, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_luc, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_luc, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_luc }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_luc }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_luc"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_luc,amp_b_luc", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, default mode":
+  - do:
+      indices.create:
+        index: amp_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_def, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_def, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_def, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_def, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_def, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_def, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_def }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_def }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_def"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_def,amp_b_def", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, proxy mode":
+  - do:
+      indices.create:
+        index: amp_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_prx, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_prx, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_prx, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_prx, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_prx, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_prx, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_prx }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_prx }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_prx"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_prx,amp_b_prx", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
