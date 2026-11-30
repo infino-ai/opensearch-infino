@@ -486,18 +486,6 @@ public final class InfinoSearch {
         }
     }
 
-    /** The ids of the first {@code end} rows of a page, in order. */
-    static List<String> pageIds(List<Map<String, Object>> rows, int end) {
-        List<String> ids = new ArrayList<>(end);
-        for (int i = 0; i < end; i++) {
-            Object id = rows.get(i).get(InfinoQueryTranslator.OSID);
-            if (id != null) {
-                ids.add(id.toString());
-            }
-        }
-        return ids;
-    }
-
     /** One scripted field of the request: its name and its expression, selected under {@code alias}. */
     record ScriptedField(String name, String expr, String alias) {}
 
@@ -1276,9 +1264,12 @@ public final class InfinoSearch {
         // field's space type; one the table cannot score is refused before the search.
         String space = stockKnn ? InfinoStockKnn.spaceType(mapping(index), plan.vector().vectorColumn()) : null;
         boolean seqNoAndPrimaryTerm = Boolean.TRUE.equals(source.seqNoAndPrimaryTerm());
-        // A vector hit's sequence number, by id, when the request asks for it: the
-        // vector entry points return ids and scores only.
-        Map<String, Long> vectorSeqs = Map.of();
+        // Whether the hits carry their sequence numbers and versions, read with the
+        // page itself: the request asks for either.
+        boolean numbered = seqNoAndPrimaryTerm || Boolean.TRUE.equals(source.version());
+        // A vector hit's sequence number and version, by id, when the request asks for
+        // them: the vector entry points return ids and scores only.
+        Map<String, InfinoNative.Stored> vectorNumbers = Map.of();
         boolean exact = trackTotal(source);
         // Every count of this page's total stops where track_total_hits needs it to (see countCap).
         long cap = capTotal ? countCap(source) : Long.MAX_VALUE;
@@ -1286,7 +1277,7 @@ public final class InfinoSearch {
         // a total of 0 plans no page at all.
         boolean firstCount = plan.vector() == null
             && size > 0
-            && !(bareRanked(plan) && !seqNoAndPrimaryTerm)
+            && !(bareRanked(plan) && !numbered)
             && countsFirst(source, count, scoredPage(plan));
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
@@ -1318,9 +1309,9 @@ public final class InfinoSearch {
                     rows = InfinoNative.rows(json);
                 }
                 knnDistance = !v.hybrid();
-                if (seqNoAndPrimaryTerm) {
+                if (numbered) {
                     // The vector entry points return ids, scores and sources; the page's
-                    // sequence numbers come in one statement.
+                    // sequence numbers and versions come in one statement.
                     List<String> ids = new ArrayList<>();
                     for (int i = from; i < Math.min(rows.size(), fetch); i++) {
                         Object id = rows.get(i).get(InfinoQueryTranslator.OSID);
@@ -1328,19 +1319,19 @@ public final class InfinoSearch {
                             ids.add(id.toString());
                         }
                     }
-                    vectorSeqs = InfinoNative.storedSeqs(plan.table(), ids);
+                    vectorNumbers = InfinoNative.stored(plan.table(), ids, false);
                 }
-            } else if (bareRanked(plan) && !seqNoAndPrimaryTerm) {
+            } else if (bareRanked(plan) && !numbered) {
                 // A text query and nothing else: the engine's BM25 call returns
                 // the page with its sources, so no statement is planned for it. It
-                // returns no sequence numbers, so a request for them takes the hit statement.
+                // returns no sequence numbers or versions, so a request for them takes the hit statement.
                 TextClause text = q.ranked();
                 rows = InfinoNative.bm25Hits(plan.table(), text.column(), text.query(), text.mode(), fetch);
             } else {
                 CountedRows read = countedRows(
                     firstCount,
                     () -> total(plan, cap),
-                    () -> hitRows(plan, source, fetch, seqNoAndPrimaryTerm, resumed, unsourcedRows, chosen)
+                    () -> hitRows(plan, source, fetch, numbered, resumed, unsourcedRows, chosen)
                 );
                 rows = read.rows();
                 counted = read.total();
@@ -1390,11 +1381,6 @@ public final class InfinoSearch {
         // in the fields' order, with no score: its hits' scores are read
         // apart (see scoresBesideSort), for the rows a window can hold.
         boolean tracked = scoresBesideSort(plan, source);
-        // The version each hit's row stores, read in one probe for the page when the request
-        // asks for versions; a table that keeps none (an attached one) reports 1.
-        Map<String, InfinoNative.Stored> versions = version && InfinoNative.columns(plan.table()).containsKey(InfinoQueryTranslator.VER)
-            ? InfinoNative.stored(plan.table(), pageIds(rows, end), false)
-            : Map.of();
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
         int unsourced = 0;
@@ -1450,13 +1436,14 @@ public final class InfinoSearch {
             // The sequence number and version the document was written under, and the
             // primary term the table reports (see InfinoDocumentVersion).
             if (version) {
-                InfinoNative.Stored at = versions.get(id.toString());
-                h.version(at == null ? InfinoDocumentVersion.VERSION : at.version());
+                // Read with the page; a table that keeps no versions (an attached one) reports 1.
+                InfinoNative.Stored at = plan.vector() != null ? vectorNumbers.get(id.toString()) : null;
+                h.version(at != null ? at.version() : InfinoNative.version(row.get(InfinoQueryTranslator.VER)));
             }
             if (seqNoAndPrimaryTerm) {
                 h.setSeqNo(
                     plan.vector() != null
-                        ? vectorSeqs.getOrDefault(id.toString(), InfinoDocumentVersion.UNTRACKED_SEQ_NO)
+                        ? (vectorNumbers.containsKey(id.toString()) ? vectorNumbers.get(id.toString()).seq() : InfinoDocumentVersion.UNTRACKED_SEQ_NO)
                         : InfinoNative.seq(row.get(InfinoQueryTranslator.SEQ))
                 );
                 h.setPrimaryTerm(InfinoDocumentVersion.PRIMARY_TERM);
@@ -1917,7 +1904,7 @@ public final class InfinoSearch {
     static String unsortedStatement(Plan plan, int fetch, boolean withSeq, boolean withSource) {
         String hit = InfinoQueryTranslator.OSID
             + (withSource ? ", " + InfinoQueryTranslator.SOURCE : "")
-            + (withSeq ? ", " + InfinoQueryTranslator.SEQ : "");
+            + (withSeq ? ", " + numberColumns(plan) : "");
         Unranked read = unranked(plan.query(), plan.hitWhere());
         String order = read.scansTable(plan.query().table()) ? "" : " ORDER BY " + ROW_ID_ORDER;
         return "SELECT " + hit + " FROM " + read.from() + " WHERE " + read.where() + order + " LIMIT " + fetch;
@@ -1993,6 +1980,21 @@ public final class InfinoSearch {
         return !first.name().equals(InfinoSql.ROW_ID) && !first.nullsFirst() && !first.noneMissing();
     }
 
+    /** Whether the plan's table keeps each document's version ({@link InfinoQueryTranslator#VER}); an attached table does not. */
+    static boolean keepsVersions(Plan plan) {
+        return plan.cols().containsKey(InfinoQueryTranslator.VER);
+    }
+
+    /**
+     * The columns a hit reads beside its id when the request asks for
+     * sequence numbers or versions: the sequence number, and the version
+     * where the table keeps one, read in the page's own statement so a hit's
+     * source and numbers come from one commit.
+     */
+    static String numberColumns(Plan plan) {
+        return keepsVersions(plan) ? InfinoQueryTranslator.SEQ + ", " + InfinoQueryTranslator.VER : InfinoQueryTranslator.SEQ;
+    }
+
     /**
      * {@code base}, or that with as many leading underscores as it takes to
      * be a name no column, sort or scripted field of the plan selects or
@@ -2004,6 +2006,7 @@ public final class InfinoSearch {
         taken.add(InfinoQueryTranslator.OSID);
         taken.add(InfinoQueryTranslator.SOURCE);
         taken.add(InfinoQueryTranslator.SEQ);
+        taken.add(InfinoQueryTranslator.VER);
         for (SortSpec s : plan.sorts()) {
             taken.add(s.name());
         }
@@ -2040,7 +2043,7 @@ public final class InfinoSearch {
             hit.append(", ").append(InfinoQueryTranslator.SOURCE);
         }
         if (withSeq) {
-            hit.append(", ").append(InfinoQueryTranslator.SEQ);
+            hit.append(", ").append(numberColumns(plan));
         }
         for (SortSpec s : plan.sorts()) {
             if (s.name().equals(InfinoQueryTranslator.OSID) || s.isScore()) {
@@ -2183,7 +2186,7 @@ public final class InfinoSearch {
         Translation q = plan.query();
         String filter = acrossFilter(plan);
         return "SELECT " + InfinoQueryTranslator.OSID + ", score, " + InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " AS infino_row"
-            + (withSeq ? ", " + InfinoQueryTranslator.SEQ : "") + " FROM " + q.rankedFrom(q.scoring().across(), fetch)
+            + (withSeq ? ", " + numberColumns(plan) : "") + " FROM " + q.rankedFrom(q.scoring().across(), fetch)
             + (InfinoQueryTranslator.ALL.equals(filter) ? "" : " WHERE " + filter) + " ORDER BY score DESC, infino_row ASC LIMIT " + fetch;
     }
 
@@ -2246,6 +2249,9 @@ public final class InfinoSearch {
         }
         if (withSeq) {
             names.add(InfinoQueryTranslator.SEQ);
+            if (keepsVersions(plan)) {
+                names.add(InfinoQueryTranslator.VER);
+            }
         }
         // The fields' order among hits that tie on the score, by the aliases the hits select them under.
         List<String> fieldOrder = new ArrayList<>();

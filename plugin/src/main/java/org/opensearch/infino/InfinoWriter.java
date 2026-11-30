@@ -1044,53 +1044,56 @@ public final class InfinoWriter {
         if (latest && appended.committed()) {
             readsCaughtUp(batch, latestSet);
         }
-        // The deletes are a mutation of their own after the append, which has
-        // committed by now: when they fail, the appended writes are answered as
-        // written and only the deletes as failed, so a client retries just those,
-        // and a delete retried removes what it names.
-        RestStatus ended = endedBy(refused);
-        if (!tombstones.isEmpty() && ended != null) {
-            // The hosted service ended the append (a rate limit, or no answer): the
-            // deletes would meet the same service, so they are not sent, and are
-            // answered with the append's status for the client to send again.
-            remember(batch, last.values(), written, refused, Set.copyOf(tombstones), now, gcNanos);
-            boolean unanswered = ended == RestStatus.SERVICE_UNAVAILABLE;
-            RuntimeException notSent = new InfinoNative.InfinoException(
-                "[infino] delete of " + tombstones.size() + " ids from " + table + " was not sent: the hosted service "
-                    + (unanswered ? "did not answer the append before it" : "turned the append before it away for the account's request rate")
-                    + "; try again later",
-                ended,
-                unanswered
-            );
-            return new Applied(refused, written, Set.copyOf(tombstones), notSent);
+        try {
+            // The deletes are a mutation of their own after the append, which has
+            // committed by now: when they fail, the appended writes are answered as
+            // written and only the deletes as failed, so a client retries just those,
+            // and a delete retried removes what it names.
+            RestStatus ended = endedBy(refused);
+            if (!tombstones.isEmpty() && ended != null) {
+                // The hosted service ended the append (a rate limit, or no answer): the
+                // deletes would meet the same service, so they are not sent, and are
+                // answered with the append's status for the client to send again.
+                boolean unanswered = ended == RestStatus.SERVICE_UNAVAILABLE;
+                RuntimeException notSent = new InfinoNative.InfinoException(
+                    "[infino] delete of " + tombstones.size() + " ids from " + table + " was not sent: the hosted service "
+                        + (unanswered ? "did not answer the append before it" : "turned the append before it away for the account's request rate")
+                        + "; try again later",
+                    ended,
+                    unanswered
+                );
+                return new Applied(refused, written, Set.copyOf(tombstones), notSent);
+            }
+            if (!tombstones.isEmpty()) {
+                int rc;
+                try {
+                    rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+                } finally {
+                    InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+                }
+                if (rc != 0) {
+                    RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
+                    log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
+                    return new Applied(refused, written, Set.copyOf(tombstones), failed);
+                }
+                if (latest) {
+                    readsCaughtUp(batch, latestSet);
+                }
+            }
+            return new Applied(refused, written, Set.of(), null);
+        } finally {
+            // Whether or not the deletes landed: a remembered version is read only for an
+            // id the table holds no row for, so a delete that did not land leaves its row,
+            // whose stored version is read instead.
+            remember(batch, last.values(), written, refused, now, gcNanos);
         }
-        if (!tombstones.isEmpty()) {
-            int rc;
-            try {
-                rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
-            } finally {
-                InfinoReadWindow.committed(table, new HashSet<>(tombstones));
-            }
-            if (rc != 0) {
-                remember(batch, last.values(), written, refused, Set.copyOf(tombstones), now, gcNanos);
-                RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
-                log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
-                return new Applied(refused, written, Set.copyOf(tombstones), failed);
-            }
-            if (latest) {
-                readsCaughtUp(batch, latestSet);
-            }
-        }
-        remember(batch, last.values(), written, refused, Set.of(), now, gcNanos);
-        return new Applied(refused, written, Set.of(), null);
     }
 
     /**
      * After an append: remember the version each id the batch deleted stands
      * at ({@link Batch#deletedVersions}), and forget it for an id the batch
      * wrote again, whose row now holds its version. A write the bridge
-     * refused ({@code refused}), or a delete that did not land
-     * ({@code undeleted}), changed nothing. Sweeps the deletes past
+     * refused ({@code refused}) changed nothing. Sweeps the deletes past
      * {@code gcNanos} once the batch remembers many.
      */
     private static void remember(
@@ -1098,7 +1101,6 @@ public final class InfinoWriter {
         Collection<Outcome> last,
         Map<Outcome, Written> written,
         Map<String, InfinoNative.PreparedFailure> refused,
-        Set<String> undeleted,
         long now,
         long gcNanos
     ) {
@@ -1106,7 +1108,7 @@ public final class InfinoWriter {
             for (Outcome o : last) {
                 String id = o.write().id();
                 Written done = written.get(o);
-                if (refused.containsKey(id) || undeleted.contains(id)) {
+                if (refused.containsKey(id)) {
                     continue;
                 }
                 if (o.write().deletes() || done.deleted()) {

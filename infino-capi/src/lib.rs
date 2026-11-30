@@ -6256,8 +6256,9 @@ fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
 /// in the same mutation. `seqs` (null for none) holds `seqs_count` sequence
 /// numbers, one per document of every batch, batch after batch in order: the
 /// number each document is written under. `versions` (null for none) holds
-/// as many versions, read only when `seqs` is given: the `_version` each
-/// document is written at, kept in [`VER`]. Returns
+/// `versions_count` versions, as many as `seqs` holds and only beside them:
+/// the `_version` each document is written at, kept in [`VER`]; any other
+/// count writes nothing. Returns
 /// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..}]}`,
 /// where `b` indexes `prepared`, `i` the documents of that batch,
 /// `permanent` says every later try is refused the same way ([`NotTaken`]),
@@ -6278,6 +6279,7 @@ pub unsafe extern "C" fn infino_append_prepared(
     seqs: *const i64,
     seqs_count: c_int,
     versions: *const i64,
+    versions_count: c_int,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         if prepared.is_null() || count <= 0 {
@@ -6317,8 +6319,12 @@ pub unsafe extern "C" fn infino_append_prepared(
             per_document(unsafe { std::slice::from_raw_parts(seqs, n) }, &owned)
         };
         // A version for each document wherever a sequence number is given.
-        let per_batch_versions: Vec<Vec<i64>> = if versions.is_null() || per_batch.is_empty() {
+        let per_batch_versions: Vec<Vec<i64>> = if versions.is_null() || versions_count <= 0 {
             Vec::new()
+        } else if per_batch.is_empty() || versions_count as usize != n {
+            return err_json(&format!(
+                "{versions_count} versions for {n} documents and {seqs_count} sequence numbers"
+            ));
         } else {
             per_document(unsafe { std::slice::from_raw_parts(versions, n) }, &owned)
         };
@@ -9288,6 +9294,7 @@ mod tests {
                 ptr::null(),
                 0,
                 ptr::null(),
+                0,
             )
         });
         assert!(out.contains(refused), "{out}");
@@ -10130,6 +10137,7 @@ mod tests {
                 ptr::null(),
                 0,
                 ptr::null(),
+                0,
             )
         });
         assert!(out.contains("\"ok\":2"), "{out}");
@@ -11392,6 +11400,7 @@ mod tests {
                 } else {
                     versions.as_ptr()
                 },
+                versions.len() as c_int,
             )
         });
         serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
@@ -11819,6 +11828,11 @@ mod tests {
         assert_eq!(out["ok"], 1, "{out}");
         let doc = get_doc(h, "v1");
         assert_eq!((doc["seq"].clone(), doc["version"].clone()), (json!(9), json!(2)), "{doc}");
+        // A count of versions that does not match the documents writes nothing.
+        let miscounted = prepared(h, &[("v3", r#"{"level":"info","status":5}"#)]);
+        let out = append_with_versions(h, &[miscounted], &[], &[10], &[3, 4]);
+        assert!(out.get("error").is_some(), "{out}");
+        assert_eq!(get_doc(h, "v3"), Value::Null);
         close(h);
     }
 
@@ -14256,7 +14270,7 @@ mod tests {
 
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null())
+            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");
@@ -14282,6 +14296,7 @@ mod tests {
                 ptr::null(),
                 0,
                 ptr::null(),
+                0,
             )
         });
         let out: Value = serde_json::from_str(&out).unwrap();
@@ -14524,7 +14539,7 @@ mod tests {
         let append = |h: *mut Bridge| -> Value {
             let p = prepare_logs(h, &ids);
             let out = take(unsafe {
-                infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null())
+                infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
             });
             serde_json::from_str(&out).unwrap()
         };
@@ -14573,7 +14588,7 @@ mod tests {
             appends_answered(&[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, SERVICE_UNAVAILABLE]);
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null())
+            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");

@@ -1786,7 +1786,7 @@ public final class InfinoNative {
         Map<String, Object> out;
         try {
             out = object(
-                takeOrThrow(lib.infino_append_prepared(conn, name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions))
+                takeOrThrow(lib.infino_append_prepared(conn, name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
             );
         } finally {
             InfinoRequestCache.changed(name);
