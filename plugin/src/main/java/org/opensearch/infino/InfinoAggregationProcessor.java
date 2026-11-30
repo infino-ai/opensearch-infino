@@ -123,13 +123,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -764,7 +764,8 @@ public class InfinoAggregationProcessor {
         ClusterService clusters = InfinoServices.clusterService();
         if (clusters != null) {
             Metadata metadata = clusters.state().metadata();
-            for (String index : new LinkedHashSet<>(indices)) {
+            // Sorted, so the message names the types in the same order on every run.
+            for (String index : new TreeSet<>(indices)) {
                 IndexMetadata md = metadata.index(index);
                 Map<String, Object> mapped = md == null ? null : InfinoSearchChecks.field(InfinoSearchChecks.properties(md.mapping()), field);
                 if (mapped != null) {
