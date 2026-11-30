@@ -11,14 +11,18 @@ import org.opensearch.index.query.Operator;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
+import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoQueryTranslator.Translation;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /** The SQL a query-DSL tree translates to, over a log table's columns. */
 public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
@@ -252,7 +256,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /** As {@link #sortedPlan(Translation, java.util.List)}, over {@code cols} and with {@code postWhere} (null for none). */
     private static InfinoSearch.Plan sortedPlan(Map<String, Column> cols, Translation t, java.util.List<InfinoSearch.SortSpec> sorts, String postWhere) {
-        java.util.List<InfinoSearch.SortSpec> all = new java.util.ArrayList<>(sorts);
+        java.util.List<InfinoSearch.SortSpec> all = new ArrayList<>(sorts);
         all.add(InfinoSearch.SortSpec.rowId());
         return new InfinoSearch.Plan(TABLE, cols, t, all, null, postWhere, null, null, java.util.List.of(), InfinoAccess.NONE, NOW);
     }
@@ -357,7 +361,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /** A match_all over {@code sorts} then the row id, continuing after {@code after}, under {@code collapse}. */
     private static InfinoSearch.Plan afterSorted(java.util.List<InfinoSearch.SortSpec> sorts, Object[] after, Column collapse) {
-        java.util.List<InfinoSearch.SortSpec> all = new java.util.ArrayList<>(sorts);
+        java.util.List<InfinoSearch.SortSpec> all = new ArrayList<>(sorts);
         all.add(InfinoSearch.SortSpec.rowId());
         return new InfinoSearch.Plan(
             TABLE,
@@ -411,7 +415,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {
         // The sort selects the stand-in under the column's name; the collapse value is the column's own.
-        java.util.List<InfinoSearch.SortSpec> sorts = new java.util.ArrayList<>(statusSort(org.opensearch.search.sort.SortOrder.DESC, 3));
+        java.util.List<InfinoSearch.SortSpec> sorts = new ArrayList<>(statusSort(org.opensearch.search.sort.SortOrder.DESC, 3));
         sorts.add(InfinoSearch.SortSpec.rowId());
         InfinoSearch.Plan plan = new InfinoSearch.Plan(
             TABLE,
@@ -2445,7 +2449,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.matchQuery("flag", "true"),
             QueryBuilders.termQuery("tag", "x")
         )) {
-            java.util.List<String> statements = new java.util.ArrayList<>();
+            java.util.List<String> statements = new ArrayList<>();
             BoolQueryBuilder b = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(term);
             Translation t = InfinoQueryTranslator.translate(b, bm25TermColumns(), TABLE, NOW, counts(statements, 5, 3));
             InfinoQueryTranslator.Scoring s = t.scoring();
@@ -2457,7 +2461,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertTrue(statements.get(0), statements.get(0).endsWith(" THEN 1 ELSE 0 END) AS infino_hits FROM \"os_logs_0\""));
         }
         // In must it adds the same to every hit; a boost scales it.
-        java.util.List<String> statements = new java.util.ArrayList<>();
+        java.util.List<String> statements = new ArrayList<>();
         BoolQueryBuilder b = QueryBuilders.boolQuery().must(QueryBuilders.termQuery("flag", true).boost(2));
         Translation t = InfinoQueryTranslator.translate(b, bm25TermColumns(), TABLE, NOW, counts(statements, 5, 3));
         assertEquals(2 * 0.244998, t.scoring().offset(), 1e-5);
@@ -2488,7 +2492,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.termQuery("flag", true),
             QueryBuilders.termQuery("tag", "x").boost(2)
         )) {
-            java.util.List<String> statements = new java.util.ArrayList<>();
+            java.util.List<String> statements = new ArrayList<>();
             BoolQueryBuilder b = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(term);
             Translation t = InfinoQueryTranslator.translate(b, cols, TABLE, NOW, counts(statements, 5, 3));
             assertEquals(term.toString(), java.util.List.of((double) term.boost()), t.scoring().bonuses().get(0).values());
@@ -2542,7 +2546,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         Map<String, Column> cols = bm25TermColumns();
         cols.put("flag[]", Column.list("flag[]", "bool"));
         BoolQueryBuilder b = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.termQuery("flag", true));
-        assertAlikeUnrankable(InfinoQueryTranslator.translate(b, cols, TABLE, NOW, counts(new java.util.ArrayList<>(), 5, 3)).scoring());
+        assertAlikeUnrankable(InfinoQueryTranslator.translate(b, cols, TABLE, NOW, counts(new ArrayList<>(), 5, 3)).scoring());
 
         Map<String, Column> orders = orderColumns();
         orders.put("items.gift", new Column("items.gift", "bool", false, false));
@@ -2680,7 +2684,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * else the narrowing asks, so the entry check alone decides; {@code whole}, every one given.
      */
     private static final class Rows implements java.util.function.Function<String, java.util.List<Map<String, Object>>> {
-        final java.util.List<String> statements = new java.util.ArrayList<>();
+        final java.util.List<String> statements = new ArrayList<>();
         final Map<String, String> docs;
         final boolean whole;
 
@@ -2696,7 +2700,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         @Override
         public java.util.List<Map<String, Object>> apply(String sql) {
             statements.add(sql);
-            java.util.List<Map<String, Object>> out = new java.util.ArrayList<>();
+            java.util.List<Map<String, Object>> out = new ArrayList<>();
             for (Map.Entry<String, String> doc : docs.entrySet()) {
                 if (!whole && (doc.getValue().contains("\"references\":[]") || !doc.getValue().contains("\"references\""))) {
                     continue;
@@ -2987,6 +2991,246 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // _source cannot be searched, as stock says.
         QueryShardException source = expectThrows(QueryShardException.class, () -> translate(QueryBuilders.existsQuery("_source")));
         assertEquals("The _source field is not searchable", source.getMessage());
+    }
+
+    /** A match_phrase_prefix's pattern over {@code words} on a column, as the translator writes it. */
+    private static String phrasePrefixLike(String column, String... words) {
+        String first = "(?i:" + words[0].replace(".", "\\.") + ")";
+        return "(regexp_like(" + column + ", '" + first.replace("'", "''") + "') AND regexp_like(" + column + ", '"
+            + InfinoQueryTranslator.phrasePrefixPattern(List.of(words)).replace("'", "''") + "'))";
+    }
+
+    /**
+     * A match_phrase_prefix on a text column: one word is the prefix of a word; several are the
+     * leading words as a phrase and the whole run as a pattern, the last word open.
+     */
+    public void testMatchPhrasePrefixOnATextColumn() {
+        // One word, as the start of a token; the standard tokenizer drops the punctuation.
+        assertEquals(phrasePrefixLike("\"message\"", "dis"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "dis")).where());
+        assertEquals(phrasePrefixLike("\"message\"", "logs"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "logs-")).where());
+        // Slop over one word changes nothing, as in stock.
+        assertEquals(phrasePrefixLike("\"message\"", "Dis"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "Dis").slop(2)).where());
+        Translation t = translate(QueryBuilders.matchPhrasePrefixQuery("message", "disk fu"));
+        assertEquals(
+            "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"disk\"', 'and')) AND " + phrasePrefixLike("\"message\"", "disk", "fu") + ")",
+            t.where()
+        );
+        // It is never the clause the hits rank by: stock scores the words the last one expands to.
+        assertNull(t.principal());
+        assertTrue(t.scoring().unrankable());
+        t = translate(QueryBuilders.matchPhrasePrefixQuery("message", "node 3 dis"));
+        assertEquals(
+            "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"node 3\"', 'and')) AND " + phrasePrefixLike("\"message\"", "node", "3", "dis") + ")",
+            t.where()
+        );
+        // An underscore stays inside a word, to both analyzers and to the pattern.
+        assertEquals(phrasePrefixLike("\"message\"", "sample_da"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "sample_da")).where());
+        assertEquals(
+            "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"web_traffic\"', 'and')) AND "
+                + phrasePrefixLike("\"message\"", "web_traffic", "sam")
+                + ")",
+            translate(QueryBuilders.matchPhrasePrefixQuery("message", "web_traffic sam")).where()
+        );
+        // A word UAX #29 joins with a dot, an apostrophe or a colon is one word, as Dashboards sends
+        // `filebeat-7.10` for a search of `filebeat-7.10*`.
+        assertEquals(
+            "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"filebeat\"', 'and')) AND " + phrasePrefixLike("\"message\"", "filebeat", "7.10") + ")",
+            translate(QueryBuilders.matchPhrasePrefixQuery("message", "filebeat-7.10")).where()
+        );
+        assertEquals(phrasePrefixLike("\"message\"", "nginx.access"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "nginx.access")).where());
+        assertEquals(
+            "(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"O''Reilly\"', 'and')) AND " + phrasePrefixLike("\"message\"", "O'Reilly", "bo") + ")",
+            translate(QueryBuilders.matchPhrasePrefixQuery("message", "O'Reilly bo")).where()
+        );
+        assertTrue(InfinoQueryTranslator.phrasePrefixPattern(List.of("filebeat", "7.10")).endsWith("(?i:7\\.10)"));
+        // Only the words ignore case, and no class spans every word character: the engine compiles
+        // the pattern for each batch of rows, and such a class costs several times the rest.
+        String pattern = InfinoQueryTranslator.phrasePrefixPattern(List.of("my", "dash"));
+        assertFalse(pattern, pattern.contains("\\w") || pattern.contains("\\p{Alphabetic}") || pattern.startsWith("(?i)"));
+        // No word: zero_terms_query decides, none by default.
+        assertEquals("1=0", translate(QueryBuilders.matchPhrasePrefixQuery("message", "-- !")).where());
+        assertEquals(
+            "1=1",
+            translate(QueryBuilders.matchPhrasePrefixQuery("message", "").zeroTermsQuery(ZeroTermsQuery.ALL)).where()
+        );
+        // An unmapped field matches nothing; the standard analyzer named is the one read anyway.
+        assertEquals("1=0", translate(QueryBuilders.matchPhrasePrefixQuery("nope", "dis")).where());
+        assertEquals(phrasePrefixLike("\"message\"", "dis"), translate(QueryBuilders.matchPhrasePrefixQuery("message", "dis").analyzer("standard")).where());
+        // Inside a bool should beside a simple_query_string, as Dashboards' saved-object search sends it.
+        t = translate(
+            QueryBuilders.boolQuery()
+                .should(QueryBuilders.simpleQueryStringQuery("disk*").field("message"))
+                .should(QueryBuilders.matchPhrasePrefixQuery("message", "disk"))
+        );
+        assertNotNull(t);
+        assertTrue(t.where(), t.where().contains(phrasePrefixLike("\"message\"", "disk")));
+    }
+
+    /** Over several words, the run is a pattern on each of a field's values, so the words never span two of them. */
+    public void testMatchPhrasePrefixReadsEachValueOfAList() {
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        String where = InfinoQueryTranslator.translate(QueryBuilders.matchPhrasePrefixQuery("message", "disk fu"), cols, TABLE, NOW).where();
+        assertTrue(where, where.startsWith("(osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"disk\"', 'and')) AND ((\"message[]\" IS NULL AND (regexp_like(\"message\", "));
+        assertTrue(where, where.contains("unnest("));
+        // One word cannot span two values joined by a space.
+        assertEquals(
+            phrasePrefixLike("\"message\"", "dis"),
+            InfinoQueryTranslator.translate(QueryBuilders.matchPhrasePrefixQuery("message", "dis"), cols, TABLE, NOW).where()
+        );
+    }
+
+    /** Random texts the pattern is checked on: letters, digits, the joiners, an underscore, spaces, a dash, emoji and a flag. */
+    private static final String[] EXACT_PIECES = {
+        "a", "b", "d", "a", "b", "1", "0", "1", ".", "'", ":", ",", ";", "_", " ", " ", "-", "·", "’", "😀", "🇮🇳" };
+
+    /** Pieces UAX #29 joins to a word though a pattern reads them otherwise: there the table may only miss a hit, never add one. */
+    private static final String[] LOOSE_PIECES = { "­", "‍", "漢", "é", "́", "ไ" };
+
+    /** How many random texts each run of the pattern check reads. */
+    private static final int PATTERN_TEXTS = 3000;
+
+    /** The longest random text, in pieces. */
+    private static final int PATTERN_TEXT_PIECES = 12;
+
+    /** The most words a query of the pattern check has. */
+    private static final int PATTERN_QUERY_WORDS = 3;
+
+    /**
+     * The pattern finds the words where Lucene's standard tokenizer makes them adjacent tokens, the
+     * last one the start of a token, as stock's match_phrase_prefix reads a value: checked against
+     * the tokenizer itself on the cases a reviewer named and on random texts. Over letters, digits,
+     * the joiners, an underscore, emoji and a flag the two agree on every text; with a character
+     * UAX #29 reads through, or a letter of another script, the pattern never finds a hit stock does not.
+     */
+    public void testMatchPhrasePrefixPatternFindsWordsAsTheStandardTokenizerDoes() {
+        String[][] named = {
+            { "my.dashboard", "dash", "false" },
+            { "my.dashboard", "my.dash", "true" },
+            { "filebeat-7.10.2", "10", "false" },
+            { "filebeat-7.10.2", "filebeat-7.10", "true" },
+            { "filebeat-7.100", "filebeat-7.10", "true" },
+            { "o'reilly", "reilly", "false" },
+            { "o’reilly books", "o’rei", "true" },
+            { "nginx.access.log", "access", "false" },
+            { "nginx.access.log", "nginx.acc", "true" },
+            { "my notes on my.dashboard", "my dash", "false" },
+            { "my.  dashboard", "my dash", "true" },
+            { "dash 🇮🇳 board", "dash bo", "false" },
+            { "dash 😀 board", "dash bo", "false" },
+            { "dash 🇮🇳 board", "board", "true" },
+            { "my _ dashboard", "my dash", "true" },
+            { "my__dash", "my dash", "false" },
+            { "my_ dash", "my dash", "false" },
+            { "1,000 dashboards", "000", "false" },
+            { "10:30 dash", "30 da", "true" },
+            { "x.10 report", "x.10", "true" },
+            { "a·dash", "dash", "false" },
+            { "my:dashboard", "dash", "false" } };
+        for (String[] c : named) {
+            List<String> words = InfinoQueryTranslator.standardWords(c[1]);
+            assertEquals(c[0] + " / " + c[1], Boolean.parseBoolean(c[2]), stockPhrasePrefix(c[0], words));
+            assertEquals(c[0] + " / " + c[1], Boolean.parseBoolean(c[2]), patternFinds(words, c[0]));
+        }
+        for (int i = 0; i < PATTERN_TEXTS; i++) {
+            boolean loose = rarely();
+            String text = randomText(loose);
+            List<String> tokens = InfinoQueryTranslator.standardWords(text);
+            List<String> query;
+            if (tokens.isEmpty() || randomBoolean()) {
+                query = InfinoQueryTranslator.standardWords(randomText(false));
+            } else {
+                // Some of the text's own words, the last cut short, so a hit is likely.
+                int from = randomIntBetween(0, tokens.size() - 1);
+                int to = randomIntBetween(from + 1, Math.min(tokens.size(), from + PATTERN_QUERY_WORDS));
+                List<String> picked = new ArrayList<>(tokens.subList(from, to));
+                String last = picked.get(picked.size() - 1);
+                picked.set(picked.size() - 1, last.substring(0, randomIntBetween(1, last.length())));
+                query = InfinoQueryTranslator.standardWords(String.join(" ", picked));
+            }
+            if (query.isEmpty() || query.stream().anyMatch(w -> InfinoQueryTranslator.phrasePrefixWord(w) == false)) {
+                continue;
+            }
+            boolean stock = stockPhrasePrefix(text, query);
+            boolean table = patternFinds(query, text);
+            String what = "text [" + text + "] tokens " + tokens + " query " + query;
+            if (loose) {
+                assertFalse("extra hit: " + what, table && stock == false);
+            } else {
+                assertEquals(what, stock, table);
+            }
+        }
+    }
+
+    /** A random text of {@link #EXACT_PIECES}, or with {@link #LOOSE_PIECES} among them when {@code loose}. */
+    private static String randomText(boolean loose) {
+        StringBuilder out = new StringBuilder();
+        int pieces = randomIntBetween(1, PATTERN_TEXT_PIECES);
+        for (int i = 0; i < pieces; i++) {
+            out.append(loose && randomBoolean() ? randomFrom(LOOSE_PIECES) : randomFrom(EXACT_PIECES));
+        }
+        return out.toString();
+    }
+
+    /** Whether stock's match_phrase_prefix matches {@code text}: the words adjacent tokens of it, in order, the last a token's start. */
+    private static boolean stockPhrasePrefix(String text, List<String> words) {
+        List<String> tokens = InfinoQueryTranslator.standardWords(text);
+        int n = words.size();
+        for (int i = 0; i + n <= tokens.size(); i++) {
+            boolean match = true;
+            for (int j = 0; j < n && match; j++) {
+                String token = tokens.get(i + j).toLowerCase(Locale.ROOT);
+                String word = words.get(j).toLowerCase(Locale.ROOT);
+                match = j == n - 1 ? token.startsWith(word) : token.equals(word);
+            }
+            if (match) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the translator's pattern for {@code words} finds a match in {@code text}, read by
+     * Java's regular expressions as the engine reads it: Unicode classes and word boundaries, and
+     * Unicode case where the pattern ignores case. Java names the emoji property with an
+     * {@code Is} before it.
+     */
+    private static boolean patternFinds(List<String> words, String text) {
+        String regex = InfinoQueryTranslator.phrasePrefixPattern(words).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}");
+        return Pattern.compile(regex, Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS).matcher(text).find();
+    }
+
+    /** What stock refuses (a field that is not a text one) or the table would read otherwise is refused, never answered. */
+    public void testMatchPhrasePrefixRefusals() {
+        for (String field : new String[] { "level", "message.keyword", "status" }) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchPhrasePrefixQuery(field, "err")));
+            assertEquals("Can only use phrase prefix queries on text fields - not on [" + field + "]", e.getMessage());
+        }
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchPhrasePrefixQuery("message", "disk fu").slop(1))
+        );
+        assertEquals("[infino] match_phrase_prefix with slop over several words is not served: the token index finds the words adjacent only", e.getMessage());
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchPhrasePrefixQuery("message", "disk").analyzer("whitespace")));
+        assertEquals(
+            "[infino] match_phrase_prefix with analyzer [whitespace] is not served: the table reads the query's words with the standard analyzer",
+            e.getMessage()
+        );
+        for (String word : new String[] { "café", "漢", "a­b" }) {
+            e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchPhrasePrefixQuery("message", word)));
+            assertEquals(
+                "[infino] match_phrase_prefix on [message] is not served for the word ["
+                    + word
+                    + "]: only words of ASCII letters and digits, with _ . ' : , ; inside, are read as stock reads them",
+                e.getMessage()
+            );
+        }
+        // Inside a bool it is refused as well, not left out.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.matchPhrasePrefixQuery("level", "e")).should(QueryBuilders.termQuery("level", "x")))
+        );
     }
 
     /** A multi_match whose last term is a prefix is refused, as match_bool_prefix is, never answered as a plain match. */
