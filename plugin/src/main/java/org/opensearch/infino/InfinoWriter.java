@@ -975,6 +975,8 @@ public final class InfinoWriter {
         } finally {
             // A read after the write must see the table, not a prefetched copy.
             InfinoNative.forgetSources(table, last.keySet());
+            // And on the hosted service, not a snapshot from before the append.
+            InfinoReadWindow.committed(table, new HashSet<>(last.keySet()));
         }
         Map<String, InfinoNative.PreparedFailure> refused = appended.refused();
         if (latest && appended.committed()) {
@@ -1000,7 +1002,12 @@ public final class InfinoWriter {
             return new Applied(refused, written, Set.copyOf(tombstones), notSent);
         }
         if (!tombstones.isEmpty()) {
-            int rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            int rc;
+            try {
+                rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            } finally {
+                InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+            }
             if (rc != 0) {
                 RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
                 log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
