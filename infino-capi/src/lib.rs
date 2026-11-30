@@ -4515,8 +4515,8 @@ fn append_typed(
     values: &[Value],
 ) -> Result<(), InfinoError> {
     match typed_by {
-        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?),
-        None => table.append_rows(values),
+        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?, None),
+        None => table.append_rows(values, None),
     }
 }
 
@@ -5838,7 +5838,7 @@ fn append_prepared(
         if replaced.is_empty() {
             let _pass = gate.append();
             fresh_landed = landed(
-                noting_mismatch(waiting(|| table.append(batch)), &mut mismatch),
+                noting_mismatch(waiting(|| table.append(batch, None)), &mut mismatch),
                 &mut stop,
             );
             replaced_landed = true;
@@ -5869,7 +5869,7 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(waiting(|| table.append(&fresh)), &mut mismatch),
+                                noting_mismatch(waiting(|| table.append(&fresh, None)), &mut mismatch),
                                 &mut stop,
                             )
                         });
@@ -8948,7 +8948,7 @@ mod tests {
                 json!({"time": "2025-05-08T18:00:00", "title": "Pope \"Leo\" XIV", "hits": 9, "page_id": 7}),
                 json!({"time": "2025-05-08T19:00:00", "title": "India national team", "hits": 5, "page_id": null}),
                 json!({"time": "2025-05-08T20:00:00", "title": "India", "hits": 3, "page_id": 2}),
-            ])
+            ], None)
             .unwrap();
         let before = bridge.conn.open_table("plain").unwrap().schema();
         let out = attach_plain(
@@ -9092,7 +9092,7 @@ mod tests {
                 json!({"title": "India national team", "status": "in progress", "hits": 9}),
                 json!({"title": "India", "status": "progress in review", "hits": 5}),
                 json!({"title": "Pope Leo XIV", "status": "done", "hits": 3}),
-            ])
+            ], None)
             .unwrap();
     }
 
@@ -10715,7 +10715,7 @@ mod tests {
                 let batch = rows_to_batch(&values, &table_schema).unwrap();
                 t_rows_to_batch += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                table.append(&batch).unwrap();
+                table.append(&batch, None).unwrap();
                 t_append += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x / (BATCHES as f64 / 2.0) * 1000.0;
@@ -11808,7 +11808,7 @@ mod tests {
                 ]
             })
             .collect();
-        table.append_rows(&twice).expect("append twice");
+        table.append_rows(&twice, None).expect("append twice");
         let ids: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
         assert_eq!(id_runs(&ids, budget).len(), 3);
         let rows: Vec<(usize, Value)> = (0..12)
