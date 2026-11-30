@@ -29,7 +29,7 @@ crate-type = ["cdylib", "rlib"]
 # section, which grew a node's native memory with each commit. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { git = "https://github.com/infino-ai/infino", branch = "release-each-0.13.1", features = ["remote", "graph-index"] }
+infino = { version = "=0.13.1", features = ["remote", "graph-index"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"
