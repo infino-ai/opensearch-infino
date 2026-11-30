@@ -139,3 +139,51 @@ teardown:
         index: win
         body: { query: { match_phrase: { lang: en } } }
   - match: { count: 2 }
+
+---
+"A count of words over fields it does not name is held to the span":
+  # With no fields a word is compared with every keyword, number and date field, row by row
+  # where its column has no index of its own: a count of it reads the span as a listing does.
+  - do:
+      catch: /compares\sa\ssearch's\swords\swith\skeyword,\snumber\sand\sdate\sfields\sover\sat\smost\s\[1d\]\sof\s\[time\].*name\sthe\sfields\sto\ssearch/
+      count:
+        index: win
+        body: { query: { query_string: { query: pope } } }
+  - do:
+      catch: bad_request
+      count:
+        index: win
+        body: { query: { multi_match: { query: en } } }
+  - do:
+      catch: /asks\sfor\s\[730d\]/
+      search:
+        index: win
+        body: { size: 0, query: { bool: { must: { simple_query_string: { query: pope } }, filter: { range: { time: { gte: "2024-01-01T00:00:00Z", lte: "2025-12-31T00:00:00Z" } } } } } }
+
+  # Inside the span, or naming its fields, it is served.
+  - do:
+      count:
+        index: win
+        body: { query: { bool: { must: { query_string: { query: pope } }, filter: { range: { time: { gte: "2025-05-08T00:00:00Z", lte: "2025-05-09T00:00:00Z" } } } } } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: win
+        body: { query: { multi_match: { query: en, fields: [ lang ] } } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: win
+        body: { query: { query_string: { query: pope, fields: [ title ] } } }
+  - match: { count: 2 }
+
+  # Default fields that are text alone keep a count off the other fields, and it is served.
+  - do:
+      indices.put_settings:
+        index: win
+        body: { index.query.default_field: [ title ] }
+  - do:
+      count:
+        index: win
+        body: { query: { query_string: { query: pope } } }
+  - match: { count: 2 }
