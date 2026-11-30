@@ -128,7 +128,8 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
      * field is mapped, and the later writes of its id wait to go with it,
      * after it, rather than land first. Stock leaves a document an update
      * created and a later item deleted gone, and a document indexed after an
-     * update as the index request wrote it.
+     * update as the index request wrote it. Updates of one id that each add a
+     * field all land, each after the one before it.
      */
     public void testLaterWritesOfAnIdWaitForAnUpdateThatAddsAField() throws Exception {
         String index = "dyn_order_" + randomAlphaOfLength(RUN_NAME).toLowerCase(Locale.ROOT);
@@ -142,7 +143,7 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
         Map<String, Object> answer = call(
             "POST",
             "/" + index + "/_bulk?refresh=true",
-            "{\"update\":{\"_id\":\"x\"}}\n{" + script + ",\"upsert\":{\"n\":1}}\n{\"delete\":{\"_id\":\"x\"}}\n"
+            "{\"update\":{\"_id\":\"x\"}}\n{" + script + ",\"scripted_upsert\":true,\"upsert\":{\"n\":1}}\n{\"delete\":{\"_id\":\"x\"}}\n"
         );
         assertEquals(answer.toString(), false, answer.get("errors"));
         assertEquals(index + ": the update created x and the delete after it removed it", 0, hitsOf(index, "x").size());
@@ -157,6 +158,22 @@ public class InfinoConcurrentDynamicMappingIT extends InfinoRestTestCase {
         List<Map<String, Object>> hits = hitsOf(index, "y");
         assertEquals(1, hits.size());
         assertEquals(index + ": the index after the update wrote y", Map.of("n", 2), hits.get(0).get("_source"));
+
+        // Updates of one id that each add a field: each waits behind the one before it, and all land.
+        call("PUT", "/" + index + "/_doc/z?refresh=true", "{\"n\":1}");
+        StringBuilder chain = new StringBuilder();
+        for (String field : List.of("first", "second", "third")) {
+            chain.append("{\"update\":{\"_id\":\"z\"}}\n{").append(script.replace("note", field)).append("}\n");
+        }
+        answer = call("POST", "/" + index + "/_bulk?refresh=true", chain.toString());
+        assertEquals(answer.toString(), false, answer.get("errors"));
+        hits = hitsOf(index, "z");
+        assertEquals(1, hits.size());
+        assertEquals(
+            index + ": every update of z landed",
+            Map.of("n", 1, "first", "wool coat", "second", "wool coat", "third", "wool coat"),
+            hits.get(0).get("_source")
+        );
         call("DELETE", "/" + index, null);
     }
 

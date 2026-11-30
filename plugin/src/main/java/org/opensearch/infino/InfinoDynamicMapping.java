@@ -623,7 +623,7 @@ final class InfinoDynamicMapping {
      * no column for yet ({@link NotMappedYet}), so only such a document is
      * answered with a retryable refusal, and every other one is written.
      */
-    private static void awaitMappings(
+    static void awaitMappings(
         Map<String, Long> atLeast,
         long deadline,
         ClusterService clusters,

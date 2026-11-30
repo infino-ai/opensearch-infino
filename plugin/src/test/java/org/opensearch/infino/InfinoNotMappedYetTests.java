@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
@@ -13,15 +14,27 @@ import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.update.UpdateRequest;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -34,6 +47,12 @@ public class InfinoNotMappedYetTests extends OpenSearchTestCase {
     private static final ShardId SHARD = new ShardId(INDEX, "uuid", 0);
     /** The tries {@link InfinoBulkActionFilter#write} is given here, as a bulk is served. */
     private static final int TRIES = 3;
+    /** How long a test waits for a step that should take moments. */
+    private static final long WAIT_SECONDS = 10;
+    /** The mapping version the index's cluster state holds while a bulk waits for a newer one. */
+    private static final long HELD_VERSION = 1;
+    /** How long a bulk waits for a mapping no node applies, before it goes on. */
+    private static final long SHORT_WAIT_MILLIS = 100;
     /** The document an update made on a refused try, which the next try maps. */
     private static final String MADE = "{\"n\":1,\"note\":\"wool\"}";
 
@@ -90,6 +109,7 @@ public class InfinoNotMappedYetTests extends OpenSearchTestCase {
             new BulkItemResponse[bulk.requests().size()],
             Map.of(),
             TRIES,
+            false,
             System.nanoTime(),
             attempt,
             ActionListener.wrap(answer::set, e -> { throw new AssertionError(e); })
@@ -147,6 +167,159 @@ public class InfinoNotMappedYetTests extends OpenSearchTestCase {
         }
         for (int slot : new int[] { 0, 2, 4 }) {
             assertFalse(items[slot].isFailed());
+        }
+    }
+
+    /**
+     * A writer that maps as the bridge and the mapper do: an update whose
+     * field the mapping does not hold yet is refused with the document it
+     * made, and the later items of its id are held back, refused with no
+     * document; the next try maps the fields of the documents it is handed.
+     * Every other item is written. It records each call.
+     */
+    private static InfinoBulkActionFilter.Attempt mapping(Set<String> mapped, List<Call> calls) {
+        return (bulk, concrete, answered, made, listener) -> {
+            for (String document : made.values()) {
+                mapped.add(document);
+            }
+            int at = calls.size();
+            List<String> ids = new ArrayList<>();
+            Set<String> heldBack = new HashSet<>();
+            BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
+            for (int slot = 0; slot < items.length; slot++) {
+                DocWriteRequest<?> item = bulk.requests().get(slot);
+                ids.add(item.id());
+                String field = item instanceof UpdateRequest update ? update.doc().sourceAsMap().keySet().iterator().next() : null;
+                InfinoDynamicMapping.NotMappedYet refused = null;
+                if (heldBack.contains(item.id())) {
+                    refused = new InfinoDynamicMapping.NotMappedYet(InfinoWriter.heldBack(item.id()), null);
+                } else if (field != null && mapped.contains(field) == false) {
+                    refused = new InfinoDynamicMapping.NotMappedYet(
+                        InfinoNative.NOT_MAPPED_YET + "field [" + field + "] is not in the mapping its table was declared from",
+                        field
+                    );
+                    heldBack.add(item.id());
+                }
+                items[slot] = refused == null
+                    ? new BulkItemResponse(slot, item.opType(), new IndexResponse(SHARD, item.id(), at, 1, 1, true))
+                    : new BulkItemResponse(slot, item.opType(), new BulkItemResponse.Failure(INDEX, item.id(), refused, refused.status()));
+            }
+            calls.add(new Call(ids, Map.copyOf(made)));
+            listener.onResponse(new BulkResponse(items, 0));
+        };
+    }
+
+    /**
+     * Updates of one id that each add a field all land, in the bulk's order,
+     * though the later ones wait behind the first: each try maps one
+     * update's field and writes it, and such a try does not count against
+     * the tries. Before, the third update ran out of tries and was answered
+     * 429, while without the wait all three were mapped on the second try.
+     */
+    public void testAChainOfUpdatesOfOneIdThatEachAddAFieldAllLand() {
+        BulkRequest chain = new BulkRequest().add(new UpdateRequest(INDEX, "x").doc(Map.of("a", "wool")))
+            .add(new UpdateRequest(INDEX, "x").doc(Map.of("b", "silk")))
+            .add(new UpdateRequest(INDEX, "x").doc(Map.of("c", "linen")))
+            .add(new IndexRequest(INDEX).id("y").source(Map.of("n", 1)));
+        List<Call> calls = new ArrayList<>();
+        BulkResponse response = serve(chain, mapping(new HashSet<>(), calls));
+        for (BulkItemResponse item : response.getItems()) {
+            assertFalse(item.getFailureMessage(), item.isFailed());
+        }
+        assertEquals(List.of("x", "x", "x", "y"), calls.get(0).ids());
+        assertEquals(List.of("x", "x", "x"), calls.get(1).ids());
+        assertEquals(Map.of(0, "a"), calls.get(1).made());
+        assertEquals(List.of("x", "x"), calls.get(2).ids());
+        assertEquals(Map.of(0, "b"), calls.get(2).made());
+        assertEquals(List.of("x"), calls.get(3).ids());
+        assertEquals(Map.of(0, "c"), calls.get(3).made());
+        assertEquals(4, calls.size());
+        // Each update carries the answer of the try that wrote it: in the bulk's order.
+        BulkItemResponse[] items = response.getItems();
+        assertEquals(1, items[0].getResponse().getSeqNo());
+        assertEquals(2, items[1].getResponse().getSeqNo());
+        assertEquals(3, items[2].getResponse().getSeqNo());
+        assertEquals(0, items[3].getResponse().getSeqNo());
+    }
+
+    /**
+     * A chain whose fields are never mapped still ends: a try that writes
+     * none of the items sent again counts, and past the tries each is
+     * answered 429.
+     */
+    public void testAChainThatNeverLandsEndsAfterTheTries() {
+        BulkRequest chain = new BulkRequest().add(new UpdateRequest(INDEX, "x").doc(Map.of("a", "wool")))
+            .add(new UpdateRequest(INDEX, "x").doc(Map.of("b", "silk")));
+        List<Call> calls = new ArrayList<>();
+        // The fields handed back are dropped, so no try maps any of them.
+        InfinoBulkActionFilter.Attempt never = mapping(new HashSet<>(), calls);
+        BulkResponse response = serve(chain, (bulk, concrete, answered, made, listener) -> never.write(bulk, concrete, answered, Map.of(), listener));
+        assertEquals(TRIES, calls.size());
+        for (BulkItemResponse item : response.getItems()) {
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, item.status());
+        }
+    }
+
+    private static IndexMetadata index(long mappingVersion) {
+        return IndexMetadata.builder(INDEX)
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, "uuid"))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .mappingVersion(mappingVersion)
+            .build();
+    }
+
+    private static void holding(ClusterService clusters, IndexMetadata md) {
+        ClusterState state = clusters.state();
+        ClusterServiceUtils.setState(clusters, ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(md, true)));
+    }
+
+    /**
+     * A bulk waiting for this node to apply a newer mapping goes on under the
+     * mapping it holds once the bulk's deadline passes, whether the deadline
+     * passed before the wait began or during it: the documents are handed on,
+     * not the whole bulk failed. Once the node applies the mapping before
+     * the deadline, the bulk goes on to its next step.
+     */
+    public void testAWaitForAMappingGoesOnUnderTheMappingHeldPastTheDeadline() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool);
+        try {
+            InfinoServices.bind(clusters, threadPool);
+            IndexMetadata held = index(HELD_VERSION);
+            holding(clusters, held);
+            Map<String, IndexMetadata> infino = Map.of(INDEX, held);
+            long[] deadlines = { System.nanoTime() - 1, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SHORT_WAIT_MILLIS) };
+            for (long deadline : deadlines) {
+                CompletableFuture<Map<String, IndexMetadata>> handed = new CompletableFuture<>();
+                InfinoDynamicMapping.awaitMappings(
+                    new HashMap<>(Map.of(INDEX, HELD_VERSION + 1)),
+                    deadline,
+                    clusters,
+                    infino,
+                    ActionListener.wrap(handed::complete, handed::completeExceptionally),
+                    () -> handed.completeExceptionally(new AssertionError("went on as if the mapping were applied"))
+                );
+                Map<String, IndexMetadata> mapped = handed.get(WAIT_SECONDS, TimeUnit.SECONDS);
+                assertEquals(HELD_VERSION, mapped.get(INDEX).getMappingVersion());
+            }
+
+            CompletableFuture<Boolean> next = new CompletableFuture<>();
+            InfinoDynamicMapping.awaitMappings(
+                new HashMap<>(Map.of(INDEX, HELD_VERSION + 1)),
+                System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS),
+                clusters,
+                infino,
+                ActionListener.wrap(m -> next.completeExceptionally(new AssertionError("went on before the mapping")), next::completeExceptionally),
+                () -> next.complete(true)
+            );
+            assertFalse("the mapping is not applied yet", next.isDone());
+            holding(clusters, index(HELD_VERSION + 1));
+            assertTrue(next.get(WAIT_SECONDS, TimeUnit.SECONDS));
+        } finally {
+            InfinoServices.bind(null, null);
+            clusters.close();
+            terminate(threadPool);
         }
     }
 

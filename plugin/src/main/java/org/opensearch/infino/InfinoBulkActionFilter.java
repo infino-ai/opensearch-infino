@@ -154,10 +154,12 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     /** How long an update whose primary is not yet ready to take its writes waits before it is sent on again. */
     private static final TimeValue MERGE_WAIT = TimeValue.timeValueMillis(100);
     /**
-     * How many times in all a proxy bulk's item is written while the bridge
-     * refuses it for a field its table's mapping does not hold yet
-     * ({@link InfinoDynamicMapping.NotMappedYet}); past that, it is answered
-     * with that refusal, a 429 the client sends again.
+     * How many tries of a proxy bulk may end with none of the items sent
+     * written while the bridge refuses them for a field their table's mapping
+     * does not hold yet ({@link InfinoDynamicMapping.NotMappedYet}); past that,
+     * such an item is answered with that refusal, a 429 the client sends
+     * again. A try that writes some of the items an earlier try refused does
+     * not count ({@link #write}).
      */
     private static final int NOT_MAPPED_TRIES = 3;
 
@@ -1601,7 +1603,8 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * them ({@link InfinoDynamicMapping}). An item the bridge refused because
      * its table's mapping did not hold one of its fields yet
      * ({@link InfinoDynamicMapping.NotMappedYet}) goes round again, its
-     * fields mapped first, up to {@link #NOT_MAPPED_TRIES} times in all.
+     * fields mapped first, while the tries {@link #NOT_MAPPED_TRIES} allows
+     * last.
      */
     static void serve(
         BulkRequest bulk,
@@ -1630,7 +1633,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 ActionListener.wrap(mapped -> stageAndSubmit(part, partConcrete, mapped, items, writes, tables, then, start), then::onFailure)
             );
         });
-        write(bulk, concrete, answered, Map.of(), NOT_MAPPED_TRIES, start, attempt, listener);
+        write(bulk, concrete, answered, Map.of(), NOT_MAPPED_TRIES, false, start, attempt, listener);
     }
 
     /**
@@ -1651,6 +1654,14 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * ({@link InfinoDynamicMapping.NotMappedYet}) while {@code tries} allows;
      * each answer goes back to its item's slot. Past the last try such an
      * item is answered with that refusal, a 429 the client sends again.
+     *
+     * <p>A try of items sent {@code again} that writes some of them does not
+     * count against {@code tries}. The later writes of an id an update was
+     * refused for are refused with it, unwritten ({@link InfinoWriter#heldBack}),
+     * so a bulk of updates of one id that each add a field maps one update's
+     * fields per try: each try writes one of them, and every update of the
+     * chain lands, in the bulk's order. Each such try leaves fewer items to
+     * send, so the tries still end; a try that writes none of them counts.
      */
     static void write(
         BulkRequest bulk,
@@ -1658,6 +1669,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         BulkItemResponse[] answered,
         Map<Integer, String> made,
         int tries,
+        boolean again,
         long start,
         Attempt attempt,
         ActionListener<BulkResponse> listener
@@ -1666,7 +1678,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             BulkItemResponse[] items = response.getItems();
             List<Integer> slots = new ArrayList<>();
             Map<Integer, String> documents = new HashMap<>();
-            for (int slot = 0; tries > 1 && slot < items.length; slot++) {
+            for (int slot = 0; slot < items.length; slot++) {
                 BulkItemResponse item = items[slot];
                 if (item != null
                     && item.isFailed()
@@ -1677,7 +1689,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                     slots.add(slot);
                 }
             }
-            if (slots.isEmpty()) {
+            // A try that wrote some of the items an earlier try refused leaves the tries as they were.
+            int left = again && slots.size() < items.length ? tries : tries - 1;
+            if (slots.isEmpty() || left < 1) {
                 listener.onResponse(response);
                 return;
             }
@@ -1691,7 +1705,8 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 partConcrete,
                 new BulkItemResponse[slots.size()],
                 documents,
-                tries - 1,
+                left,
+                true,
                 start,
                 attempt,
                 slotted(bulk, concrete, slots, items, new AtomicInteger(1), start, listener)
