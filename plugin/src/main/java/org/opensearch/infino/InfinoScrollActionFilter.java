@@ -180,11 +180,14 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
         }
         TimeValue keepAlive = search.scroll() == null ? null : search.scroll().keepAlive();
         String id = InfinoScrolls.newId();
-        Searched out = InfinoSearch.search(indices, tableOf, access::get, first, Map.of(), null, id, scripts, startNanos);
+        Searched out = InfinoSearch.search(indices, tableOf, access::get, first, Map.of(), null, id, InfinoSearch.allowPartial(search), scripts, startNanos);
+        // An index that failed the first page holds no place in the scroll, as a
+        // shard that fails stock's query phase opens no scroll context: the later
+        // pages, which carry no aggregations to fail, read only those that answered.
         InfinoScrolls.register(
             id,
             principal(),
-            indices,
+            out.answered(),
             pages,
             access,
             out.response().getHits().getTotalHits(),
@@ -213,7 +216,19 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 tableOf.put(index, tables.ensure(md));
             }
             TotalHits total = scroll.total;
-            Searched out = InfinoSearch.search(scroll.indices, tableOf::get, scroll.access::get, scroll.source, scroll.after, total, scroll.id, scripts.get(), start);
+            // A later page carries no aggregations, so no index fails it.
+            Searched out = InfinoSearch.search(
+                scroll.indices,
+                tableOf::get,
+                scroll.access::get,
+                scroll.source,
+                scroll.after,
+                total,
+                scroll.id,
+                true,
+                scripts.get(),
+                start
+            );
             scroll.after = out.after();
             listener.onResponse(InfinoSearch.handOut(out.response(), scroll.sortValues));
         } catch (Exception e) {

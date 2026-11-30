@@ -11,6 +11,9 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
+import org.opensearch.OpenSearchException;
+import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchResponseSections;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -20,6 +23,8 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.regex.Regex;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.time.DateFormatters;
 import org.opensearch.common.util.BigArrays;
@@ -46,6 +51,7 @@ import org.opensearch.script.ScriptService;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.InternalAggregation;
@@ -2862,21 +2868,66 @@ public final class InfinoSearch {
      * The response for a request over these indices: each index answers its
      * own page and aggregations, the pages merge in the request's order
      * (sort values, else score) and the aggregations reduce once, which is
-     * also where pipeline aggregations are computed.
+     * also where pipeline aggregations are computed. An index whose shards
+     * cannot build the aggregations answers nothing and is reported as a
+     * failed shard, as stock reports it ({@link InfinoSearchChecks#unaggregatable}),
+     * unless {@code allowPartial} is false ({@link #allowPartial}): then the
+     * search fails, as stock fails it.
      */
     static SearchResponse search(
         List<Index> indices,
         Function<Index, String> tableOf,
         Function<Index, InfinoAccess> accessOf,
         SearchSourceBuilder source,
+        boolean allowPartial,
         ScriptService scripts,
         long startNanos
     ) {
-        return search(indices, tableOf, accessOf, source, null, null, null, scripts, startNanos).response();
+        return search(indices, tableOf, accessOf, source, null, null, null, allowPartial, scripts, startNanos).response();
     }
 
-    /** A response and, for a scroll, the cursor it stopped at: the sort values of the last hit handed out from each index. */
-    record Searched(SearchResponse response, Map<Index, Object[]> after) {}
+    /**
+     * A response, the indices that answered it (those named, less any that
+     * failed), and, for a scroll, the cursor it stopped at: the sort values
+     * of the last hit handed out from each index.
+     */
+    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after) {}
+
+    /**
+     * Whether a search may answer when some of its shards fail: the request's
+     * {@code allow_partial_search_results}, else the cluster's
+     * {@code search.default_allow_partial_results}, as stock resolves it.
+     */
+    static boolean allowPartial(SearchRequest search, ClusterSettings settings) {
+        Boolean asked = search.allowPartialSearchResults();
+        if (asked != null) {
+            return asked;
+        }
+        return settings == null
+            ? SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS.getDefault(Settings.EMPTY)
+            : settings.get(SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS);
+    }
+
+    /** {@link #allowPartial(SearchRequest, ClusterSettings)} under this node's cluster settings. */
+    static boolean allowPartial(SearchRequest search) {
+        ClusterService clusters = InfinoServices.clusterService();
+        return allowPartial(search, clusters == null ? null : clusters.getClusterSettings());
+    }
+
+    /**
+     * Fail the search as stock fails it when its query phase ends with
+     * failed shards: when none answered, or when some failed and the search
+     * does not take a partial answer. The cause is the first failure's root
+     * cause, as stock reports it.
+     */
+    static void refuseFailures(int answered, List<ShardSearchFailure> failures, boolean allowPartial) {
+        if (answered > 0 && (failures.isEmpty() || allowPartial)) {
+            return;
+        }
+        ShardSearchFailure[] failed = failures.toArray(ShardSearchFailure[]::new);
+        Throwable cause = failed.length == 0 ? null : OpenSearchException.guessRootCauses(failed[0].getCause())[0];
+        throw new SearchPhaseExecutionException("query", answered == 0 ? "all shards failed" : "Partial shards failure", cause, failed);
+    }
 
     /**
      * Refuse a page past an index's {@code index.max_result_window}, as a
@@ -2929,17 +2980,33 @@ public final class InfinoSearch {
      * now), {@code scrollId} what the response carries.
      */
     static Searched search(
-        List<Index> indices,
+        List<Index> named,
         Function<Index, String> tableOf,
         Function<Index, InfinoAccess> accessOf,
         SearchSourceBuilder source,
         Map<Index, Object[]> after,
         TotalHits total,
         String scrollId,
+        boolean allowPartial,
         ScriptService scripts,
         long startNanos
     ) {
-        checkResultWindow(indices, source, after != null);
+        checkResultWindow(named, source, after != null);
+        // An index whose shards cannot build the aggregations (one reads a text
+        // field without fielddata) fails, as each of its shards fails in stock;
+        // the others answer, and the response reports the failure. Each index
+        // stands for one shard here, as the response counts them.
+        List<Index> indices = new ArrayList<>(named.size());
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        for (Index index : named) {
+            String why = InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index)));
+            if (why == null) {
+                indices.add(index);
+            } else {
+                failures.add(new ShardSearchFailure(new IllegalArgumentException(why), target(index)));
+            }
+        }
+        refuseFailures(indices.size(), failures, allowPartial);
         long now = System.currentTimeMillis();
         List<Page> pages = new ArrayList<>();
         List<InternalAggregations> aggs = new ArrayList<>();
@@ -3060,14 +3127,14 @@ public final class InfinoSearch {
         SearchResponse response = new SearchResponse(
             sections,
             scrollId,
-            indices.size(),
+            named.size(),
             indices.size(),
             0,
             tookMillis,
-            ShardSearchFailure.EMPTY_ARRAY,
+            failures.toArray(ShardSearchFailure[]::new),
             SearchResponse.Clusters.EMPTY
         );
-        return new Searched(response, cursor);
+        return new Searched(response, indices, cursor);
     }
 
     /**

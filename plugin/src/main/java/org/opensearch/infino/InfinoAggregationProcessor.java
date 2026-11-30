@@ -11,6 +11,9 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Rounding;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
@@ -120,13 +123,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -510,7 +513,7 @@ public class InfinoAggregationProcessor {
     Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
-        Map<String, Column> cols = columnsOver(builders, shardPlans);
+        Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
         String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols));
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
@@ -566,7 +569,7 @@ public class InfinoAggregationProcessor {
      * field would read one table's values and nothing, or a column that
      * does not exist, for the others; stock reads each index's own column.
      */
-    static Map<String, Column> columnsOver(Collection<AggregationBuilder> builders, List<Plan> plans) {
+    static Map<String, Column> columnsOver(Collection<AggregationBuilder> builders, List<Plan> plans, List<String> indices) {
         Map<String, Column> cols = new LinkedHashMap<>();
         Set<String> mixed = new HashSet<>();
         Set<String> apart = new HashSet<>();
@@ -609,7 +612,7 @@ public class InfinoAggregationProcessor {
                 numbers.add(name);
             }
         }
-        refuseMixed(builders, plans, cols, mixed, numbers, apart);
+        refuseMixed(builders, plans, indices, cols, mixed, numbers, apart);
         for (String name : numbers) {
             cols.put(name, asDouble(cols.get(name)));
         }
@@ -697,6 +700,7 @@ public class InfinoAggregationProcessor {
     private static void refuseMixed(
         Collection<AggregationBuilder> builders,
         List<Plan> plans,
+        List<String> indices,
         Map<String, Column> cols,
         Set<String> mixed,
         Set<String> numbers,
@@ -729,9 +733,7 @@ public class InfinoAggregationProcessor {
                     continue;
                 }
                 if (ranged > 0) {
-                    throw new Unsupported(
-                        "aggregation [" + b.getName() + "] on [" + field + "] over several indices that map it as different types is not served"
-                    );
+                    throw mixedTypes(b, field, indices);
                 }
                 for (Plan p : plans) {
                     refuseUnserved("aggregation [" + b.getName() + "]", p.table(), field);
@@ -746,13 +748,39 @@ public class InfinoAggregationProcessor {
                     && !(b instanceof CardinalityAggregationBuilder)
                     && !(b instanceof CompositeAggregationBuilder);
                 if (mixed.contains(key) && !asDoubles) {
-                    throw new Unsupported(
-                        "aggregation [" + b.getName() + "] on [" + field + "] over several indices that map it as different types is not served"
-                    );
+                    throw mixedTypes(b, field, indices);
                 }
             }
-            refuseMixed(b.getSubAggregations(), plans, cols, mixed, numbers, apart);
+            refuseMixed(b.getSubAggregations(), plans, indices, cols, mixed, numbers, apart);
         }
+    }
+
+    /**
+     * The refusal of {@code b} on {@code field}, which {@code indices} map as
+     * different types, naming each type and the indices that map it so.
+     */
+    private static Unsupported mixedTypes(AggregationBuilder b, String field, List<String> indices) {
+        Map<String, List<String>> byType = new LinkedHashMap<>();
+        ClusterService clusters = InfinoServices.clusterService();
+        if (clusters != null) {
+            Metadata metadata = clusters.state().metadata();
+            // Sorted, so the message names the types in the same order on every run.
+            for (String index : new TreeSet<>(indices)) {
+                IndexMetadata md = metadata.index(index);
+                Map<String, Object> mapped = md == null ? null : InfinoSearchChecks.field(InfinoSearchChecks.properties(md.mapping()), field);
+                if (mapped != null) {
+                    byType.computeIfAbsent(String.valueOf(mapped.get("type")), t -> new ArrayList<>()).add(index);
+                }
+            }
+        }
+        List<String> named = new ArrayList<>();
+        for (Map.Entry<String, List<String>> e : byType.entrySet()) {
+            named.add("[" + e.getKey() + "] in " + e.getValue());
+        }
+        return new Unsupported(
+            "aggregation [" + b.getName() + "] on [" + field + "] over several indices that map it as different types is not served"
+                + (named.size() > 1 ? ": " + String.join(", ", named) : "")
+        );
     }
 
     /**
