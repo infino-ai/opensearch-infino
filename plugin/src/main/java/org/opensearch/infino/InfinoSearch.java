@@ -11,6 +11,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
+import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchResponseSections;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -2852,7 +2853,9 @@ public final class InfinoSearch {
      * The response for a request over these indices: each index answers its
      * own page and aggregations, the pages merge in the request's order
      * (sort values, else score) and the aggregations reduce once, which is
-     * also where pipeline aggregations are computed.
+     * also where pipeline aggregations are computed. An index whose shards
+     * cannot build the aggregations answers nothing and is reported as a
+     * failed shard, as stock reports it ({@link InfinoSearchChecks#unaggregatable}).
      */
     static SearchResponse search(
         List<Index> indices,
@@ -2919,7 +2922,7 @@ public final class InfinoSearch {
      * now), {@code scrollId} what the response carries.
      */
     static Searched search(
-        List<Index> indices,
+        List<Index> named,
         Function<Index, String> tableOf,
         Function<Index, InfinoAccess> accessOf,
         SearchSourceBuilder source,
@@ -2929,7 +2932,24 @@ public final class InfinoSearch {
         ScriptService scripts,
         long startNanos
     ) {
-        checkResultWindow(indices, source, after != null);
+        checkResultWindow(named, source, after != null);
+        // An index whose shards cannot build the aggregations (one reads a text
+        // field without fielddata) fails, as each of its shards fails in stock;
+        // the others answer, and the response reports the failure. Each index
+        // stands for one shard here, as the response counts them.
+        List<Index> indices = new ArrayList<>(named.size());
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        for (Index index : named) {
+            String why = InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index)));
+            if (why == null) {
+                indices.add(index);
+            } else {
+                failures.add(new ShardSearchFailure(new IllegalArgumentException(why), target(index)));
+            }
+        }
+        if (indices.isEmpty()) {
+            throw new SearchPhaseExecutionException("query", "all shards failed", failures.toArray(ShardSearchFailure[]::new));
+        }
         long now = System.currentTimeMillis();
         List<Page> pages = new ArrayList<>();
         List<InternalAggregations> aggs = new ArrayList<>();
@@ -3050,11 +3070,11 @@ public final class InfinoSearch {
         SearchResponse response = new SearchResponse(
             sections,
             scrollId,
-            indices.size(),
+            named.size(),
             indices.size(),
             0,
             tookMillis,
-            ShardSearchFailure.EMPTY_ARRAY,
+            failures.toArray(ShardSearchFailure[]::new),
             SearchResponse.Clusters.EMPTY
         );
         return new Searched(response, cursor);

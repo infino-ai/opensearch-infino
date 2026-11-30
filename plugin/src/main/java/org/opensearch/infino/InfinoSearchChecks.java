@@ -27,12 +27,15 @@ import org.opensearch.index.query.functionscore.ScriptScoreQueryBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.composite.CompositeValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValueType;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
@@ -412,6 +415,85 @@ final class InfinoSearchChecks {
 
     private static boolean stringField(Map<String, Object> field) {
         return field != null && STRING_TYPES.contains(String.valueOf(field.get("type")));
+    }
+
+    /** The mapped types whose per-document values a shard does not read for an aggregation, unless the field maps {@code fielddata: true}. */
+    private static final Set<String> TEXT_TYPES = Set.of("text", "match_only_text");
+
+    /** The mapped types a shard reads as strings or addresses, which the aggregations of {@link #NUMERIC_AGGREGATIONS} do not read. */
+    private static final Set<String> NOT_NUMERIC_TYPES = Set.of("keyword", "constant_keyword", "wildcard", "version", "ip");
+
+    /** The aggregations a shard builds over numbers, dates and booleans only. */
+    private static final Set<String> NUMERIC_AGGREGATIONS = Set.of(
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "stats",
+        "extended_stats",
+        "percentiles",
+        "percentile_ranks",
+        "median_absolute_deviation",
+        "histogram",
+        "date_histogram",
+        "range",
+        "date_range"
+    );
+
+    /**
+     * Why a shard of an index mapped as {@code properties} fails to build the
+     * aggregations of {@code source}, with stock's message, or null when it
+     * builds them: one of them, at any depth, reads a text field without
+     * {@code fielddata: true}, or reads a keyword or ip field where it reads
+     * numbers (an avg, a percentiles, a histogram). Stock fails each shard of
+     * such an index, and over several indices answers from the others and
+     * reports the failed shards; the proxy-mode search fails such an index
+     * the same way ({@link InfinoSearch#search}).
+     */
+    static String unaggregatable(SearchSourceBuilder source, Map<String, Object> properties) {
+        if (source == null || source.aggregations() == null) {
+            return null;
+        }
+        return unaggregatable(source.aggregations().getAggregatorFactories(), properties);
+    }
+
+    private static String unaggregatable(Collection<AggregationBuilder> aggregations, Map<String, Object> properties) {
+        for (AggregationBuilder agg : aggregations) {
+            List<String> names = new ArrayList<>();
+            if (agg instanceof ValuesSourceAggregationBuilder<?> v && v.field() != null) {
+                names.add(v.field());
+            } else if (agg instanceof CompositeAggregationBuilder c) {
+                for (CompositeValuesSourceBuilder<?> s : c.sources()) {
+                    if (s.field() != null) {
+                        names.add(s.field());
+                    }
+                }
+            }
+            for (String name : names) {
+                Map<String, Object> field = field(properties, name);
+                if (field == null) {
+                    continue;
+                }
+                String type = String.valueOf(field.get("type"));
+                // Stock names the field the shard reads: an alias's target.
+                Map<String, Object> named = lookup(properties, name);
+                String path = named != null && "alias".equals(named.get("type")) && named.get("path") instanceof String p ? p : name;
+                if (TEXT_TYPES.contains(type) && Boolean.parseBoolean(String.valueOf(field.get("fielddata"))) == false) {
+                    return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
+                        + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on ["
+                        + path
+                        + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory.";
+                }
+                if (NOT_NUMERIC_TYPES.contains(type) && NUMERIC_AGGREGATIONS.contains(agg.getType())) {
+                    return "Field [" + path + "] of type [" + type + "] is not supported for aggregation [" + agg.getType() + "]";
+                }
+            }
+            String under = unaggregatable(agg.getSubAggregations(), properties);
+            if (under != null) {
+                return under;
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")
