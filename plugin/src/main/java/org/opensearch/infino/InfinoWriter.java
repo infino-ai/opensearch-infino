@@ -385,6 +385,9 @@ public final class InfinoWriter {
         }
         boolean changed = false;
         for (InfinoNative.Failure f : failed) {
+            if (InfinoNative.notMappedYet(f.reason())) {
+                continue; // its field is not mapped yet: no value the mapper reads makes a column for it
+            }
             int at = rows.get(f.index());
             Outcome o = outcomes.get(at);
             Write w = o.write();
@@ -835,6 +838,10 @@ public final class InfinoWriter {
         Map<ShardId, Optional<MapperService>> ignoring = new HashMap<>();
         // The last write of each id that goes to the table.
         Map<String, Outcome> last = new LinkedHashMap<>();
+        // The ids of each bulk a write was refused for as not mapped yet: the bulk's
+        // later writes of such an id are refused with it, so the bulk sends them
+        // again together and they land in the order the bulk gave them.
+        Map<Waiter, Set<String>> heldBack = new IdentityHashMap<>();
         boolean folded = false;
         // Numbers are taken in turn with the other appends running for the table.
         // An update reads its base here too, under the lock; the ids it reads no
@@ -851,7 +858,10 @@ public final class InfinoWriter {
                         Long current = standing.containsKey(w.id())
                             ? standing.get(w.id())
                             : existed.contains(w.id()) ? stored.getOrDefault(w.id(), InfinoDocumentVersion.UNTRACKED_SEQ_NO) : null;
-                        Exception rejection = rejection(shardId, o, current);
+                        Set<String> behind = heldBack.get(s.waiter());
+                        Exception rejection = behind != null && behind.contains(w.id())
+                            ? new InfinoDynamicMapping.NotMappedYet(heldBack(w.id()), null)
+                            : rejection(shardId, o, current);
                         // Whether this is an update whose script deleted its document.
                         boolean deletes = false;
                         if (rejection == null && w.update() != null) {
@@ -912,7 +922,11 @@ public final class InfinoWriter {
                                             rejection = e;
                                         }
                                     }
-                                    if (rejection == null && why != null) {
+                                    if (rejection == null && InfinoNative.notMappedYet(why)) {
+                                        // The document the update made adds a field the table's mapping does
+                                        // not hold yet: sent again, with that document's fields mapped first.
+                                        rejection = new InfinoDynamicMapping.NotMappedYet(why, document);
+                                    } else if (rejection == null && why != null) {
                                         rejection = refused(why);
                                     } else if (rejection == null) {
                                         merged.put(o, document);
@@ -931,6 +945,9 @@ public final class InfinoWriter {
                             }
                         }
                         if (rejection != null) {
+                            if (rejection instanceof InfinoDynamicMapping.NotMappedYet) {
+                                heldBack.computeIfAbsent(s.waiter(), k -> new HashSet<>()).add(w.id());
+                            }
                             written.put(o, new Written(SequenceNumbers.UNASSIGNED_SEQ_NO, current != null, rejection));
                             folded |= carriesRow(o); // the prepared batches carry its row; only the folded path leaves it out
                             continue;
@@ -1172,6 +1189,16 @@ public final class InfinoWriter {
     }
 
     /**
+     * Why a write is refused, unwritten, when an earlier write of {@code id}
+     * in its bulk was refused for a field its table's mapping does not hold
+     * yet: sent again with it, after it, so neither lands out of the bulk's
+     * order ({@link InfinoDynamicMapping.NotMappedYet}).
+     */
+    static String heldBack(String id) {
+        return InfinoNative.NOT_MAPPED_YET + "an earlier write of [" + id + "] in this bulk waits for its fields to be mapped; this one is written after it";
+    }
+
+    /**
      * The failure of a write the bridge did not take: a refusal of its
      * document is a 400 ({@link #refused}), which a client does not send
      * again; a document the hosted service turned away for the account's
@@ -1181,6 +1208,11 @@ public final class InfinoWriter {
      * did not answer is a 503, which a client sends again too.
      */
     static BulkItemResponse.Failure notTaken(String index, String id, InfinoNative.PreparedFailure f) {
+        if (InfinoNative.notMappedYet(f.reason())) {
+            // Refused before the append, for a field its table's mapping does not hold yet: sent again once it does.
+            InfinoDynamicMapping.NotMappedYet cause = new InfinoDynamicMapping.NotMappedYet(f.reason(), null);
+            return new BulkItemResponse.Failure(index, id, cause, cause.status());
+        }
         if (f.status() == null) {
             return new BulkItemResponse.Failure(index, id, refused(f.reason()), RestStatus.BAD_REQUEST);
         }
