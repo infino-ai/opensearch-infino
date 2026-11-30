@@ -44,8 +44,17 @@ final class InfinoLuceneQuery {
 
     sealed interface Node permits Term, Wildcard, Regex, Range, All, Bool {}
 
-    /** A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none). */
-    record Term(String field, String text, boolean quoted, int slop, int fuzzy) implements Node {}
+    /**
+     * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
+     * {@code run} when the term is one word of a run of bare words with no operator between them, which stock's
+     * parser (not splitting on whitespace) reads as one text for each field: on a field that keeps a value whole,
+     * such as {@code _index}, the run is one value with spaces in it, never one of its words.
+     */
+    record Term(String field, String text, boolean quoted, int slop, int fuzzy, boolean run) implements Node {
+        Term(String field, String text, boolean quoted, int slop, int fuzzy) {
+            this(field, text, quoted, slop, fuzzy, false);
+        }
+    }
 
     /** A term with {@code *} or {@code ?} in it. */
     record Wildcard(String field, String pattern) implements Node {}
@@ -64,7 +73,7 @@ final class InfinoLuceneQuery {
 
     /** The tree of {@code query}; {@code op} is the operator for clauses with none between them. */
     static Node parse(String query, Operator op) {
-        return parseTop(query, op).node();
+        return parseTop(query, op, false).node();
     }
 
     /**
@@ -77,9 +86,13 @@ final class InfinoLuceneQuery {
      */
     record Parsed(Node node, boolean requiredAlone) {}
 
-    /** As {@link #parse}, with {@link Parsed#requiredAlone()}. */
-    static Parsed parseTop(String query, Operator op) {
-        Parser p = new Parser(query, op);
+    /**
+     * As {@link #parse}, with {@link Parsed#requiredAlone()}; with {@code runs}
+     * the words of each run of bare words are marked ({@link Term#run}), as
+     * query_string reads them (simple_query_string splits on whitespace).
+     */
+    static Parsed parseTop(String query, Operator op, boolean runs) {
+        Parser p = new Parser(query, op, runs);
         Node n = p.group();
         if (p.pos < p.tokens.size() - 1) {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
@@ -264,12 +277,20 @@ final class InfinoLuceneQuery {
 
     /** One clause of a group with how it sits, settled once the next clause's operator is known. */
     private static final class Clause {
-        final Node node;
+        Node node;
         Occur occur;
         /** Written with {@code +}. */
         final boolean plus;
         /** A parenthesized group, with or without a field prefix. */
         final boolean group;
+
+        /**
+         * A bare word that may stand in a run: a plain term with no field,
+         * operator, sigil, {@code ~} or {@code ^} of its own.
+         */
+        boolean bare;
+        /** Whether the token after the clause lets a run take it: no {@code AND}, {@code OR} or lone {@code *} follows it. */
+        boolean joins;
 
         Clause(Node node, Occur occur, boolean plus, boolean group) {
             this.node = node;
@@ -283,6 +304,8 @@ final class InfinoLuceneQuery {
         final List<Token> tokens;
         final Operator op;
         final String query;
+        /** Whether runs of bare words are marked ({@link Term#run}). */
+        final boolean runs;
         int pos;
         /**
          * Whether the group last read is, as Lucene reads it, a list of one
@@ -293,10 +316,11 @@ final class InfinoLuceneQuery {
          */
         boolean requiredAlone;
 
-        Parser(String query, Operator op) {
+        Parser(String query, Operator op, boolean runs) {
             this.query = query;
             this.tokens = tokenize(query);
             this.op = op;
+            this.runs = runs;
         }
 
         private Token peek() {
@@ -336,7 +360,15 @@ final class InfinoLuceneQuery {
                     at += 2;
                 }
                 boolean paren = tokens.get(at).kind() == Kind.LPAREN;
+                Token first = tokens.get(at);
+                boolean fielded = at != pos;
                 Node value = clauseValue();
+                boolean bare = conj == null
+                    && mod == null
+                    && !fielded
+                    && first.kind() == Kind.WORD
+                    && first.suffix() == null
+                    && value instanceof Term;
                 // The operator before this clause settles the clause before it.
                 if (!clauses.isEmpty() && conj == Kind.AND) {
                     Clause last = clauses.get(clauses.size() - 1);
@@ -358,7 +390,13 @@ final class InfinoLuceneQuery {
                 } else {
                     occur = conj == Kind.OR && mod != Kind.PLUS ? Occur.SHOULD : Occur.MUST;
                 }
-                clauses.add(new Clause(value, occur, mod == Kind.PLUS, paren));
+                Clause added = new Clause(value, occur, mod == Kind.PLUS, paren);
+                added.bare = bare;
+                added.joins = !at(Kind.AND) && !at(Kind.OR) && !(at(Kind.WORD) && peek().text().equals("*"));
+                clauses.add(added);
+            }
+            if (runs) {
+                markRuns(clauses);
             }
             if (clauses.isEmpty()) {
                 requiredAlone = false;
@@ -385,6 +423,33 @@ final class InfinoLuceneQuery {
                 }
             }
             return new Bool(must, should, mustNot);
+        }
+
+        /**
+         * Marks the words of each run in {@code clauses}, as Lucene's parser
+         * (not splitting on whitespace) groups them: a bare word followed by
+         * one or more bare words, each of those not followed by {@code AND},
+         * {@code OR} or a lone {@code *}. A word after an operator stands alone, and a word
+         * before {@code AND} or {@code OR} ends the run before it
+         * ({@code a b OR c} is three clauses, {@code a b -c} a run and a clause).
+         */
+        private static void markRuns(List<Clause> clauses) {
+            int i = 0;
+            while (i < clauses.size()) {
+                int end = i + 1;
+                if (clauses.get(i).bare) {
+                    while (end < clauses.size() && clauses.get(end).bare && clauses.get(end).joins) {
+                        end++;
+                    }
+                }
+                if (end - i >= 2) {
+                    for (int k = i; k < end; k++) {
+                        Term t = (Term) clauses.get(k).node;
+                        clauses.get(k).node = new Term(t.field(), t.text(), t.quoted(), t.slop(), t.fuzzy(), true);
+                    }
+                }
+                i = end;
+            }
         }
 
         /** A field prefix, then a group, range, phrase, regex or term. */
@@ -464,7 +529,7 @@ final class InfinoLuceneQuery {
         /** The field pushed down to every leaf of a group: {@code field:(a OR b)}. */
         private Node scoped(Node n, String field) {
             if (n instanceof Term t) {
-                return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy());
+                return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy(), t.run());
             }
             if (n instanceof Wildcard w) {
                 return new Wildcard(field, w.pattern());

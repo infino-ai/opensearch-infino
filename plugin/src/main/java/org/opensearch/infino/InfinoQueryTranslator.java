@@ -76,6 +76,7 @@ import java.util.Map;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 
@@ -469,6 +470,8 @@ final class InfinoQueryTranslator {
     private final Map<NestedQueryBuilder, Map<String, Double>> nestedScores = new java.util.IdentityHashMap<>();
     /** Each BM25-scored term clause's score ({@link #bm25TermScore}), read once per clause. */
     private final Map<QueryBuilder, Double> termScores = new java.util.IdentityHashMap<>();
+    /** Whether each value given to a clause on {@code _index} matches the table's index, resolved once per value ({@link #onIndex}). */
+    private final Map<String, Boolean> indexMatched = new java.util.HashMap<>();
 
     private InfinoQueryTranslator(Map<String, Column> cols, String table, long nowMillis, boolean trusted) {
         this(cols, table, nowMillis, trusted, false);
@@ -1176,6 +1179,12 @@ final class InfinoQueryTranslator {
      * rule or an alias filter, which the user did not write, compares them.
      */
     Column column(String field) {
+        if (InfinoIndexField.NAME.equals(field)) {
+            // The field has no column: read as one, it would be unmapped and match nothing.
+            throw new IllegalArgumentException(
+                "[infino] this query on [" + field + "] is not served; term, terms, prefix, wildcard, match, match_phrase and exists are"
+            );
+        }
         refuseColumnless(field);
         Column c = resolve(field);
         if (c != null && c.masked() && !trusted) {
@@ -1278,6 +1287,10 @@ final class InfinoQueryTranslator {
         if (meta != null) {
             return meta;
         }
+        InfinoRangeField ranges = rangeField(field);
+        if (ranges != null) {
+            return ranges.exists();
+        }
         // Whether a field has a value tells nothing of a masked one's: its hash is shown.
         Column c = resolve(field);
         List<String> present = new ArrayList<>();
@@ -1336,6 +1349,64 @@ final class InfinoQueryTranslator {
                 return null;
             }
         }
+    }
+
+    /**
+     * The rows a clause on the {@code _index} metadata field matches, as
+     * stock's: the field has one value over the table, its index's name
+     * ({@link InfinoIndexField}), so a term, terms, prefix or wildcard
+     * matches every row or none. A match or match_phrase reads the field
+     * as a keyword reads it, as one term. Null for a clause on another
+     * field; any other clause on the field is refused by {@link #column}.
+     */
+    private String indexField(QueryBuilder qb) {
+        if (qb instanceof TermQueryBuilder t && InfinoIndexField.NAME.equals(t.fieldName())) {
+            return indexMatches(t.value(), t.caseInsensitive());
+        }
+        if (qb instanceof TermsQueryBuilder ts && InfinoIndexField.NAME.equals(ts.fieldName())) {
+            for (Object value : termsOf(ts)) {
+                if (onIndex(String.valueOf(value), false)) {
+                    return ALL;
+                }
+            }
+            return NONE;
+        }
+        if (qb instanceof PrefixQueryBuilder p && InfinoIndexField.NAME.equals(p.fieldName())) {
+            return indexMatches(p.value() + "*", p.caseInsensitive());
+        }
+        if (qb instanceof WildcardQueryBuilder w && InfinoIndexField.NAME.equals(w.fieldName())) {
+            return indexMatches(w.value(), w.caseInsensitive());
+        }
+        if (qb instanceof MatchQueryBuilder m && InfinoIndexField.NAME.equals(m.fieldName())) {
+            unfuzzy("match", m.fieldName(), m.fuzziness());
+            return indexMatches(m.value(), false);
+        }
+        if (qb instanceof MatchPhraseQueryBuilder mp && InfinoIndexField.NAME.equals(mp.fieldName())) {
+            return indexMatches(mp.value(), false);
+        }
+        return null;
+    }
+
+    /** Every row when {@code value} on {@code _index} matches the table's index ({@link InfinoIndexField#matches}), else none. */
+    private String indexMatches(Object value, boolean caseInsensitive) {
+        return onIndex(String.valueOf(value), caseInsensitive) ? ALL : NONE;
+    }
+
+    /** {@link InfinoIndexField#matches} for this table, each value resolved against the cluster's indices once. */
+    private boolean onIndex(String value, boolean caseInsensitive) {
+        return indexMatched.computeIfAbsent((caseInsensitive ? "i:" : "s:") + value, k -> InfinoIndexField.matches(table, value, caseInsensitive));
+    }
+
+    /** The values a terms query names: its own, or a terms lookup's, which only a trusted query (a security rule) reads. */
+    private List<Object> termsOf(TermsQueryBuilder ts) {
+        refuseBitmap(ts);
+        if (ts.termsLookup() == null) {
+            return ts.values();
+        }
+        if (!trusted) {
+            throw new IllegalArgumentException("[infino] a terms lookup into [" + ts.termsLookup().index() + "] is not served by the table");
+        }
+        return InfinoTermsLookup.values(ts.termsLookup());
     }
 
     /**
@@ -1398,7 +1469,15 @@ final class InfinoQueryTranslator {
         if (qb instanceof MatchNoneQueryBuilder) {
             return NONE;
         }
+        String onIndex = indexField(qb);
+        if (onIndex != null) {
+            return onIndex;
+        }
         if (qb instanceof TermQueryBuilder t) {
+            InfinoRangeField ranges = rangeField(t.fieldName());
+            if (ranges != null) {
+                return ranges.term(t.value(), nowMillis, columnValuesOnly);
+            }
             // A term on a text column is one indexed term, as in Lucene; on an exact column the value.
             Column c = column(t.fieldName());
             if (c != null && c.fts()) {
@@ -1412,14 +1491,9 @@ final class InfinoQueryTranslator {
             return equality(t.fieldName(), t.value());
         }
         if (qb instanceof TermsQueryBuilder ts) {
-            refuseBitmap(ts);
-            if (ts.termsLookup() != null) {
-                if (!trusted) {
-                    throw new IllegalArgumentException("[infino] a terms lookup into [" + ts.termsLookup().index() + "] is not served by the table");
-                }
-                return inList(ts.fieldName(), InfinoTermsLookup.values(ts.termsLookup()));
-            }
-            return inList(ts.fieldName(), ts.values());
+            List<Object> values = termsOf(ts);
+            InfinoRangeField ranges = rangeField(ts.fieldName());
+            return ranges != null ? rangesHolding(ranges, values) : inList(ts.fieldName(), values);
         }
         if (qb instanceof RangeQueryBuilder r) {
             return range(r);
@@ -1528,6 +1602,8 @@ final class InfinoQueryTranslator {
     private String bool(BoolQueryBuilder b, boolean positive) {
         refuseTooManyClauses(b);
         List<String> and = new ArrayList<>();
+        // requires() reads must and filter clauses as this does, for a bool
+        // under a should: a change here belongs there too.
         for (QueryBuilder c : b.must()) {
             and.add(predicate(c, positive));
         }
@@ -1608,9 +1684,12 @@ final class InfinoQueryTranslator {
      * ({@link #requires}), a clause every one requires is required once,
      * clauses that are each one term on the same field are one IN list, and
      * clauses that are each a term on the same few columns are one IN list
-     * of tuples ({@link #tupleIn}). Each step keeps the rows: AND and OR
+     * of tuples ({@link #tupleIn}); a match on an exact field is read as a
+     * term ({@link #exactValue}). Each step keeps the rows: AND and OR
      * distribute over each other in SQL's three-valued logic too. When none
-     * applies, the clauses are joined by OR as written.
+     * applies, the clauses are joined by OR as written, and a statement past
+     * the engine's limit is refused with a 400 naming it
+     * ({@link InfinoNative#tooManyConnectives}).
      */
     private String anyOf(List<QueryBuilder> should) {
         List<String> whole = new ArrayList<>();
@@ -1654,7 +1733,7 @@ final class InfinoQueryTranslator {
                 List<Object> values = new ArrayList<>();
                 for (List<Required> m : members) {
                     QueryBuilder c = m.get(0).clause();
-                    values.addAll(c instanceof TermQueryBuilder t ? List.of(t.value()) : ((TermsQueryBuilder) c).values());
+                    values.addAll(c instanceof TermsQueryBuilder ts ? ts.values() : List.of(exactValue(c)));
                 }
                 or.add(inList((String) g.getKey().get(1), values.stream().distinct().toList()));
                 merged = true;
@@ -1677,16 +1756,18 @@ final class InfinoQueryTranslator {
 
     /**
      * Which group the rest of the {@code i}th should clause joins: one term
-     * (or terms) on a field, the field's IN group; a term on each of two or
-     * more columns, each compared as a plain {@code column = literal} (no
-     * list column, no address block, no case folding), the tuple group of
-     * those columns; anything else, a group of its own.
+     * (or terms, or a match on an exact field) on a field, the field's IN
+     * group; a term or match on each of two or more columns, each compared
+     * as a plain {@code column = literal} (no list column, no address block,
+     * no case folding), the tuple group of those columns; anything else, a
+     * group of its own.
      */
     private List<Object> groupKey(List<Required> rest, int i) {
         if (rest.size() == 1) {
             QueryBuilder c = rest.get(0).clause();
             String field = c instanceof TermQueryBuilder t && !t.caseInsensitive() ? t.fieldName()
                 : c instanceof TermsQueryBuilder ts && ts.termsLookup() == null ? ts.fieldName()
+                : c instanceof MatchQueryBuilder m && exactValue(m) != null ? m.fieldName()
                 : null;
             if (field != null && listable(field)) {
                 return List.of(IN_GROUP, field);
@@ -1715,17 +1796,42 @@ final class InfinoQueryTranslator {
         return c != null && !c.fts();
     }
 
+    /**
+     * The value {@code qb} compares its field's column with, as an equality
+     * does: a term's own (not case-insensitive), or a match's on an exact
+     * column, which {@link #text} reads as an equality of the value as
+     * written. Null for any other clause, and for a match on a text column
+     * or on a field with no column ({@code _id} among them), which the
+     * match reads otherwise.
+     */
+    private Object exactValue(QueryBuilder qb) {
+        if (qb instanceof TermQueryBuilder t && !t.caseInsensitive()) {
+            return t.value();
+        }
+        if (qb instanceof MatchQueryBuilder m && m.value() != null) {
+            Column c = column(m.fieldName());
+            return c != null && !c.fts() ? String.valueOf(m.value()) : null;
+        }
+        return null;
+    }
+
     /** The column {@code r} compares as exactly {@code column = literal}, or null when it is any other clause. */
     private Column plainEquality(Required r) {
-        if (!(r.clause() instanceof TermQueryBuilder t) || t.caseInsensitive() || t.value() == null || !listable(t.fieldName())) {
+        Object value = exactValue(r.clause());
+        if (value == null || !listable(exactField(r.clause()))) {
             return null;
         }
-        Column c = column(t.fieldName());
+        Column c = column(exactField(r.clause()));
         if (c == null) {
             return null;
         }
-        String lit = scalar(c.element(), t.value(), false);
+        String lit = scalar(c.element(), value, false);
         return lit != null && r.predicate().equals(quoteIdent(c.name()) + " = " + lit) ? c : null;
+    }
+
+    /** The field of a clause {@link #exactValue} reads. */
+    private static String exactField(QueryBuilder qb) {
+        return qb instanceof TermQueryBuilder t ? t.fieldName() : ((MatchQueryBuilder) qb).fieldName();
     }
 
     /**
@@ -1745,7 +1851,7 @@ final class InfinoQueryTranslator {
             String[] row = new String[names.size()];
             for (Required r : m) {
                 Column c = plainEquality(r);
-                row[names.indexOf(c.name())] = scalar(c.element(), ((TermQueryBuilder) r.clause()).value(), false);
+                row[names.indexOf(c.name())] = scalar(c.element(), exactValue(r.clause()), false);
             }
             rows.add("(" + String.join(", ", row) + ")");
         }
@@ -1761,6 +1867,8 @@ final class InfinoQueryTranslator {
      */
     private String requires(QueryBuilder qb, List<Required> out) {
         if (qb instanceof BoolQueryBuilder b && b.hasClauses() && b.should().isEmpty() && b.mustNot().isEmpty()) {
+            // The must and filter part of bool(), keeping each clause it
+            // requires: a change there belongs here too.
             refuseTooManyClauses(b);
             List<String> and = new ArrayList<>();
             for (QueryBuilder c : b.must()) {
@@ -2798,6 +2906,17 @@ final class InfinoQueryTranslator {
         List<String> indexed = new ArrayList<>();
         List<String> exact = new ArrayList<>();
         for (String f : fields) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                // As stock reads _index among a query's fields: one keyword value,
+                // the index's name. Where it is another index's name the field
+                // matches nothing and adds nothing, so the text fields still rank
+                // the hits. A composed query reaches here only when none of its
+                // words is this index's name (see composable).
+                if (exactToo && !composed && onIndex(value, false)) {
+                    exact.add(ALL);
+                }
+                continue;
+            }
             Column c = column(f);
             if (c == null) {
                 continue;
@@ -3199,7 +3318,7 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         List<String> targets = queryTargets(fields, defaultField);
-        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op);
+        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, !simple);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
@@ -3367,7 +3486,7 @@ final class InfinoQueryTranslator {
             return false;
         }
         for (String f : fields) {
-            Column c = column(f);
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (c == null || !c.fts()) {
                 return false;
             }
@@ -3379,6 +3498,9 @@ final class InfinoQueryTranslator {
     private boolean textTerm(Term t, List<String> targets) {
         if (t.field() == null) {
             return textTargets(targets);
+        }
+        if (InfinoIndexField.NAME.equals(t.field())) {
+            return false;
         }
         Column c = column(t.field());
         return c != null && c.fts();
@@ -3394,6 +3516,9 @@ final class InfinoQueryTranslator {
             return true;
         }
         for (String f : targets) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                continue; // one keyword value, never text
+            }
             Column c = column(f);
             if (c == null || c.fts()) {
                 return true;
@@ -3466,7 +3591,7 @@ final class InfinoQueryTranslator {
             optional.add(p);
         }
         String count = atLeast(optional, required);
-        String engine = engineQuery(b);
+        String engine = composable(b, targets) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
@@ -3509,6 +3634,9 @@ final class InfinoQueryTranslator {
             String word = plainTerms(t.text());
             if (!oneToken(word)) {
                 return null;
+            }
+            if (t.field() == null ? targets.contains(InfinoIndexField.NAME) : InfinoIndexField.NAME.equals(t.field())) {
+                return null; // the word may match the index's name, which no text column holds
             }
             String reached = t.field() == null ? onlyTextColumn(targets) : onlyTextColumn(List.of(t.field()));
             if (reached == null || (column != null && !column.equals(reached))) {
@@ -3575,7 +3703,7 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         if (n instanceof Bool b) {
-            String engine = engineQuery(b);
+            String engine = composable(b, targets) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
@@ -3627,7 +3755,13 @@ final class InfinoQueryTranslator {
                 throw new InfinoLuceneQuery.Malformed("[" + query + "] asks for proximity on [\"" + t.text() + "\"], which the token index does not serve; a phrase matches adjacent terms");
             }
             if (t.field() == null) {
-                return textOnFields(targets, t.text(), op, positive, t.quoted(), true);
+                // A word of a run is one value with the run's other words on _index, which names no index.
+                List<String> fields = t.run() ? targets.stream().filter(f -> !InfinoIndexField.NAME.equals(f)).toList() : targets;
+                return textOnFields(fields, t.text(), op, positive, t.quoted(), true);
+            }
+            if (t.run() && InfinoIndexField.NAME.equals(t.field())) {
+                // _index:(a b) is the one value "a b", and no index's name has a space in it.
+                return NONE;
             }
             return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted()));
         }
@@ -3635,8 +3769,12 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> c.fts() ? termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")) : like(c, wildcardToLike(w.pattern()))
+                    c -> c.fts() ? termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")) : like(c, wildcardToLike(w.pattern())),
+                    () -> indexMatches(w.pattern(), false)
                 );
+            }
+            if (InfinoIndexField.NAME.equals(w.field())) {
+                return indexMatches(w.pattern(), false);
             }
             Column c = column(w.field());
             if (c == null) {
@@ -3650,7 +3788,7 @@ final class InfinoQueryTranslator {
         }
         if (n instanceof Regex r) {
             if (r.field() == null) {
-                return anyOf(targets, c -> c.fts() ? termPattern(c, "(?:" + r.pattern() + ")", false) : wholeValueMatches(c, r.pattern()));
+                return anyOf(targets, c -> c.fts() ? termPattern(c, "(?:" + r.pattern() + ")", false) : wholeValueMatches(c, r.pattern()), null);
             }
             Column c = column(r.field());
             if (c == null) {
@@ -3683,6 +3821,33 @@ final class InfinoQueryTranslator {
             return range(rb);
         }
         return null;
+    }
+
+    /**
+     * Whether {@code b}'s clauses may be sent as one engine query over the
+     * text fields of {@code targets} ({@link #engineQuery}): unless
+     * {@code _index} is among the fields and one of the words is this
+     * table's index's name. The engine query reads text columns only, so the
+     * word would match the index's rows only where it is also in their
+     * text; the clauses are then read one by one, each word matching the
+     * index's name as a lone term does. Where no word is the name,
+     * {@code _index} matches none of them and the engine query is the
+     * whole answer, ranked. A word of a run of bare words is no lone term:
+     * stock reads the run as one value on {@code _index}, which names no
+     * index ({@link InfinoLuceneQuery.Term#run}).
+     */
+    private boolean composable(Bool b, List<String> targets) {
+        if (!targets.contains(InfinoIndexField.NAME)) {
+            return true;
+        }
+        for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+            for (Node n : group) {
+                if (n instanceof Term t && t.field() == null && !t.run() && onIndex(t.text(), false)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -3724,11 +3889,17 @@ final class InfinoQueryTranslator {
      * The predicate over the text and string columns named, any of them
      * matching; none matches nothing. A keyword field is reached as a bare
      * term reaches it ({@link #textOnFields}): a pattern on the default
-     * fields matches its values whole.
+     * fields matches its values whole. {@code _index} among them, which has
+     * no column, matches as {@code onIndex} says (the index's name matched
+     * as stock's field matches a shard's); with none, it is refused.
      */
-    private String anyOf(List<String> targets, Function<Column, String> perColumn) {
+    private String anyOf(List<String> targets, Function<Column, String> perColumn, Supplier<String> onIndex) {
         List<String> or = new ArrayList<>();
         for (String f : targets) {
+            if (InfinoIndexField.NAME.equals(f) && onIndex != null) {
+                or.add(onIndex.get());
+                continue;
+            }
             Column c = column(f);
             if (c != null && (c.fts() || c.element().isString())) {
                 String p = perColumn.apply(c);
@@ -3814,6 +3985,10 @@ final class InfinoQueryTranslator {
         }
         if ("_id".equals(a.field())) {
             return OSID + " = " + literal(a.text());
+        }
+        if (InfinoIndexField.NAME.equals(a.field())) {
+            // As stock: a term or phrase is one value, a wildcard one a pattern, either matched against the index.
+            return indexMatches(a.text(), false);
         }
         Column c = column(a.field());
         if (c == null) {
@@ -3965,7 +4140,25 @@ final class InfinoQueryTranslator {
         return "array_to_string(" + column + ", chr(10)) AS " + column;
     }
 
+    /**
+     * The range field {@code field} names ({@link InfinoRangeField}), or
+     * null for a field of any other type.
+     */
+    private InfinoRangeField rangeField(String field) {
+        return InfinoRangeField.of(table, cols, field);
+    }
+
+    /** The rows a terms query on a range field matches: a range holding any of {@code values}. */
+    private String rangesHolding(InfinoRangeField ranges, List<Object> values) {
+        return values == null || values.isEmpty() ? NONE : ranges.holdingAny(values, nowMillis, columnValuesOnly);
+    }
+
     private String range(RangeQueryBuilder r) {
+        InfinoRangeField ranges = rangeField(r.fieldName());
+        if (ranges != null) {
+            ZoneId zone = r.timeZone() == null ? null : ZoneId.of(r.timeZone());
+            return ranges.range(r.from(), r.to(), r.includeLower(), r.includeUpper(), r.relation(), r.format(), zone, nowMillis, columnValuesOnly);
+        }
         Column c = column(r.fieldName());
         if (c == null) {
             return NONE;
