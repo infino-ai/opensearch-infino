@@ -177,6 +177,39 @@ teardown:
         body: { query: { query_string: { query: pope, fields: [ title ] } } }
   - match: { count: 2 }
 
+  # A query string that matches everything, or whose every clause names its field, compares no
+  # word with the default fields: its count is served over any span. A clause with no field is not.
+  - do:
+      count:
+        index: win
+        q: "*"
+  - match: { count: 3 }
+  - do:
+      count:
+        index: win
+        q: "*:*"
+  - match: { count: 3 }
+  - do:
+      count:
+        index: win
+        q: "lang:en"
+  - match: { count: 2 }
+  - do:
+      count:
+        index: win
+        q: "hits:[4 TO 9] AND lang:en"
+  - match: { count: 2 }
+  - do:
+      count:
+        index: win
+        body: { query: { query_string: { query: "title:pope", fields: [ "*" ] } } }
+  - match: { count: 2 }
+  - do:
+      catch: /name\sthe\sfields\sto\ssearch/
+      count:
+        index: win
+        q: "lang:en AND pope"
+
   # Default fields that are text alone keep a count off the other fields, and it is served.
   - do:
       indices.put_settings:

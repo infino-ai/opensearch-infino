@@ -31,6 +31,7 @@ import org.opensearch.index.query.ExistsQueryBuilder;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
+import org.opensearch.index.query.MatchPhrasePrefixQueryBuilder;
 import org.opensearch.index.query.MatchPhraseQueryBuilder;
 import org.opensearch.index.query.MatchQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
@@ -47,6 +48,7 @@ import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
+import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.index.search.QueryParserHelper;
 import org.opensearch.infino.InfinoLuceneQuery.All;
 import org.opensearch.infino.InfinoLuceneQuery.Bool;
@@ -254,11 +256,14 @@ final class InfinoQueryTranslator {
      * (infino-ai/infino#1540), see {@link #liveTargets}.
      */
     record ValueRanking(TextClause text, List<String> values, List<Column> columns, String match, boolean best) {
-        /** What a hit adds where {@link #values} match it: 1 where any does under {@code best}, else 1 for each. */
-        List<Bonus> bonuses() {
+        /**
+         * What a hit adds where {@link #values} match it: 1 where any does under {@code best}, else 1 for each.
+         * {@code table} is the table the hits are read from ({@link #matchBonus}).
+         */
+        List<Bonus> bonuses(String table) {
             List<Bonus> out = new ArrayList<>();
             for (List<String> each : best ? List.of(values) : values.stream().map(List::of).toList()) {
-                out.add(new Bonus("CASE WHEN (" + String.join(" OR ", each) + ") THEN " + scoreLiteral(VALUE_MATCH_SCORE) + " ELSE 0.0 END", List.of(VALUE_MATCH_SCORE)));
+                out.add(matchBonus("(" + String.join(" OR ", each) + ")", VALUE_MATCH_SCORE, table, "infino_value" + out.size()));
             }
             return List.copyOf(out);
         }
@@ -736,7 +741,7 @@ final class InfinoQueryTranslator {
         if (valueRanking != null) {
             if (principal == null && across == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
                 // The text column's BM25 and a value match, combined as stock's dis_max combines its fields.
-                return new Scoring(valueRanking.text(), offset[0], valueRanking.bonuses(), false, false, false, null, valueRanking.best());
+                return new Scoring(valueRanking.text(), offset[0], valueRanking.bonuses(table), false, false, false, null, valueRanking.best());
             }
             // Beside another scoring clause the hits no longer score by this one alone.
             unscored[0] = true;
@@ -1140,14 +1145,8 @@ final class InfinoQueryTranslator {
             if (p == null) {
                 return false;
             }
-            if (joinsAfterRanking(p)) {
-                // The rows it matches, read in a filter and joined to the hits by id.
-                String alias = "infino_match" + bonuses.size();
-                String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + p + ") AS " + alias + " ON " + OSID
-                    + " = " + alias + ".infino_hit";
-                bonuses.add(new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join));
-            } else if (!NONE.equals(p)) {
-                bonuses.add(new Bonus("CASE WHEN " + p + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w)));
+            if (!NONE.equals(p)) {
+                bonuses.add(matchBonus(p, w, table, "infino_match" + bonuses.size()));
             }
             return true;
         }
@@ -1335,6 +1334,22 @@ final class InfinoQueryTranslator {
         }
         expr.append(" ELSE 0.0 END");
         return new Bonus(expr.toString(), List.copyOf(byScore.keySet()));
+    }
+
+    /**
+     * The bonus {@code w} where {@code predicate} matches a hit. A predicate
+     * the engine applies above a ranked search ({@link #joinsAfterRanking}:
+     * a subquery by id, such as a list field's values, it plans only in a
+     * filter) is read in one over {@code table} and joined to the hits by
+     * id, as {@code alias}.
+     */
+    static Bonus matchBonus(String predicate, double w, String table, String alias) {
+        if (joinsAfterRanking(predicate)) {
+            String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + predicate + ") AS " + alias + " ON " + OSID
+                + " = " + alias + ".infino_hit";
+            return new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join);
+        }
+        return new Bonus("CASE WHEN " + predicate + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w));
     }
 
     /** A score as a SQL number: plain digits, never an exponent. */
@@ -1766,6 +1781,9 @@ final class InfinoQueryTranslator {
         if (qb instanceof MatchPhraseQueryBuilder mp) {
             // A quoted query is a phrase to the engine: the terms adjacent, in order.
             return text(mp.fieldName(), String.valueOf(mp.value()), Operator.AND, positive, true);
+        }
+        if (qb instanceof MatchPhrasePrefixQueryBuilder mpp) {
+            return phrasePrefix(mpp);
         }
         if (qb instanceof MultiMatchQueryBuilder mm) {
             if (mm.type() == MultiMatchQueryBuilder.Type.BOOL_PREFIX || mm.type() == MultiMatchQueryBuilder.Type.PHRASE_PREFIX) {
@@ -3199,6 +3217,301 @@ final class InfinoQueryTranslator {
         return "\"" + value.replace("\"", " ") + "\"";
     }
 
+    /** The analyzer whose words a phrase prefix reads its query in: the one a text column's index is built with. */
+    private static final String STANDARD_ANALYZER = "standard";
+
+    /**
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two letters (MidLetter, MidNumLet and the single quote):
+     * {@code my:dash}, {@code a·b}, {@code my.dashboard} and {@code o'reilly}
+     * are each one token to Lucene's standard tokenizer and to the engine's.
+     */
+    private static final String LETTER_JOINERS = ":\u00B7\u0387\u055F\u05F4\u2027\uFE13\uFE55\uFF1A.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two digits (MidNum, MidNumLet and the single quote):
+     * {@code 1,000} and {@code 7.10.2} are each one token.
+     */
+    private static final String DIGIT_JOINERS = ",;\u037E\u0589\u060C\u060D\u066C\u07F8\u2044\uFE10\uFE14\uFE50\uFE54\uFF0C\uFF1B.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * A format control, inside a character class: a soft hyphen or a
+     * zero-width joiner, which UAX #29 reads through ({@code my}, a soft
+     * hyphen and {@code dash} are one token), so it never parts two words.
+     */
+    private static final String FORMAT = "\\p{Cf}";
+
+    /**
+     * What the standard tokenizer makes a token of though a pattern's
+     * {@code \w} does not hold it, inside a character class: an emoji, a
+     * flag's regional indicators and a skin tone.
+     */
+    private static final String EMOJI = "\\p{Extended_Pictographic}\\x{1F1E6}-\\x{1F1FF}\\x{1F3FB}-\\x{1F3FF}";
+
+    /**
+     * A character of the run between two words, where a boundary before it
+     * makes it one no word holds: no format control and no emoji.
+     */
+    private static final String GAP_CHAR = "[^" + FORMAT + EMOJI + "]";
+
+    /**
+     * A match_phrase_prefix, as stock builds it on a text field: the words
+     * the standard analyzer makes of the query, adjacent and in order, the
+     * last one the start of a word. One word is the prefix of a word, as a
+     * prefix query on the field is ({@link #termPattern}). Over several, the
+     * words before the last are a phrase the token index finds, as a
+     * match_phrase does, and the whole run is a pattern on each of the
+     * field's values, so the last word follows the others in the same value.
+     *
+     * <p>Stock refuses the query on a field that is not a text one, and so
+     * does the table. It is refused, too, where the table would read it
+     * otherwise: an analyzer other than the standard one, a slop over
+     * several words (the token index finds the words adjacent only), or a
+     * word the engine's analyzer and Lucene's may split apart (any but ASCII
+     * letters and digits joined as UAX #29 joins them, {@link #phrasePrefixWord}).
+     * The pattern finds the words where the standard tokenizer would
+     * ({@link #phrasePrefixPattern}). Stock reads the last word as
+     * at most {@code max_expansions} of the words the shard's index holds
+     * that start with it, the first in each segment's order; the table has
+     * no such order, so it reads every word that does.
+     *
+     * <p>The clause scores nothing the table ranks: stock scores it by the
+     * BM25 of each word the last one expands to, which only the shard's own
+     * term index knows.
+     */
+    private String phrasePrefix(MatchPhrasePrefixQueryBuilder q) {
+        String field = q.fieldName();
+        Column c = column(field);
+        if (c == null) {
+            // Stock matches nothing on a field the index does not map.
+            return NONE;
+        }
+        if (!c.fts()) {
+            throw new IllegalArgumentException("Can only use phrase prefix queries on text fields - not on [" + field + "]");
+        }
+        if (q.analyzer() != null && !STANDARD_ANALYZER.equals(q.analyzer())) {
+            throw new IllegalArgumentException(
+                "[infino] match_phrase_prefix with analyzer [" + q.analyzer() + "] is not served: the table reads the query's words with the standard analyzer"
+            );
+        }
+        List<String> words = standardWords(String.valueOf(q.value()));
+        if (words.isEmpty()) {
+            return q.zeroTermsQuery() == ZeroTermsQuery.ALL ? ALL : NONE;
+        }
+        for (String w : words) {
+            if (!phrasePrefixWord(w)) {
+                throw new IllegalArgumentException(
+                    "[infino] match_phrase_prefix on ["
+                        + field
+                        + "] is not served for the word ["
+                        + w
+                        + "]: only words of ASCII letters and digits, with _ . ' : , ; inside, are read as stock reads them"
+                );
+            }
+        }
+        if (words.size() == 1) {
+            return phrasePrefixMatches(quoteIdent(c.name()), words);
+        }
+        if (q.slop() > 0) {
+            throw new IllegalArgumentException("[infino] match_phrase_prefix with slop over several words is not served: the token index finds the words adjacent only");
+        }
+        List<String> leading = words.subList(0, words.size() - 1);
+        String inOneValue = anyValue(c, v -> phrasePrefixMatches(v, words));
+        if (inOneValue == null) {
+            return null;
+        }
+        return "(" + textClause(c.name(), phrase(String.join(" ", leading)), "and", false) + " AND " + inOneValue + ")";
+    }
+
+    /**
+     * Whether a column expression holds {@code words} as {@link #phrasePrefixPattern}
+     * finds them. The first word alone, a plain run of characters, goes
+     * first: the regular-expression engine looks such a run up quickly, and
+     * the engine reads the full pattern only on the rows it leaves, which
+     * are all a match can be in.
+     */
+    private static String phrasePrefixMatches(String value, List<String> words) {
+        return "(" + regexpMatches(value, quoteWord(words.get(0))) + " AND " + regexpMatches(value, phrasePrefixPattern(words)) + ")";
+    }
+
+    /**
+     * Whether a word of a match_phrase_prefix is one token to both analyzers,
+     * so the table finds it where stock does: ASCII letters and digits, with
+     * {@code _} or a character of {@link #LETTER_JOINERS} or
+     * {@link #DIGIT_JOINERS} inside, starting and ending with a letter, a
+     * digit or {@code _}, and no longer than {@link #MAX_TOKEN_CHARS}. The
+     * word is one Lucene made, so a joiner in it stands where UAX #29 keeps
+     * it ({@code 7.10}, {@code o'reilly}); the engine's tokenizer follows the
+     * same rules, so it keeps the word whole too. A letter outside ASCII may
+     * be split otherwise by the two ({@code café} is refused).
+     */
+    static boolean phrasePrefixWord(String word) {
+        if (word.isEmpty() || word.length() > MAX_TOKEN_CHARS) {
+            return false;
+        }
+        if (wordClass(word.charAt(0)) == 0 || wordClass(word.charAt(word.length() - 1)) == 0) {
+            return false;
+        }
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            if (wordClass(ch) == 0 && LETTER_JOINERS.indexOf(ch) < 0 && DIGIT_JOINERS.indexOf(ch) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** {@link #wordClass} of an ASCII letter. */
+    private static final int LETTER = 1;
+    /** {@link #wordClass} of an ASCII digit. */
+    private static final int DIGIT = 2;
+    /** {@link #wordClass} of {@code _}, which UAX #29 joins to letters, digits and itself. */
+    private static final int CONNECTOR = 3;
+
+    /** The UAX #29 class of a character a {@link #phrasePrefixWord} may start or end with, or 0 for any other. */
+    private static int wordClass(char ch) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            return LETTER;
+        }
+        if (ch >= '0' && ch <= '9') {
+            return DIGIT;
+        }
+        return ch == '_' ? CONNECTOR : 0;
+    }
+
+    /**
+     * The characters that keep a word whole when one stands alone between
+     * a character of class {@code before} and one of class {@code after}:
+     * the letter joiners between two letters, the digit joiners between two
+     * digits, none otherwise ({@code x.10} is two tokens, {@code 10:30} too).
+     */
+    private static String joiners(int before, int after) {
+        if (before == LETTER && after == LETTER) {
+            return LETTER_JOINERS;
+        }
+        if (before == DIGIT && after == DIGIT) {
+            return DIGIT_JOINERS;
+        }
+        return "";
+    }
+
+    /**
+     * A pattern that finds {@code words} where the standard tokenizer makes
+     * them adjacent tokens, the last one only the start of a token. Lucene
+     * reads a word by UAX #29, where a {@code \b} would not do:
+     * <ul>
+     *   <li>the first word starts a token: at the start, after a character
+     *   no word holds, or after a joiner that has no letter (or digit, as the
+     *   word starts) before it. {@code dash} does not start a token in
+     *   {@code my.dashboard}, nor {@code 10} in {@code 7.10.2}, nor
+     *   {@code 000} in {@code 1,000}; {@code 30} does in {@code 10:30};</li>
+     *   <li>between two words stands a run of characters no token holds: a
+     *   joiner alone between the two ends ({@code my.dash}) keeps them one
+     *   word; an emoji, a flag or a skin tone is a token, so it parts them;
+     *   and an {@code _} is dropped inside the run ({@code my _ dash}), but
+     *   joins the word it touches ({@code my_ dash}).</li>
+     * </ul>
+     * A character UAX #29 may join a word to, though a pattern reads it as
+     * none (a letter of another script, a combining mark, a format control),
+     * is read as joined, so where the two differ the table misses a hit
+     * rather than adds one. Each word is one {@link #phrasePrefixWord} takes.
+     *
+     * <p>The engine compiles the pattern again for each batch of rows it
+     * reads, and a character class over all of Unicode's word characters
+     * costs several times what the rest of the pattern does to compile. So
+     * the pattern names what no word holds by a word boundary ({@code \b}
+     * where a word character meets another, {@code \B} where it does not)
+     * beside a small class, never by a class such as {@code [^\w]}; and only
+     * the words are read without regard to case, not the classes.
+     */
+    static String phrasePrefixPattern(List<String> words) {
+        String first = words.get(0);
+        StringBuilder out = new StringBuilder(tokenStart(wordClass(first.charAt(0)))).append(quoteWord(first));
+        for (int i = 1; i < words.size(); i++) {
+            String before = words.get(i - 1);
+            String word = words.get(i);
+            int end = wordClass(before.charAt(before.length() - 1));
+            int start = wordClass(word.charAt(0));
+            out.append(wordGap(joiners(end, start))).append(quoteWord(word));
+        }
+        return out.toString();
+    }
+
+    /**
+     * Where a token starts, before a word whose first character, a word
+     * character, is of class {@code start}: the start of the text; a
+     * character that is no word character (the boundary says so), no format
+     * control and no joiner to the word; or such a joiner, with the start of
+     * the text before it, a character that is no word character (no boundary
+     * between it and the joiner), or a word character of another kind than
+     * the word's first. That kind is a digit or {@code _} before a letter, a
+     * letter or {@code _} before a digit; the letters are ASCII only, so
+     * {@code é.10} misses a hit stock finds ({@code 10} starts a token there).
+     */
+    private static String tokenStart(int start) {
+        String joiners = classChars(joiners(start, start));
+        String breaks = "[^" + joiners + FORMAT + "]\\b";
+        if (joiners.isEmpty()) {
+            return "(?:^|" + breaks + ")";
+        }
+        String otherKind = start == LETTER ? "[\\p{Nd}\\p{Pc}]" : "[A-Za-z\\p{Pc}]";
+        return "(?:^|" + breaks + "|(?:^|[^" + FORMAT + "]\\B|" + otherKind + ")[" + joiners + "])";
+    }
+
+    /**
+     * The run between two adjacent words, after a word that ends in a word
+     * character: two or more characters no token holds, any of them but the
+     * ends an {@code _} (each other one no word character: a boundary before
+     * the first, none between two such, one on each side of an {@code _});
+     * or one, which is none of {@code joiners}.
+     */
+    private static String wordGap(String joiners) {
+        String single = "[^" + FORMAT + EMOJI + classChars(joiners) + "]";
+        return "(?:\\b" + GAP_CHAR + "(?:\\B" + GAP_CHAR + "|\\b_+\\b" + GAP_CHAR + ")+|\\b" + single + ")";
+    }
+
+    /** {@code chars} for a pattern's character class: the ASCII ones as they are, any other as an escape. */
+    private static String classChars(String chars) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < chars.length(); i++) {
+            char ch = chars.charAt(i);
+            out.append(ch < 0x80 ? String.valueOf(ch) : String.format(Locale.ROOT, "\\x{%04X}", (int) ch));
+        }
+        return out.toString();
+    }
+
+    /**
+     * A {@link #phrasePrefixWord} as a pattern of itself, read without regard
+     * to case: a {@code .} escaped, a character past ASCII as an escape.
+     */
+    private static String quoteWord(String word) {
+        StringBuilder out = new StringBuilder("(?i:");
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            out.append(ch == '.' ? "\\." : classChars(String.valueOf(ch)));
+        }
+        return out.append(')').toString();
+    }
+
+    /** The words Lucene's standard tokenizer makes of {@code text}, in order. */
+    static List<String> standardWords(String text) {
+        List<String> words = new ArrayList<>();
+        try (StandardTokenizer tokenizer = new StandardTokenizer()) {
+            CharTermAttribute term = tokenizer.addAttribute(CharTermAttribute.class);
+            tokenizer.setReader(new StringReader(text));
+            tokenizer.reset();
+            while (tokenizer.incrementToken()) {
+                words.add(term.toString());
+            }
+            tokenizer.end();
+        } catch (IOException e) {
+            // A string reader does not fail.
+            throw new UncheckedIOException(e);
+        }
+        return words;
+    }
+
     /** A closed phrase of a simple_query_string with no escape in it, whose words are no operators in either syntax. */
     private static final Pattern SIMPLE_PHRASE = Pattern.compile("\"[^\"\\\\]*\"");
 
@@ -3902,17 +4215,8 @@ final class InfinoQueryTranslator {
 
     /** Whether the standard tokenizer makes exactly one token of the whole of {@code text}. */
     private static boolean oneStandardToken(String text) {
-        try (StandardTokenizer tokenizer = new StandardTokenizer()) {
-            CharTermAttribute term = tokenizer.addAttribute(CharTermAttribute.class);
-            tokenizer.setReader(new StringReader(text));
-            tokenizer.reset();
-            boolean one = tokenizer.incrementToken() && term.length() == text.length() && !tokenizer.incrementToken();
-            tokenizer.end();
-            return one;
-        } catch (IOException e) {
-            // A string reader does not fail.
-            throw new UncheckedIOException(e);
-        }
+        List<String> words = standardWords(text);
+        return words.size() == 1 && words.get(0).length() == text.length();
     }
 
     /**
@@ -4327,8 +4631,18 @@ final class InfinoQueryTranslator {
      * its terms.
      */
     private static String termPattern(Column c, String regex, boolean openEnd) {
+        return termPattern(quoteIdent(c.name()), regex, openEnd);
+    }
+
+    /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
+    private static String termPattern(String value, String regex, boolean openEnd) {
         String bounded = "\\b" + regex + (openEnd ? "" : "\\b");
-        return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
+        return "regexp_like(" + value + ", " + literal(bounded) + ", 'i')";
+    }
+
+    /** Whether a column expression holds a match of {@code regex} anywhere, case as the pattern's own flags say. */
+    private static String regexpMatches(String value, String regex) {
+        return "regexp_like(" + value + ", " + literal(regex) + ")";
     }
 
     /**

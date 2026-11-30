@@ -294,7 +294,9 @@ final class InfinoSearchWindow {
      * of such a field: where its column has no index of its own (a number or
      * a date, and every column of a table attached from elsewhere) that reads
      * each row of the span, for a count as much as for a listing. A search
-     * that names its fields one by one is held as any other query on them is.
+     * that names its fields one by one is held as any other query on them is,
+     * and so is a query string that matches everything ({@code *}) or whose
+     * every clause names its own field ({@code level:error}).
      */
     static boolean comparesUnnamedValues(SearchSourceBuilder source, Settings settings, Map<String, Object> properties) {
         if (source == null) {
@@ -306,6 +308,26 @@ final class InfinoSearchWindow {
 
     private static boolean comparesUnnamedValues(QueryBuilder query, List<String> defaults, Map<String, Object> properties) {
         if (query instanceof QueryStringQueryBuilder string) {
+            // A query string that matches everything, or whose every clause
+            // names its field (level:error, status:500), compares no word
+            // with the default fields; a field named by a pattern still may.
+            String q = string.queryString() == null ? "" : string.queryString().trim();
+            if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
+                return false;
+            }
+            List<String> named = new ArrayList<>();
+            boolean byDefault;
+            try {
+                byDefault = InfinoLuceneQuery.searchesDefaultFields(InfinoLuceneQuery.parse(q, string.defaultOperator()), named);
+            } catch (InfinoLuceneQuery.Malformed e) {
+                return false; // refused where the query is read, with the reason
+            }
+            if (reachesValues(named, true, properties)) {
+                return true;
+            }
+            if (!byDefault) {
+                return false;
+            }
             if (string.defaultField() != null) {
                 return reachesValues(List.of(string.defaultField()), true, properties);
             }
@@ -315,6 +337,10 @@ final class InfinoSearchWindow {
             return multi.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(multi.fields().keySet(), true, properties);
         }
         if (query instanceof SimpleQueryStringBuilder simple) {
+            String q = simple.value() == null ? "" : simple.value().trim();
+            if (q.isEmpty() || "*".equals(q)) {
+                return false; // matches every document
+            }
             return simple.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(simple.fields().keySet(), true, properties);
         }
         for (QueryBuilder inner : InfinoSearchChecks.inner(query)) {

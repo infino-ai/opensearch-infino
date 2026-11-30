@@ -276,6 +276,29 @@ public class InfinoSearchWindowTests extends OpenSearchTestCase {
         allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery("pope")), index(null, null, null));
     }
 
+    /**
+     * A query string that matches everything, or whose every clause names
+     * its field, compares no word with the default fields: a count of it is
+     * answered over any span, as `_count?q=*` and `_count?q=lang:en` were.
+     * A clause with no field, or a field named by a pattern that reaches a
+     * keyword, number or date field, still holds it.
+     */
+    public void testACountWhoseQueryStringNamesEveryFieldIsAnsweredOverAnySpan() {
+        for (String q : List.of("", "*", "*:*", " * ", "lang:en", "hits:500", "lang:en AND hits:[1 TO 5]", "kind:a* OR NOT lang:/e./", "title:pope", "*:* AND lang:en", "_exists_:lang")) {
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q)), A_DAY);
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery(q))), A_DAY);
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q).field("*")), A_DAY);
+        }
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.simpleQueryStringQuery("*")), A_DAY);
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.simpleQueryStringQuery("")), A_DAY);
+        for (String q : List.of("pope", "lang:en AND pope", "lang:en OR (hits:5 AND pope)", "la*:en", "*:en", "[1 TO 5]")) {
+            String message = refused(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q)), A_DAY);
+            assertTrue(message, message.contains("name the fields to search"));
+        }
+        // A listing is held as before, whatever its query names.
+        refused(new SearchSourceBuilder().query(QueryBuilders.queryStringQuery("lang:en")), A_DAY);
+    }
+
     public void testABreakdownIsHeldToTheLimit() {
         SearchSourceBuilder byLanguage = over("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z").size(0)
             .aggregation(AggregationBuilders.terms("langs").field("lang"));
