@@ -2053,7 +2053,10 @@ public final class InfinoNative {
     /**
      * The sources of these ids, by id, each looked up through the id
      * column's index: a page's worth costs what its ids do, whatever the
-     * table holds, where one statement over the ids would read the whole id
+     * table holds. On a hosted account, where each lookup is a request the
+     * service counts against the account's rate, the bridge reads the ids in
+     * one statement for each few hundred of them instead, which the engine
+     * also answers from the id column's index rather than by reading the
      * column. An id the table does not hold is absent; a lookup that fails
      * throws, so a failed read is never taken for a deleted document.
      */
@@ -2285,7 +2288,9 @@ public final class InfinoNative {
      * value (under the column's name, null for the rows without one) with its
      * count under {@link #VALUE_COUNT}. The engine reads them from the table's
      * statistics when those count every row exactly, and runs the grouped
-     * count otherwise. Null when there are more than {@code maxRows}.
+     * count otherwise. Null when there are more than {@code maxRows}, or
+     * they hold more than the bridge carries across (32 MiB), as long values
+     * may.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
         init();

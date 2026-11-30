@@ -1888,7 +1888,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(
             new InfinoLuceneQuery.Bool(
                 List.of(),
-                List.of(new InfinoLuceneQuery.Term("message", "monkey", false, 0, 0), new InfinoLuceneQuery.Term(null, "jackal bear", false, 0, 0)),
+                List.of(new InfinoLuceneQuery.Term("message", "monkey", false, 0, 0), new InfinoLuceneQuery.Term(null, "jackal bear", false, 0, 0, true)),
                 List.of()
             ),
             InfinoLuceneQuery.parseTop("message: monkey jackal bear", Operator.OR, true).node()
@@ -1896,7 +1896,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // Under AND the run is a required clause; a word before AND or OR, or after one, is a clause of its own.
         assertEquals(
             new InfinoLuceneQuery.Bool(
-                List.of(new InfinoLuceneQuery.Term(null, "a b", false, 0, 0), new InfinoLuceneQuery.Term(null, "c", false, 0, 0), new InfinoLuceneQuery.Term(null, "d", false, 0, 0)),
+                List.of(new InfinoLuceneQuery.Term(null, "a b", false, 0, 0, true), new InfinoLuceneQuery.Term(null, "c", false, 0, 0), new InfinoLuceneQuery.Term(null, "d", false, 0, 0)),
                 List.of(),
                 List.of()
             ),
@@ -1905,13 +1905,13 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(
             new InfinoLuceneQuery.Bool(
                 List.of(),
-                List.of(new InfinoLuceneQuery.Term(null, "a", false, 0, 0), new InfinoLuceneQuery.Term(null, "b", false, 0, 0), new InfinoLuceneQuery.Term(null, "c d", false, 0, 0)),
+                List.of(new InfinoLuceneQuery.Term(null, "a", false, 0, 0), new InfinoLuceneQuery.Term(null, "b", false, 0, 0), new InfinoLuceneQuery.Term(null, "c d", false, 0, 0, true)),
                 List.of()
             ),
             InfinoLuceneQuery.parseTop("a OR b c d", Operator.OR, true).node()
         );
         // In a field's group the run takes the field.
-        assertEquals(new InfinoLuceneQuery.Term("level", "disk full", false, 0, 0), InfinoLuceneQuery.parseTop("level:(disk full)", Operator.OR, true).node());
+        assertEquals(new InfinoLuceneQuery.Term("level", "disk full", false, 0, 0, true), InfinoLuceneQuery.parseTop("level:(disk full)", Operator.OR, true).node());
         // Without asking, a term per word, as before.
         assertEquals(3, ((InfinoLuceneQuery.Bool) InfinoLuceneQuery.parseTop("message: monkey jackal bear", Operator.OR).node()).should().size());
     }

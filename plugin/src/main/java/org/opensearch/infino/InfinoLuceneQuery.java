@@ -44,8 +44,17 @@ final class InfinoLuceneQuery {
 
     sealed interface Node permits Term, Wildcard, Regex, Range, All, Bool {}
 
-    /** A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none). */
-    record Term(String field, String text, boolean quoted, int slop, int fuzzy) implements Node {}
+    /**
+     * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
+     * {@code run} when the term is a run of bare words with no operator between them, joined by a space, which stock's
+     * parser (not splitting on whitespace) reads as one text for each field: on a field that keeps a value whole,
+     * such as {@code _index}, the run is one value with spaces in it, never one of its words.
+     */
+    record Term(String field, String text, boolean quoted, int slop, int fuzzy, boolean run) implements Node {
+        Term(String field, String text, boolean quoted, int slop, int fuzzy) {
+            this(field, text, quoted, slop, fuzzy, false);
+        }
+    }
 
     /** A term with {@code *} or {@code ?} in it. */
     record Wildcard(String field, String pattern) implements Node {}
@@ -64,7 +73,7 @@ final class InfinoLuceneQuery {
 
     /** The tree of {@code query}; {@code op} is the operator for clauses with none between them. */
     static Node parse(String query, Operator op) {
-        return parseTop(query, op).node();
+        return parseTop(query, op, false).node();
     }
 
     /**
@@ -87,7 +96,8 @@ final class InfinoLuceneQuery {
      * ({@link #hasRun}) is one term of its words joined by a space, as
      * Lucene's parser reads it, rather than a term per word. The two read
      * alike on text fields, where the run's words are analyzed together;
-     * on a keyword field the run is one value.
+     * on a keyword field, and on {@code _index}, the run is one value. The
+     * run's term is marked {@link Term#run}.
      */
     static Parsed parseTop(String query, Operator op, boolean runs) {
         Parser p = new Parser(query, op, runs);
@@ -452,7 +462,7 @@ final class InfinoLuceneQuery {
             while (inRun(tokens, pos)) {
                 words.append(' ').append(take().text());
             }
-            return new Term(null, words.toString(), false, 0, 0);
+            return new Term(null, words.toString(), false, 0, 0, true);
         }
 
         /** A field prefix, then a group, range, phrase, regex or term. */
@@ -532,7 +542,7 @@ final class InfinoLuceneQuery {
         /** The field pushed down to every leaf of a group: {@code field:(a OR b)}. */
         private Node scoped(Node n, String field) {
             if (n instanceof Term t) {
-                return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy());
+                return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy(), t.run());
             }
             if (n instanceof Wildcard w) {
                 return new Wildcard(field, w.pattern());
