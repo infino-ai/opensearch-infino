@@ -24,19 +24,24 @@ import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
 import org.opensearch.index.query.functionscore.FunctionScoreQueryBuilder;
 import org.opensearch.index.query.functionscore.ScriptScoreQueryBuilder;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
 import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -71,7 +76,11 @@ final class InfinoSearchChecks {
             }
             checkRescores(source, settings);
             checkFields(source, settings);
+            if (source.aggregations() != null) {
+                checkIncludeExclude(source.aggregations().getAggregatorFactories(), settings, properties);
+            }
             checkTokenCountDocValues(source, properties);
+            checkRangeFetchFields(source, properties);
             if (source.storedFields() != null) {
                 checkNoStoredFields(source);
                 String stored = storedField(properties, source.storedFields().fieldNames());
@@ -126,6 +135,62 @@ final class InfinoSearchChecks {
         }
         all.removeIf(Objects::isNull);
         return all;
+    }
+
+    /** The mapped types whose terms are not strings: stock refuses a regular expression include on them with an error of its own. */
+    private static final Set<String> NON_STRING_TYPES = Set.of(
+        "long",
+        "integer",
+        "short",
+        "byte",
+        "double",
+        "float",
+        "half_float",
+        "scaled_float",
+        "unsigned_long",
+        "boolean",
+        "ip",
+        "date",
+        "date_nanos"
+    );
+
+    /**
+     * Read every terms aggregation's regular expression include/exclude over
+     * strings ({@link #readsStrings}) as each shard of stock reads it, under the index's
+     * {@code index.max_regex_length}: a pattern past it, one this release's
+     * Lucene cannot parse, or one too complex to determinize fails with
+     * stock's own exception.
+     */
+    private static void checkIncludeExclude(Collection<AggregationBuilder> aggregations, Settings settings, Map<String, Object> properties) {
+        for (AggregationBuilder agg : aggregations) {
+            if (agg instanceof TermsAggregationBuilder terms
+                && terms.includeExclude() != null
+                && terms.includeExclude().isRegexBased()
+                && readsStrings(terms, properties)) {
+                terms.includeExclude().convertToStringFilter(DocValueFormat.RAW, IndexSettings.MAX_REGEX_LENGTH_SETTING.get(settings));
+            }
+            checkIncludeExclude(agg.getSubAggregations(), settings, properties);
+        }
+    }
+
+    /**
+     * Whether stock reads a terms aggregation's values as strings, and so
+     * builds its regular expression include/exclude under the index's
+     * length limit: a field mapped to a string type (a value script
+     * included), or else a script or a {@code missing} value of no other
+     * value type. A field the index does not map, with no {@code missing},
+     * has no values, and stock builds no filter for it.
+     */
+    private static boolean readsStrings(TermsAggregationBuilder terms, Map<String, Object> properties) {
+        if (terms.field() != null) {
+            if (field(properties, terms.field()) instanceof Map<String, Object> mapped) {
+                return NON_STRING_TYPES.contains(String.valueOf(mapped.get("type"))) == false;
+            }
+            if (terms.missing() == null) {
+                return false;
+            }
+        }
+        return terms.userValueTypeHint() == null || terms.userValueTypeHint() == ValueType.STRING;
     }
 
     private static void aggregationQueries(Collection<AggregationBuilder> aggregations, List<QueryBuilder> all) {
@@ -197,6 +262,49 @@ final class InfinoSearchChecks {
                 throw new IllegalArgumentException(
                     "Can't load fielddata on [" + e.getKey() + "] because fielddata is unsupported on fields of type [integer]. Use doc values instead."
                 );
+            }
+        }
+    }
+
+    /**
+     * A {@code fields} entry, by name or pattern, reaching a range field:
+     * stock answers each range parsed from the source, its bounds formatted
+     * by the field's type, where the source read flattened would give its
+     * bounds as fields of their own. Refused until it is served, when the
+     * request returns hits.
+     */
+    static void checkRangeFetchFields(SearchSourceBuilder source, Map<String, Object> properties) {
+        if (source.fetchFields() == null || source.fetchFields().isEmpty() || source.size() == 0) {
+            return;
+        }
+        Map<String, String> ranges = new LinkedHashMap<>();
+        rangeFields("", properties, ranges);
+        for (FieldAndFormat f : source.fetchFields()) {
+            for (Map.Entry<String, String> range : ranges.entrySet()) {
+                String path = range.getKey();
+                // A pattern reaching the range's own bounds, as the flattened source names them, is refused too.
+                if (Regex.simpleMatch(f.field, path) || Regex.simpleMatch(f.field, path + ".gte") || Regex.simpleMatch(f.field, path + ".lt")
+                    || Regex.simpleMatch(f.field, path + ".gt") || Regex.simpleMatch(f.field, path + ".lte")) {
+                    throw new IllegalArgumentException(
+                        "[infino] fields [" + f.field + "] reaches [" + path + "], a field of type [" + range.getValue() + "], which is not served"
+                    );
+                }
+            }
+        }
+    }
+
+    /** The range fields under {@code prefix} of {@code properties}, by path, each with its type. */
+    @SuppressWarnings("unchecked")
+    private static void rangeFields(String prefix, Map<String, Object> properties, Map<String, String> out) {
+        for (Map.Entry<String, Object> e : properties.entrySet()) {
+            if (!(e.getValue() instanceof Map<?, ?> m)) {
+                continue;
+            }
+            String path = prefix + e.getKey();
+            if (m.get("type") instanceof String type && InfinoRangeField.TYPES.contains(type)) {
+                out.put(path, type);
+            } else if (m.get("properties") instanceof Map<?, ?> children) {
+                rangeFields(path + ".", (Map<String, Object>) children, out);
             }
         }
     }
