@@ -2729,6 +2729,65 @@ teardown:
   - match: { aggregations.2.buckets.3.doc_count: 1 }
 
 ---
+"A word no keyword value in the time range holds is searched as text alone, and answers as stock":
+  # `timeout` is a service value of document 6 alone. A range that leaves 6 out
+  # holds no row with the value, so the search reads the text only; a range that
+  # keeps 6 still finds it by its value. A must_not reads the same way.
+  - do:
+      search:
+        index: dfs_luc
+        body: {"size": 500, "sort": [{"@timestamp": {"order": "desc"}}], "query": {"bool": {"filter": [{"multi_match": {"type": "best_fields", "query": "timeout", "lenient": true}}, {"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  - do:
+      search:
+        index: dfs_prx
+        body: {"size": 500, "sort": [{"@timestamp": {"order": "desc"}}], "query": {"bool": {"filter": [{"multi_match": {"type": "best_fields", "query": "timeout", "lenient": true}}, {"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  - do:
+      search:
+        index: dfs_def
+        body: {"size": 500, "sort": [{"@timestamp": {"order": "desc"}}], "query": {"bool": {"filter": [{"multi_match": {"type": "best_fields", "query": "timeout", "lenient": true}}, {"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  # Documents 2, 4 and 5 are in the first range without the word; 6 joins the
+  # second range and is taken away by its value.
+  - do:
+      count:
+        index: dfs_luc
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dfs_prx
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dfs_def
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:05:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dfs_luc
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:06:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dfs_prx
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:06:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dfs_def
+        body: {"query": {"bool": {"filter": [{"range": {"@timestamp": {"gte": "2026-10-24T10:00:00.000Z", "lte": "2026-10-24T10:06:00.000Z"}}}], "must_not": [{"multi_match": {"query": "timeout", "lenient": true}}]}}}
+  - match: { count: 3 }
+
+---
 "A query naming no field answers as stock under a histogram, must_not, _count and filter context":
   # The other places a no-fields query reaches: a date_histogram with no hits, a
   # must_not, _count (the form the issue reported), and a pattern or a regular

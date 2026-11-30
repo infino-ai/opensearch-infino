@@ -1800,7 +1800,12 @@ final class InfinoQueryTranslator {
             boolean was = lenient;
             lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
             try {
-                return textOnFields(searchedFields(named, mm.fields().isEmpty()), String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                List<String> fields = searchedFields(named, mm.fields().isEmpty());
+                String value = String.valueOf(mm.value());
+                if (!ranks(positive)) {
+                    fields = fieldsAValueIsOn(fields, value, mm.operator(), asPhrase);
+                }
+                return textOnFields(fields, value, mm.operator(), positive, asPhrase, true);
             } finally {
                 lenient = was;
             }
@@ -1860,7 +1865,7 @@ final class InfinoQueryTranslator {
         for (QueryBuilder c : b.filter()) {
             filtering++;
             try {
-                and.add(predicate(c, positive));
+                and.add(within(b, c, () -> predicate(c, positive)));
             } finally {
                 filtering--;
             }
@@ -1890,7 +1895,9 @@ final class InfinoQueryTranslator {
             and.add(atLeast(or, required));
         }
         for (QueryBuilder c : b.mustNot()) {
-            String p = predicate(c, false);
+            // A must_not clause is no child of the must and filter lists, so
+            // all of them narrow the rows it can take away.
+            String p = within(b, c, () -> predicate(c, false));
             if (p == null) {
                 return null;
             }
@@ -3645,9 +3652,12 @@ final class InfinoQueryTranslator {
                     + "put AND or OR between the words, or name only text fields"
             );
         }
-        // Only where the hits rank, and not under minimum_should_match: stock
-        // counts a run over several fields as one clause, matching fields or not.
-        List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
+        // Not under minimum_should_match: stock counts a run over several
+        // fields as one clause, matching fields or not. Where the hits rank,
+        // the read leaves the text columns to rank them; where they do not
+        // (a filter, a must_not), it saves comparing every row with the
+        // value columns (see liveTargets).
+        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && valueTargets(fields, q)
             ? liveTargets(InfinoLuceneQuery.parseTop(q, op, runs).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
@@ -3709,6 +3719,14 @@ final class InfinoQueryTranslator {
      * and {@link ValueRanking}. The read and the search are two reads of the
      * table, so a row written between them that matches only on a keyword
      * field can be left out of the hits.
+     *
+     * <p>Where the hits do not rank (a filter, a must_not) the read is made
+     * for its cost alone. Beside a column that reads a value whole, a text
+     * clause is no longer a read of the text index but a test of every row
+     * the rest of the query keeps, and so is each value column's. A word no
+     * row holds on those columns is the common case (a word of a title, a
+     * message), and the table answers that in one short read, from what it
+     * keeps about each column.
      */
     private List<String> liveTargets(Node parsed, List<String> targets, String q, Operator op) {
         List<String> values = new ArrayList<>();
@@ -3750,6 +3768,52 @@ final class InfinoQueryTranslator {
             return targets;
         }
         return text;
+    }
+
+    /** Whether the clause being translated scores the hits: a required or optional one outside any filter. */
+    private boolean ranks(boolean positive) {
+        return positive && filtering == 0;
+    }
+
+    /**
+     * {@code fields} without the columns that read a value whole (keyword,
+     * number, date, boolean) where no row the query may return holds
+     * {@code value} on one of them: what {@link #liveTargets} does for a
+     * query string, for a multi_match that does not score the hits (a
+     * filter, a must_not; OpenSearch Dashboards' search bar sends one in a
+     * filter beside its time range). Such a field then adds no hit, and
+     * without it the text clause is a read of the text index again and not
+     * a test of every row in the range. One read asks for a row.
+     *
+     * <p>Where the multi_match scores the hits it is left as it is: the
+     * value columns are a bonus on the text column's ranking
+     * ({@link ValueRanking}), which costs no read.
+     */
+    private List<String> fieldsAValueIsOn(List<String> fields, String value, Operator op, boolean asPhrase) {
+        if (columnValuesOnly) {
+            // A translator of the constraints around another clause: it reads no rows of its own.
+            return fields;
+        }
+        List<String> values = new ArrayList<>();
+        List<String> rest = new ArrayList<>();
+        for (String f : fields) {
+            // _index has no column; it is matched against the index's name, never read.
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            (c != null && !c.fts() ? values : rest).add(f);
+        }
+        if (values.isEmpty()) {
+            return fields;
+        }
+        // A value one of them cannot read is refused here as it is where the query is read, unless it is lenient.
+        String matches = textOnFields(values, value, op, false, asPhrase, true);
+        if (NONE.equals(matches)) {
+            return rest;
+        }
+        List<String> and = new ArrayList<>();
+        and.add(matches);
+        and.addAll(enclosingConstraints());
+        boolean held = !rows.apply("SELECT 1 AS infino_hit FROM " + quoteIdent(table) + " WHERE " + String.join(" AND ", and) + " LIMIT 1").isEmpty();
+        return held ? fields : rest;
     }
 
     /**
