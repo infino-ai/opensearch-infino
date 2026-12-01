@@ -289,6 +289,19 @@ In proxy mode, a batch's writes and deletes are two mutations, with the deletes 
 
 **A value too long for one term.** In both modes, a document whose `keyword` value, or a value a `keyword` multi-field indexes, is longer than one Lucene term (32,766 bytes in UTF-8) is refused with stock's 400 and reason. One difference: when two fields of a document are too long, the reason names the first by field name, while stock names the first in the order the document gives them.
 
+## Request ids in logs
+
+Send `X-Request-Id` or `X-Opaque-Id` with a request, and every line Infino logs for it leads with the id, so one search of the node's logs finds them all:
+
+```
+[X-Request-Id=4bf92f3577b34da6a3ce929d0e0e4736] [infino] ...
+[X-Request-Id=4bf92f3577b34da6a3ce929d0e0e4736] [capi] delete_osids: ...
+```
+
+This covers the plugin's own lines and the native bridge's (on stderr). With both headers, the line carries both, `X-Request-Id` first. OpenSearch passes `X-Opaque-Id` on every release; `X-Request-Id` only on releases that copy it into the request context (3.9 does). An id is cut to 128 characters, and a character outside printable ASCII, or a bracket or `=`, is written as `_`, so an id cannot begin a log line of its own.
+
+In proxy mode, Infino answers a search, count, multi-search, get and bulk on the node that receives it, so nearly every line about such a request is Infino's and carries the id. In default mode, the lines OpenSearch itself writes around the shards (coordination, transport, slow logs) are in OpenSearch's own format, which shows `X-Opaque-Id` only where stock does.
+
 ## Build and test
 
 ```bash

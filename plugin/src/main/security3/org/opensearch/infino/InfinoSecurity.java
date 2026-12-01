@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -62,7 +61,7 @@ import static org.opensearch.infino.InfinoSecurityCalls.restrictedUser;
  * reports every document it hands out to it instead.
  */
 final class InfinoSecurity {
-    private static final Logger log = LogManager.getLogger(InfinoSecurity.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSecurity.class);
     /** The component holding the privileges evaluator and the processed DLS/FLS rules (3.6 and later). */
     private static final String PRIVILEGES_CONFIGURATION = "org.opensearch.security.privileges.PrivilegesConfiguration";
     /** The privileges evaluator, a component of its own before 3.6. */

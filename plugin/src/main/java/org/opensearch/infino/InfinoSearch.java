@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
@@ -111,7 +110,7 @@ import java.util.function.Supplier;
  */
 public final class InfinoSearch {
 
-    private static final Logger log = LogManager.getLogger(InfinoSearch.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSearch.class);
     /**
      * Candidates BM25 ranks for a page whose statement removes rows after the
      * ranking: a collapse keeps one row per value, and a text clause on

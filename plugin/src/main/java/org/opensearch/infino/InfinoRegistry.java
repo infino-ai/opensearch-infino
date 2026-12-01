@@ -6,7 +6,6 @@ package org.opensearch.infino;
 
 import com.sun.jna.Pointer;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.admin.indices.alias.Alias;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
@@ -73,7 +72,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class InfinoRegistry {
 
-    private static final Logger log = LogManager.getLogger(InfinoRegistry.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoRegistry.class);
 
     /** The registry table, in the same database as the indices' tables. */
     static final String TABLE = "os_index";

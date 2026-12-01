@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.TermQuery;
@@ -145,7 +144,7 @@ import java.util.function.Supplier;
  */
 final class InfinoSkeletonAdopter {
 
-    private static final Logger log = LogManager.getLogger(InfinoSkeletonAdopter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSkeletonAdopter.class);
 
     /**
      * The comment a skeleton-only create's JSON source opens with, right

@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
@@ -29,7 +28,7 @@ import java.util.function.BiConsumer;
  */
 final class InfinoSqlRoute {
 
-    private static final Logger log = LogManager.getLogger(InfinoSqlRoute.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSqlRoute.class);
 
     static final String ROUTE = "/_plugins/_infino/sql";
     /** The body's field holding the statement. */

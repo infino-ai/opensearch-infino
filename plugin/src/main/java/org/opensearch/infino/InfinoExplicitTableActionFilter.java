@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
@@ -60,7 +59,7 @@ import java.util.Map;
  */
 public class InfinoExplicitTableActionFilter implements ActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoExplicitTableActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoExplicitTableActionFilter.class);
 
     /** The prefix the cluster gives an index setting written without it. */
     private static final String INDEX_SETTING_PREFIX = "index.";

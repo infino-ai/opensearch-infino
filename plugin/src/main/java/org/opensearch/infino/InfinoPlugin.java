@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.support.ActionFilter;
@@ -85,7 +84,7 @@ import java.util.function.Supplier;
  */
 public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, EnginePlugin, ClusterPlugin {
 
-    private static final Logger log = LogManager.getLogger(InfinoPlugin.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoPlugin.class);
 
     public static final Setting<Boolean> INFINO_ENABLED = Setting.boolSetting("index.infino.enabled", false, Setting.Property.IndexScope);
 
