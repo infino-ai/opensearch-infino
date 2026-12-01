@@ -1234,6 +1234,54 @@
         body: { sort: [ { addr: { order: asc, missing: "1.2.3.4" } } ] }
   - match: { error.root_cause.0.reason: "/.*sort.missing.value..1.2.3.4..on..addr...an.ip.field,.is.not.served.*/" }
 
+  # A terms include/exclude on an ip field keeps the listed addresses in any
+  # spelling and orders the kept keys as numbers, as a Lucene twin does.
+  - do:
+      search:
+        index: ipord_luc
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 4, order: { _key: asc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - set: { aggregations.t.buckets: ie_asc_b }
+  - set: { aggregations.t.sum_other_doc_count: ie_asc_o }
+  - match: { aggregations.t.buckets.0.key: "1.0.6.192" }
+  - match: { aggregations.t.buckets.1.key: "1.0.179.100" }
+  - match: { aggregations.t.buckets.2.key: "9.255.255.255" }
+  - match: { aggregations.t.buckets.3.key: "10.0.0.0" }
+  - match: { aggregations.t.buckets.3.doc_count: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 2 }
+  - do:
+      search:
+        index: ipord_def
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 4, order: { _key: asc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - match: { aggregations.t.buckets: $ie_asc_b }
+  - match: { aggregations.t.sum_other_doc_count: $ie_asc_o }
+  - do:
+      search:
+        index: ipord_prx
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 4, order: { _key: asc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - match: { aggregations.t.buckets: $ie_asc_b }
+  - match: { aggregations.t.sum_other_doc_count: $ie_asc_o }
+  - do:
+      search:
+        index: ipord_luc
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 2, order: { _key: desc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - set: { aggregations.t.buckets: ie_desc_b }
+  - set: { aggregations.t.sum_other_doc_count: ie_desc_o }
+  - match: { aggregations.t.buckets.0.key: "2001:db8::2" }
+  - match: { aggregations.t.buckets.1.key: "10.1.2.3" }
+  - match: { aggregations.t.sum_other_doc_count: 5 }
+  - do:
+      search:
+        index: ipord_def
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 2, order: { _key: desc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - match: { aggregations.t.buckets: $ie_desc_b }
+  - match: { aggregations.t.sum_other_doc_count: $ie_desc_o }
+  - do:
+      search:
+        index: ipord_prx
+        body: { size: 0, aggs: { t: { terms: { field: addr, size: 2, order: { _key: desc }, include: [ "1.0.179.100", "1.0.6.192", "10.0.0.0", "100.0.0.0", "9.255.255.255", "2001:db8:0:0:0:0:0:2", "::ffff:10.1.2.3" ], exclude: [ "100.0.0.0" ] } } } }
+  - match: { aggregations.t.buckets: $ie_desc_b }
+  - match: { aggregations.t.sum_other_doc_count: $ie_desc_o }
+
 ---
 "A range and a composite over documents with several addresses match a Lucene twin, and a sort over them is refused":
   - do:
