@@ -1131,11 +1131,18 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     /** big5's query string: one word on message, the others on every text column. */
     private static final String BIG5_QUERY_STRING = "message: monkey jackal bear";
 
+    /**
+     * big5's query string over the text columns only. Without fields it also
+     * reaches the keyword columns (the index's default fields), whose equality
+     * is no text clause, so its total is not counted from the token index.
+     */
+    private static QueryStringQueryBuilder textQueryString() {
+        return QueryBuilders.queryStringQuery(BIG5_QUERY_STRING).field("message").field("title");
+    }
+
     /** A query string beside a time range, in filter context: an unscored text OR. */
     private static Translation filteredTextOr() {
-        return translateWithTitle(
-            QueryBuilders.boolQuery().filter(timeRange()).filter(QueryBuilders.queryStringQuery(BIG5_QUERY_STRING))
-        );
+        return translateWithTitle(QueryBuilders.boolQuery().filter(timeRange()).filter(textQueryString()));
     }
 
     private static Map<String, Column> columnsWithTitle() {
@@ -1169,13 +1176,18 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(InfinoSearch.countsBeside(plan, true, true, 0, false, DEFAULT_CAP));
         InfinoSearch.Plan filtered = plan(translate(QueryBuilders.termQuery("level", "error")));
         assertFalse(InfinoSearch.countsBeside(filtered, true, true, PAGE_SIZE, false, DEFAULT_CAP));
-        // big5's own request: the query string a must, ranked across its text
+        // big5's request shape: the query string a must, ranked across its text
         // columns. Its total is the same capped count, beside the ranked page.
-        Translation must = translateWithTitle(
-            QueryBuilders.boolQuery().must(timeRange()).must(QueryBuilders.queryStringQuery(BIG5_QUERY_STRING))
-        );
+        Translation must = translateWithTitle(QueryBuilders.boolQuery().must(timeRange()).must(textQueryString()));
         assertNotNull(must.scoring().across());
         assertTrue(InfinoSearch.countsBeside(planWithTitle(must), true, true, PAGE_SIZE, false, DEFAULT_CAP));
+        // Without fields the words also reach the keyword columns: the total is
+        // the capped scan, which waits for a page that may be its own total.
+        Translation anyField = translateWithTitle(
+            QueryBuilders.boolQuery().must(timeRange()).must(QueryBuilders.queryStringQuery(BIG5_QUERY_STRING))
+        );
+        assertFalse(InfinoSearch.countsTokenIndex(anyField, DEFAULT_CAP));
+        assertFalse(InfinoSearch.countsBeside(planWithTitle(anyField), true, true, PAGE_SIZE, false, DEFAULT_CAP));
     }
 
     /**
