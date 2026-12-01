@@ -190,8 +190,14 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         long min = Instant.parse("2016-01-02T06:00:00Z").toEpochMilli();
         // A bucket is kept before the upper bound, as stock keeps it: the day holding the bound is the last.
         long until = Instant.parse("2016-01-05T00:00:00Z").toEpochMilli();
-        assertEquals("\"ts\" >= " + InfinoAggregationProcessor.timestampLiteral(min) + " AND \"ts\" < " + InfinoAggregationProcessor.timestampLiteral(until), g.within);
-        assertTrue(g.keyExpr, g.keyExpr.contains(" < " + InfinoAggregationProcessor.timestampLiteral(Instant.parse("2016-01-04T06:00:00Z").toEpochMilli())));
+        String max = InfinoAggregationProcessor.timestampLiteral(Instant.parse("2016-01-04T06:00:00Z").toEpochMilli());
+        // The loose range on the column comes first, then the bounds' own test of the key.
+        assertEquals(
+            "(\"ts\" >= " + InfinoAggregationProcessor.timestampLiteral(min) + " AND " + g.keyExpr + " >= " + InfinoAggregationProcessor.timestampLiteral(min)
+                + " AND \"ts\" < " + InfinoAggregationProcessor.timestampLiteral(until) + " AND " + g.keyExpr + " < " + max + ")",
+            g.within
+        );
+        assertFalse("the key itself carries no bound", g.keyExpr.contains(max));
         DateHistogramAggregationBuilder unbounded = new DateHistogramAggregationBuilder("h").field("ts").calendarInterval(DateHistogramInterval.DAY);
         assertNull(Grouped.dateHistogram(unbounded, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW).within);
     }
@@ -231,6 +237,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         assertTrue(relation, relation.contains("LEAST(CAST(\"value_layer_0_high\" AS DOUBLE), 20.0)"));
         // As stock cuts a range, with no test of the bucket's key beside.
         assertFalse(g.keyExpr, g.keyExpr.startsWith("CASE"));
+        assertNull(g.within);
     }
 
     public void testADateHistogramReadsADateRangeAtItsNarrowestBucket() {

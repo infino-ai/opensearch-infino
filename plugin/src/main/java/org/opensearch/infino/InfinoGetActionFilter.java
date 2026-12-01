@@ -72,8 +72,8 @@ import java.util.function.Supplier;
  * reaches another node is sent on to that one, whatever its
  * {@code preference}. A get that is not realtime finds only what the latest
  * refresh made visible, and reports the latest write of what it finds (see
- * {@link #numbers}). A proxy-mode document carries the sequence number the
- * table stored with it, at version 1 (see {@link InfinoDocumentVersion}). On
+ * {@link #numbers}). A proxy-mode document carries the sequence number and
+ * version the table stored with it (see {@link InfinoDocumentVersion}). On
  * the hosted service a proxy-mode get goes to the node that writes the table
  * too: only that node knows when it last committed each document, and so
  * whether a read of it must wait out the read window ({@link InfinoReadWindow}).
@@ -197,10 +197,10 @@ public class InfinoGetActionFilter implements ActionFilter {
                     : versionConflict(shardOf(index, get.id(), get.routing()), get.id(), get.versionType(), get.version(), written.version());
             } else {
                 doc = proxyDocs(index, table, List.of(get.id()), access, arrival).get(get.id());
-                // A found document is at the version its writes report for every document.
+                // A found document is at the version the table stores for it.
                 conflict = doc == null
                     ? null
-                    : versionConflict(new ShardId(index.getIndex(), 0), get.id(), get.versionType(), get.version(), InfinoDocumentVersion.VERSION);
+                    : versionConflict(new ShardId(index.getIndex(), 0), get.id(), get.versionType(), get.version(), doc.version());
             }
             if (conflict != null) {
                 listener.onFailure(conflict);
@@ -633,8 +633,8 @@ public class InfinoGetActionFilter implements ActionFilter {
      * it watches the index), with the request's source filter applied, the
      * version, sequence number and primary term {@code written} has of a
      * default-mode document, as its shard reports them (null in proxy mode,
-     * where the document carries the sequence number the table stored with
-     * it, at the version and primary term of {@link InfinoDocumentVersion}),
+     * where the document carries the sequence number and version the table
+     * stored with it, at the primary term of {@link InfinoDocumentVersion}),
      * {@code routing} (null for none) as its {@code _routing}, and
      * {@code ignored} (empty for none) as its {@code _ignored}.
      */
@@ -670,7 +670,7 @@ public class InfinoGetActionFilter implements ActionFilter {
             id,
             written != null ? written.seqNo() : doc.seq(),
             written != null ? written.primaryTerm() : InfinoDocumentVersion.PRIMARY_TERM,
-            written != null ? written.version() : InfinoDocumentVersion.VERSION,
+            written != null ? written.version() : doc.version(),
             true,
             bytes,
             Map.of(),

@@ -34,6 +34,7 @@ import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilde
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -44,7 +45,6 @@ import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -83,7 +83,7 @@ final class InfinoSearchChecks {
                 checkIncludeExclude(source.aggregations().getAggregatorFactories(), settings, properties);
             }
             checkTokenCountDocValues(source, properties);
-            checkRangeFetchFields(source, properties);
+            checkRangeFetchFields(source, index.mapping());
             if (source.storedFields() != null) {
                 checkNoStoredFields(source);
                 String stored = storedField(properties, source.storedFields().fieldNames());
@@ -270,45 +270,39 @@ final class InfinoSearchChecks {
     }
 
     /**
-     * A {@code fields} entry, by name or pattern, reaching a range field:
-     * stock answers each range parsed from the source, its bounds formatted
-     * by the field's type, where the source read flattened would give its
-     * bounds as fields of their own. Refused until it is served, when the
-     * request returns hits.
+     * A {@code fields} entry with a {@code format}, by name or pattern,
+     * reaching a range field that is not a {@code date_range}, in the
+     * request's own {@code fields} or a {@code top_hits} aggregation's at
+     * any depth: stock's range fetcher has no date format to apply it to and
+     * fails the request. Refused before the search runs ({@link
+     * InfinoRangeFetch#requested}), where hits are returned. A range field
+     * reached without a format is served.
      */
-    static void checkRangeFetchFields(SearchSourceBuilder source, Map<String, Object> properties) {
-        if (source.fetchFields() == null || source.fetchFields().isEmpty() || source.size() == 0) {
+    static void checkRangeFetchFields(SearchSourceBuilder source, MappingMetadata mapping) {
+        List<List<FieldAndFormat>> fetched = new ArrayList<>();
+        if (source.size() != 0 && source.fetchFields() != null && !source.fetchFields().isEmpty()) {
+            fetched.add(source.fetchFields());
+        }
+        if (source.aggregations() != null) {
+            topHitsFetchFields(source.aggregations().getAggregatorFactories(), fetched);
+        }
+        // A request with no fields reads nothing of the mapping's range fields.
+        if (fetched.isEmpty()) {
             return;
         }
-        Map<String, String> ranges = new LinkedHashMap<>();
-        rangeFields("", properties, ranges);
-        for (FieldAndFormat f : source.fetchFields()) {
-            for (Map.Entry<String, String> range : ranges.entrySet()) {
-                String path = range.getKey();
-                // A pattern reaching the range's own bounds, as the flattened source names them, is refused too.
-                if (Regex.simpleMatch(f.field, path) || Regex.simpleMatch(f.field, path + ".gte") || Regex.simpleMatch(f.field, path + ".lt")
-                    || Regex.simpleMatch(f.field, path + ".gt") || Regex.simpleMatch(f.field, path + ".lte")) {
-                    throw new IllegalArgumentException(
-                        "[infino] fields [" + f.field + "] reaches [" + path + "], a field of type [" + range.getValue() + "], which is not served"
-                    );
-                }
-            }
+        InfinoRangeFetch ranges = InfinoRangeFetch.of(mapping);
+        for (List<FieldAndFormat> fields : fetched) {
+            ranges.requested(fields);
         }
     }
 
-    /** The range fields under {@code prefix} of {@code properties}, by path, each with its type. */
-    @SuppressWarnings("unchecked")
-    private static void rangeFields(String prefix, Map<String, Object> properties, Map<String, String> out) {
-        for (Map.Entry<String, Object> e : properties.entrySet()) {
-            if (!(e.getValue() instanceof Map<?, ?> m)) {
-                continue;
+    /** Each {@code top_hits} aggregation's {@code fields}, at any depth, where it returns hits. */
+    private static void topHitsFetchFields(Collection<AggregationBuilder> aggregations, List<List<FieldAndFormat>> out) {
+        for (AggregationBuilder agg : aggregations) {
+            if (agg instanceof TopHitsAggregationBuilder topHits && topHits.size() != 0 && topHits.fetchFields() != null && !topHits.fetchFields().isEmpty()) {
+                out.add(topHits.fetchFields());
             }
-            String path = prefix + e.getKey();
-            if (m.get("type") instanceof String type && InfinoRangeField.TYPES.contains(type)) {
-                out.put(path, type);
-            } else if (m.get("properties") instanceof Map<?, ?> children) {
-                rangeFields(path + ".", (Map<String, Object>) children, out);
-            }
+            topHitsFetchFields(agg.getSubAggregations(), out);
         }
     }
 

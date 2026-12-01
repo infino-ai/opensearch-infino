@@ -667,8 +667,8 @@ teardown:
 
 ---
 "Proxy mode: each edit reads what the edit before wrote":
-  # Proxy mode keeps no per-document version (every document is at version 1),
-  # and reports the sequence number the table stored with the latest write, so
+  # Proxy mode reports the version and sequence number the table stored with
+  # the latest write, so
   # a write conditioned on what a get reported is applied, edit after edit.
   - do:
       indices.create:
