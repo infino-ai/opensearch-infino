@@ -72,8 +72,11 @@ final class InfinoRangeField {
      */
     private static final int MAX_INLINE_TERMS = 16;
 
-    /** What a mapping declares of a range field: its path, its type and its date format (null for the default). */
-    record Declared(String path, String type, String format) {}
+    /**
+     * What a mapping declares of a range field: its path, its type, its date
+     * format and locale (each null for the default), and whether it coerces.
+     */
+    record Declared(String path, String type, String format, String locale, boolean coerce) {}
 
     /** How the field's values compare. */
     enum Kind {
@@ -191,7 +194,7 @@ final class InfinoRangeField {
             }
             each.add(f);
         }
-        return new InfinoRangeField(field, new Declared(field, type, format), table, from, to, lows, highs, List.copyOf(each));
+        return new InfinoRangeField(field, new Declared(field, type, format, null, true), table, from, to, lows, highs, List.copyOf(each));
     }
 
     // ---- queries ----
