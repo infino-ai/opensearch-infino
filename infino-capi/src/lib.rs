@@ -1250,6 +1250,18 @@ fn is_hosted(uri: &str) -> bool {
 /// held it in memory, so the cost shows only after a restart. A hosted
 /// connection keeps nothing locally and takes none.
 fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bridge, InfinoError> {
+    let timeout_ms = REQUEST_TIMEOUT_MS.load(Ordering::SeqCst);
+    open_within(uri, api_key, cache_dir, timeout_ms)
+}
+
+/// [`open`], with the request timeout of a hosted connection given (0 for
+/// the engine's default) rather than read from the node's setting.
+fn open_within(
+    uri: &str,
+    api_key: Option<&str>,
+    cache_dir: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Bridge, InfinoError> {
     let mut options = ConnectOptions::new();
     if let Some(key) = api_key {
         options = options.with_api_key(key);
@@ -1263,6 +1275,9 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         options = options.with_read_consistency(Consistency::BoundedStaleness(
             Duration::from_millis(staleness),
         ));
+    }
+    if hosted {
+        options = within(options, timeout_ms);
     }
     let conn = connect_with(uri, options)?;
     let latest_from = (!hosted && !uri.starts_with(MEMORY_SCHEME)).then(|| LatestFrom {
@@ -1313,6 +1328,34 @@ static READ_STALENESS_MS: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn infino_set_read_staleness_ms(ms: u64) {
     READ_STALENESS_MS.store(ms, Ordering::SeqCst);
+}
+
+/// How long one request to the hosted service may take, in milliseconds
+/// ([`infino_set_request_timeout_ms`]); 0 for the engine's default.
+static REQUEST_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Give each request of the hosted connections opened from here on `ms`
+/// milliseconds to be answered rather than the engine's default (0 restores
+/// it). A request not answered in that time fails as
+/// [`InfinoError::Unavailable`], and the connection it held is let go.
+///
+/// The time bounds every request of the connection, a write as much as a
+/// read. A write that runs out of it may still land on the service, which
+/// is why the default is long: set a short one on a node whose searches
+/// must not wait, and whose writes are few or none.
+#[no_mangle]
+pub extern "C" fn infino_set_request_timeout_ms(ms: u64) {
+    REQUEST_TIMEOUT_MS.store(ms, Ordering::SeqCst);
+}
+
+/// `options` with each request given `ms` milliseconds; unchanged for 0,
+/// which leaves the engine's default.
+fn within(options: ConnectOptions, ms: u64) -> ConnectOptions {
+    if ms == 0 {
+        options
+    } else {
+        options.with_request_timeout(Duration::from_millis(ms))
+    }
 }
 
 #[no_mangle]
@@ -3701,7 +3744,7 @@ pub unsafe extern "C" fn infino_check_doc(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let columns = conn.columns(name, &table.schema());
         let stamp = conn.stamp(name);
@@ -5099,7 +5142,7 @@ pub unsafe extern "C" fn infino_index_batch(
         let sr_p = unsafe { std::slice::from_raw_parts(sources, n) };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let schema = table.schema();
         let kept = conn.kept(name);
@@ -7151,6 +7194,8 @@ pub unsafe extern "C" fn infino_sql(h: *mut Bridge, sql: *const c_char) -> *mut 
         };
         match conn.query_viewed(sql) {
             Ok(b) => out_string(batches_to_json(&b)),
+            // A statement the hosted service did not answer in time is a
+            // 503 for the search that sent it, not a failure of its own.
             Err(e) => engine_err_json(&e),
         }
     }))
@@ -7170,6 +7215,9 @@ pub unsafe extern "C" fn infino_sql_latest(h: *mut Bridge, sql: *const c_char) -
         };
         match bridge.query_latest(sql) {
             Ok(b) => out_string(batches_to_json(&b)),
+            // Nothing is written until this read answers, so a read the
+            // hosted service did not answer is a 503 the write's caller can
+            // send again, as for `infino_sql`.
             Err(e) => engine_err_json(&e),
         }
     }))
@@ -7384,7 +7432,8 @@ fn sql_error_value(e: &InfinoError) -> Value {
         InfinoError::OverBudget(_) => Some(STATUS_TOO_MANY_REQUESTS),
         _ => None,
     };
-    let mut v = error_value(&e.to_string());
+    // A statement the hosted service did not answer in time: a 503.
+    let mut v = engine_error_value(e);
     if let Some(status) = status {
         v["status"] = json!(status);
     }
@@ -7435,7 +7484,7 @@ pub unsafe extern "C" fn infino_bm25(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -7448,7 +7497,7 @@ pub unsafe extern "C" fn infino_bm25(
         ) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7483,21 +7532,21 @@ pub unsafe extern "C" fn infino_sorted(
                 .fields()
                 .iter()
                 .any(|f| f.name == column && matches!(f.index, Some(ColumnIndex::Range))),
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         if !range_indexed {
             return out_string("null".to_string());
         }
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let with = [OSID, ROW_ID, column, SOURCE];
         let projection = if with_source != 0 { &with[..] } else { &with[..3] };
         match table.sorted_search(column, descending != 0, k.max(0) as usize, Some(projection)) {
             // The engine fixes every row's `score` at zero; a sorted hit has none.
             Ok(b) => out_string(batches_to_json(&without_column(&b, "score"))),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7542,11 +7591,11 @@ pub unsafe extern "C" fn infino_count(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         match table.count(column, query, mode) {
             Ok(n) => out_string(n.to_string()),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7587,7 +7636,7 @@ pub unsafe extern "C" fn infino_count_where(
         }
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
             Ok(s) => s,
@@ -7617,7 +7666,7 @@ pub unsafe extern "C" fn infino_count_where(
         }
         match table.count_where(&exprs) {
             Ok(counts) => out_string(json!(counts).to_string()),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7647,7 +7696,7 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
         // only the table's view gives.
         let batches = match conn.query_viewed(&sql) {
             Ok(b) => b,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let count = batches
             .iter()
@@ -7693,7 +7742,7 @@ pub unsafe extern "C" fn infino_value_counts(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let max = max_rows.max(0) as usize;
         match table.value_counts(column) {
@@ -7892,7 +7941,7 @@ pub unsafe extern "C" fn infino_token_match(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         // An attached table's rows are read under their row ids.
         let attached = conn.is_attached(name);
@@ -7904,7 +7953,7 @@ pub unsafe extern "C" fn infino_token_match(
         match table.token_match(column, query, BoolMode::Or, Some(id)) {
             Ok(b) if attached => out_string(attached::hits_json(&b, false)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7933,14 +7982,14 @@ pub unsafe extern "C" fn infino_knn(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
         match table.vector_search(column, &emb, k.max(0) as usize, None, Some(&projection)) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7973,7 +8022,7 @@ pub unsafe extern "C" fn infino_hybrid(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return engine_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -7988,7 +8037,7 @@ pub unsafe extern "C" fn infino_hybrid(
         ) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => engine_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -12367,6 +12416,9 @@ mod tests {
     const FAKE_TABLE: &str = "t";
     /// The key a test connects to a fake hosted service with.
     const FAKE_KEY: &str = "ik_test";
+    /// What a request cut off by a short request timeout ends well within:
+    /// far under the engine's default of minutes, with a margin for retries.
+    const FAR_UNDER_THE_DEFAULT: Duration = Duration::from_secs(30);
     /// The bytes that end an HTTP request's head.
     const HEAD_END: &[u8] = b"\r\n\r\n";
     /// How many bytes a fake hosted service reads at a time.
@@ -13202,6 +13254,87 @@ mod tests {
             assert!(v.get("sources").is_none() && v.get("docs").is_none(), "{v}");
             assert_eq!(v["status"], STATUS_TOO_MANY_REQUESTS, "{v}");
         }
+        close(h);
+    }
+
+    /// A request the hosted service takes and never answers ends when the
+    /// connection's request timeout does, as a service that could not be
+    /// reached, rather than holding its caller for the engine's default.
+    #[test]
+    fn a_request_the_service_never_answers_ends_at_the_request_timeout() {
+        const TIMEOUT_MS: u64 = 300;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/db", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            // Each request is read whole and its connection kept open, unanswered.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                let _ = read_request(&mut stream);
+                held.push(stream);
+            }
+        });
+        let options = within(ConnectOptions::new().with_api_key(FAKE_KEY), TIMEOUT_MS);
+        let conn = connect_with(&uri, options).unwrap();
+        let asked = Instant::now();
+        let out = conn.query_sql("SELECT 1");
+        let waited = asked.elapsed();
+        assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
+        assert!(waited >= Duration::from_millis(TIMEOUT_MS), "{waited:?}");
+        assert!(waited < FAR_UNDER_THE_DEFAULT, "{waited:?}");
+    }
+
+    /// A search of a table the node has not opened yet asks the hosted
+    /// service for its schema first. That request running out of the
+    /// timeout is a service that did not answer (a 503), as the search
+    /// itself running out of it is.
+    #[test]
+    fn a_table_open_the_service_never_answers_is_a_503() {
+        const TIMEOUT_MS: u64 = 300;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/db", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            // The list of tables is answered, so the open succeeds; every
+            // other request is read whole and kept open, unanswered.
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                match read_request(&mut stream) {
+                    Some(target) if target.contains("list_tables") => {
+                        let body = json!([FAKE_TABLE]).to_string();
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    _ => held.push(stream),
+                }
+            }
+        });
+        let bridge = open_within(&uri, Some(FAKE_KEY), None, TIMEOUT_MS).unwrap();
+        let h = Box::into_raw(Box::new(bridge));
+        let asked = Instant::now();
+        let out = take(unsafe {
+            infino_count(
+                h,
+                c(FAKE_TABLE).as_ptr(),
+                c(SOURCE).as_ptr(),
+                c("word").as_ptr(),
+                c("or").as_ptr(),
+            )
+        });
+        let waited = asked.elapsed();
+        let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+        assert_eq!(v["status"], SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["unavailable"], true, "{v}");
+        assert!(waited < FAR_UNDER_THE_DEFAULT, "{waited:?}");
         close(h);
     }
 
