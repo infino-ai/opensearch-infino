@@ -242,6 +242,92 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         }
     }
 
+    public void testAStopWritesWhatIsPendingEvenARowWaitingOutItsDelay() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            // No pool for the registry: no drain or retry runs on its own, as on a node stopping.
+            bind(clusterService, null, bridge);
+            IndexMetadata md = index("stopped", "stopped-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), md));
+            bridge.failing = true;
+            InfinoRegistry.record(md);
+            bridge.failing = false;
+            assertTrue(bridge.appended.isEmpty());
+            // The row still waits out its first delay; the stop writes it anyway.
+            InfinoRegistry.drainOnStop();
+            assertEquals(1, bridge.appended.size());
+            assertEquals("stopped", InfinoNative.object(bridge.appended.get(0)).get("name"));
+            // Nothing is left: a second stop writes nothing.
+            InfinoRegistry.drainOnStop();
+            assertEquals(1, bridge.appends.get());
+        } finally {
+            InfinoRegistry.forget("stopped");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testAMoveWhileADrainRunsIsWrittenByADrainOfItsOwn() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        InfinoRegistry.drainDelay(TimeValue.timeValueMillis(10));
+        try {
+            bind(clusterService, threadPool, bridge);
+            IndexMetadata first = enabled("during_a", "during-a-uuid", 1);
+            IndexMetadata later = enabled("during_b", "during-b-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), first));
+            // While the first drain writes, the metadata moves again, as a state applied then would.
+            AtomicBoolean moved = new AtomicBoolean();
+            bridge.onAppend = () -> {
+                if (moved.compareAndSet(false, true)) {
+                    ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), later));
+                    InfinoRegistry.queueMoved(clusterService.state().metadata(), threadPool);
+                }
+            };
+            InfinoRegistry.queueMoved(clusterService.state().metadata(), threadPool);
+            assertBusy(() -> {
+                assertEquals(2, bridge.appends.get());
+                assertTrue(
+                    bridge.appended.stream().anyMatch(source -> "during_b".equals(InfinoNative.object(source).get("name")))
+                );
+            }, 10, TimeUnit.SECONDS);
+        } finally {
+            InfinoRegistry.drainDelay(InfinoRegistry.DRAIN_DELAY);
+            InfinoRegistry.forget("during_a");
+            InfinoRegistry.forget("during_b");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testADrainThatCouldNotBeScheduledLeavesTheNextFreeToBe() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ThreadPool stopped = new TestThreadPool(getTestName() + "_stopped");
+        terminate(stopped);
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        InfinoRegistry.drainDelay(TimeValue.timeValueMillis(10));
+        try {
+            bind(clusterService, null, bridge);
+            IndexMetadata md = index("unscheduled", "unscheduled-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), md));
+            bridge.failing = true;
+            InfinoRegistry.record(md);
+            bridge.failing = false;
+            // A pool that has shut down refuses the drain; that is not thrown at the caller.
+            InfinoRegistry.drainSoon(stopped);
+            // Once the row's delay has passed, the next move's drain runs.
+            Thread.sleep(InfinoRegistry.retryDelay(1).millis() + 100);
+            InfinoRegistry.drainSoon(threadPool);
+            assertBusy(() -> assertEquals(1, bridge.appended.size()), 10, TimeUnit.SECONDS);
+        } finally {
+            InfinoRegistry.drainDelay(InfinoRegistry.DRAIN_DELAY);
+            InfinoRegistry.forget("unscheduled");
+            unbind(clusterService, threadPool);
+        }
+    }
+
     public void testAWriteReplacesTheRowsHeldOnceAndDeletesThoseHeldTwiceFirst() {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
@@ -401,6 +487,16 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
     private static IndexMetadata index(String name, String uuid, long version) {
         return IndexMetadata.builder(name)
             .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, uuid))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .version(version)
+            .build();
+    }
+
+    /** {@link #index}, Infino-backed: one the registry records as the cluster moves. */
+    private static IndexMetadata enabled(String name, String uuid, long version) {
+        return IndexMetadata.builder(name)
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, uuid).put(InfinoPlugin.INFINO_ENABLED.getKey(), true))
             .numberOfShards(1)
             .numberOfReplicas(0)
             .version(version)

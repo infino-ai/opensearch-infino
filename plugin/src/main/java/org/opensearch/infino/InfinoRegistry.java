@@ -15,6 +15,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.AbstractScopedSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
@@ -119,6 +120,8 @@ final class InfinoRegistry {
      * own. A read of the registry drains first, so it never waits for this.
      */
     static final TimeValue DRAIN_DELAY = TimeValue.timeValueSeconds(1);
+    /** The wait {@link #drainSoon} uses: {@link #DRAIN_DELAY}, shorter in tests. */
+    private static volatile TimeValue drainDelay = DRAIN_DELAY;
     /** Whether a drain is scheduled and has not started: one at a time, however often the metadata moves meanwhile. */
     private static final AtomicBoolean drainScheduled = new AtomicBoolean();
     /**
@@ -165,12 +168,20 @@ final class InfinoRegistry {
         } else if (!event.metadataChanged()) {
             return;
         }
+        queueMoved(state.metadata(), threadPool);
+    }
+
+    /**
+     * Queue every Infino-backed index of {@code metadata} whose metadata moved
+     * since it was last recorded, and drain them soon ({@link #drainSoon}).
+     */
+    static void queueMoved(Metadata metadata, ThreadPool threadPool) {
         boolean any = false;
-        for (IndexMetadata md : state.metadata().indices().values()) {
+        for (IndexMetadata md : metadata.indices().values()) {
             if (!md.getSettings().getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
                 continue;
             }
-            if (!InfinoPlugin.tables().owns(md, state.metadata())) {
+            if (!InfinoPlugin.tables().owns(md, metadata)) {
                 // Named onto a table another index backs (or the registry's own): it is
                 // refused, and a fresh cluster must not bring it back over that table.
                 continue;
@@ -186,14 +197,47 @@ final class InfinoRegistry {
         }
     }
 
-    /** Drain after {@link #DRAIN_DELAY}, on the generic pool, unless a drain is already scheduled. */
+    /**
+     * Drain after {@link #DRAIN_DELAY}, on the generic pool, unless a drain is
+     * already scheduled. A node that is stopping drops a delayed task, so a
+     * stop drains on its own ({@link #drainOnStop}).
+     */
     static void drainSoon(ThreadPool threadPool) {
         if (drainScheduled.compareAndSet(false, true)) {
-            threadPool.schedule(() -> {
-                // Cleared first: what moves while this drain runs schedules the next.
+            try {
+                threadPool.schedule(() -> {
+                    // Cleared first: what moves while this drain runs schedules the next.
+                    drainScheduled.set(false);
+                    drain();
+                }, drainDelay, ThreadPool.Names.GENERIC);
+            } catch (RuntimeException e) {
+                // Not scheduled (the pool is shutting down, say): the next move, read or stop drains.
                 drainScheduled.set(false);
-                drain();
-            }, DRAIN_DELAY, ThreadPool.Names.GENERIC);
+                log.debug("[infino] the registry drain could not be scheduled", e);
+            }
+        }
+    }
+
+    /**
+     * Write what is pending before the node stops, on the stopping thread: the
+     * drain {@link #drainSoon} scheduled is dropped with the node's other
+     * delayed tasks, and a single node that starts fresh from the registry
+     * would come up without an index created, or with a mapping changed, just
+     * before the stop. A row waiting out a failed write's delay is tried too,
+     * once. Only the elected manager writes; a failure is logged, not thrown,
+     * so the stop goes on.
+     */
+    static void drainOnStop() {
+        if (pending.isEmpty() || !electedManager()) {
+            return;
+        }
+        try {
+            drain(true);
+        } catch (RuntimeException e) {
+            log.warn("[infino] the registry could not be written before the node stopped", e);
+        }
+        if (!pending.isEmpty()) {
+            log.warn("[infino] {} registry rows were not written before the node stopped: {}", pending.size(), pending.keySet());
         }
     }
 
@@ -201,29 +245,27 @@ final class InfinoRegistry {
      * Write every index whose metadata moved since it was last recorded, as
      * the cluster holds it now; a row waiting out a failed write's delay
      * stays pending until then. Called from the generic pool after a state
-     * applies, and by every read of the registry first, so a read sees the
-     * state the manager has seen.
+     * applies, and by every read of the registry first, so a read on the
+     * elected manager sees the state it has seen. A read on another node may
+     * miss a row for up to {@link #DRAIN_DELAY}: only the manager writes.
      */
-    private static synchronized void drain() {
+    private static void drain() {
+        drain(false);
+    }
+
+    /** {@link #drain()}, also writing the rows waiting out a failed write's delay when {@code evenWaiting}. */
+    private static synchronized void drain(boolean evenWaiting) {
         long now = System.nanoTime();
         List<IndexMetadata> due = new ArrayList<>();
         for (String name : new ArrayList<>(pending.keySet())) {
             Long at = retryAt.get(name);
-            if (at != null && at - now > 0) {
+            if (!evenWaiting && at != null && at - now > 0) {
                 continue;
             }
             IndexMetadata md = pending.remove(name);
-            if (md == null) {
-                continue;
+            if (md != null) {
+                due.add(md);
             }
-            IndexMetadata current = current(md);
-            if (current == null) {
-                failures.remove(name);
-                retryAt.remove(name);
-                log.debug("[infino] index {} is gone; its registry row is not written", name);
-                continue;
-            }
-            due.add(current);
         }
         for (int from = 0; from < due.size(); from += rowsPerWrite) {
             if (!electedManager()) {
@@ -235,7 +277,23 @@ final class InfinoRegistry {
                 retryAt.clear();
                 return;
             }
-            record(due.subList(from, Math.min(due.size(), from + rowsPerWrite)));
+            // Read as the cluster holds each index just before its group is written, so an
+            // index deleted while an earlier group was written is not written back.
+            List<IndexMetadata> group = new ArrayList<>();
+            for (IndexMetadata md : due.subList(from, Math.min(due.size(), from + rowsPerWrite))) {
+                IndexMetadata current = current(md);
+                if (current == null) {
+                    String name = md.getIndex().getName();
+                    failures.remove(name);
+                    retryAt.remove(name);
+                    log.debug("[infino] index {} is gone; its registry row is not written", name);
+                    continue;
+                }
+                group.add(current);
+            }
+            if (!group.isEmpty()) {
+                record(group);
+            }
         }
     }
 
@@ -251,8 +309,9 @@ final class InfinoRegistry {
 
     /**
      * Write the rows of {@code indices} together, as {@link #record(IndexMetadata)}
-     * writes one: one count of the rows they hold and one commit for all of
-     * them, rather than one of each per index. Each table commit rewrites the
+     * writes one: one count of the rows they hold and one append for all of
+     * them, rather than one of each per index ({@link #write(Map)} says what
+     * else a write may take). Each table commit rewrites the
      * table's newest manifest part whole, so a burst of index creates written
      * one row at a time costs a commit, and a rewrite of that part, per index.
      * A row the write refuses is tried again on its own schedule; the rest are
@@ -384,9 +443,12 @@ final class InfinoRegistry {
     /**
      * Write every row of {@code rows} (source by id), as {@link #write(String, String)}
      * writes one, in one count and one append: the rows that replace one
-     * already held and those that are new land together. Returns why the
-     * table refused each row it did not take, by id; a call that fails
-     * throws, and writes none of them.
+     * already held and those that are new go in one call. Returns why the
+     * table refused each row it did not take, by id. A call that fails
+     * throws, and may have written part of it: an id held twice is deleted
+     * in a commit of its own before the append, and the bridge may replace
+     * the held rows and append the new ones as two steps. Writing the same
+     * rows again is safe, as each write counts the rows held first.
      */
     static Map<String, String> write(Map<String, String> rows) {
         declareToRead();
@@ -661,6 +723,11 @@ final class InfinoRegistry {
     /** For tests: the most rows one write carries; {@link #MAX_ROWS_PER_WRITE} restores it. */
     static void rowsPerWrite(int rows) {
         rowsPerWrite = rows;
+    }
+
+    /** For tests: how long a drain waits after the metadata moves; {@link #DRAIN_DELAY} restores it. */
+    static void drainDelay(TimeValue delay) {
+        drainDelay = delay;
     }
 
     /** For tests: the next call declares the registry table again, as on a node that has just started. */
