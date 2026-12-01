@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
@@ -192,7 +193,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
         // The shards never see the search as written, so they cannot make their checks of it.
         try {
             InfinoSearchChecks.check(search.source(), served, clusters.getClusterSettings().get(SearchService.ALLOW_EXPENSIVE_QUERIES));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | TooComplexToDeterminizeException e) {
             listener.onFailure(e);
             return;
         }
@@ -410,7 +411,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                 }
             }
             SearchResponse response = search.scroll() == null
-                ? InfinoSearch.search(infino, tableOf, access::get, source, scripts.get(), start)
+                ? InfinoSearch.search(infino, tableOf, access::get, source, InfinoSearch.allowPartial(search), scripts.get(), start)
                 : InfinoScrollActionFilter.open(search, infino, tableOf, access, source, scripts.get(), start);
             // The hits carry the id the table breaks ties on after the request's own
             // sort values; the client is handed the request's only, as stock hands them.

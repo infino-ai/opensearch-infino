@@ -8,6 +8,8 @@ import org.opensearch.OpenSearchParseException;
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.index.IndexSettings;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -17,6 +19,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
+import java.util.List;
 
 /** What one search of an index may ask of its table, when the index sets a limit: a span of time, and whether a phrase. */
 public class InfinoSearchWindowTests extends OpenSearchTestCase {
@@ -33,6 +36,10 @@ public class InfinoSearchWindowTests extends OpenSearchTestCase {
         + "\"lang\":{\"type\":\"keyword\"},\"kind\":{\"type\":\"keyword\"},\"hits\":{\"type\":\"long\"}}}";
 
     private static IndexMetadata index(String field, String max, Boolean phrases) {
+        return index(field, max, phrases, null);
+    }
+
+    private static IndexMetadata index(String field, String max, Boolean phrases, String defaultField) {
         Settings.Builder settings = Settings.builder()
             .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
@@ -45,6 +52,9 @@ public class InfinoSearchWindowTests extends OpenSearchTestCase {
         }
         if (phrases != null) {
             settings.put(InfinoSearchWindow.PHRASES.getKey(), phrases);
+        }
+        if (defaultField != null) {
+            settings.putList(IndexSettings.DEFAULT_FIELD_SETTING.getKey(), defaultField);
         }
         try {
             return IndexMetadata.builder("pages").settings(settings).putMapping(MAPPING).build();
@@ -225,6 +235,68 @@ public class InfinoSearchWindowTests extends OpenSearchTestCase {
                 .aggregation(AggregationBuilders.stats("st").field("hits")),
             A_DAY
         );
+    }
+
+    /**
+     * A count is held to the span when its query compares words with
+     * keyword, number or date fields it does not name one by one: a full-text
+     * query with no fields, over the index's default ones, or with a pattern.
+     * One that names its fields, or whose default fields are text alone, is
+     * answered over any span, as before.
+     */
+    public void testACountOfWordsOverFieldsItDoesNotNameIsHeldToTheLimit() {
+        for (QueryBuilder unnamed : List.<QueryBuilder>of(
+            QueryBuilders.queryStringQuery("pope"),
+            QueryBuilders.multiMatchQuery("pope"),
+            QueryBuilders.simpleQueryStringQuery("pope"),
+            QueryBuilders.multiMatchQuery("pope", "l*"),
+            QueryBuilders.queryStringQuery("pope").defaultField("*"),
+            QueryBuilders.boolQuery().must(QueryBuilders.queryStringQuery("pope"))
+        )) {
+            String message = refused(new SearchSourceBuilder().size(0).query(unnamed), A_DAY);
+            assertTrue(message, message.contains("compares a search's words with keyword, number and date fields"));
+            assertTrue(message, message.contains("name the fields to search"));
+            message = refused(over("2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z").size(0).query(QueryBuilders.boolQuery().must(unnamed).filter(
+                QueryBuilders.rangeQuery("time").gte("2025-01-01T00:00:00Z").lte("2026-01-01T00:00:00Z"))), A_DAY);
+            assertTrue(message, message.contains("asks for [365d]"));
+            allowed(
+                new SearchSourceBuilder().size(0)
+                    .query(QueryBuilders.boolQuery().must(unnamed).filter(QueryBuilders.rangeQuery("time").gte("2025-05-08T00:00:00Z").lte("2025-05-09T00:00:00Z"))),
+                A_DAY
+            );
+        }
+        // Named fields, a pattern reaching text alone, and default fields that are text, are not held.
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.multiMatchQuery("pope", "title", "lang")), A_DAY);
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery("pope").field("*itle")), A_DAY);
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.matchQuery("title", "pope")), A_DAY);
+        IndexMetadata titles = index("time", "1d", null, "title");
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery("pope")), titles);
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.multiMatchQuery("pope")), titles);
+        // An index with no limit is not held at all.
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery("pope")), index(null, null, null));
+    }
+
+    /**
+     * A query string that matches everything, or whose every clause names
+     * its field, compares no word with the default fields: a count of it is
+     * answered over any span, as `_count?q=*` and `_count?q=lang:en` were.
+     * A clause with no field, or a field named by a pattern that reaches a
+     * keyword, number or date field, still holds it.
+     */
+    public void testACountWhoseQueryStringNamesEveryFieldIsAnsweredOverAnySpan() {
+        for (String q : List.of("", "*", "*:*", " * ", "lang:en", "hits:500", "lang:en AND hits:[1 TO 5]", "kind:a* OR NOT lang:/e./", "title:pope", "*:* AND lang:en", "_exists_:lang")) {
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q)), A_DAY);
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery(q))), A_DAY);
+            allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q).field("*")), A_DAY);
+        }
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.simpleQueryStringQuery("*")), A_DAY);
+        allowed(new SearchSourceBuilder().size(0).query(QueryBuilders.simpleQueryStringQuery("")), A_DAY);
+        for (String q : List.of("pope", "lang:en AND pope", "lang:en OR (hits:5 AND pope)", "la*:en", "*:en", "[1 TO 5]")) {
+            String message = refused(new SearchSourceBuilder().size(0).query(QueryBuilders.queryStringQuery(q)), A_DAY);
+            assertTrue(message, message.contains("name the fields to search"));
+        }
+        // A listing is held as before, whatever its query names.
+        refused(new SearchSourceBuilder().query(QueryBuilders.queryStringQuery("lang:en")), A_DAY);
     }
 
     public void testABreakdownIsHeldToTheLimit() {
