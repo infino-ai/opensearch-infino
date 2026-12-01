@@ -6,7 +6,6 @@ package org.opensearch.infino;
 
 import com.sun.jna.Pointer;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
@@ -198,7 +197,7 @@ import java.util.function.Predicate;
  * needs the table to refuse a stale primary's commit.
  */
 public class InfinoEngine extends InternalEngine {
-    private static final Logger log = LogManager.getLogger(InfinoEngine.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoEngine.class);
     /** Documents a batch holds before it commits on its own, between refreshes. */
     private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.engine.batch.docs", 50_000);
     /** Source bytes a batch holds before it commits on its own, between refreshes. */

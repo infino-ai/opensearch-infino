@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.action.ActionRequest;
@@ -50,7 +49,7 @@ import java.util.function.Supplier;
  */
 public class InfinoScrollActionFilter extends InfinoActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoScrollActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoScrollActionFilter.class);
     /** The thread-context key the security plugin keeps the authenticated user under; its string form names the scroll's owner. */
     private static final String USER_KEY = "_opendistro_security_user";
     /** The id a clear request names to close every scroll. */

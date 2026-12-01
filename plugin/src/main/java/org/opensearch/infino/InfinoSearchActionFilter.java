@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.opensearch.action.ActionRequest;
@@ -53,7 +52,7 @@ import java.util.function.Supplier;
  */
 public class InfinoSearchActionFilter extends InfinoActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoSearchActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSearchActionFilter.class);
     /**
      * The shard whose table a default-mode index's alias filters are checked
      * against: every shard's table holds the index's mapped columns, and a

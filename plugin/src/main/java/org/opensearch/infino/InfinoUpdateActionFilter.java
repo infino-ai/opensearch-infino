@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.DocWriteRequest;
@@ -40,7 +39,7 @@ import java.util.function.Supplier;
  */
 public class InfinoUpdateActionFilter extends InfinoActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoUpdateActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoUpdateActionFilter.class);
 
     private final Supplier<ClusterService> clusterService;
     private final InfinoTables tables;

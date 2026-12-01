@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
@@ -131,7 +130,7 @@ import java.util.function.Supplier;
  */
 public class InfinoBulkActionFilter extends InfinoActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoBulkActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoBulkActionFilter.class);
     /**
      * The header of a bulk sent to the node that writes its tables. Only a
      * node sets it: it is no REST header, so no client request carries it.
