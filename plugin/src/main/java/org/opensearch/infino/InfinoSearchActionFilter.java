@@ -460,7 +460,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                 }
             }
             SearchResponse response = search.scroll() == null
-                ? InfinoSearch.search(infino, tableOf, access::get, source, scripts.get(), start)
+                ? InfinoSearch.search(infino, tableOf, access::get, source, InfinoSearch.allowPartial(search), scripts.get(), start)
                 : InfinoScrollActionFilter.open(search, infino, tableOf, access, source, scripts.get(), start);
             // The hits carry the id the table breaks ties on after the request's own
             // sort values; the client is handed the request's only, as stock hands them.
