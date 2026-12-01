@@ -137,10 +137,10 @@ public class InfinoReadWindowTests extends OpenSearchTestCase {
     public void testACommitOfAnotherNodeIsWaitedForJustAfterATakeover() {
         long now = System.nanoTime();
         long arrival = now - 10 * MS;
-        InfinoEngine.Copy primary = new InfinoEngine.Copy(true, "a", false);
+        InfinoEngine.Copy primary = new InfinoEngine.Copy(true, "a", false, false);
         assertTrue("a primary for longer than the window", InfinoEngine.untilOthersVisible(primary, now - 2 * WINDOW, arrival, now, WINDOW) <= 0);
         assertEquals("a primary that took over 300 ms ago", WINDOW - 300 * MS, InfinoEngine.untilOthersVisible(primary, now - 300 * MS, arrival, now, WINDOW));
-        for (InfinoEngine.Copy other : new InfinoEngine.Copy[] { null, new InfinoEngine.Copy(false, "a", false), new InfinoEngine.Copy(true, "b", true) }) {
+        for (InfinoEngine.Copy other : new InfinoEngine.Copy[] { null, new InfinoEngine.Copy(false, "a", false, false), new InfinoEngine.Copy(true, "b", true, false) }) {
             assertEquals(String.valueOf(other), WINDOW - 10 * MS, InfinoEngine.untilOthersVisible(other, now - 2 * WINDOW, arrival, now, WINDOW));
         }
     }
