@@ -133,6 +133,11 @@ final class InfinoQueryTranslator {
      * (see {@link InfinoDocumentVersion}), the shard's own in default mode, stamped by its writer.
      */
     static final String SEQ = "osseq";
+    /**
+     * The reserved column holding each document's {@code _version} in proxy mode (see
+     * {@link InfinoDocumentVersion}); null for a row written without one, which reads as version 1.
+     */
+    static final String VER = "osver";
     /** The reserved column holding the sequence number of the operation that wrote each default-mode commit's newest row. */
     static final String OP = "osop";
     /**
@@ -155,8 +160,8 @@ final class InfinoQueryTranslator {
      */
     static final String LIST_SUFFIX = "[]";
     /**
-     * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ} or
-     * {@link #IGNORED} for the column holding it: no mapping names a field so.
+     * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ},
+     * {@link #VER} or {@link #IGNORED} for the column holding it: no mapping names a field so.
      */
     static final String OWN_COLUMN_PREFIX = ".";
     /**
@@ -173,7 +178,7 @@ final class InfinoQueryTranslator {
     /** How a date range or histogram bound is read when the request names no format. */
     private static final String DEFAULT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
     /** The table's own columns, which hold no field of the documents: a field pattern never names one. */
-    private static final Set<String> RESERVED_COLUMNS = Set.of(OSID, SOURCE, SEQ, OP, GEN, IGNORED, ROUTING);
+    private static final Set<String> RESERVED_COLUMNS = Set.of(OSID, SOURCE, SEQ, VER, OP, GEN, IGNORED, ROUTING);
     /** The pattern naming every field ({@code index.query.default_field}'s default). */
     private static final String ALL_FIELDS = "*";
     /** What starts the name of a metadata field, which the pattern naming every field leaves out, as stock does. */
@@ -1535,7 +1540,7 @@ final class InfinoQueryTranslator {
         boolean pattern = c == null && org.opensearch.common.regex.Regex.isSimpleMatchPattern(field);
         for (Column sub : cols.values()) {
             String name = sub.name();
-            if (name.equals(OSID) || name.equals(SOURCE) || name.equals(SEQ) || name.equals(IGNORED)) {
+            if (name.equals(OSID) || name.equals(SOURCE) || name.equals(SEQ) || name.equals(VER) || name.equals(IGNORED)) {
                 continue;
             }
             String held = fieldOf(name);

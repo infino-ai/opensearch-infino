@@ -377,14 +377,14 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             InfinoNative.Doc doc = failed != null ? null : read != null ? read.doc() : docsOf.get(tableOfItem[i]).get(item.id());
             InfinoEngine.WrittenNumbers written = read != null ? read.written() : null;
             // A found document is at the version its shard reports in default
-            // mode, and at the one its writes report for every document in proxy mode.
+            // mode, and at the one the table stores for it in proxy mode.
             if (failed == null && doc != null) {
                 failed = InfinoGetActionFilter.versionConflict(
                     written != null ? InfinoGetActionFilter.shardOf(md, item.id(), item.routing()) : new ShardId(md.getIndex(), 0),
                     item.id(),
                     item.versionType(),
                     item.version(),
-                    written != null ? written.version() : InfinoDocumentVersion.VERSION
+                    written != null ? written.version() : doc.version()
                 );
             }
             if (failed != null) {
