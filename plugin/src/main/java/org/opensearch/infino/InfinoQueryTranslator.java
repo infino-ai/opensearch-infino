@@ -519,6 +519,13 @@ final class InfinoQueryTranslator {
     /** How many filter clauses enclose the clause being translated: within any, a clause scores nothing. */
     private int filtering;
     /**
+     * How many must_not clauses enclose the clause being translated. Within
+     * any, a row the clause misses is a row the query returns, so nothing the
+     * clause matches on may be left out on the word of an earlier read
+     * ({@link #fieldsAValueIsOn}).
+     */
+    private int negated;
+    /**
      * Whether the full-text query being translated (a multi_match or a query
      * string) is lenient: a field its value cannot be read on (a word on a
      * number field) adds nothing to it, where it would otherwise fail the
@@ -648,6 +655,7 @@ final class InfinoQueryTranslator {
     private InfinoQueryTranslator alone() {
         InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
         t.enclosing.addAll(enclosing);
+        t.negated = negated;
         return t;
     }
 
@@ -1802,7 +1810,7 @@ final class InfinoQueryTranslator {
             try {
                 List<String> fields = searchedFields(named, mm.fields().isEmpty());
                 String value = String.valueOf(mm.value());
-                if (!ranks(positive)) {
+                if (!ranks(positive) && negated == 0) {
                     fields = fieldsAValueIsOn(fields, value, mm.operator(), asPhrase);
                 }
                 return textOnFields(fields, value, mm.operator(), positive, asPhrase, true);
@@ -1895,9 +1903,13 @@ final class InfinoQueryTranslator {
             and.add(atLeast(or, required));
         }
         for (QueryBuilder c : b.mustNot()) {
-            // A must_not clause is no child of the must and filter lists, so
-            // all of them narrow the rows it can take away.
-            String p = within(b, c, () -> predicate(c, false));
+            String p;
+            negated++;
+            try {
+                p = predicate(c, false);
+            } finally {
+                negated--;
+            }
             if (p == null) {
                 return null;
             }
@@ -3654,10 +3666,11 @@ final class InfinoQueryTranslator {
         }
         // Not under minimum_should_match: stock counts a run over several
         // fields as one clause, matching fields or not. Where the hits rank,
-        // the read leaves the text columns to rank them; where they do not
-        // (a filter, a must_not), it saves comparing every row with the
-        // value columns (see liveTargets).
-        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && valueTargets(fields, q)
+        // the read leaves the text columns to rank them; in a filter it
+        // saves comparing every row with the value columns (see
+        // liveTargets). Never under a must_not: a row written after the read
+        // would be tested without its value columns, and returned.
+        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && negated == 0 && valueTargets(fields, q)
             ? liveTargets(InfinoLuceneQuery.parseTop(q, op, runs).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
@@ -3720,9 +3733,11 @@ final class InfinoQueryTranslator {
      * table, so a row written between them that matches only on a keyword
      * field can be left out of the hits.
      *
-     * <p>Where the hits do not rank (a filter, a must_not) the read is made
-     * for its cost alone. Beside a column that reads a value whole, a text
-     * clause is no longer a read of the text index but a test of every row
+     * <p>In a filter, where the hits do not rank, the read is made for its
+     * cost alone, and the gap between the two reads only misses the new row,
+     * as a search before the next refresh does. Under a must_not it would
+     * return a row the query excludes, so no read is made there. Beside a
+     * column that reads a value whole, a text clause is no longer a read of the text index but a test of every row
      * the rest of the query keeps, and so is each value column's. A word no
      * row holds on those columns is the common case (a word of a title, a
      * message), and the table answers that in one short read, from what it
@@ -3779,9 +3794,9 @@ final class InfinoQueryTranslator {
      * {@code fields} without the columns that read a value whole (keyword,
      * number, date, boolean) where no row the query may return holds
      * {@code value} on one of them: what {@link #liveTargets} does for a
-     * query string, for a multi_match that does not score the hits (a
-     * filter, a must_not; OpenSearch Dashboards' search bar sends one in a
-     * filter beside its time range). Such a field then adds no hit, and
+     * query string, for a multi_match in a filter (OpenSearch Dashboards'
+     * search bar sends one beside its time range). A must_not is not read
+     * this way ({@link #negated}). Such a field then adds no hit, and
      * without it the text clause is a read of the text index again and not
      * a test of every row in the range. One read asks for a row.
      *

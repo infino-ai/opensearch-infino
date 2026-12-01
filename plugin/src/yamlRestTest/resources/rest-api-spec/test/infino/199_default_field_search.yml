@@ -2732,7 +2732,7 @@ teardown:
 "A word no keyword value in the time range holds is searched as text alone, and answers as stock":
   # `timeout` is a service value of document 6 alone. A range that leaves 6 out
   # holds no row with the value, so the search reads the text only; a range that
-  # keeps 6 still finds it by its value. A must_not reads the same way.
+  # keeps 6 still finds it by its value. A must_not keeps every field.
   - do:
       search:
         index: dfs_luc

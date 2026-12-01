@@ -1868,12 +1868,17 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // A row has it: the fields stay, as before.
         String kept = translate(searchBar).where();
         assertTrue(kept, kept.contains("(\"level\" = 'disk' OR \"host.name\" = 'disk' OR text_match(\"message\", 'disk', 'or'))"));
-        // A must_not scores nothing either.
+        // A must_not keeps every field and reads no row: a row written after the read would be returned.
         reads.clear();
-        String not = InfinoQueryTranslator.translate(QueryBuilders.boolQuery().mustNot(QueryBuilders.multiMatchQuery("disk").lenient(true)), columns(), TABLE, NOW, none)
-            .where();
-        assertEquals(1, reads.size());
-        assertFalse(not, not.contains("\"level\""));
+        for (org.opensearch.index.query.QueryBuilder under : List.of(
+            QueryBuilders.multiMatchQuery("disk").lenient(true),
+            QueryBuilders.queryStringQuery("disk"),
+            QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true))
+        )) {
+            String not = InfinoQueryTranslator.translate(QueryBuilders.boolQuery().mustNot(under), columns(), TABLE, NOW, none).where();
+            assertEquals(List.of(), reads);
+            assertTrue(not, not.contains("\"level\" = 'disk'"));
+        }
         // A number word asks the number column too.
         reads.clear();
         InfinoQueryTranslator.translate(QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("500").lenient(true)), columns(), TABLE, NOW, none);
