@@ -18,11 +18,16 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.lucene.uid.Versions;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.MapperParsingException;
@@ -103,6 +108,15 @@ import java.util.function.Supplier;
  * conditioned on a sequence number is checked then, against the number the
  * table stores for its id or the one the write before it in the batch was
  * given (see {@link InfinoDocumentVersion}).
+ *
+ * <p>Each write is also given its document's next version: one past the
+ * version the table stores for its id (read in the same probe as which ids
+ * it holds) or the write before it in the batch left, as stock counts them.
+ * A delete leaves no row to store a version in, so the batch remembers a
+ * deleted id's version for the index's {@code index.gc_deletes}, as stock's
+ * version map does, and a write in that time continues the count. Writes to
+ * one id never run at once, so each reads the version the one before it
+ * stored.
  */
 public final class InfinoWriter {
 
@@ -111,8 +125,10 @@ public final class InfinoWriter {
     private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 50_000);
     /** Source bytes a batch may hold while an append runs. */
     private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", 64L << 20);
-    /** Version reported for every write; the table keeps no per-document version. */
+    /** The version of a row written without one. */
     private static final long VERSION = InfinoDocumentVersion.VERSION;
+    /** Deleted ids a batch remembers before it forgets those past {@code index.gc_deletes} ({@link Batch#deletedVersions}). */
+    private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
     /** Appends to one table that may run at once; 0 or less means half the append pool ({@link InfinoPlugin#APPEND_POOL}). */
@@ -205,11 +221,14 @@ public final class InfinoWriter {
      * whose script wrote nothing carries the {@code noop} answer instead,
      * and took no sequence number.
      */
-    private record Written(long seq, boolean existed, Exception rejection, boolean deleted, UpdateResponse noop) {
+    private record Written(long seq, boolean existed, Exception rejection, boolean deleted, UpdateResponse noop, long version) {
         Written(long seq, boolean existed, Exception rejection) {
-            this(seq, existed, rejection, false, null);
+            this(seq, existed, rejection, false, null, Versions.NOT_FOUND);
         }
     }
+
+    /** The version a deleted id stood at, and when ({@link System#nanoTime}) it was deleted. */
+    private record Deleted(long version, long atNanos) {}
 
     /**
      * What a flush did: the ids the engine refused with the reason, what each
@@ -268,6 +287,20 @@ public final class InfinoWriter {
         }
         /** The UUID of the index whose writes {@link #nextSeq} was read for. */
         String seqIndex;
+        /**
+         * The ids this node deleted, each to the version its delete took it
+         * to: a write within {@code index.gc_deletes} continues from it, as
+         * stock's version map keeps a delete's version that long. Forgotten
+         * when the copy writing the table or the index changes, as a stock
+         * shard's map starts empty. Under {@link #seqLock}.
+         */
+        final Map<String, Deleted> deletedVersions = new HashMap<>();
+
+        /** The version {@code id} was deleted at, or null when it was not deleted within {@code gcNanos}. Under {@link #seqLock}. */
+        Deleted deleted(String id, long now, long gcNanos) {
+            Deleted d = deletedVersions.get(id);
+            return d == null || now - d.atNanos() > gcNanos ? null : d;
+        }
     }
 
     /**
@@ -751,22 +784,15 @@ public final class InfinoWriter {
      */
     private static Applied apply(String table, Batch batch, List<Staged> staged) {
         Set<String> lookups = new HashSet<>();
-        boolean conditioned = false;
         for (Staged s : staged) {
             for (Outcome o : s.waiter().outcomes()) {
-                if (o.write() == null) {
-                    continue;
-                }
-                if (o.write().lookup()) {
+                if (o.write() != null && o.write().lookup()) {
                     lookups.add(o.write().id());
                 }
-                conditioned |= InfinoDocumentVersion.seqConditioned(o.item());
-                // A script's no-op answers with the document's sequence number, as stock does.
-                conditioned |= o.write().update() != null && o.write().update().script() != null;
             }
         }
         Set<String> existed;
-        Map<String, Long> stored;
+        Map<String, InfinoNative.Stored> stored;
         // The document each update's id stands at in the table, read for all the batch's updates at once.
         UpdateBases bases;
         boolean latest;
@@ -782,6 +808,7 @@ public final class InfinoWriter {
                     // through one connection; and no realtime read takes this node
                     // as caught up while the allocation changes.
                     batch.readLatest();
+                    batch.deletedVersions.clear();
                     batch.nextSeq = nextSeq(batch.nextSeq, InfinoNative.maxSeq(table) + 1, !newIndex);
                     batch.reads = new Reads(allocation, true);
                     if (index != null) {
@@ -791,19 +818,11 @@ public final class InfinoWriter {
                 latest = batch.reads.latest();
                 latestSet = batch.readLatestSet;
             }
-            // A conditioned write is checked against the sequence numbers the table
-            // stores, read in the same probe as which ids it holds; a batch without
-            // one reads only which ids it holds.
-            if (lookups.isEmpty()) {
-                stored = Map.of();
-                existed = Set.of();
-            } else if (conditioned) {
-                stored = latest ? InfinoNative.storedSeqsLatest(table, lookups) : InfinoNative.storedSeqs(table, lookups);
-                existed = stored.keySet();
-            } else {
-                stored = Map.of();
-                existed = latest ? InfinoNative.existingOsidsLatest(table, lookups) : InfinoNative.existingOsids(table, lookups);
-            }
+            // Which ids the table holds, with the sequence number (a conditioned write
+            // is checked against it) and version (each write counts on from it) of
+            // each, in one probe.
+            stored = InfinoNative.stored(table, lookups, latest);
+            existed = stored.keySet();
             List<Write> writes = new ArrayList<>();
             for (Staged s : staged) {
                 for (Outcome o : s.waiter().outcomes()) {
@@ -827,6 +846,10 @@ public final class InfinoWriter {
         Map<Outcome, Written> written = new IdentityHashMap<>();
         // The sequence number each id's document stands at after the writes so far; null once deleted.
         Map<String, Long> standing = new HashMap<>();
+        // The version each id stands at after the writes so far, a deleted one's included.
+        Map<String, Long> versions = new HashMap<>();
+        long now = System.nanoTime();
+        long gcNanos = staged.isEmpty() ? 0L : gcDeletesNanos(staged.get(0).waiter().shardId());
         // The document each id stands at after the writes so far, for an update to merge into; null once deleted.
         Map<String, String> documents = new HashMap<>();
         // The document each update became, and the values the mapper read from it when the bridge refuses it alone.
@@ -857,11 +880,24 @@ public final class InfinoWriter {
                         }
                         Long current = standing.containsKey(w.id())
                             ? standing.get(w.id())
-                            : existed.contains(w.id()) ? stored.getOrDefault(w.id(), InfinoDocumentVersion.UNTRACKED_SEQ_NO) : null;
+                            : existed.contains(w.id()) ? stored.get(w.id()).seq() : null;
+                        // The version the id stands at, and whether it stands deleted (or was never written).
+                        long version;
+                        if (versions.containsKey(w.id())) {
+                            version = versions.get(w.id());
+                        } else if (existed.contains(w.id())) {
+                            version = stored.get(w.id()).version();
+                        } else {
+                            Deleted d = batch.deleted(w.id(), now, gcNanos);
+                            version = d == null ? Versions.NOT_FOUND : d.version();
+                        }
                         Set<String> behind = heldBack.get(s.waiter());
                         Exception rejection = behind != null && behind.contains(w.id())
                             ? new InfinoDynamicMapping.NotMappedYet(heldBack(w.id()), null)
                             : rejection(shardId, o, current);
+                        if (rejection == null) {
+                            rejection = InfinoDocumentVersion.versionConflict(shardId, o.item(), version, current == null);
+                        }
                         // Whether this is an update whose script deleted its document.
                         boolean deletes = false;
                         if (rejection == null && w.update() != null) {
@@ -879,14 +915,21 @@ public final class InfinoWriter {
                                 } else {
                                     InfinoScriptedUpdate.Change change = null;
                                     try {
-                                        change = InfinoScriptedUpdate.run(shardId, w.update(), base, current == null ? SequenceNumbers.UNASSIGNED_SEQ_NO : current, PRIMARY_TERM, VERSION);
+                                        change = InfinoScriptedUpdate.run(
+                                            shardId,
+                                            w.update(),
+                                            base,
+                                            current == null ? SequenceNumbers.UNASSIGNED_SEQ_NO : current,
+                                            PRIMARY_TERM,
+                                            current == null ? VERSION : version
+                                        );
                                     } catch (RuntimeException e) {
                                         // The script failed, or found no document and nothing to upsert: this update alone fails, as stock fails it.
                                         rejection = e;
                                     }
                                     if (change != null && change.op() == InfinoScriptedUpdate.Op.NOOP) {
                                         // The script writes nothing: the document stays as the writes before it left it.
-                                        written.put(o, new Written(SequenceNumbers.UNASSIGNED_SEQ_NO, current != null, null, false, change.noop()));
+                                        written.put(o, new Written(SequenceNumbers.UNASSIGNED_SEQ_NO, current != null, null, false, change.noop(), version));
                                         continue;
                                     }
                                     deletes = change != null && change.op() == InfinoScriptedUpdate.Op.DELETE;
@@ -954,8 +997,10 @@ public final class InfinoWriter {
                         }
                         String document = merged.containsKey(o) ? merged.get(o) : w.source();
                         long seq = batch.nextSeq++;
-                        written.put(o, new Written(seq, current != null, null, deletes, null));
+                        long next = InfinoDocumentVersion.next(o.item(), version);
+                        written.put(o, new Written(seq, current != null, null, deletes, null, next));
                         standing.put(w.id(), document == null ? null : seq);
+                        versions.put(w.id(), next);
                         documents.put(w.id(), document);
                         if (last.put(w.id(), o) != null) {
                             folded = true; // the same id twice in one batch: written twice, or written and deleted
@@ -999,42 +1044,93 @@ public final class InfinoWriter {
         if (latest && appended.committed()) {
             readsCaughtUp(batch, latestSet);
         }
-        // The deletes are a mutation of their own after the append, which has
-        // committed by now: when they fail, the appended writes are answered as
-        // written and only the deletes as failed, so a client retries just those,
-        // and a delete retried removes what it names.
-        RestStatus ended = endedBy(refused);
-        if (!tombstones.isEmpty() && ended != null) {
-            // The hosted service ended the append (a rate limit, or no answer): the
-            // deletes would meet the same service, so they are not sent, and are
-            // answered with the append's status for the client to send again.
-            boolean unanswered = ended == RestStatus.SERVICE_UNAVAILABLE;
-            RuntimeException notSent = new InfinoNative.InfinoException(
-                "[infino] delete of " + tombstones.size() + " ids from " + table + " was not sent: the hosted service "
-                    + (unanswered ? "did not answer the append before it" : "turned the append before it away for the account's request rate")
-                    + "; try again later",
-                ended,
-                unanswered
-            );
-            return new Applied(refused, written, Set.copyOf(tombstones), notSent);
+        try {
+            // The deletes are a mutation of their own after the append, which has
+            // committed by now: when they fail, the appended writes are answered as
+            // written and only the deletes as failed, so a client retries just those,
+            // and a delete retried removes what it names.
+            RestStatus ended = endedBy(refused);
+            if (!tombstones.isEmpty() && ended != null) {
+                // The hosted service ended the append (a rate limit, or no answer): the
+                // deletes would meet the same service, so they are not sent, and are
+                // answered with the append's status for the client to send again.
+                boolean unanswered = ended == RestStatus.SERVICE_UNAVAILABLE;
+                RuntimeException notSent = new InfinoNative.InfinoException(
+                    "[infino] delete of " + tombstones.size() + " ids from " + table + " was not sent: the hosted service "
+                        + (unanswered ? "did not answer the append before it" : "turned the append before it away for the account's request rate")
+                        + "; try again later",
+                    ended,
+                    unanswered
+                );
+                return new Applied(refused, written, Set.copyOf(tombstones), notSent);
+            }
+            if (!tombstones.isEmpty()) {
+                int rc;
+                try {
+                    rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+                } finally {
+                    InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+                }
+                if (rc != 0) {
+                    RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
+                    log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
+                    return new Applied(refused, written, Set.copyOf(tombstones), failed);
+                }
+                if (latest) {
+                    readsCaughtUp(batch, latestSet);
+                }
+            }
+            return new Applied(refused, written, Set.of(), null);
+        } finally {
+            // Whether or not the deletes landed: a remembered version is read only for an
+            // id the table holds no row for, so a delete that did not land leaves its row,
+            // whose stored version is read instead.
+            remember(batch, last.values(), written, refused, now, gcNanos);
         }
-        if (!tombstones.isEmpty()) {
-            int rc;
-            try {
-                rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
-            } finally {
-                InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+    }
+
+    /**
+     * After an append: remember the version each id the batch deleted stands
+     * at ({@link Batch#deletedVersions}), and forget it for an id the batch
+     * wrote again, whose row now holds its version. A write the bridge
+     * refused ({@code refused}) changed nothing. Sweeps the deletes past
+     * {@code gcNanos} once the batch remembers many.
+     */
+    private static void remember(
+        Batch batch,
+        Collection<Outcome> last,
+        Map<Outcome, Written> written,
+        Map<String, InfinoNative.PreparedFailure> refused,
+        long now,
+        long gcNanos
+    ) {
+        synchronized (batch.seqLock) {
+            for (Outcome o : last) {
+                String id = o.write().id();
+                Written done = written.get(o);
+                if (refused.containsKey(id)) {
+                    continue;
+                }
+                if (o.write().deletes() || done.deleted()) {
+                    batch.deletedVersions.put(id, new Deleted(done.version(), now));
+                } else {
+                    batch.deletedVersions.remove(id);
+                }
             }
-            if (rc != 0) {
-                RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
-                log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
-                return new Applied(refused, written, Set.copyOf(tombstones), failed);
-            }
-            if (latest) {
-                readsCaughtUp(batch, latestSet);
+            if (batch.deletedVersions.size() > DELETED_VERSIONS_SWEEP_AT) {
+                batch.deletedVersions.values().removeIf(d -> now - d.atNanos() > gcNanos);
             }
         }
-        return new Applied(refused, written, Set.of(), null);
+    }
+
+    /** How long a deleted id's version is remembered: its index's {@code index.gc_deletes}, as stock keeps it. */
+    private static long gcDeletesNanos(ShardId shardId) {
+        ClusterService clusters = InfinoServices.clusterService();
+        IndexMetadata md = clusters == null ? null : clusters.state().metadata().index(shardId.getIndex());
+        TimeValue gc = md == null
+            ? IndexSettings.INDEX_GC_DELETES_SETTING.getDefault(Settings.EMPTY)
+            : IndexSettings.INDEX_GC_DELETES_SETTING.get(md.getSettings());
+        return gc.nanos();
     }
 
     /**
@@ -1277,16 +1373,18 @@ public final class InfinoWriter {
             return new Appended(refused, false);
         }
         long[] seqs = new long[docs];
+        long[] versions = new long[docs];
         int at = 0;
         for (Staged s : withRows) {
             for (Outcome o : s.waiter().outcomes()) {
                 if (carriesRow(o)) {
-                    seqs[at++] = written.get(o).seq();
+                    seqs[at] = written.get(o).seq();
+                    versions[at++] = written.get(o).version();
                 }
             }
         }
         long start = System.nanoTime();
-        InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, handles, replaced, seqs);
+        InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, handles, replaced, seqs, versions);
         long millis = (System.nanoTime() - start) / 1_000_000L;
         for (InfinoNative.PreparedFailure f : result.failed()) {
             refused.put(withRows.get(f.batch()).preparedIds().get(f.index()), f);
@@ -1321,6 +1419,7 @@ public final class InfinoWriter {
         List<String> sources = new ArrayList<>();
         List<List<String>> ignored = new ArrayList<>();
         List<Long> seqs = new ArrayList<>();
+        List<Long> versions = new ArrayList<>();
         for (Outcome o : last) {
             String document = merged.containsKey(o) ? InfinoMappedValues.framed(merged.get(o), mapped.get(o)) : o.write().forTable();
             if (document != null) {
@@ -1328,6 +1427,7 @@ public final class InfinoWriter {
                 sources.add(document);
                 ignored.add(merged.containsKey(o) ? mergedIgnored.get(o) : o.write().ignored());
                 seqs.add(written.get(o).seq());
+                versions.add(written.get(o).version());
             }
         }
         Map<String, InfinoNative.PreparedFailure> refused = new HashMap<>();
@@ -1336,7 +1436,8 @@ public final class InfinoWriter {
         }
         Pointer prepared = InfinoNative.prepare(table, ids, sources, ignored);
         long[] numbers = seqs.stream().mapToLong(Long::longValue).toArray();
-        InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, numbers);
+        long[] counted = versions.stream().mapToLong(Long::longValue).toArray();
+        InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, numbers, counted);
         for (InfinoNative.PreparedFailure f : result.failed()) {
             refused.put(ids.get(f.index()), f);
         }
@@ -1386,20 +1487,20 @@ public final class InfinoWriter {
             }
             DocWriteResponse r;
             if (done.deleted()) {
-                r = new UpdateResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, VERSION, DocWriteResponse.Result.DELETED);
+                r = new UpdateResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, done.version(), DocWriteResponse.Result.DELETED);
             } else if (write.deletes()) {
-                r = new DeleteResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, VERSION, done.existed());
+                r = new DeleteResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, done.version(), done.existed());
             } else if (o.item() instanceof UpdateRequest) {
                 r = new UpdateResponse(
                     w.shardId(),
                     write.id(),
                     done.seq(),
                     PRIMARY_TERM,
-                    VERSION,
+                    done.version(),
                     done.existed() ? DocWriteResponse.Result.UPDATED : DocWriteResponse.Result.CREATED
                 );
             } else {
-                r = new IndexResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, VERSION, !done.existed());
+                r = new IndexResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, done.version(), !done.existed());
             }
             r.setShardInfo(new ReplicationResponse.ShardInfo(1, 1));
             w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), r);

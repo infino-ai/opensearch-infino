@@ -99,9 +99,22 @@ public interface InfinoLib extends Library {
      * are in {@code replaced} replace the table's rows under those ids in the
      * same mutation (null or zero for a plain append). {@code seqs} holds the
      * sequence number of every document, batch after batch in order (null or
-     * zero for none).
+     * zero for none). {@code versions} (null for none) holds
+     * {@code versionsCount} versions, as many as {@code seqs}: each document's
+     * {@code _version} in proxy mode.
      */
-    Pointer infino_append_prepared(Pointer h, String name, Pointer[] prepared, int count, String[] replaced, int replacedCount, long[] seqs, int seqsCount);
+    Pointer infino_append_prepared(
+        Pointer h,
+        String name,
+        Pointer[] prepared,
+        int count,
+        String[] replaced,
+        int replacedCount,
+        long[] seqs,
+        int seqsCount,
+        long[] versions,
+        int versionsCount
+    );
 
     void infino_free_prepared(Pointer prepared);
 
