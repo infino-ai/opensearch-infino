@@ -169,6 +169,41 @@ teardown:
   - is_false: get._source
 
 ---
+"A proxy update that asks for its source answers the next version with the document":
+  - do:
+      update:
+        index: us_luc
+        id: "c"
+        body: { script: { lang: painless, source: "ctx._source.n += 1" }, _source: true }
+  - match: { result: updated }
+  - match: { _version: 2 }
+  - match: { get.found: true }
+  - match: { get._source: { n: 2, tags: [ a ] } }
+  - do:
+      update:
+        index: us_prx
+        id: "c"
+        body: { script: { lang: painless, source: "ctx._source.n += 1" }, _source: true }
+  - match: { result: updated }
+  - match: { _version: 2 }
+  - match: { get.found: true }
+  - match: { get._source: { n: 2, tags: [ a ] } }
+  - do:
+      update:
+        index: us_luc
+        id: "c"
+        body: { doc: { tags: [ b ] }, _source: true }
+  - match: { _version: 3 }
+  - match: { get._source: { n: 2, tags: [ b ] } }
+  - do:
+      update:
+        index: us_prx
+        id: "c"
+        body: { doc: { tags: [ b ] }, _source: true }
+  - match: { _version: 3 }
+  - match: { get._source: { n: 2, tags: [ b ] } }
+
+---
 "A script that does not compile fails only where stock runs it":
   - do:
       catch: bad_request
