@@ -48,6 +48,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -200,15 +201,22 @@ public final class InfinoWriter {
      * it was given, whether a document stood under its id just before it, and
      * what kept it out of the write (null when it was written): a conflict,
      * or for an update a missing document or a merged one the columns refuse.
+     * An update whose script deleted its document is {@code deleted}; one
+     * whose script wrote nothing carries the {@code noop} answer instead,
+     * and took no sequence number.
      */
-    private record Written(long seq, boolean existed, Exception rejection) {}
+    private record Written(long seq, boolean existed, Exception rejection, boolean deleted, UpdateResponse noop) {
+        Written(long seq, boolean existed, Exception rejection) {
+            this(seq, existed, rejection, false, null);
+        }
+    }
 
     /**
      * What a flush did: the ids the engine refused with the reason, what each
      * write became, and the ids whose delete failed after the append had
      * committed, with why (empty and null when every delete landed).
      */
-    private record Applied(Map<String, String> refused, Map<Outcome, Written> written, Set<String> undeleted, Exception deleteFailure) {}
+    private record Applied(Map<String, InfinoNative.PreparedFailure> refused, Map<Outcome, Written> written, Set<String> undeleted, Exception deleteFailure) {}
 
     /** Whether an outcome carries a row to append: its prepared batch holds these, in the bulk's order. */
     private static boolean carriesRow(Outcome o) {
@@ -377,6 +385,9 @@ public final class InfinoWriter {
         }
         boolean changed = false;
         for (InfinoNative.Failure f : failed) {
+            if (InfinoNative.notMappedYet(f.reason())) {
+                continue; // its field is not mapped yet: no value the mapper reads makes a column for it
+            }
             int at = rows.get(f.index());
             Outcome o = outcomes.get(at);
             Write w = o.write();
@@ -407,19 +418,32 @@ public final class InfinoWriter {
      * commits, and the listener gets the whole bulk's response then.
      */
     void submit(String table, Waiter waiter) {
-        Pointer prepared = prepareRows(table, waiter);
-        if (prepared != null) {
-            boolean changed;
-            try {
-                changed = withMapperValues(waiter, prepared);
-            } catch (RuntimeException e) {
-                InfinoNative.freePrepared(prepared);
-                throw e;
+        Pointer prepared;
+        try {
+            prepared = prepareRows(table, waiter);
+            if (prepared != null) {
+                boolean changed;
+                try {
+                    changed = withMapperValues(waiter, prepared);
+                } catch (RuntimeException e) {
+                    InfinoNative.freePrepared(prepared);
+                    throw e;
+                }
+                if (changed) {
+                    InfinoNative.freePrepared(prepared);
+                    prepared = prepareRows(table, waiter);
+                }
             }
-            if (changed) {
-                InfinoNative.freePrepared(prepared);
-                prepared = prepareRows(table, waiter);
+        } catch (InfinoNative.InfinoException e) {
+            // With its status: a 503 when the hosted service could not be reached or did not answer in
+            // time, a 429 when it limited the account's request rate, each on the items a client retries.
+            RestStatus retry = e.retryStatus();
+            if (retry == null) {
+                waiter.listener().onFailure(e);
+            } else {
+                failWrites(waiter, e, retry);
             }
+            return;
         }
         List<String> ids = new ArrayList<>();
         long bytes = 0;
@@ -436,10 +460,6 @@ public final class InfinoWriter {
             } else if (o.write() != null && o.write().update() != null) {
                 updates++;
             }
-        }
-        if (!ids.isEmpty() && prepared == null) {
-            waiter.listener().onFailure(new IllegalStateException("[infino] the bridge could not prepare the batch for " + table));
-            return;
         }
         Staged staged = new Staged(waiter, prepared, ids, ids.size() + updates, bytes, named);
 
@@ -615,8 +635,13 @@ public final class InfinoWriter {
                 }
             } catch (Exception e) {
                 log.warn("[infino] append of {} bulks to {} failed", staged.size(), table, e);
+                RestStatus retry = e instanceof InfinoNative.InfinoException ie ? ie.retryStatus() : null;
                 for (Staged s : staged) {
-                    s.waiter().listener().onFailure(e);
+                    if (retry == null) {
+                        s.waiter().listener().onFailure(e);
+                    } else {
+                        failWrites(s.waiter(), e, retry);
+                    }
                 }
             }
             List<List<Staged>> more = new ArrayList<>();
@@ -648,6 +673,68 @@ public final class InfinoWriter {
     }
 
     /**
+     * The documents a batch's updates merge into ({@link #updateBases}): the
+     * ids the batch read, each to its source (null for an id the read no
+     * longer finds), or the failure of that read.
+     */
+    record UpdateBases(Set<String> ids, Map<String, String> sources, InfinoNative.InfinoException failure) {
+        /** Whether the batch read this id's base, so its update takes it from here rather than reading it alone. */
+        boolean read(String id) {
+            return ids.contains(id);
+        }
+
+        /**
+         * The source this id stands at, null for an id the read no longer
+         * finds. Throws the read's failure, so a failed read fails only the
+         * updates that needed it, as each update's own read did; the rest of
+         * the batch is written.
+         */
+        String base(String id) {
+            if (failure != null) {
+                throw failure;
+            }
+            return sources.get(id);
+        }
+    }
+
+    /**
+     * The documents the updates among {@code writes} merge into: each update's
+     * id the table holds ({@code existed}) to its source, read by {@code read}
+     * in one call for them all. An update whose id is not among them reads its
+     * base on its own. One call for the batch rather than one an update: on a
+     * hosted account each call is a request the service counts against the
+     * account's rate, and a bulk of a thousand updates read one at a time was
+     * refused with 429. On a local table the bridge still looks each id up
+     * through the id column's index, side by side, so there the one call
+     * saves nothing but is no slower. A read that fails is kept, not thrown
+     * ({@link UpdateBases#base}), and is not tried again id by id, which
+     * would only add requests to an account already refused.
+     */
+    static UpdateBases updateBases(Collection<Write> writes, Set<String> existed, Function<Set<String>, Map<String, InfinoNative.Doc>> read) {
+        Set<String> ids = new HashSet<>();
+        for (Write w : writes) {
+            if (w.update() != null && existed.contains(w.id())) {
+                ids.add(w.id());
+            }
+        }
+        Map<String, String> sources = new HashMap<>();
+        if (ids.isEmpty()) {
+            return new UpdateBases(ids, sources, null);
+        }
+        Map<String, InfinoNative.Doc> docs;
+        try {
+            docs = read.apply(ids);
+        } catch (InfinoNative.InfinoException e) {
+            return new UpdateBases(ids, sources, e);
+        }
+        for (String id : ids) {
+            InfinoNative.Doc doc = docs.get(id);
+            sources.put(id, doc == null ? null : doc.source());
+        }
+        return new UpdateBases(ids, sources, null);
+    }
+
+    /**
      * Write the batch: the rows of ids the table already holds replace
      * those rows in the same mutation as the append (so a failed write
      * leaves the old rows), ids whose last write is a delete are tombstoned
@@ -674,10 +761,14 @@ public final class InfinoWriter {
                     lookups.add(o.write().id());
                 }
                 conditioned |= InfinoDocumentVersion.seqConditioned(o.item());
+                // A script's no-op answers with the document's sequence number, as stock does.
+                conditioned |= o.write().update() != null && o.write().update().script() != null;
             }
         }
         Set<String> existed;
         Map<String, Long> stored;
+        // The document each update's id stands at in the table, read for all the batch's updates at once.
+        UpdateBases bases;
         boolean latest;
         long latestSet;
         try {
@@ -713,6 +804,16 @@ public final class InfinoWriter {
                 stored = Map.of();
                 existed = latest ? InfinoNative.existingOsidsLatest(table, lookups) : InfinoNative.existingOsids(table, lookups);
             }
+            List<Write> writes = new ArrayList<>();
+            for (Staged s : staged) {
+                for (Outcome o : s.waiter().outcomes()) {
+                    if (o.write() != null) {
+                        writes.add(o.write());
+                    }
+                }
+            }
+            final boolean readLatest = latest;
+            bases = updateBases(writes, existed, ids -> InfinoNative.docsOf(table, ids, readLatest));
         } catch (RuntimeException e) {
             // The handles never reached the engine: released here, once.
             for (Staged s : staged) {
@@ -737,6 +838,10 @@ public final class InfinoWriter {
         Map<ShardId, Optional<MapperService>> ignoring = new HashMap<>();
         // The last write of each id that goes to the table.
         Map<String, Outcome> last = new LinkedHashMap<>();
+        // The ids of each bulk a write was refused for as not mapped yet: the bulk's
+        // later writes of such an id are refused with it, so the bulk sends them
+        // again together and they land in the order the bulk gave them.
+        Map<Waiter, Set<String>> heldBack = new IdentityHashMap<>();
         boolean folded = false;
         // Numbers are taken in turn with the other appends running for the table.
         // An update reads its base here too, under the lock; the ids it reads no
@@ -753,19 +858,43 @@ public final class InfinoWriter {
                         Long current = standing.containsKey(w.id())
                             ? standing.get(w.id())
                             : existed.contains(w.id()) ? stored.getOrDefault(w.id(), InfinoDocumentVersion.UNTRACKED_SEQ_NO) : null;
-                        Exception rejection = rejection(shardId, o, current);
+                        Set<String> behind = heldBack.get(s.waiter());
+                        Exception rejection = behind != null && behind.contains(w.id())
+                            ? new InfinoDynamicMapping.NotMappedYet(heldBack(w.id()), null)
+                            : rejection(shardId, o, current);
+                        // Whether this is an update whose script deleted its document.
+                        boolean deletes = false;
                         if (rejection == null && w.update() != null) {
                             // The base is the write before it in this batch, else the table,
                             // which holds every append of its id before this one: no running
                             // append writes its id.
                             try {
                                 String base = documents.containsKey(w.id()) ? documents.get(w.id()) : current == null ? null
+                                    : bases.read(w.id()) ? bases.base(w.id())
                                     : latest ? InfinoNative.getSourceLatest(table, w.id())
                                     : InfinoNative.getSourceFresh(table, w.id());
-                                String document = InfinoBulkActionFilter.merge(base, w.update());
-                                if (document == null) {
-                                    rejection = new DocumentMissingException(shardId, w.id());
+                                String document = null;
+                                if (w.update().script() == null) {
+                                    document = InfinoBulkActionFilter.merge(base, w.update());
                                 } else {
+                                    InfinoScriptedUpdate.Change change = null;
+                                    try {
+                                        change = InfinoScriptedUpdate.run(shardId, w.update(), base, current == null ? SequenceNumbers.UNASSIGNED_SEQ_NO : current, PRIMARY_TERM, VERSION);
+                                    } catch (RuntimeException e) {
+                                        // The script failed, or found no document and nothing to upsert: this update alone fails, as stock fails it.
+                                        rejection = e;
+                                    }
+                                    if (change != null && change.op() == InfinoScriptedUpdate.Op.NOOP) {
+                                        // The script writes nothing: the document stays as the writes before it left it.
+                                        written.put(o, new Written(SequenceNumbers.UNASSIGNED_SEQ_NO, current != null, null, false, change.noop()));
+                                        continue;
+                                    }
+                                    deletes = change != null && change.op() == InfinoScriptedUpdate.Op.DELETE;
+                                    document = change == null ? null : change.document();
+                                }
+                                if (rejection == null && !deletes && document == null) {
+                                    rejection = new DocumentMissingException(shardId, w.id());
+                                } else if (rejection == null && !deletes) {
                                     MapperService mappers = ignoring.computeIfAbsent(
                                         shardId,
                                         id -> Optional.ofNullable(InfinoIgnored.ignoring(id.getIndex()))
@@ -793,7 +922,11 @@ public final class InfinoWriter {
                                             rejection = e;
                                         }
                                     }
-                                    if (rejection == null && why != null) {
+                                    if (rejection == null && InfinoNative.notMappedYet(why)) {
+                                        // The document the update made adds a field the table's mapping does
+                                        // not hold yet: sent again, with that document's fields mapped first.
+                                        rejection = new InfinoDynamicMapping.NotMappedYet(why, document);
+                                    } else if (rejection == null && why != null) {
                                         rejection = refused(why);
                                     } else if (rejection == null) {
                                         merged.put(o, document);
@@ -812,13 +945,16 @@ public final class InfinoWriter {
                             }
                         }
                         if (rejection != null) {
+                            if (rejection instanceof InfinoDynamicMapping.NotMappedYet) {
+                                heldBack.computeIfAbsent(s.waiter(), k -> new HashSet<>()).add(w.id());
+                            }
                             written.put(o, new Written(SequenceNumbers.UNASSIGNED_SEQ_NO, current != null, rejection));
                             folded |= carriesRow(o); // the prepared batches carry its row; only the folded path leaves it out
                             continue;
                         }
                         String document = merged.containsKey(o) ? merged.get(o) : w.source();
                         long seq = batch.nextSeq++;
-                        written.put(o, new Written(seq, current != null, null));
+                        written.put(o, new Written(seq, current != null, null, deletes, null));
                         standing.put(w.id(), document == null ? null : seq);
                         documents.put(w.id(), document);
                         if (last.put(w.id(), o) != null) {
@@ -842,7 +978,7 @@ public final class InfinoWriter {
             if (!existed.contains(w.id())) {
                 continue; // a new id: its row is appended, and there is nothing to replace
             }
-            if (w.deletes()) {
+            if (w.deletes() || written.get(o).deleted()) {
                 tombstones.add(w.id());
             } else {
                 replaced.add(w.id());
@@ -856,8 +992,10 @@ public final class InfinoWriter {
         } finally {
             // A read after the write must see the table, not a prefetched copy.
             InfinoNative.forgetSources(table, last.keySet());
+            // And on the hosted service, not a snapshot from before the append.
+            InfinoReadWindow.committed(table, new HashSet<>(last.keySet()));
         }
-        Map<String, String> refused = appended.refused();
+        Map<String, InfinoNative.PreparedFailure> refused = appended.refused();
         if (latest && appended.committed()) {
             readsCaughtUp(batch, latestSet);
         }
@@ -865,10 +1003,30 @@ public final class InfinoWriter {
         // committed by now: when they fail, the appended writes are answered as
         // written and only the deletes as failed, so a client retries just those,
         // and a delete retried removes what it names.
+        RestStatus ended = endedBy(refused);
+        if (!tombstones.isEmpty() && ended != null) {
+            // The hosted service ended the append (a rate limit, or no answer): the
+            // deletes would meet the same service, so they are not sent, and are
+            // answered with the append's status for the client to send again.
+            boolean unanswered = ended == RestStatus.SERVICE_UNAVAILABLE;
+            RuntimeException notSent = new InfinoNative.InfinoException(
+                "[infino] delete of " + tombstones.size() + " ids from " + table + " was not sent: the hosted service "
+                    + (unanswered ? "did not answer the append before it" : "turned the append before it away for the account's request rate")
+                    + "; try again later",
+                ended,
+                unanswered
+            );
+            return new Applied(refused, written, Set.copyOf(tombstones), notSent);
+        }
         if (!tombstones.isEmpty()) {
-            int rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            int rc;
+            try {
+                rc = InfinoNative.deleteOsids(table, tombstones.toArray(new String[0]), tombstones.size());
+            } finally {
+                InfinoReadWindow.committed(table, new HashSet<>(tombstones));
+            }
             if (rc != 0) {
-                IllegalStateException failed = new IllegalStateException("[infino] delete of " + tombstones.size() + " ids from " + table + " returned " + rc);
+                RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
                 log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
                 return new Applied(refused, written, Set.copyOf(tombstones), failed);
             }
@@ -956,8 +1114,8 @@ public final class InfinoWriter {
         InfinoNative.releaseLatest();
     }
 
-    /** What an append did: the documents the bridge refused, by id, and whether it committed any row. */
-    private record Appended(Map<String, String> refused, boolean committed) {}
+    /** What an append did: the documents the bridge did not take, by id, and whether it committed any row. */
+    private record Appended(Map<String, InfinoNative.PreparedFailure> refused, boolean committed) {}
 
     /** The copy of the batch's index that writes its table, as this node's cluster state names it; null when unknown. */
     private static String writerAllocation(List<Staged> staged) {
@@ -991,12 +1149,115 @@ public final class InfinoWriter {
     /** How the bridge's reason starts when a data stream's document lacks one timestamp. */
     static final String NO_TIMESTAMP = "documents must contain a single-valued timestamp field";
 
-    /** A document the bridge refused, answered as stock answers it: a data stream's document without one timestamp fails the parse. */
+    /**
+     * How the bridge's reasons start when a keyword value is too long for one term, in an indexed
+     * keyword or in one with doc values only: Lucene's own refusals, word for word, which stock
+     * answers as an {@code illegal_argument_exception}.
+     */
+    private static final List<String> TOO_LONG_FOR_ONE_TERM = List.of(
+        "Document contains at least one immense term in field=",
+        "DocValuesField \""
+    );
+
+    /** Whether the bridge's reason is Lucene's refusal of a keyword value too long for one term. */
+    static boolean tooLongForOneTerm(String why) {
+        return TOO_LONG_FOR_ONE_TERM.stream().anyMatch(why::startsWith);
+    }
+
+    /**
+     * A document the table's columns refused at a shard's write (default mode), answered as stock
+     * answers it: a keyword value too long for one term fails with Lucene's reason as it stands, any
+     * other refusal as a document the mapper could not parse.
+     */
+    static Exception refusedAtWrite(String why) {
+        return tooLongForOneTerm(why) ? new IllegalArgumentException(why) : new MapperParsingException("[infino] " + why);
+    }
+
+    /**
+     * A document the bridge refused, answered as stock answers it: a data stream's document without
+     * one timestamp fails the parse, and a keyword value too long for one term fails with Lucene's
+     * reason as it stands.
+     */
     static Exception refused(String why) {
         if (why.startsWith(NO_TIMESTAMP)) {
             return new MapperParsingException("failed to parse", new IllegalArgumentException(why));
         }
+        if (tooLongForOneTerm(why)) {
+            return new IllegalArgumentException(why);
+        }
         return new IllegalArgumentException("[infino] " + why);
+    }
+
+    /**
+     * Why a write is refused, unwritten, when an earlier write of {@code id}
+     * in its bulk was refused for a field its table's mapping does not hold
+     * yet: sent again with it, after it, so neither lands out of the bulk's
+     * order ({@link InfinoDynamicMapping.NotMappedYet}).
+     */
+    static String heldBack(String id) {
+        return InfinoNative.NOT_MAPPED_YET + "an earlier write of [" + id + "] in this bulk waits for its fields to be mapped; this one is written after it";
+    }
+
+    /**
+     * The failure of a write the bridge did not take: a refusal of its
+     * document is a 400 ({@link #refused}), which a client does not send
+     * again; a document the hosted service turned away for the account's
+     * request rate is a 429, as a stock shard answers a write it has no room
+     * for, which a client sends again. The service wrote nothing of it, so
+     * the write sent again is stored once. A document whose call the service
+     * did not answer is a 503, which a client sends again too.
+     */
+    static BulkItemResponse.Failure notTaken(String index, String id, InfinoNative.PreparedFailure f) {
+        if (InfinoNative.notMappedYet(f.reason())) {
+            // Refused before the append, for a field its table's mapping does not hold yet: sent again once it does.
+            InfinoDynamicMapping.NotMappedYet cause = new InfinoDynamicMapping.NotMappedYet(f.reason(), null);
+            return new BulkItemResponse.Failure(index, id, cause, cause.status());
+        }
+        if (f.status() == null) {
+            return new BulkItemResponse.Failure(index, id, refused(f.reason()), RestStatus.BAD_REQUEST);
+        }
+        Exception cause = f.status() == RestStatus.TOO_MANY_REQUESTS
+            ? new OpenSearchRejectedExecutionException("[infino] the hosted service limited the account's request rate; send the write again: " + f.reason())
+            : new InfinoNative.InfinoException("[infino] " + f.reason(), f.status(), f.status() == RestStatus.SERVICE_UNAVAILABLE);
+        return new BulkItemResponse.Failure(index, id, cause, f.status());
+    }
+
+    /**
+     * The status under which the hosted service ended an append, when it
+     * did ({@link InfinoNative.PreparedFailure#status}): 429 or 503, the
+     * first a document of it carries; null when the append ran to its end.
+     * A document refused for a column its batch was typed without carries a
+     * 503 for a later try ({@link InfinoNative.PreparedFailure#staleSchema}),
+     * but the service answered that append, so it ended nothing.
+     */
+    static RestStatus endedBy(Map<String, InfinoNative.PreparedFailure> notTaken) {
+        for (InfinoNative.PreparedFailure f : notTaken.values()) {
+            if (f.status() != null && !f.staleSchema()) {
+                return f.status();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Answer {@code w} with each of its writes failed by {@code e} under
+     * {@code status} and each item answered up front as it was: the append
+     * that carried them met a hosted service that did not answer or limited
+     * the account's request rate ({@link InfinoNative.InfinoException#retryStatus}).
+     * A client sends such items again, as it does a stock shard's writes it
+     * had no room for; failing the bulk whole would also lose the answers of
+     * the items refused up front, which it must not send again.
+     */
+    static void failWrites(Waiter w, Exception e, RestStatus status) {
+        for (Outcome o : w.outcomes()) {
+            if (o.answered() != null) {
+                w.items()[o.slot()] = o.answered();
+                continue;
+            }
+            String id = o.write() == null ? o.item().id() : o.write().id();
+            w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), new BulkItemResponse.Failure(w.indexName(), id, e, status));
+        }
+        w.listener().onResponse(new BulkResponse(w.items(), (System.nanoTime() - w.startNanos()) / 1_000_000L));
     }
 
     /** The prepared batches as one commit, each row under the sequence number its write was given; a refused document is reported under its id. */
@@ -1011,7 +1272,7 @@ public final class InfinoWriter {
                 docs += s.preparedIds().size();
             }
         }
-        Map<String, String> refused = new HashMap<>();
+        Map<String, InfinoNative.PreparedFailure> refused = new HashMap<>();
         if (handles.isEmpty()) {
             return new Appended(refused, false);
         }
@@ -1028,7 +1289,7 @@ public final class InfinoWriter {
         InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, handles, replaced, seqs);
         long millis = (System.nanoTime() - start) / 1_000_000L;
         for (InfinoNative.PreparedFailure f : result.failed()) {
-            refused.put(withRows.get(f.batch()).preparedIds().get(f.index()), f.reason());
+            refused.put(withRows.get(f.batch()).preparedIds().get(f.index()), f);
         }
         log.debug("[infino] appended {} of {} documents to {} in {} ms ({} bulks)", result.ok(), docs, table, millis, handles.size());
         return new Appended(refused, result.ok() > 0);
@@ -1069,18 +1330,15 @@ public final class InfinoWriter {
                 seqs.add(written.get(o).seq());
             }
         }
-        Map<String, String> refused = new HashMap<>();
+        Map<String, InfinoNative.PreparedFailure> refused = new HashMap<>();
         if (ids.isEmpty()) {
             return new Appended(refused, false);
         }
         Pointer prepared = InfinoNative.prepare(table, ids, sources, ignored);
-        if (prepared == null) {
-            throw new IllegalStateException("[infino] the bridge could not prepare the folded batch for " + table);
-        }
         long[] numbers = seqs.stream().mapToLong(Long::longValue).toArray();
         InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, numbers);
         for (InfinoNative.PreparedFailure f : result.failed()) {
-            refused.put(ids.get(f.index()), f.reason());
+            refused.put(ids.get(f.index()), f);
         }
         log.debug("[infino] appended {} of {} documents to {} (folded: an id appeared twice in the batch, or a write met a conflict)", result.ok(), ids.size(), table);
         return new Appended(refused, result.ok() > 0);
@@ -1106,25 +1364,30 @@ public final class InfinoWriter {
                 );
                 continue;
             }
-            if (write.deletes() && applied.undeleted().contains(write.id())) {
+            if (done.noop() != null) {
+                // An update whose script wrote nothing: stock's no-op answer.
+                w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), done.noop());
+                continue;
+            }
+            boolean deletes = write.deletes() || done.deleted();
+            if (deletes && applied.undeleted().contains(write.id())) {
+                // A 429 or 503 when the hosted service turned the delete away or did not answer, else a 500.
                 w.items()[o.slot()] = new BulkItemResponse(
                     o.slot(),
                     o.item().opType(),
-                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), RestStatus.INTERNAL_SERVER_ERROR)
+                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), ExceptionsHelper.status(applied.deleteFailure()))
                 );
                 continue;
             }
-            String why = applied.refused().get(write.id());
-            if (why != null) {
-                w.items()[o.slot()] = new BulkItemResponse(
-                    o.slot(),
-                    o.item().opType(),
-                    new BulkItemResponse.Failure(w.indexName(), write.id(), refused(why), RestStatus.BAD_REQUEST)
-                );
+            InfinoNative.PreparedFailure notTaken = applied.refused().get(write.id());
+            if (notTaken != null) {
+                w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), notTaken(w.indexName(), write.id(), notTaken));
                 continue;
             }
             DocWriteResponse r;
-            if (write.deletes()) {
+            if (done.deleted()) {
+                r = new UpdateResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, VERSION, DocWriteResponse.Result.DELETED);
+            } else if (write.deletes()) {
                 r = new DeleteResponse(w.shardId(), write.id(), done.seq(), PRIMARY_TERM, VERSION, done.existed());
             } else if (o.item() instanceof UpdateRequest) {
                 r = new UpdateResponse(
