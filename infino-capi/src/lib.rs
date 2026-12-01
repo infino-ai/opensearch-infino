@@ -32,6 +32,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attached;
+mod range_field;
 mod read_sql;
 
 use std::borrow::Cow;
@@ -42,6 +43,7 @@ use std::ffi::{c_char, CStr, CString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::iter;
+use std::net::IpAddr;
 use std::os::raw::c_int;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -68,6 +70,7 @@ use infino::{
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
     MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
 };
+use range_field::RangeKind;
 use rayon::prelude::*;
 
 /// The OpenSearch `_id` of a row.
@@ -112,6 +115,12 @@ const OWN_COLUMN_PREFIX: &str = ".";
 /// mode ([`ROUTING`], [`OP`], [`GEN`]). Like [`RESERVED`], they hold no
 /// field: a document's field of the same name gets a column of its own.
 const ENGINE_COLUMNS: &str = "_engine_columns";
+/// Set (true) at the root of a table's mapping when every new field a
+/// document brings is mapped before the document is written, as a proxy
+/// index maps it: a document that still gives a value to a path the table
+/// has no column for and the mapping would map is refused for a later try
+/// ([`not_mapped_yet`]) instead of the path being typed by the engine.
+const MAPPED_FIRST: &str = "_mapped_first";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -120,6 +129,11 @@ const MULTI_VALUE_SEPARATOR: &str = " ";
 /// The longest UTF-8 encoding a `keyword` value may have, as Lucene bounds
 /// one term.
 const MAX_TERM_BYTES: usize = 32766;
+/// The most bytes [`infino_value_counts`] carries across, its values and
+/// counts as the engine holds them: a `keyword` value may be up to
+/// [`MAX_TERM_BYTES`], so a cap on the number of values alone still lets
+/// gigabytes through.
+const MAX_VALUE_COUNTS_BYTES: usize = 32 << 20;
 /// The most UTF-8 bytes one UTF-16 unit encodes: a character in the Basic
 /// Multilingual Plane is one unit in at most three bytes, one outside it two
 /// units in four. A string has at least a third as many units as bytes.
@@ -1588,6 +1602,10 @@ struct MappedField {
     /// What OpenSearch accepts of an `ip` or narrow integer field beyond what
     /// its column takes.
     valid: Option<Valid>,
+    /// One of the two hidden columns of a range field ([`range_field`]),
+    /// which a table made outside the plugin never holds: an attached index
+    /// keeps the field in `_source` only.
+    range_end: bool,
 }
 
 impl MappedField {
@@ -1781,9 +1799,34 @@ impl Valid {
     /// Whether OpenSearch accepts a value its column took.
     fn accepts(self, v: &Value) -> bool {
         match self {
-            Self::Ip => v.as_str().is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok()),
+            Self::Ip => v.as_str().is_some_and(|s| s.parse::<IpAddr>().is_ok()),
             Self::Integer(min, max) => v.as_i64().is_some_and(|n| (min..=max).contains(&n)),
         }
+    }
+
+    /// The value as its column keeps it: an address of an `ip` field in the
+    /// one spelling stock prints it in ([`canonical_ip`]), so a query can
+    /// compare any spelling of an address by that spelling. Anything else is
+    /// kept as it is.
+    fn keep(self, v: Value) -> Value {
+        match (self, &v) {
+            (Self::Ip, Value::String(s)) => canonical_ip(s).map_or(v, Value::String),
+            _ => v,
+        }
+    }
+}
+
+/// The address `text` spells, written as stock prints an `ip` field's
+/// value: an IPv4 address (an IPv4-mapped IPv6 one, `::ffff:a.b.c.d`,
+/// included) in dotted decimal, any other IPv6 address in lowercase hex with
+/// the longest run of zero groups compressed. An address has many spellings
+/// (`2001:db8::2`, `2001:DB8:0:0:0:0:0:2`, `2001:0db8::0002`), and stock
+/// reads every one as the same 16 bytes; one spelling makes them one value.
+/// None when the text is no address.
+fn canonical_ip(text: &str) -> Option<String> {
+    match text.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => Some(v4.to_string()),
+        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map_or_else(|| v6.to_string(), |v4| v4.to_string())),
     }
 }
 
@@ -2085,6 +2128,26 @@ fn walk_properties(props: &Map<String, Value>, prefix: &str, out: &mut Vec<Mappe
         };
         let ty = def.get("type").and_then(|t| t.as_str());
         let indexed = def.get("index").and_then(|i| i.as_bool()) != Some(false);
+        if let Some(kind) = ty.and_then(|ty| RangeKind::of(ty, def)) {
+            // A range is kept as its two ends, each a column of its own.
+            for end in [range_field::FROM, range_field::TO] {
+                out.push(MappedField {
+                    path: range_field::column(&path, end),
+                    data_type: kind.data_type(),
+                    fts: false,
+                    exact: false,
+                    vector: None,
+                    range: indexed,
+                    precision: None,
+                    date_formats: None,
+                    keyword: None,
+                    multi: Vec::new(),
+                    valid: None,
+                    range_end: true,
+                });
+            }
+            continue;
+        }
         let ranged = matches!(
             ty,
             Some("date")
@@ -2161,6 +2224,7 @@ fn walk_properties(props: &Map<String, Value>, prefix: &str, out: &mut Vec<Mappe
             keyword: (ty == Some("keyword")).then(|| KeywordIndexing::of(def)),
             multi,
             valid: ty.and_then(Valid::of),
+            range_end: false,
         });
     }
 }
@@ -2245,6 +2309,9 @@ struct Indexed {
     /// Whether this object, or one under it, leaves anything out or keeps a
     /// field whole: when none does, a row is flattened as it comes.
     acts: bool,
+    /// At the root: the mapping maps every new field before its document is
+    /// written ([`MAPPED_FIRST`]).
+    mapped_first: bool,
 }
 
 /// One property of an object of a mapping ([`Indexed`]).
@@ -2255,6 +2322,9 @@ enum Property {
     Field,
     /// A field kept whole, as one string ([`WHOLE_TYPES`]).
     Whole(Whole),
+    /// A range field, kept as its two ends ([`range_field`]); none for an
+    /// `ip_range`, which is kept in `_source` only.
+    Range(Option<RangeKind>),
     /// An object, with its own rule.
     Object(Indexed),
 }
@@ -2325,17 +2395,25 @@ enum Step<'a> {
     Drop,
     /// Kept whole, as one string.
     Whole(Whole),
+    /// A range field's value, read into its two ends by [`conform_doc`].
+    Range(&'a RangeKind),
     /// Kept only at the paths the table already holds a column for
     /// ([`Dynamic::Held`]).
     Held,
     /// Flattened by this rule.
     Into(Rule<'a>),
+    /// No property maps it, and the `dynamic` in force maps a new field: the
+    /// document's mapping update maps it before it is written. Flattened as
+    /// it comes.
+    New,
 }
 
 impl Indexed {
     /// What `mapping` indexes, from its root object ([`root_of`]).
     fn of(mapping: &Value) -> Self {
-        root_of(mapping).map(Self::object).unwrap_or_default()
+        let mut rule: Self = root_of(mapping).map(Self::object).unwrap_or_default();
+        rule.mapped_first = mapping.get(MAPPED_FIRST).and_then(Value::as_bool) == Some(true);
+        rule
     }
 
     /// The rule of one object of the mapping, or of its root.
@@ -2350,6 +2428,9 @@ impl Indexed {
                 };
                 let property = match field.get("type").and_then(Value::as_str) {
                     None | Some("object") | Some("nested") => Property::Object(Self::object(field)),
+                    Some(ty) if range_field::is_range_type(ty) => {
+                        Property::Range(RangeKind::of(ty, field))
+                    }
                     Some(ty) => match WHOLE_TYPES.iter().find(|(whole, _)| *whole == ty) {
                         Some((_, whole)) => Property::Whole(*whole),
                         None => Property::Field,
@@ -2363,6 +2444,7 @@ impl Indexed {
             dynamic,
             properties,
             acts: false,
+            mapped_first: false,
         };
         rule.acts = rule.acting();
         rule
@@ -2375,7 +2457,7 @@ impl Indexed {
             || matches!(self.dynamic, Some(Dynamic::Dropped | Dynamic::Held))
             || self.properties.values().any(|p| match p {
                 Property::Field => false,
-                Property::Whole(_) => true,
+                Property::Whole(_) | Property::Range(_) => true,
                 Property::Object(child) => child.acts,
             })
     }
@@ -2440,7 +2522,7 @@ impl Indexed {
             match found {
                 None => {
                     return match dynamic {
-                        Dynamic::Kept => Step::Into(Rule::All),
+                        Dynamic::Kept => Step::New,
                         Dynamic::Dropped => Step::Drop,
                         Dynamic::Held => Step::Held,
                     }
@@ -2451,6 +2533,11 @@ impl Indexed {
                 }
                 // A path beneath a field kept whole is no value of its own.
                 Some((_, Property::Whole(_))) => return Step::Drop,
+                Some((end, Property::Range(Some(kind)))) if end == rest.len() => {
+                    return Step::Range(kind)
+                }
+                // An `ip_range`, or a path beneath a range field: no column.
+                Some((_, Property::Range(_))) => return Step::Drop,
                 Some((_, Property::Object(child))) if child.disabled => return Step::Drop,
                 Some((end, Property::Object(child))) => {
                     dynamic = child.dynamic.unwrap_or(dynamic);
@@ -2462,6 +2549,18 @@ impl Indexed {
                 }
             }
         }
+    }
+
+    /// Whether the flattened `path` is a new field to this mapping, one
+    /// the document's mapping update maps before it is written
+    /// ([`Step::New`]): no property maps it or any path above it, and the
+    /// `dynamic` in force there maps a new field.
+    fn maps_new(&self, path: &str) -> bool {
+        !self.disabled
+            && matches!(
+                self.step(path, self.dynamic.unwrap_or(Dynamic::Kept)),
+                Step::New
+            )
     }
 
     /// Whether the flattened `path` is indexed at all.
@@ -2697,9 +2796,11 @@ fn declare_table(
                         attached::SCORE
                     ));
                 }
+                // A range field's two ends are columns only the plugin makes:
+                // over another's table, the field is kept in `_source` only.
                 let missing: Vec<&str> = mapped
                     .iter()
-                    .filter(|f| schema.field_with_name(&f.path).is_err())
+                    .filter(|f| !f.range_end && schema.field_with_name(&f.path).is_err())
                     .map(|f| f.path.as_str())
                     .collect();
                 if !missing.is_empty() {
@@ -2721,9 +2822,35 @@ fn declare_table(
                 }
                 return Ok(json!({ "created": false, "added": 0 }));
             }
+            // A range field's two ends are added unless a row already holds the
+            // field in its source. Such rows were written while the table kept
+            // no columns for it (by a build before range fields had columns):
+            // they would read as having no range, and a query or histogram
+            // would leave them out without a word. Without the columns the
+            // plugin refuses the field, and documents written later keep it in
+            // `_source` only, until the index is reindexed. Rows that do not
+            // hold the field have no range in it, as stock reads documents
+            // written before a field was mapped, so a field a mapping update
+            // adds to an index that holds documents gains its columns.
+            let mut checked: Vec<&str> = Vec::new();
+            let mut refused: Vec<&str> = Vec::new();
+            for f in mapped
+                .iter()
+                .filter(|f| f.range_end && schema.field_with_name(&f.path).is_err())
+            {
+                let field = range_field::field_of(&f.path);
+                if checked.contains(&field) {
+                    continue;
+                }
+                checked.push(field);
+                if rows_hold_field(bridge, name, field)? {
+                    refused.push(field);
+                }
+            }
             let mut patches: Vec<FieldPatch> = mapped
                 .iter()
                 .filter(|f| schema.field_with_name(&f.path).is_err())
+                .filter(|f| !(f.range_end && refused.contains(&range_field::field_of(&f.path))))
                 .map(|f| {
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
@@ -2808,6 +2935,34 @@ fn declare_table(
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Whether a row of table `name` holds the field at `path` in its source: a
+/// key of the field's last name at any depth, or a dotted key ending in it,
+/// followed by its value. It reads more than the field (a key of that name
+/// under another object counts too), never less, so a field it answers no for
+/// has no value in any row. A name a source could spell with escapes (any
+/// character but a letter, a digit, `_`, `-` or `@`) is taken as held by any
+/// row. The read stops at the first row that holds it.
+fn rows_hold_field(bridge: &Bridge, name: &str, path: &str) -> Result<bool, String> {
+    let path = path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path);
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    let table = name.replace('"', "\"\"");
+    let plain = !leaf.is_empty()
+        && leaf
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@'));
+    // The name's characters mean themselves in a pattern and in a SQL string,
+    // so it goes in as written.
+    let sql = if plain {
+        format!(
+            r#"SELECT 1 AS held FROM "{table}" WHERE regexp_like("{SOURCE}", '"([^"\\]*\.)?{leaf}"\s*:') LIMIT 1"#
+        )
+    } else {
+        format!(r#"SELECT 1 AS held FROM "{table}" LIMIT 1"#)
+    };
+    let batches = bridge.conn.query_sql(&sql).map_err(|e| e.to_string())?;
+    Ok(batches.iter().any(|b| b.num_rows() > 0))
 }
 
 /// Create the table from an OpenSearch mapping, or add the mapped fields an
@@ -3025,6 +3180,9 @@ struct Flattening<'a> {
     columns: Option<&'a Columns>,
     /// The paths of the fields kept whole ([`Whole`]).
     whole: Vec<String>,
+    /// The paths of the range fields, each with its type: the row holds
+    /// each one's value as written until [`conform_doc`] reads it.
+    ranges: Vec<(String, RangeKind)>,
     /// The paths kept because a column holds them ([`Dynamic::Held`]).
     held: Vec<String>,
 }
@@ -3061,6 +3219,14 @@ fn flatten_by(
                     }
                     continue;
                 }
+                Step::Range(kind) => {
+                    if !holds_nothing(v) {
+                        let path = path();
+                        f.ranges.push((path.clone(), kind.clone()));
+                        out.insert(path, v.clone());
+                    }
+                    continue;
+                }
                 Step::Held => {
                     let path = path();
                     let columns = f.columns;
@@ -3077,6 +3243,7 @@ fn flatten_by(
                     continue;
                 }
                 Step::Into(next) => next,
+                Step::New => Rule::All,
             },
         };
         flatten_value(path(), v, next, out, f);
@@ -3212,6 +3379,9 @@ fn conform(value: Value, dt: &DataType) -> Result<Value, String> {
                     "{n} is past the whole numbers a float holds exactly, so it is no integer"
                 )),
             },
+            // An empty string is no value, as OpenSearch's number mappers
+            // read it under `coerce` (the default).
+            Value::String(s) if s.is_empty() => Ok(Value::Null),
             Value::String(s) => s
                 .trim()
                 .parse::<i64>()
@@ -3224,6 +3394,7 @@ fn conform(value: Value, dt: &DataType) -> Result<Value, String> {
         },
         DataType::Float64 => match &value {
             Value::Number(_) => Ok(value),
+            Value::String(s) if s.is_empty() => Ok(Value::Null),
             Value::String(s) => s
                 .trim()
                 .parse::<f64>()
@@ -3238,7 +3409,9 @@ fn conform(value: Value, dt: &DataType) -> Result<Value, String> {
             Value::Bool(_) => Ok(value),
             Value::String(s) => match s.as_str() {
                 "true" => Ok(json!(true)),
-                "false" => Ok(json!(false)),
+                // OpenSearch reads an empty string as false: its parser's
+                // `booleanValue` falls back to false for no text.
+                "false" | "" => Ok(json!(false)),
                 _ => Err(format!("'{s}' is not a boolean")),
             },
             _ => Err("not a boolean".into()),
@@ -3769,6 +3942,40 @@ fn conform_doc(
                 }
             }
         }
+        // A range field's value goes in as its two ends ([`range_field`]):
+        // one value each for one range, a list each, in the same order, for
+        // several. A field of an array of objects is seen once per object.
+        let mut read: HashSet<&str> = HashSet::new();
+        for (path, kind) in &f.ranges {
+            if !read.insert(path.as_str()) {
+                continue;
+            }
+            let Some(value) = flat.remove(path) else {
+                continue;
+            };
+            // The mapper's ranges, when the caller sent them, stand in for the
+            // bridge's own reading: a date in a format of the field's own, or
+            // date math, is read as OpenSearch reads it.
+            let ends = match mapped.as_ref().and_then(|m| range_field::from_mapper(m.get(path.as_str()))) {
+                Some(ends) => ends,
+                None => range_field::ranges(path, kind, &value)?,
+            };
+            let (from, to): (Vec<Value>, Vec<Value>) = ends.into_iter().unzip();
+            for (end, mut values) in [(range_field::FROM, from), (range_field::TO, to)] {
+                let column = range_field::column(path, end);
+                // A table that held rows before range fields had columns has
+                // none ([`declare_table`]): the field stays in `_source` only.
+                if !columns.has(&column) {
+                    continue;
+                }
+                let value = match values.len() {
+                    0 => continue,
+                    1 => values.pop().unwrap_or(Value::Null),
+                    _ => Value::Array(values),
+                };
+                flat.insert(column, value);
+            }
+        }
     }
     // A declared field the mapper ignored keeps, of several values, those its
     // column takes (OpenSearch drops only the malformed ones); any other path
@@ -3871,6 +4078,9 @@ fn conform_doc(
         }
     }
     let mut lists: Vec<(String, Value)> = Vec::new();
+    // The paths with no value and no column that a new field's mapping would
+    // give one ([`MAPPED_FIRST`]), left out of the row.
+    let mut valueless: Vec<String> = Vec::new();
     for (path, value) in flat.iter_mut() {
         let field = columns.field(path);
         // A field the mapping declares with a scalar or string column reads
@@ -3903,6 +4113,25 @@ fn conform_doc(
                     "field [{path}]: the table holds [{column}] as a column of its own, and no field can be added beneath it"
                 ));
             }
+            // Where every new field is mapped before its document is written
+            // ([`MAPPED_FIRST`]), a value at a path the mapping would map and
+            // the table has no column for means the table was declared from a
+            // mapping older than the one the document was checked against.
+            // Typed here, the column would be the engine's (a string without a
+            // text index, or a list), and the mapping, once it holds the
+            // field, could no longer be applied to the table: every later
+            // request on it would fail. The document is refused for a later
+            // try instead, when the table holds the field. A path with no value
+            // there (a null, or an array of nothing else) adds nothing to the
+            // mapping, as in OpenSearch, and is left out of the row so the
+            // engine types no column from it either.
+            let own = path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path);
+            if indexed.mapped_first && indexed.maps_new(own) {
+                if given_values(value) > 0 {
+                    return Err(not_mapped_yet(path));
+                }
+                valueless.push(path.clone());
+            }
             continue;
         };
         let dt = field.data_type();
@@ -3914,6 +4143,7 @@ fn conform_doc(
             Some(Kept::Date(formats)) if matches!(dt, DataType::Timestamp(..)) => {
                 conform_date(v, formats)
             }
+            Some(Kept::Valid(valid)) => conform(v, dt).map(|v| valid.keep(v)),
             _ => conform(v, dt).and_then(|v| keep(v, rule.and_then(Kept::precision))),
         };
         // Of an ignored field's values, those OpenSearch indexed: the mapper
@@ -3975,10 +4205,33 @@ fn conform_doc(
             other => fit(other).map_err(why)?,
         };
     }
+    for path in valueless {
+        flat.remove(&path);
+    }
     for (path, values) in lists {
         flat.insert(path, values);
     }
     Ok(flat)
+}
+
+/// What starts the reason a document is refused with when it gives a value
+/// to a path its table has no column for, in a table whose mapping maps every
+/// new field first ([`MAPPED_FIRST`]): the caller tries the document again
+/// once the table is declared from a mapping that holds the field. The
+/// plugin reads a refusal by this start.
+const NOT_MAPPED_YET: &str = "not mapped yet: ";
+
+/// Why a document is refused for a value at `path`, which its table has no
+/// column for and its mapping does not hold yet ([`NOT_MAPPED_YET`]).
+fn not_mapped_yet(path: &str) -> String {
+    format!(
+        "{NOT_MAPPED_YET}field [{path}] is not in the mapping its table was declared from; the document is written once it is"
+    )
+}
+
+/// Whether `why` is a refusal of [`not_mapped_yet`].
+fn is_not_mapped_yet(why: &str) -> bool {
+    why.starts_with(NOT_MAPPED_YET)
 }
 
 /// Declare the list columns ([`LIST_SUFFIX`]) the rows need and the table
@@ -4336,8 +4589,8 @@ fn append_typed(
     values: &[Value],
 ) -> Result<(), InfinoError> {
     match typed_by {
-        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?),
-        None => table.append_rows(values),
+        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?, None),
+        None => table.append_rows(values, None),
     }
 }
 
@@ -5610,9 +5863,12 @@ fn append_prepared(
 ) -> Result<Vec<NotTaken>, InfinoError> {
     let mut failed: Vec<NotTaken> = Vec::new();
     for (b, p) in prepared.iter_mut().enumerate() {
-        // Refused by the columns before conversion, as every try would be.
+        // Refused by the columns before conversion, as every try would be;
+        // except a document whose field the table's mapping does not hold
+        // yet, which a later try writes once it does. The plugin reads that
+        // refusal by its reason ([`NOT_MAPPED_YET`]).
         for (i, why) in &p.failed {
-            failed.push(NotTaken::new(b, *i, why.clone(), true, None));
+            failed.push(NotTaken::new(b, *i, why.clone(), !is_not_mapped_yet(why), None));
         }
         if let Some(seqs) = seqs.get(b) {
             if let Err(why) = stamp_seqs(p, seqs) {
@@ -5659,7 +5915,7 @@ fn append_prepared(
         if replaced.is_empty() {
             let _pass = gate.append();
             fresh_landed = landed(
-                noting_mismatch(waiting(|| table.append(batch)), &mut mismatch),
+                noting_mismatch(waiting(|| table.append(batch, None)), &mut mismatch),
                 &mut stop,
             );
             replaced_landed = true;
@@ -5690,7 +5946,7 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(waiting(|| table.append(&fresh)), &mut mismatch),
+                                noting_mismatch(waiting(|| table.append(&fresh, None)), &mut mismatch),
                                 &mut stop,
                             )
                         });
@@ -6293,14 +6549,24 @@ fn get_row_latest(conn: &Bridge, name: &str, osid: &str) -> Result<Option<Row>, 
 /// latest commit when `latest`, for a node that may not have read the last
 /// commit another node made, else through `conn` itself. One open of the
 /// table serves every id, whose lookups run side by side
-/// ([`side_by_side`]). A lookup that fails is an error for the whole call,
-/// so a failed read is never taken for a missing document.
+/// ([`side_by_side`]); on a hosted connection the ids are read a statement
+/// at a time instead ([`hosted_rows`]). A lookup that fails is an error for
+/// the whole call, so a failed read is never taken for a missing document.
 fn rows_of(
     conn: &Bridge,
     name: &str,
     osids: &[&str],
     latest: bool,
 ) -> Result<Vec<(String, Row)>, InfinoError> {
+    if conn.hosted {
+        // A hosted service answers from every commit there is, so `latest`
+        // asks nothing more of it.
+        let mut found = hosted_rows(&conn.table(name)?, &conn.conn, name, osids)?;
+        return Ok(osids
+            .iter()
+            .filter_map(|id| found.remove(*id).map(|row| ((*id).to_owned(), row)))
+            .collect());
+    }
     if conn.is_attached(name) {
         // An attached table is read in one statement over its ids, as a page is.
         return Ok(attached_rows(conn, name, osids)
@@ -6379,55 +6645,66 @@ fn row_in(
     // source, the sequence number and, where the table has taken a routed
     // write, the routing. A table declared before the id column carried that
     // index refuses the lookup; it falls back to an equality on the column.
-    let routed = table.schema().field_with_name(ROUTING).is_ok();
-    let columns: &[&str] = if routed {
-        &[SOURCE, SEQ, ROUTING]
-    } else {
-        &[SOURCE, SEQ]
-    };
+    let columns = row_columns(table);
     let batches = match table.exact_match(OSID, osid, Some(columns)) {
         Ok(batches) => batches,
         Err(_) => sql.query_sql(&row_by_osid_sql(name, osid, columns))?,
     };
-    for b in &batches {
-        if b.num_rows() == 0 {
-            continue;
-        }
-        let Some(source) = b
-            .column_by_name(SOURCE)
-            .and_then(|c| c.as_any().downcast_ref::<LargeStringArray>())
-        else {
-            continue;
-        };
-        if source.is_null(0) {
-            continue;
-        }
-        let seq = b
-            .column_by_name(SEQ)
-            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-            .filter(|a| !a.is_null(0))
-            .map_or(0, |a| a.value(0));
-        let routing = b
-            .column_by_name(ROUTING)
-            .filter(|c| !c.is_null(0))
-            .and_then(|c| match c.data_type() {
-                DataType::LargeUtf8 => c
-                    .as_any()
-                    .downcast_ref::<LargeStringArray>()
-                    .map(|a| a.value(0).to_string()),
-                DataType::Utf8 => c
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .map(|a| a.value(0).to_string()),
-                _ => None,
-            });
-        return Ok(Some(Row {
-            source: source.value(0).to_string(),
-            seq,
-            routing,
-        }));
+    Ok(batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .find_map(|b| row_at(b, 0)))
+}
+
+/// The columns a get reads of a row of `table` ([`Row`]): the source, the
+/// sequence number and, where the table has taken a routed write, the
+/// routing.
+fn row_columns(table: &Supertable) -> &'static [&'static str] {
+    if table.schema().field_with_name(ROUTING).is_ok() {
+        &[SOURCE, SEQ, ROUTING]
+    } else {
+        &[SOURCE, SEQ]
     }
-    Ok(None)
+}
+
+/// Row `r` of `b` as a get reads it ([`Row`]), from its [`SOURCE`], [`SEQ`]
+/// and [`ROUTING`] columns; None when the row has no source.
+fn row_at(b: &RecordBatch, r: usize) -> Option<Row> {
+    let source = b
+        .column_by_name(SOURCE)
+        .and_then(|c| string_at(c.as_ref(), r))?;
+    let seq = b
+        .column_by_name(SEQ)
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .filter(|a| !a.is_null(r))
+        .map_or(0, |a| a.value(r));
+    let routing = b
+        .column_by_name(ROUTING)
+        .and_then(|c| string_at(c.as_ref(), r));
+    Some(Row {
+        source,
+        seq,
+        routing,
+    })
+}
+
+/// The text of `column` at row `r`, for a `Utf8` or `LargeUtf8` column;
+/// None for a null, or a column of any other type.
+fn string_at(column: &dyn Array, r: usize) -> Option<String> {
+    if column.is_null(r) {
+        return None;
+    }
+    match column.data_type() {
+        DataType::LargeUtf8 => column
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|a| a.value(r).to_string()),
+        DataType::Utf8 => column
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| a.value(r).to_string()),
+        _ => None,
+    }
 }
 
 /// The statement [`row_in`] falls back to: `columns` of the row under
@@ -6440,6 +6717,66 @@ fn row_by_osid_sql(name: &str, osid: &str, columns: &[&str]) -> String {
         columns.join(", "),
         name.replace('"', "\"\""),
         osid.replace('\'', "''")
+    )
+}
+
+/// Most ids one statement of [`hosted_rows`] asks for. A sorted page of
+/// 500 hits, the size Dashboards Discover asks for, is read in one call,
+/// and a page of 1,000 in two.
+const HOSTED_ROWS_PER_STATEMENT: usize = 500;
+
+/// The rows of a hosted table under `osids`, each id to its [`Row`]; an id
+/// the table does not hold is absent. The ids are read in one statement for
+/// each [`HOSTED_ROWS_PER_STATEMENT`] of them ([`rows_by_osids_sql`]), one
+/// statement after another.
+///
+/// On a hosted connection every lookup by id is a request to the service,
+/// and the service limits how many requests an account makes a second. Read
+/// one id at a time, as [`row_in`] reads, a page of a few hundred hits made
+/// a few hundred requests at once, and the service refused it with 429. The
+/// statement does not scan the id column: the engine prunes the superfiles
+/// whose term index holds none of the ids, reads the rows of each id's
+/// postings in the rest, and checks the `IN` on those rows alone, so its cost
+/// follows the ids asked for, not the rows the table holds, as a lookup's
+/// does. An error when a read fails, so a failed read is never taken for a
+/// missing document.
+fn hosted_rows(
+    table: &Supertable,
+    sql: &Connection,
+    name: &str,
+    osids: &[&str],
+) -> Result<HashMap<String, Row>, InfinoError> {
+    let mut columns = vec![OSID];
+    columns.extend_from_slice(row_columns(table));
+    let mut found = HashMap::new();
+    for chunk in osids.chunks(HOSTED_ROWS_PER_STATEMENT) {
+        for b in &sql.query_sql(&rows_by_osids_sql(name, chunk, &columns))? {
+            let Some(ids) = b.column_by_name(OSID) else {
+                continue;
+            };
+            for r in 0..b.num_rows() {
+                if let (Some(id), Some(row)) = (string_at(ids.as_ref(), r), row_at(b, r)) {
+                    found.entry(id).or_insert(row);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The statement [`hosted_rows`] reads a run of ids with: `columns` of the
+/// rows whose id is one of `osids`. Names and ids are quoted as
+/// [`row_by_osid_sql`] quotes them.
+fn rows_by_osids_sql(name: &str, osids: &[&str], columns: &[&str]) -> String {
+    let ids: Vec<String> = osids
+        .iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect();
+    format!(
+        "SELECT {} FROM \"{}\" WHERE {OSID} IN ({})",
+        columns.join(", "),
+        name.replace('"', "\"\""),
+        ids.join(", ")
     )
 }
 
@@ -6511,7 +6848,9 @@ const GET_MANY_THREADS: usize = 16;
 /// column's index. A page of a sorted search reads its sources this way once
 /// its ids are chosen, and the lookups ran one call after another; here they
 /// run side by side, at most [`GET_MANY_THREADS`] at once, so a page costs
-/// about what its slowest lookup does.
+/// about what its slowest lookup does. On a hosted connection, where each
+/// lookup is a request the service counts against the account's rate, the
+/// ids are read a statement at a time instead ([`hosted_rows`]).
 #[no_mangle]
 pub unsafe extern "C" fn infino_get_many(
     h: *mut Bridge,
@@ -6528,6 +6867,19 @@ pub unsafe extern "C" fn infino_get_many(
             return match attached_rows(conn, name, &ids) {
                 Ok(found) => out_json(json!({ "sources": found })),
                 Err(e) => err_json(&format!("get_many: {e}")),
+            };
+        }
+        if conn.hosted {
+            return match rows_of(conn, name, &ids, false) {
+                Ok(rows) => {
+                    let found: serde_json::Map<String, Value> = rows
+                        .into_iter()
+                        .filter(|(_, row)| !row.source.is_empty())
+                        .map(|(id, row)| (id, Value::String(row.source)))
+                        .collect();
+                    out_json(json!({ "sources": found }))
+                }
+                Err(e) => read_err_json("get_many", name, &e),
             };
         }
         // A failure keeps the id apart from the engine's message, so the id
@@ -7244,8 +7596,9 @@ fn predicate_parser() -> &'static SessionContext {
 /// name, null for the rows without one) and `count(*)`, with no statement.
 /// The engine reads them from the table's statistics when those count every
 /// row exactly, and runs the grouped count otherwise. `null` when there are
-/// more than `max_rows` of them, so a column of many values is not carried
-/// across whole to a caller that would not use them.
+/// more than `max_rows` of them, or they hold more than
+/// [`MAX_VALUE_COUNTS_BYTES`], so a column of many or long values is not
+/// carried across whole to a caller that would not use them.
 #[no_mangle]
 pub unsafe extern "C" fn infino_value_counts(
     h: *mut Bridge,
@@ -7267,21 +7620,33 @@ pub unsafe extern "C" fn infino_value_counts(
         };
         let max = max_rows.max(0) as usize;
         match table.value_counts(column) {
-            Ok(b) if b.num_rows() > max => out_string("null".to_string()),
+            Ok(b) if past_value_counts_bound(std::slice::from_ref(&b), max) => {
+                out_string("null".to_string())
+            }
             Ok(b) => out_string(batches_to_json(&[b])),
             // Where the engine's own count fails (the hosted service's does,
             // on a count it declares non-null and gives null), the grouped
             // count as a statement gives the same rows.
             Err(e) => match conn.conn.query_sql(&grouped_count(name, column, Some(max))) {
-                Ok(b) if b.iter().map(RecordBatch::num_rows).sum::<usize>() > max => {
-                    out_string("null".to_string())
-                }
+                Ok(b) if past_value_counts_bound(&b, max) => out_string("null".to_string()),
                 Ok(b) => out_string(batches_to_json(&b)),
                 Err(_) => err_json(&e.to_string()),
             },
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Whether value counts are more than [`infino_value_counts`] carries
+/// across: more than `max_rows` rows, or more than
+/// [`MAX_VALUE_COUNTS_BYTES`].
+fn past_value_counts_bound(batches: &[RecordBatch], max_rows: usize) -> bool {
+    batches.iter().map(RecordBatch::num_rows).sum::<usize>() > max_rows
+        || batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum::<usize>()
+            > MAX_VALUE_COUNTS_BYTES
 }
 
 /// The `top` most frequent values of a keyword column over the whole table,
@@ -7680,6 +8045,9 @@ mod tests {
     const WRITABLE_DIR: u32 = 0o755;
     /// How long a test waits for a service that may never answer.
     const SHORT_WAIT: Duration = Duration::from_millis(300);
+    /// Where the plugin's side of the bridge lives, from this crate's root:
+    /// it keeps its own copy of the reasons it reads refusals by.
+    const PLUGIN_NATIVE_SOURCE: &str = "../plugin/src/main/java/org/opensearch/infino/InfinoNative.java";
 
     /// How many catalogs [`open_logs`] has made in this process: part of
     /// each one's directory name, since tests running at once can read the
@@ -8355,6 +8723,23 @@ mod tests {
         close(h);
     }
 
+    /// Value counts are bounded by their bytes as well as their rows: two
+    /// values of the longest a keyword may hold are few, but a few thousand
+    /// of them are not.
+    #[test]
+    fn value_counts_are_bounded_by_bytes_too() {
+        const FEW_ROWS: usize = 2;
+        let counts = |rows: usize| {
+            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+            let values = StringArray::from(vec!["x".repeat(MAX_TERM_BYTES); rows]);
+            RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap()
+        };
+        assert!(!past_value_counts_bound(&[counts(FEW_ROWS)], FEW_ROWS));
+        assert!(past_value_counts_bound(&[counts(FEW_ROWS)], FEW_ROWS - 1));
+        let long = MAX_VALUE_COUNTS_BYTES / MAX_TERM_BYTES + 1;
+        assert!(past_value_counts_bound(&[counts(long)], usize::MAX));
+    }
+
     fn value_counts_top(h: *mut Bridge, column: &str, top: c_int) -> Value {
         let out = take(unsafe {
             infino_value_counts_top(h, c("logs").as_ptr(), c(column).as_ptr(), top)
@@ -8643,7 +9028,7 @@ mod tests {
                 json!({"time": "2025-05-08T18:00:00", "title": "Pope \"Leo\" XIV", "hits": 9, "page_id": 7}),
                 json!({"time": "2025-05-08T19:00:00", "title": "India national team", "hits": 5, "page_id": null}),
                 json!({"time": "2025-05-08T20:00:00", "title": "India", "hits": 3, "page_id": 2}),
-            ])
+            ], None)
             .unwrap();
         let before = bridge.conn.open_table("plain").unwrap().schema();
         let out = attach_plain(
@@ -8787,7 +9172,7 @@ mod tests {
                 json!({"title": "India national team", "status": "in progress", "hits": 9}),
                 json!({"title": "India", "status": "progress in review", "hits": 5}),
                 json!({"title": "Pope Leo XIV", "status": "done", "hits": 3}),
-            ])
+            ], None)
             .unwrap();
     }
 
@@ -9391,6 +9776,117 @@ mod tests {
         close(h);
     }
 
+    /// A table whose mapping maps every new field before its document is
+    /// written ([`MAPPED_FIRST`]) never types a column from a document: a
+    /// document giving a value to a field the declared mapping lacks is
+    /// refused for a later try, and once the mapping holds the field as text
+    /// the table takes that mapping, its text index, and the document. A
+    /// field with no value adds nothing; one a mapping maps without a column
+    /// of its own, or leaves out, is kept or left out as before.
+    #[test]
+    fn a_field_the_declared_mapping_lacks_is_never_typed_by_the_table() {
+        let h = open_logs();
+        let declared = r#"{"_mapped_first":true,"dynamic":true,"properties":{"level":{"type":"keyword"},
+            "loc":{"type":"geo_point"},"quiet":{"type":"object","dynamic":false}}}"#;
+        let out = ensure(h, declared);
+        assert!(!out.contains("error"), "{out}");
+        let p = prepared(
+            h,
+            &[
+                ("a", r#"{"level":"x","t_a":"wool coat"}"#),
+                ("b", r#"{"level":"y","x":{"h1":{"k2":["silk","wool"]}}}"#),
+                ("c", r#"{"level":"z","none":null,"empty":[],"nulls":[null],"loc":"1,2","quiet":{"q":1}}"#),
+            ],
+        );
+        let out = append_replacing(h, p, &[]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let failed = out["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2, "{out}");
+        for (f, path) in failed.iter().zip(["t_a", "x.h1.k2"]) {
+            let reason = f["reason"].as_str().unwrap();
+            assert!(is_not_mapped_yet(reason) && reason.contains(&format!("[{path}]")), "{f}");
+            assert_eq!(f["permanent"], false, "{f}");
+            assert_eq!(f["status"], Value::Null, "{f}");
+            assert_eq!(f["stale_schema"], false, "{f}");
+        }
+        let held = columns(h).to_string();
+        for path in ["t_a", "x.h1.k2", "none", "empty", "nulls", "quiet.q"] {
+            assert!(!held.contains(&format!("\"{path}\"")), "{path}: {held}");
+        }
+        // The check of one document, as an update's is checked, reaches the same verdict.
+        assert!(is_not_mapped_yet(&check(h, r#"{"t_a":"wool"}"#)));
+        // Once the mapping holds the fields, the table takes it and the documents.
+        let out = ensure(
+            h,
+            r#"{"_mapped_first":true,"dynamic":true,"properties":{"level":{"type":"keyword"},
+            "loc":{"type":"geo_point"},"quiet":{"type":"object","dynamic":false},"t_a":{"type":"text"},
+            "x":{"properties":{"h1":{"properties":{"k2":{"type":"text"}}}}}}}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        let p = prepared(
+            h,
+            &[
+                ("a", r#"{"level":"x","t_a":"wool coat"}"#),
+                ("b", r#"{"level":"y","x":{"h1":{"k2":["silk","wool"]}}}"#),
+            ],
+        );
+        let out = append_replacing(h, p, &[]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let hits = bm25(h, "t_a", "wool");
+        assert!(hits.contains("\"a\""), "{hits}");
+        close(h);
+
+        // Without the setting, such a field is typed by the table, as before.
+        let h = open_logs();
+        let out = ensure(h, r#"{"properties":{"level":{"type":"keyword"}}}"#);
+        assert!(!out.contains("error"), "{out}");
+        assert_eq!(check(h, r#"{"t_a":"wool"}"#), "");
+        close(h);
+    }
+
+    /// Which paths are new to a mapping: none a property maps, at or above
+    /// them, and none where `dynamic` maps no new field.
+    #[test]
+    fn a_path_is_new_where_no_property_maps_it_and_dynamic_maps_one() {
+        let rule = Indexed::of(&json!({
+            "_mapped_first": true,
+            "properties": {
+                "o": {"properties": {"a": {"type": "keyword"}, "a.b": {"type": "keyword"}}},
+                "off": {"type": "object", "dynamic": false},
+                "templated": {"type": "object", "dynamic": "false_allow_templates"},
+                "strict": {"type": "object", "dynamic": "strict"},
+                "flat": {"type": "flat_object"},
+                "loc": {"type": "geo_point"},
+                "gone": {"type": "object", "enabled": false}
+            }
+        }));
+        assert!(rule.mapped_first);
+        for new in ["n", "n.m", "o.b", "o.a2", "strict.s"] {
+            assert!(rule.maps_new(new), "{new}");
+        }
+        for old in ["o", "o.a", "o.a.b", "off.x", "templated.x", "flat.k.j", "loc", "loc.lat", "gone.x"] {
+            assert!(!rule.maps_new(old), "{old}");
+        }
+        assert!(!Indexed::of(&json!({"properties": {}})).mapped_first);
+        let off = Indexed::of(&json!({"_mapped_first": true, "dynamic": false, "properties": {}}));
+        assert!(!off.maps_new("n"));
+        let disabled = Indexed::of(&json!({"_mapped_first": true, "enabled": false}));
+        assert!(!disabled.maps_new("n"));
+    }
+
+    /// The plugin finds a refusal of [`not_mapped_yet`] by the start of its
+    /// reason, from its own copy of [`NOT_MAPPED_YET`]. The two must match:
+    /// were one renamed alone, a document the plugin should map and send
+    /// again would reach the client as a refusal it does not retry.
+    #[test]
+    fn the_plugin_finds_a_not_mapped_yet_refusal_by_the_same_start() {
+        let java = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
+            .expect("the plugin's InfinoNative.java");
+        let declared = format!("static final String NOT_MAPPED_YET = \"{NOT_MAPPED_YET}\";");
+        assert!(java.contains(&declared), "InfinoNative.java does not declare: {declared}");
+        assert!(is_not_mapped_yet(&not_mapped_yet("a.b")));
+    }
+
     /// A keyword field gets an index without positions, at creation and when
     /// mapped later: still a keyword to the plugin, and `=` and `IN` still
     /// match whole values exactly, case and all.
@@ -9637,6 +10133,33 @@ mod tests {
         assert!(flat.is_empty(), "{flat:?}");
         // Not ignored, the same array is refused.
         assert!(row(r#"{"n":[1,"x",3]}"#, &[]).is_err());
+    }
+
+    #[test]
+    fn an_ip_value_is_kept_in_the_spelling_stock_prints() {
+        for (written, kept) in [
+            ("2001:db8::2", "2001:db8::2"),
+            ("2001:db8:0:0:0:0:0:2", "2001:db8::2"),
+            ("2001:0DB8:0000:0000:0000:0000:0000:0002", "2001:db8::2"),
+            ("::ffff:10.0.0.7", "10.0.0.7"),
+            ("::FFFF:a00:7", "10.0.0.7"),
+            ("10.0.0.7", "10.0.0.7"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+            ("1:0:0:1:0:0:1:1", "1::1:0:0:1:1"),
+            ("::1.2.3.4", "::102:304"),
+        ] {
+            assert_eq!(canonical_ip(written).as_deref(), Some(kept), "{written}");
+        }
+        assert_eq!(canonical_ip("garbage"), None);
+        let schema = Schema::new(vec![
+            Field::new("ip", DataType::LargeUtf8, true),
+            Field::new("ip[]", DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))), true),
+        ]);
+        let kept: HashMap<String, Kept> = [("ip".to_string(), Kept::Valid(Valid::Ip))].into_iter().collect();
+        let row = |doc: &str| conform_doc(doc, &Columns::of(&schema), &kept, &[], None, &[], &Indexed::default()).unwrap();
+        assert_eq!(row(r#"{"ip":"2001:DB8:0:0:0:0:0:2"}"#).get("ip"), Some(&json!("2001:db8::2")));
+        let flat = row(r#"{"ip":["::ffff:10.0.0.7","2001:0db8::0002"]}"#);
+        assert_eq!(flat.get("ip[]"), Some(&json!(["10.0.0.7", "2001:db8::2"])), "{flat:?}");
     }
 
     #[test]
@@ -10383,7 +10906,7 @@ mod tests {
                 let batch = rows_to_batch(&values, &table_schema).unwrap();
                 t_rows_to_batch += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                table.append(&batch).unwrap();
+                table.append(&batch, None).unwrap();
                 t_append += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x / (BATCHES as f64 / 2.0) * 1000.0;
@@ -10870,6 +11393,19 @@ mod tests {
         let hits = sql(h, r#"SELECT osid FROM logs WHERE array_has("n[]", 2)"#);
         assert_eq!(hits, json!([{ "osid": "m1" }]), "{hits}");
         close(h);
+    }
+
+    /// An empty string is no value in a number column and false in a
+    /// boolean one, as OpenSearch reads it; a blank one is still refused.
+    #[test]
+    fn an_empty_string_is_no_number_and_false() {
+        assert_eq!(conform(json!(""), &DataType::Int64), Ok(Value::Null));
+        assert_eq!(conform(json!(""), &DataType::Float64), Ok(Value::Null));
+        assert_eq!(conform(json!(""), &DataType::Boolean), Ok(json!(false)));
+        assert!(conform(json!(" "), &DataType::Int64).is_err());
+        assert!(conform(json!(" "), &DataType::Float64).is_err());
+        assert!(conform(json!(" "), &DataType::Boolean).is_err());
+        assert_eq!(conform(json!("42"), &DataType::Int64), Ok(json!(42)));
     }
 
     /// How many short values the keyword array below holds, and the bytes of
@@ -11463,7 +11999,7 @@ mod tests {
                 ]
             })
             .collect();
-        table.append_rows(&twice).expect("append twice");
+        table.append_rows(&twice, None).expect("append twice");
         let ids: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
         assert_eq!(id_runs(&ids, budget).len(), 3);
         let rows: Vec<(usize, Value)> = (0..12)
@@ -12299,6 +12835,210 @@ mod tests {
             "append: server returned 400: append error: schema: adding [x] exceeds 10; raise `max_fields` in the schema or fix the producer".into(),
         );
         assert_eq!(mismatched_column(&cap), None);
+    }
+
+    /// How many documents the table of [`fake_hosted_docs`] holds.
+    const FAKE_DOCS: usize = 1_200;
+    /// What the hosted service answers a request past the account's rate with.
+    const RATE_LIMITED: &str = r#"{"error":"rate limit exceeded"}"#;
+
+    /// The string literals of a SQL statement, in order, `''` read as `'`.
+    fn quoted(sql: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = sql.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\'' {
+                continue;
+            }
+            let mut literal = String::new();
+            loop {
+                match chars.next() {
+                    Some('\'') if chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        literal.push('\'');
+                    }
+                    Some('\'') | None => break,
+                    Some(c) => literal.push(c),
+                }
+            }
+            out.push(literal);
+        }
+        out
+    }
+
+    /// The source a document of [`fake_hosted_docs`] holds under [`fake_id`] `i`.
+    fn fake_source(i: usize) -> String {
+        json!({ "n": i }).to_string()
+    }
+
+    /// A fake hosted service on a local port serving one table of
+    /// [`FAKE_DOCS`] documents, [`fake_id`] `i` holding [`fake_source`] `i`
+    /// under sequence number `i`. It answers an `exact_match` with the row of
+    /// the id it names, and a `query_sql` with the rows of every id the
+    /// statement quotes, so a lookup one id at a time and a statement over
+    /// many ids both find the documents; or, when `refuse`, both with 429 as
+    /// the service answers past an account's rate. Returns a bridge open on
+    /// it, the table's handle already read, and the calls taken after that.
+    fn fake_hosted_docs(refuse: bool) -> (*mut Bridge, Calls) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(OSID, DataType::Utf8, true),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+        ]));
+        let written = Arc::clone(&schema);
+        let ipc_of = move |batch: Option<RecordBatch>| {
+            let mut ipc = Vec::new();
+            let mut w = StreamWriter::try_new(&mut ipc, &written).unwrap();
+            if let Some(batch) = batch {
+                w.write(&batch).unwrap();
+            }
+            w.finish().unwrap();
+            drop(w);
+            ipc
+        };
+        let rows_of = move |ids: &[String]| {
+            let held: Vec<usize> = ids
+                .iter()
+                .filter_map(|id| id.strip_prefix("doc-")?.parse().ok())
+                .filter(|&i: &usize| i < FAKE_DOCS)
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from_iter_values(
+                        held.iter().map(|&i| fake_id(i)),
+                    )),
+                    Arc::new(LargeStringArray::from_iter_values(
+                        held.iter().map(|&i| fake_source(i)),
+                    )),
+                    Arc::new(Int64Array::from_iter_values(held.iter().map(|&i| i as i64))),
+                ],
+            )
+            .unwrap();
+            ipc_of(Some(batch))
+        };
+        let empty = rows_of(&[]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}/db", listener.local_addr().unwrap());
+        let calls: Calls = Arc::default();
+        let log = Arc::clone(&calls);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    return;
+                };
+                let Some((target, body)) = read_request_and_body(&mut stream) else {
+                    continue;
+                };
+                let op = target
+                    .trim_start_matches("/v1/")
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                log.lock().unwrap().push((op.clone(), target.len()));
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let (status, body) = match op.as_str() {
+                    "list_tables" => (200, json!([FAKE_TABLE]).to_string().into_bytes()),
+                    "schema" => (200, empty.clone()),
+                    "exact_match" | "query_sql" if refuse => {
+                        (STATUS_TOO_MANY_REQUESTS, RATE_LIMITED.as_bytes().to_vec())
+                    }
+                    "exact_match" => {
+                        let id = request["value"].as_str().unwrap_or("").to_string();
+                        (200, rows_of(&[id]))
+                    }
+                    "query_sql" => (
+                        200,
+                        rows_of(&quoted(request["query"].as_str().unwrap_or(""))),
+                    ),
+                    _ => (STATUS_NOT_FOUND, Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream
+                    .write_all(head.as_bytes())
+                    .and_then(|()| stream.write_all(&body));
+            }
+        });
+        let h = unsafe { infino_open_with(c(&uri).as_ptr(), c(FAKE_KEY).as_ptr(), ptr::null()) };
+        assert!(!h.is_null());
+        bridge_ref(h).unwrap().table(FAKE_TABLE).unwrap();
+        calls.lock().unwrap().clear();
+        (h, calls)
+    }
+
+    /// `call` (`infino_get_many` or one of its kind) over `ids` of the
+    /// table of [`fake_hosted_docs`], its answer parsed.
+    fn by_ids(
+        h: *mut Bridge,
+        call: unsafe extern "C" fn(
+            *mut Bridge,
+            *const c_char,
+            *const *const c_char,
+            c_int,
+        ) -> *mut c_char,
+        ids: &[String],
+    ) -> Value {
+        let held: Vec<CString> = ids.iter().map(|x| c(x)).collect();
+        let idp: Vec<*const c_char> = held.iter().map(|x| x.as_ptr()).collect();
+        let out =
+            take(unsafe { call(h, c(FAKE_TABLE).as_ptr(), idp.as_ptr(), idp.len() as c_int) });
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// On a hosted account a page's sources, and a multi-get's documents
+    /// (as of the latest commit or not), are read in one statement for each [`HOSTED_ROWS_PER_STATEMENT`] ids,
+    /// not one request an id: the service limits how many requests an
+    /// account makes a second, and refused a page of a few hundred hits read
+    /// one id at a time. Every document comes back whole, and an id the
+    /// table does not hold is absent.
+    #[test]
+    fn a_hosted_page_is_read_in_one_request_for_each_few_hundred_ids() {
+        let (h, calls) = fake_hosted_docs(false);
+        let page = 1_000;
+        let mut ids: Vec<String> = (0..page).map(fake_id).collect();
+        ids.push("no-such-id".to_string());
+        ids.push("it's".to_string());
+        let statements = ids.len().div_ceil(HOSTED_ROWS_PER_STATEMENT);
+
+        let v = by_ids(h, infino_get_many, &ids);
+        let sources = v["sources"].as_object().unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(sources.len(), page, "every held id, and only those");
+        for i in 0..page {
+            assert_eq!(sources[&fake_id(i)], fake_source(i));
+        }
+        assert_eq!(ops(&calls), vec!["query_sql"; statements]);
+
+        for call in [infino_get_docs, infino_get_docs_latest] {
+            calls.lock().unwrap().clear();
+            let v = by_ids(h, call, &ids);
+            let docs = v["docs"].as_object().unwrap_or_else(|| panic!("{v}"));
+            assert_eq!(docs.len(), page, "every held id, and only those");
+            for i in [0, 499, 500, page - 1] {
+                assert_eq!(docs[&fake_id(i)]["source"], fake_source(i));
+                assert_eq!(docs[&fake_id(i)]["seq"], i);
+            }
+            assert_eq!(ops(&calls), vec!["query_sql"; statements]);
+        }
+        close(h);
+    }
+
+    /// A hosted read of a page the service refuses is an error for the
+    /// whole call, with the service's status, never a page missing its
+    /// documents.
+    #[test]
+    fn a_refused_hosted_page_read_is_an_error_with_the_service_s_status() {
+        let (h, _) = fake_hosted_docs(true);
+        let ids: Vec<String> = (0..3).map(fake_id).collect();
+        for call in [infino_get_many, infino_get_docs, infino_get_docs_latest] {
+            let v = by_ids(h, call, &ids);
+            assert!(v.get("sources").is_none() && v.get("docs").is_none(), "{v}");
+            assert_eq!(v["status"], STATUS_TOO_MANY_REQUESTS, "{v}");
+        }
+        close(h);
     }
 
     /// A whole write (a replace, a delete, a schema change) waits for the
@@ -14205,6 +14945,159 @@ mod tests {
         assert_eq!(check(h, doc), "");
         assert_eq!(index(h, &[("new", doc)])["ok"], 1);
         assert_eq!(get(h, "new"), doc);
+        close(h);
+    }
+
+    /// A range field is kept as its two ends, both inclusive, in hidden
+    /// columns under its path: an exclusive bound as the next value inside
+    /// it, a bound left out as the least or greatest value, and several
+    /// ranges as the two columns' lists, in the same order, so the engine
+    /// reads them back pair by pair. An `ip_range` has no columns. A value
+    /// OpenSearch's mapper refuses is refused (#314).
+    #[test]
+    fn a_range_field_is_kept_as_its_two_ends() {
+        let h = open_storage();
+        let mapping = r#"{"properties":{"r":{"type":"long_range"},"d":{"type":"date_range"},"ip":{"type":"ip_range"},"o":{"properties":{"r":{"type":"integer_range"}}}}}"#;
+        assert!(ensure(h, mapping).contains("\"created\":true"));
+        let docs = [
+            ("a", r#"{"r":{"gte":1,"lt":5},"d":{"gte":"2016-01-01","lt":"2016-01-02"},"ip":"10.0.0.0/8"}"#),
+            ("b", r#"{"r":[{"gt":7},{"lte":-3}],"ip":{"gte":"10.0.0.1"}}"#),
+            ("c", r#"{"r":null,"o":[{"r":{"gte":2,"lte":3}},{"r":{"gte":9,"lte":9}}]}"#),
+        ];
+        assert_eq!(index(h, &docs)["ok"], 3);
+        assert_eq!(get(h, "a"), docs[0].1);
+        let names: Vec<String> = columns(h).as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
+        assert!(!names.iter().any(|n| n == "ip" || n.starts_with("ip.")), "{names:?}");
+        assert!(!names.iter().any(|n| n == "r" || n == "r.gte" || n == "r.gt"), "{names:?}");
+        let rows = sql(h, r#"SELECT osid, "r.from", "r.to" FROM logs ORDER BY osid"#);
+        assert_eq!((&rows[0]["r.from"], &rows[0]["r.to"]), (&json!(1), &json!(4)), "{rows}");
+        assert!(rows[1]["r.from"].is_null() && rows[2]["r.from"].is_null(), "{rows}");
+        let dates = sql(
+            h,
+            r#"SELECT osid FROM logs WHERE "d.from" = arrow_cast(1451606400000, 'Timestamp(Millisecond, Some("UTC"))') AND "d.to" = arrow_cast(1451692799999, 'Timestamp(Millisecond, Some("UTC"))')"#,
+        );
+        assert_eq!(dates, json!([{"osid": "a"}]));
+        // The lists pair up row by row when unnested side by side, as the plugin reads them.
+        let pairs = sql(
+            h,
+            r#"SELECT osid, unnest("r.from[]") AS l, unnest("r.to[]") AS u FROM logs WHERE "r.from[]" IS NOT NULL ORDER BY l"#,
+        );
+        assert_eq!(pairs, json!([{"osid": "b", "l": i64::MIN, "u": -3}, {"osid": "b", "l": 8, "u": i64::MAX}]));
+        let nested = sql(
+            h,
+            r#"SELECT osid, unnest("o.r.from[]") AS l, unnest("o.r.to[]") AS u FROM logs WHERE "o.r.from[]" IS NOT NULL ORDER BY l"#,
+        );
+        assert_eq!(nested, json!([{"osid": "c", "l": 2, "u": 3}, {"osid": "c", "l": 9, "u": 9}]));
+        // A value from each step between a range's ends, as a histogram reads one.
+        let steps = sql(
+            h,
+            r#"SELECT unnest(generate_series(0, CAST(CEIL((CAST("r.to" AS DOUBLE) - CAST("r.from" AS DOUBLE)) / 2.0) AS BIGINT))) AS i FROM logs WHERE "r.from" IS NOT NULL"#,
+        );
+        assert_eq!(steps, json!([{"i": 0}, {"i": 1}, {"i": 2}]));
+        assert!(check(h, r#"{"r":{"gt":5,"lt":6}}"#).ends_with("min value (6) is greater than max value (5)"));
+        assert_eq!(check(h, r#"{"r":{"from":1}}"#), "error parsing field [r], with unknown parameter [from]");
+        assert_eq!(check(h, r#"{"r":5}"#), "error parsing field [r], expected an object but got r");
+        assert!(check(h, r#"{"d":{"gte":"not a date"}}"#).contains("failed to parse date field"));
+        assert_eq!(check(h, r#"{"ip":"bad"}"#), "");
+        close(h);
+    }
+
+    /// A range in a date format of the field's own, or with date math, is
+    /// one only OpenSearch's mapper reads: the bridge refuses it alone, and
+    /// keeps the ranges the mapper read when the caller sends them (#314).
+    #[test]
+    fn a_range_field_keeps_the_ranges_the_mapper_read() {
+        let h = open_storage();
+        assert!(ensure(h, r#"{"properties":{"d":{"type":"date_range","format":"yyyy-MM-dd"}}}"#).contains("\"created\":true"));
+        let doc = r#"{"d":[{"gte":"2016-01-01","lt":"2016-01-03"},{"gte":"2016-02-01||+1d"}]}"#;
+        assert!(check(h, doc).contains("failed to parse date field"), "{}", check(h, doc));
+        let framed = format!("{doc}\u{1e}{}", r#"{"d":[1451606400000,1451779199999,1454371200000,9223372036854775807]}"#);
+        assert_eq!(check(h, &framed), "");
+        assert_eq!(index(h, &[("a", &framed)])["ok"], 1);
+        assert_eq!(get(h, "a"), doc);
+        let rows = sql(
+            h,
+            r#"SELECT arrow_cast(l, 'Int64') AS l, arrow_cast(u, 'Int64') AS u FROM (SELECT unnest("d.from[]") AS l, unnest("d.to[]") AS u FROM logs) ORDER BY l"#,
+        );
+        assert_eq!(rows, json!([{"l": 1451606400000_i64, "u": 1451779199999_i64}, {"l": 1454371200000_i64, "u": i64::MAX}]));
+        close(h);
+    }
+
+    /// The columns of the table behind `h` under the range field `path`.
+    fn range_columns(h: *mut Bridge, path: &str) -> Vec<String> {
+        let prefix = format!("{path}.");
+        columns(h)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .filter(|n| n.starts_with(&prefix) || *n == path)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A table whose rows already hold a range field in their source when the
+    /// field is declared gains no columns for it: those rows were written
+    /// while the table kept no columns for the field (by a build before range
+    /// fields had columns), so they would read as having no range, and a
+    /// query or histogram would leave them out without a word. Documents
+    /// written later keep the field in `_source` only, and the plugin refuses
+    /// the field until the index is reindexed. The field is found however
+    /// the source spells its key: spaced, under its object, or dotted.
+    #[test]
+    fn rows_that_hold_a_range_field_keep_it_without_columns() {
+        let docs = [
+            ("r", r#"{"k":"b","r":[{"gte":2,"lte":3},{"gt":7}]}"#),
+            ("r", "{\"k\":\"b\",\n  \"r\" :\t{\"gte\":2}}"),
+            ("o.r", r#"{"k":"b","o":{"r":{"gte":2}}}"#),
+            ("o.r", r#"{"k":"b","o.r":{"gte":2}}"#),
+        ];
+        for (path, doc) in docs {
+            let h = open_storage();
+            // Under `dynamic: false` the field is kept in the source alone, as
+            // an older build kept a range field.
+            let loose = r#"{"dynamic":false,"properties":{"k":{"type":"keyword"}}}"#;
+            assert!(ensure(h, loose).contains("\"created\":true"));
+            assert_eq!(index(h, &[("b", doc)])["ok"], 1);
+            let mapping = if path == "r" {
+                r#"{"dynamic":false,"properties":{"k":{"type":"keyword"},"r":{"type":"long_range"}}}"#
+            } else {
+                r#"{"dynamic":false,"properties":{"k":{"type":"keyword"},"o":{"properties":{"r":{"type":"long_range"}}}}}"#
+            };
+            assert!(ensure(h, mapping).contains("\"added\":0"), "{doc}: {}", ensure(h, mapping));
+            assert!(range_columns(h, path).is_empty(), "{doc}: {}", columns(h));
+            let later = r#"{"k":"c","r":{"gte":5},"o":{"r":{"gte":5}}}"#;
+            assert_eq!(index(h, &[("c", later)])["ok"], 1);
+            assert_eq!(get(h, "c"), later);
+            assert!(range_columns(h, path).is_empty(), "{doc}: {}", columns(h));
+            assert_eq!(sql(h, "SELECT COUNT(*) AS c FROM logs"), json!([{"c": 2}]));
+            close(h);
+        }
+    }
+
+    /// A range field a mapping update adds to a table that holds rows gains
+    /// its two columns when no row holds the field: those rows have no range
+    /// in it, as stock reads documents written before a field was mapped,
+    /// and documents written later are served. A value that spells the
+    /// field's name is no key of it. A table with no row yet gains the
+    /// columns too.
+    #[test]
+    fn a_range_field_added_to_a_table_that_holds_rows_gains_its_columns() {
+        let h = open_storage();
+        assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
+        assert_eq!(index(h, &[("a", r#"{"k":"r"}"#)])["ok"], 1);
+        let mapping = r#"{"properties":{"k":{"type":"keyword"},"r":{"type":"long_range"}}}"#;
+        assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
+        assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
+        assert_eq!(index(h, &[("b", r#"{"k":"b","r":{"gte":2,"lte":3}}"#)])["ok"], 1);
+        let rows = sql(h, r#"SELECT osid, "r.from" AS f, "r.to" AS t FROM logs ORDER BY osid"#);
+        assert_eq!(rows, json!([{"osid": "a", "f": null, "t": null}, {"osid": "b", "f": 2, "t": 3}]));
+        close(h);
+        // Declared before any row is written, the field gets its two columns.
+        let h = open_storage();
+        assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
+        assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
+        assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
         close(h);
     }
 
