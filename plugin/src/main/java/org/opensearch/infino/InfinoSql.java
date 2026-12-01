@@ -140,6 +140,7 @@ final class InfinoSql {
     private static final Set<String> STAMPS = Set.of(
         InfinoQueryTranslator.ROUTING,
         InfinoQueryTranslator.SEQ,
+        InfinoQueryTranslator.VER,
         InfinoQueryTranslator.OP,
         InfinoQueryTranslator.GEN,
         InfinoQueryTranslator.IGNORED

@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
@@ -17,10 +18,12 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
+import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
@@ -28,7 +31,10 @@ import com.sun.jna.Pointer;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -361,22 +367,87 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A batch's updates read the documents they merge into in one call: the
+     * updates of ids the table holds, and nothing else. An id the read no
+     * longer finds stands at no document, so its update meets no base.
+     */
+    public void testABatchReadsItsUpdatesBasesInOneCall() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("gone", null, true, false, update, List.of()),
+            new InfinoWriter.Write("new", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "gone", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            return Map.of("u1", new InfinoNative.Doc("{\"b\":1}", 1, null), "u2", new InfinoNative.Doc("{\"b\":2}", 2, null));
+        });
+        assertEquals(List.of(Set.of("u1", "u2", "gone")), reads);
+        assertEquals("{\"b\":1}", bases.base("u1"));
+        assertEquals("{\"b\":2}", bases.base("u2"));
+        assertTrue(bases.read("gone"));
+        assertNull(bases.base("gone"));
+        assertFalse(bases.read("new"));
+        assertFalse(bases.read("replaced"));
+    }
+
+    /**
+     * A batch whose read of its updates' bases fails fails only those
+     * updates, each with the read's failure, as each failed alone when it
+     * read its own base; the read is not tried again id by id. The rest of
+     * the batch is written.
+     */
+    public void testAFailedReadOfTheBasesFailsOnlyTheUpdates() {
+        UpdateRequest update = new UpdateRequest("i", "u").doc("{\"a\":1}", MediaTypeRegistry.JSON);
+        List<InfinoWriter.Write> writes = List.of(
+            new InfinoWriter.Write("u1", null, true, false, update, List.of()),
+            new InfinoWriter.Write("u2", null, true, false, update, List.of()),
+            new InfinoWriter.Write("replaced", "{}", true, false)
+        );
+        InfinoNative.InfinoException refused = new InfinoNative.InfinoException("rate limit exceeded", RestStatus.TOO_MANY_REQUESTS);
+        List<Set<String>> reads = new ArrayList<>();
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("u1", "u2", "replaced"), ids -> {
+            reads.add(Set.copyOf(ids));
+            throw refused;
+        });
+        assertEquals(List.of(Set.of("u1", "u2")), reads);
+        for (String id : List.of("u1", "u2")) {
+            assertTrue(bases.read(id));
+            assertSame(refused, expectThrows(InfinoNative.InfinoException.class, () -> bases.base(id)));
+        }
+        assertFalse(bases.read("replaced"));
+    }
+
+    /** A batch with no update of a document the table holds reads no base at all. */
+    public void testABatchWithoutUpdatesReadsNoBases() {
+        List<InfinoWriter.Write> writes = List.of(new InfinoWriter.Write("d", "{}", true, false));
+        InfinoWriter.UpdateBases bases = InfinoWriter.updateBases(writes, Set.of("d"), ids -> {
+            throw new AssertionError("read " + ids);
+        });
+        assertTrue(bases.ids().isEmpty());
+        assertNull(bases.failure());
+    }
+
+    /**
      * A bulk whose batch cannot be prepared because the hosted service could
-     * not be reached or did not answer in time is answered with 503 and the
-     * bridge's reason, which a client retries; before, it was a 500 that
-     * named no cause.
+     * not be reached or did not answer in time has each write answered with
+     * 503 and the bridge's reason, which a client retries; before, it was a
+     * 500 that named no cause.
      */
     public void testABulkTheUnreachableServiceCannotPrepareIsAnswered503WithTheCause() {
         String reason = "the hosted service could not be reached or did not answer in time; try again later: "
             + "unavailable: schema(t): schema: transport error: timeout: per read";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
-            case "infino_prepare_error" -> nativeString("{\"error\":\"" + reason + "\",\"status\":503}");
+            case "infino_prepare_error" -> nativeString("{\"error\":\"" + reason + "\",\"unavailable\":true,\"status\":503}");
             default -> null; // the prepare itself returns null, and the frees
         }));
         try {
             InfinoWriter writer = new InfinoWriter(() -> task -> fail("an unprepared bulk started an append"), 10, Long.MAX_VALUE);
-            AtomicReference<Exception> failure = new AtomicReference<>();
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
             InfinoWriter.Write index = new InfinoWriter.Write("d1", "{\"n\":1}", false, false);
             InfinoWriter.Waiter bulk = new InfinoWriter.Waiter(
                 new ShardId("i", "_na_", 0),
@@ -384,16 +455,17 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 List.of(new InfinoWriter.Outcome(0, new IndexRequest("i").id("d1"), index, null)),
                 new BulkItemResponse[1],
                 System.nanoTime(),
-                ActionListener.wrap(r -> fail("an unprepared bulk answered"), failure::set)
+                ActionListener.wrap(answered::set, e -> fail("the bulk failed whole: " + e))
             );
 
             writer.submit("t", bulk);
 
-            Exception e = failure.get();
-            assertNotNull("the bulk was not answered", e);
-            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(e));
-            assertTrue(e.getMessage(), e.getMessage().contains("the batch for t could not be prepared"));
-            assertTrue(e.getMessage(), e.getMessage().contains("did not answer in time"));
+            assertNotNull("the bulk was not answered", answered.get());
+            BulkItemResponse item = answered.get().getItems()[0];
+            assertTrue(item.isFailed());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            assertTrue(item.getFailureMessage(), item.getFailureMessage().contains("the batch for t could not be prepared"));
+            assertTrue(item.getFailureMessage(), item.getFailureMessage().contains("did not answer in time"));
         } finally {
             InfinoNative.useLib(null);
         }
@@ -425,11 +497,357 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /** The bridge's reason for a document the hosted service turned away for the account's request rate. */
+    private static final String RATE_LIMITED = "backend: append: server returned 429: rate limit exceeded";
+
+    /** A generated-id document written to slot {@code slot} of a bulk: it names no id, so nothing is looked up. */
+    private static InfinoWriter.Outcome generated(int slot, String id) {
+        IndexRequest request = new IndexRequest("i").id(id).source("{\"n\":1}", MediaTypeRegistry.JSON);
+        return new InfinoWriter.Outcome(slot, request, new InfinoWriter.Write(id, "{\"n\":1}", false, false), null);
+    }
+
+    /**
+     * A bulk of three generated-id documents (slots 0, 1 and 3) and an item
+     * refused up front with 400 (slot 2), written through the writer by an
+     * append the bridge answers with {@code append}: the bulk's response, or
+     * null when it failed whole, with the failure in {@code failed}.
+     */
+    private static BulkResponse bulkAnswered(String append, AtomicReference<Exception> failed) {
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_append_prepared" -> nativeString(append);
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            BulkItemResponse refusedUpFront = new BulkItemResponse(
+                2,
+                DocWriteRequest.OpType.INDEX,
+                new BulkItemResponse.Failure("i", "bad", new IllegalArgumentException("[infino] scripted updates are not served"), RestStatus.BAD_REQUEST)
+            );
+            List<InfinoWriter.Outcome> outcomes = List.of(
+                generated(0, "g1"),
+                generated(1, "g2"),
+                new InfinoWriter.Outcome(2, new IndexRequest("i").id("bad"), null, refusedUpFront),
+                generated(3, "g3")
+            );
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[4], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertTrue("the bulk was not answered", answered.get() != null || failed.get() != null);
+            return answered.get();
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A document of a bulk the hosted service turned away for the account's
+     * request rate is answered 429, which Logstash, Beats, Fluent Bit and
+     * Data Prepper send again, and not 400, which they drop as a bad
+     * document. A document the table refuses is still a 400, the bulk says
+     * {@code errors: true}, the documents written are 201 and the item
+     * refused up front keeps its answer.
+     */
+    public void testADocumentTheServiceRateLimitsIs429AndARefusedOneStays400() {
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        BulkResponse response = bulkAnswered(
+            "{\"ok\":1,\"failed\":["
+                + "{\"b\":0,\"i\":1,\"reason\":\"" + RATE_LIMITED + "\",\"permanent\":false,\"status\":429},"
+                + "{\"b\":0,\"i\":2,\"reason\":\"field [n] takes no string\",\"permanent\":true,\"status\":null}]}",
+            failed
+        );
+        assertNull(String.valueOf(failed.get()), failed.get());
+        assertTrue("errors: true", response.hasFailures());
+        BulkItemResponse[] items = response.getItems();
+        assertFalse(items[0].getFailureMessage(), items[0].isFailed());
+        assertEquals(RestStatus.CREATED, items[0].status());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, items[1].status());
+        assertTrue(items[1].getFailure().getCause() instanceof OpenSearchRejectedExecutionException);
+        assertTrue(items[1].getFailureMessage(), items[1].getFailureMessage().contains("rate limit exceeded"));
+        assertEquals("the item refused up front keeps its answer", "bad", items[2].getId());
+        assertEquals(RestStatus.BAD_REQUEST, items[2].status());
+        assertEquals(RestStatus.BAD_REQUEST, items[3].status());
+        assertTrue(items[3].getFailure().getCause() instanceof IllegalArgumentException);
+        assertTrue(items[3].getFailureMessage(), items[3].getFailureMessage().contains("takes no string"));
+    }
+
+    /**
+     * An append the hosted service did not answer (no answer at all, or a
+     * 502, 503 or 504, which the bridge marks {@code unavailable}) has each
+     * of its writes answered 503, and one it turned away whole for the
+     * account's request rate each answered 429: item by item, so the bulk
+     * says {@code errors: true}, the item refused up front keeps its 400 and
+     * a client sends again only the writes. Any other failure still fails
+     * the bulk whole.
+     */
+    public void testAnAppendTheServiceDidNotTakeAnswersEachWrite503Or429() {
+        String unavailable = "{\"error\":\"the hosted service could not be reached or did not answer in time; try again later: "
+            + "unavailable: append(t): transport error: timeout\",\"unavailable\":true}";
+        Map<String, RestStatus> cases = new LinkedHashMap<>();
+        cases.put(unavailable, RestStatus.SERVICE_UNAVAILABLE);
+        for (int status : new int[] { 502, 503, 504 }) {
+            cases.put(
+                "{\"error\":\"the hosted service could not be reached or did not answer in time; try again later: "
+                    + "unavailable: append: server returned " + status + ": x\",\"unavailable\":true,\"status\":" + status + "}",
+                RestStatus.SERVICE_UNAVAILABLE
+            );
+        }
+        cases.put("{\"error\":\"" + RATE_LIMITED + "\",\"status\":429}", RestStatus.TOO_MANY_REQUESTS);
+        for (Map.Entry<String, RestStatus> c : cases.entrySet()) {
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            BulkResponse response = bulkAnswered(c.getKey(), failed);
+            assertNull(c.getKey() + ": " + failed.get(), failed.get());
+            assertTrue(c.getKey(), response.hasFailures());
+            BulkItemResponse[] items = response.getItems();
+            for (int slot : new int[] { 0, 1, 3 }) {
+                assertEquals(c.getKey(), c.getValue(), items[slot].status());
+            }
+            assertEquals(c.getKey(), RestStatus.BAD_REQUEST, items[2].status());
+        }
+
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        assertNull(bulkAnswered("{\"error\":\"append: storage failed\"}", failed));
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(failed.get()));
+    }
+
+    /**
+     * A document refused for a column its batch was typed without is
+     * answered 503 for a later try, but the service answered that append:
+     * it ended nothing, so the bulk's deletes are still sent. Only a status
+     * the service ended the append with, a rate limit or no answer, holds
+     * them back.
+     */
+    public void testAStaleSchemaRefusalDoesNotEndTheAppend() {
+        InfinoNative.PreparedFailure stale = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "column `@timestamp` was added since the batch was typed",
+            false,
+            RestStatus.SERVICE_UNAVAILABLE,
+            true
+        );
+        InfinoNative.PreparedFailure limited = new InfinoNative.PreparedFailure(
+            0,
+            1,
+            RATE_LIMITED,
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false
+        );
+        assertNull(InfinoWriter.endedBy(Map.of("a", stale)));
+        Map<String, InfinoNative.PreparedFailure> both = new LinkedHashMap<>();
+        both.put("a", stale);
+        both.put("b", limited);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoWriter.endedBy(both));
+    }
+
+    /**
+     * An append the hosted service ended partway, by not answering a call
+     * (503) or turning one away for the account's request rate (429),
+     * answers only the documents it did not write with that status: the one
+     * an earlier call wrote is 201, so a client that sends the failed items
+     * again does not store it twice. The bulk's delete is not sent to the
+     * same service after it; it is answered with the same status, for the
+     * client to send again.
+     */
+    public void testAnAppendTheServiceEndedPartwayAnswersOnlyWhatItDidNotWrite() {
+        String unanswered = "the hosted service could not be reached or did not answer in time; try again later: unavailable: append: timeout";
+        for (RestStatus status : new RestStatus[] { RestStatus.SERVICE_UNAVAILABLE, RestStatus.TOO_MANY_REQUESTS }) {
+            String reason = status == RestStatus.SERVICE_UNAVAILABLE ? unanswered : RATE_LIMITED;
+            String append = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":1,\"reason\":\"" + reason + "\",\"permanent\":false,\"status\":"
+                + status.getStatus() + "}]}";
+            AtomicInteger deletes = new AtomicInteger();
+            InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+                case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+                case "infino_prepared_failed" -> nativeString("[]");
+                case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+                case "infino_append_prepared" -> nativeString(append);
+                case "infino_delete_osids" -> {
+                    deletes.incrementAndGet();
+                    yield 0;
+                }
+                default -> null; // the latest hold and its release, and the frees
+            }));
+            try {
+                InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+                List<InfinoWriter.Outcome> outcomes = List.of(
+                    generated(0, "g1"),
+                    generated(1, "g2"),
+                    new InfinoWriter.Outcome(2, new DeleteRequest("i", "old"), new InfinoWriter.Write("old", null, true), null)
+                );
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                AtomicReference<Exception> failed = new AtomicReference<>();
+                writer.submit("t", new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[3], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+                assertNull(String.valueOf(failed.get()), failed.get());
+                BulkItemResponse[] items = answered.get().getItems();
+                assertEquals(status + ": written by an earlier call", RestStatus.CREATED, items[0].status());
+                assertEquals(status, items[1].status());
+                assertTrue(items[1].getFailureMessage(), items[1].getFailureMessage().contains(status == RestStatus.SERVICE_UNAVAILABLE ? "did not answer" : "rate limit exceeded"));
+                assertEquals(status + ": the delete is answered with the append's status", status, items[2].status());
+                assertEquals(status + ": the delete is not sent", 0, deletes.get());
+            } finally {
+                InfinoNative.useLib(null);
+            }
+        }
+    }
+
+    /**
+     * On the hosted service, a proxy-mode append and its deletes record the
+     * ids they wrote for the read window, before the bulk is answered: a get
+     * of one of them waits out the window, and a get of any other id of the
+     * table does not.
+     */
+    public void testACommitOnTheHostedServiceRecordsTheIdsItWrote() {
+        String table = "writer_window_ids";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]");
+            case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+            case "infino_append_prepared" -> nativeString("{\"ok\":1,\"failed\":[]}");
+            case "infino_delete_osids" -> 0;
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        InfinoNative.configure(InfinoNative.Target.hosted("https://service.example", "logs", "ik_x"));
+        InfinoNative.readWindow(TimeValue.timeValueSeconds(1));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            List<InfinoWriter.Outcome> outcomes = List.of(
+                generated(0, "g1"),
+                new InfinoWriter.Outcome(1, new DeleteRequest("i", "old"), new InfinoWriter.Write("old", null, true), null)
+            );
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            long now = System.nanoTime();
+            assertTrue("the appended id", InfinoReadWindow.untilVisible(table, Set.of("g1"), now, now) > 0);
+            assertTrue("the deleted id", InfinoReadWindow.untilVisible(table, Set.of("old"), now, now) > 0);
+            assertTrue("an id the bulk did not write", InfinoReadWindow.untilVisible(table, Set.of("other"), now, now) <= 0);
+        } finally {
+            InfinoReadWindow.dropped(table);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A delete the hosted service turned away for the account's request
+     * rate is a 429, one it did not answer a 503, and any other failure a
+     * 500, as each delete of the bulk is answered.
+     */
+    public void testADeleteTheServiceDidNotTakeIs429Or503() {
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(InfinoNative.deleteFailed("t", 2, InfinoNative.DELETE_RATE_LIMITED)));
+        RuntimeException unavailable = InfinoNative.deleteFailed("t", 2, InfinoNative.DELETE_UNAVAILABLE);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(unavailable));
+        assertTrue(((InfinoNative.InfinoException) unavailable).unavailable());
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(InfinoNative.deleteFailed("t", 2, -2)));
+    }
+
+    /** The bridge's reason for a document with a field its table's mapping does not hold yet. */
+    private static final String NOT_MAPPED = InfinoNative.NOT_MAPPED_YET + "field [note] is not in the mapping its table was declared from";
+
+    /**
+     * Once an update of an id is refused as not mapped yet, the bulk's later
+     * writes of that id are refused the same way, unwritten, so the bulk
+     * sends them again with it and they land after it, in the bulk's order:
+     * a later index and a later delete of the id are held back, an earlier
+     * write of it is written, and a write of another id is not held back.
+     */
+    public void testLaterWritesOfAnIdAreHeldBackBehindAnUpdateNotMappedYet() {
+        List<String> checked = new ArrayList<>();
+        AtomicInteger appends = new AtomicInteger();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed", "infino_sql", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_check_doc" -> {
+                String document = (String) args[2];
+                checked.add(document);
+                yield nativeString(document.contains("note") ? NOT_MAPPED : "");
+            }
+            case "infino_append_prepared" -> {
+                appends.incrementAndGet();
+                yield nativeString("{\"ok\":2,\"failed\":[]}");
+            }
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            UpdateRequest update = new UpdateRequest("i", "x").doc("{\"note\":\"wool\"}", MediaTypeRegistry.JSON);
+            IndexRequest before = new IndexRequest("i").id("x").source("{\"n\":1}", MediaTypeRegistry.JSON);
+            IndexRequest after = new IndexRequest("i").id("x").source("{\"n\":2}", MediaTypeRegistry.JSON);
+            IndexRequest other = new IndexRequest("i").id("y").source("{\"n\":3}", MediaTypeRegistry.JSON);
+            List<InfinoWriter.Outcome> outcomes = List.of(
+                new InfinoWriter.Outcome(0, before, new InfinoWriter.Write("x", "{\"n\":1}", true, false), null),
+                new InfinoWriter.Outcome(1, update, InfinoWriter.Write.update(update), null),
+                new InfinoWriter.Outcome(2, after, new InfinoWriter.Write("x", "{\"n\":2}", true, false), null),
+                new InfinoWriter.Outcome(3, new DeleteRequest("i", "x"), new InfinoWriter.Write("x", null, true), null),
+                new InfinoWriter.Outcome(4, other, new InfinoWriter.Write("y", "{\"n\":3}", true, false), null)
+            );
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit("t", new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[5], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            BulkItemResponse[] items = answered.get().getItems();
+
+            assertEquals("the update merged into the earlier write of x", List.of("{\"n\":1,\"note\":\"wool\"}"), checked);
+            assertEquals(1, appends.get());
+            assertEquals("the earlier write of x is written", RestStatus.CREATED, items[0].status());
+            assertEquals("the write of another id is not held back", RestStatus.CREATED, items[4].status());
+            Throwable refused = ExceptionsHelper.unwrapCause(items[1].getFailure().getCause());
+            assertTrue(refused.toString(), refused instanceof InfinoDynamicMapping.NotMappedYet);
+            assertEquals("the update hands on the document it made", "{\"n\":1,\"note\":\"wool\"}", ((InfinoDynamicMapping.NotMappedYet) refused).document());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, items[1].status());
+            for (int slot : new int[] { 2, 3 }) {
+                assertTrue("slot " + slot, items[slot].isFailed());
+                Throwable held = ExceptionsHelper.unwrapCause(items[slot].getFailure().getCause());
+                assertTrue(held.toString(), held instanceof InfinoDynamicMapping.NotMappedYet);
+                assertNull(((InfinoDynamicMapping.NotMappedYet) held).document());
+                assertEquals("[infino] " + InfinoWriter.heldBack("x"), held.getMessage());
+                assertEquals(RestStatus.TOO_MANY_REQUESTS, items[slot].status());
+            }
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     private static Pointer nativeString(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         Memory m = new Memory(bytes.length + 1);
         m.write(0, bytes, 0, bytes.length);
         m.setByte(bytes.length, (byte) 0);
         return m;
+    }
+
+    /** Lucene's refusal of a keyword value past one term, as the bridge gives it. */
+    private static final String IMMENSE =
+        "Document contains at least one immense term in field=\"w\" (whose UTF8 encoding is longer than the max length 32766), all of which were skipped.";
+    /** Lucene's refusal of a value past one term in a keyword with doc values only. */
+    private static final String DOC_VALUES = "DocValuesField \"v\" is too large, must be <= 32766";
+
+    /**
+     * A keyword value too long for one term fails as stock fails it, an illegal argument with Lucene's
+     * reason as it stands, in both modes; any other refusal keeps its own answer.
+     */
+    public void testAValueTooLongForOneTermIsRefusedWithLucenesReasonInBothModes() {
+        for (String why : List.of(IMMENSE, DOC_VALUES)) {
+            assertTrue(why, InfinoWriter.tooLongForOneTerm(why));
+            for (Exception e : List.of(InfinoWriter.refused(why), InfinoWriter.refusedAtWrite(why))) {
+                assertEquals(IllegalArgumentException.class, e.getClass());
+                assertEquals(why, e.getMessage());
+                assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
+            }
+        }
+        String other = "field [n]: not a number";
+        assertFalse(InfinoWriter.tooLongForOneTerm(other));
+        assertEquals("[infino] " + other, InfinoWriter.refused(other).getMessage());
+        assertEquals(IllegalArgumentException.class, InfinoWriter.refused(other).getClass());
+        Exception atWrite = InfinoWriter.refusedAtWrite(other);
+        assertEquals(MapperParsingException.class, atWrite.getClass());
+        assertEquals("[infino] " + other, atWrite.getMessage());
+        // A reason that only mentions the words further in is not Lucene's refusal.
+        assertFalse(InfinoWriter.tooLongForOneTerm("field [w]: " + IMMENSE));
     }
 }

@@ -11,10 +11,13 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
+import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.common.Randomness;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
@@ -22,20 +25,24 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.gateway.WriteStateException;
 import org.opensearch.index.engine.DocumentIndexWriter;
 import org.opensearch.index.engine.EngineConfig;
 import org.opensearch.index.engine.EngineCreationFailureException;
 import org.opensearch.index.engine.EngineException;
 import org.opensearch.index.engine.FlushFailedEngineException;
 import org.opensearch.index.engine.InternalEngine;
-import org.opensearch.index.mapper.MapperParsingException;
+import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.ParseContext.Document;
 import org.opensearch.index.mapper.SourceFieldMapper;
+import org.opensearch.index.mapper.Uid;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.RetentionLease;
+import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.RefreshListeners;
+import org.opensearch.index.shard.ShardPath;
 import org.opensearch.index.translog.Translog;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
@@ -60,6 +67,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 
 /**
@@ -96,12 +104,12 @@ import java.util.function.Predicate;
  * in the table. A commit that fails keeps its batch for the next one and
  * fails what asked for it: the write's sync, or the flush, so the translog
  * keeps the writes the table lacks. A hosted service that could not be
- * reached or did not answer fails neither: the batch is kept for the next
- * commit, as a write the table did not take is, so the write is
- * acknowledged and the table's hold on the shard's history stays below it
- * (see {@link #commitBeforeSync} and {@link #holdHistoryThrough}). A batch
- * of deletes alone still fails the sync then, since the bridge answers a
- * delete with a code and not the reason; a delete retried does no harm.
+ * reached, did not answer, or turned the commit away for the account's
+ * request rate fails neither: the batch is kept for the next commit, as a
+ * write the table did not take is, so the write is acknowledged and the
+ * table's hold on the shard's history stays below it (see
+ * {@link #commitBeforeSync} and {@link #holdHistoryThrough}). After a
+ * rate limit, commits make no call until a backoff ends ({@link RateLimit}).
  * Writes wait rather than pile up past a bound while commits fail.
  *
  * <p>A search sees what the skeleton's reader sees, as on a stock index: a
@@ -138,14 +146,30 @@ import java.util.function.Predicate;
  * shard has its own table (see {@link InfinoTables}), so an index of several
  * shards has one writer per table too.
  *
- * <p>An index the registry recreated on a fresh cluster ({@link
- * InfinoPlugin#INFINO_REBUILT}) starts with an empty skeleton over a table
- * that holds rows; {@link InfinoSkeletonAdopter} creates a document for each
- * row, through the write path, with writes that leave the table alone. Until
- * it is done the skeleton cannot say which ids exist: a write the skeleton
- * takes as new is looked up in the table, and a delete the skeleton does
- * not find deletes the table's row and reports it found. A row written with
- * a routing value keeps it, so the rebuilt document is routed as it was.
+ * <p>A primary that starts from an empty store over a table that holds
+ * rows (an index the registry recreated on a fresh cluster, {@link
+ * InfinoPlugin#INFINO_REBUILT}, or a primary allocated empty after its copies
+ * were lost) starts with an empty skeleton; {@link InfinoSkeletonAdopter}
+ * creates a document for each row, through the write path, with writes that
+ * leave the table alone, under a retention lease every copy is given
+ * ({@link #REBUILD_LEASE}), which the primary takes before the shard starts.
+ * Until the rebuild has walked the whole table, a search of the shard that
+ * returns hits answers 503 on every copy ({@link #answersSearches}): its hits
+ * name skeleton documents, so its page would leave out rows its total
+ * counts. A count or an aggregation reads the table alone, which holds every
+ * row, and is answered. A row written with a routing value keeps it, so the
+ * rebuilt document is routed as it was.
+ *
+ * <p>While the skeleton may lack a document for a row of the table, it
+ * cannot say which ids exist, so the shard's writes look ids up in the table
+ * ({@link #looksUpIds}): a write the skeleton takes as new is looked up in
+ * the table, and a delete the skeleton does not find deletes the table's row
+ * and reports it found; a replica that takes over does the same. That holds
+ * during the rebuild, and after it while any row was left out (a source the
+ * mapping now refuses, say), under a second lease every copy is given
+ * ({@link #LEFT_OUT_LEASE}): a client's write of a left-out id then replaces
+ * its row rather than adding a second one. Only a later walk of the table
+ * that leaves nothing out ends it.
  *
  * <p>The table holds a retention lease on the shard's history from the first
  * operation it may not hold, which the primary moves forward as commits
@@ -181,6 +205,15 @@ public class InfinoEngine extends InternalEngine {
      * table rather than piling up in memory.
      */
     private static final int MAX_PENDING_BATCHES = 4;
+    /**
+     * Source bytes of the commits a shard keeps in memory for the hosted
+     * service's read window ({@link #recent}). A commit that would take the
+     * kept total past this is not kept: it stays the one committing, which
+     * reads see, until every read of the table sees it.
+     */
+    private static final long MAX_RECENT_BYTES = Long.getLong("infino.engine.read_window.bytes", MAX_BATCH_BYTES);
+    /** {@link #MAX_RECENT_BYTES}, which a test may lower. */
+    private static volatile long maxRecentBytes = MAX_RECENT_BYTES;
     /** Locks over ids that order each id's skeleton write with its record in the batch. */
     private static final int ID_LOCK_STRIPES = 1024;
     /** Skeleton readers whose covered sequence number is remembered; a search on an older one sees no stamped row. */
@@ -208,6 +241,13 @@ public class InfinoEngine extends InternalEngine {
     /** The first and the longest pause between looks at what the copies hold while waiting for them. */
     private static final long COPIES_POLL_MIN_NANOS = TimeUnit.MICROSECONDS.toNanos(50);
     private static final long COPIES_POLL_MAX_NANOS = TimeUnit.MILLISECONDS.toNanos(5);
+    /**
+     * The first and the longest pause before a commit calls the hosted service
+     * again after it turned commits away for the account's request rate (see
+     * {@link RateLimit}): doubled for each commit turned away in a row.
+     */
+    static final long RATE_LIMIT_PAUSE_MIN_NANOS = TimeUnit.SECONDS.toNanos(1);
+    static final long RATE_LIMIT_PAUSE_MAX_NANOS = TimeUnit.SECONDS.toNanos(30);
     /** The changes-snapshot source of the history a new primary writes into the table. */
     private static final String FILL_SOURCE = "infino_fill";
     /** A sequence number below every operation's: what a primary that handed its shard off may commit through. */
@@ -222,6 +262,42 @@ public class InfinoEngine extends InternalEngine {
     private static final String TABLE_LEASE_SOURCE = "infino table";
     /** Shortest wait between renewals of the table's lease where it is (see {@link #refreshTableLease}). */
     private static final long LEASE_REFRESH_MIN_MILLIS = 1_000;
+    /**
+     * The retention lease a shard holds while its skeleton is rebuilt (see
+     * {@link InfinoSkeletonAdopter}): the primary adds it before the rebuild
+     * reads the table and removes it once the rebuild has walked the whole
+     * table. A lease is part of the shard's state that every copy is given
+     * (a replica as it recovers and as the primary changes its leases), that
+     * each copy keeps on disk, and that a copy taking over as primary keeps,
+     * so every copy knows a rebuild is under way ({@link #rebuilding()}).
+     */
+    static final String REBUILD_LEASE = "infino_skeleton_rebuild";
+    /** What the rebuild's lease names as the one holding it. */
+    static final String REBUILD_LEASE_SOURCE = "infino skeleton rebuild";
+    /**
+     * The retention lease a shard holds once its rebuild has walked the whole
+     * table but left rows out (see {@link InfinoSkeletonAdopter}): searches
+     * answer, but the skeleton still lacks a document for those rows, so the
+     * shard's writes go on looking ids up in the table ({@link #looksUpIds}).
+     * Every copy is given it, as it is the rebuild's lease, so a copy that
+     * takes over keeps looking them up; a later walk that leaves nothing out
+     * removes it.
+     */
+    static final String LEFT_OUT_LEASE = "infino_skeleton_left_out";
+    /** What the left-out lease names as the one holding it. */
+    static final String LEFT_OUT_LEASE_SOURCE = "infino skeleton rows left out";
+    /**
+     * Where the rebuild's lease and the left-out lease hold the shard's
+     * history from: past every operation, so they keep none. A shard keeps
+     * its history from the lowest of its leases, and these only mark a state.
+     */
+    static final long REBUILD_LEASE_RETAINING = Long.MAX_VALUE;
+    /** How many times a primary starting empty counts its table's rows before its start fails. */
+    private static final int ROW_COUNT_TRIES = 3;
+    /** The wait before the first retry of that count; it doubles for each one after. */
+    private static final long ROW_COUNT_RETRY_MILLIS = 500;
+    /** No skeleton reader yet: what {@link #wholeFrom} holds until one is known to hold a document for every row. */
+    private static final long NO_READER = -1L;
 
     /**
      * One write of an id waiting for its commit: its source (null for a
@@ -390,10 +466,22 @@ public class InfinoEngine extends InternalEngine {
          * failed commit may have reached the table in part.
          */
         void putBack(Batch failed) {
+            putBack(failed, true);
+        }
+
+        /**
+         * Put back, ahead of the writes recorded since, the writes of a commit
+         * that did not take them: with {@code lookUp}, each id's row is looked
+         * up at the next commit; without, each keeps the base it carries,
+         * which the commit that returned it to retry set (see {@link #write}).
+         */
+        void putBack(Batch failed, boolean lookUp) {
             Map<String, Entry> merged = new LinkedHashMap<>();
             for (Map.Entry<String, Entry> me : failed.entries.entrySet()) {
                 Entry older = me.getValue();
-                older.base = Base.UNKNOWN;
+                if (lookUp) {
+                    older.base = Base.UNKNOWN;
+                }
                 Entry newer = entries.get(me.getKey());
                 if (newer != null) {
                     older.versions.addAll(newer.versions);
@@ -410,18 +498,87 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * Which copy of a shard this node holds: whether it is the primary, its
-     * allocation, and whether it is recovering as the target of the
-     * primary's move to this node.
+     * When a table's next commit may call the hosted service, after the
+     * service turned commits away for the account's request rate: each
+     * commit turned away in a row doubles the pause, from
+     * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
+     * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, and the pause taken is a random
+     * part of it, between half and all, so the shards a limit stopped
+     * together do not all call again at once. A commit the service takes
+     * clears it. Until the pause ends, a commit makes no call: the writes
+     * wait in the batch, which the translog and the table's hold on the
+     * shard's history keep, and new writes are refused once too many wait
+     * (see {@link #refuseWhileBacklogged}). The engine's hosted client does
+     * not pass the service's {@code Retry-After} on, so the pause is this
+     * backoff alone.
      */
-    record Copy(boolean primary, String allocationId, boolean relocationTarget) {}
+    static final class RateLimit {
+        /** Given a pause, the part of it taken. */
+        private final LongUnaryOperator jitter;
+        /** The current pause; 0 when the last commit was not turned away. */
+        private long pause = 0;
+        /** When the pause ends ({@link System#nanoTime}). */
+        private long notBefore = 0;
+
+        RateLimit() {
+            this(pause -> pause / 2 + Randomness.get().nextLong(pause / 2 + 1));
+        }
+
+        RateLimit(LongUnaryOperator jitter) {
+            this.jitter = jitter;
+        }
+
+        /** Whether a commit at {@code now} waits, making no call. */
+        synchronized boolean waits(long now) {
+            return pause > 0 && now - notBefore < 0;
+        }
+
+        /** Record a commit made at {@code now}: whether the service turned it away for the rate. */
+        synchronized void after(boolean rateLimited, long now) {
+            if (!rateLimited) {
+                pause = 0;
+                return;
+            }
+            pause = pause == 0 ? RATE_LIMIT_PAUSE_MIN_NANOS : Math.min(RATE_LIMIT_PAUSE_MAX_NANOS, pause * 2);
+            notBefore = now + jitter.applyAsLong(pause);
+        }
+    }
+
+    /**
+     * Which copy of a shard this node holds: whether it is the primary, its
+     * allocation, whether it is recovering as the target of the primary's
+     * move to this node, and whether it is a primary starting from an empty
+     * store (a new index, or a primary allocated empty after its copies were
+     * lost).
+     */
+    record Copy(boolean primary, String allocationId, boolean relocationTarget, boolean emptyStore) {}
 
     private final String table;
     private final ShardId shardId;
     /** The index's generation, which this engine's stamped rows name (see {@link #generation}). */
     private final long generation;
-    /** Whether the skeleton started empty over a table holding rows (see the class comment). */
+    /**
+     * Whether this copy is a primary whose skeleton started empty over a
+     * table holding rows (see the class comment): an index the registry
+     * recreated, or a primary allocated empty over a table that kept its
+     * rows. Its rebuild is under way from the start: it takes the rebuild's
+     * lease before the shard starts ({@link #leaseRebuildBeforeStart}).
+     */
     private final boolean rebuilt;
+    /**
+     * Whether this copy's skeleton has been rebuilt while this engine was
+     * open: its readers from before the rebuild ended lack documents for
+     * rows of the table, so a search over one of them is refused
+     * ({@link #answersSearches}).
+     */
+    private volatile boolean sawRebuild;
+    /**
+     * The version of the first skeleton reader opened once this copy knew
+     * its rebuild had ended, or {@link #NO_READER}: that reader and every
+     * later one hold a document for every row the rebuild walked. Set by the
+     * refresh that opens it ({@link #wholeReaders}).
+     */
+    private volatile long wholeFrom = NO_READER;
     private final Object batchLock = new Object();
     /** Serializes commits, so one batch reaches the table before the next. */
     private final Object commitLock = new Object();
@@ -496,6 +653,18 @@ public class InfinoEngine extends InternalEngine {
     /** The batch being committed, until the table has it; a read still sees its writes meanwhile. */
     private Batch committing = null;
     /**
+     * The batches committed within the hosted service's read window, which a
+     * read may not see in the table yet: a realtime read, an update's merge
+     * and a terms lookup read their writes from here instead
+     * ({@link #latestUnseen}). Kept only while the read window applies
+     * ({@link InfinoReadWindow#active}), up to {@link #MAX_RECENT_BYTES}, and
+     * dropped once the window has passed by a scheduled task
+     * ({@link #dropRecent}), whether or not anything reads the shard again.
+     */
+    private final InfinoReadWindow.Recent<Batch> recent = new InfinoReadWindow.Recent<>(b -> b.bytes);
+    /** Whether a task to drop {@link #recent}'s expired batches is scheduled. */
+    private final AtomicBoolean recentDropQueued = new AtomicBoolean();
+    /**
      * The ids this primary created that the latest skeleton reader may not
      * hold yet, with their creation's sequence number: a later write of one
      * stamps its row with it, so the row stays out of searches until a
@@ -515,6 +684,8 @@ public class InfinoEngine extends InternalEngine {
     private final AtomicBoolean unrefreshedRefreshQueued = new AtomicBoolean();
     /** Whether the engine is closing: its final flush commits what the copies hold without waiting for more. */
     private volatile boolean closing = false;
+    /** When the next commit may call the hosted service, after a rate limit. */
+    private final RateLimit rateLimit = new RateLimit();
     /** Whether the shard's checkpoints could not be read, already logged. */
     private final AtomicBoolean untrackedLogged = new AtomicBoolean();
 
@@ -534,15 +705,60 @@ public class InfinoEngine extends InternalEngine {
      */
     private static final Map<ShardId, Copy> COPIES = new ConcurrentHashMap<>();
 
-    /** The shards of rebuilt indices whose skeleton holds every row of the table again (see {@link InfinoSkeletonAdopter}). */
-    private static final Set<ShardId> SKELETON_COMPLETE = ConcurrentHashMap.newKeySet();
+    /**
+     * The shards whose skeleton rebuild has walked the whole table on this
+     * node (see {@link InfinoSkeletonAdopter}), whatever rows it left out.
+     */
+    private static final Set<ShardId> REBUILD_WALKED = ConcurrentHashMap.newKeySet();
+
+    /**
+     * When this node's copy of each shard last changed ({@link System#nanoTime}):
+     * for a primary, from when it writes the table, so a commit another
+     * copy made before it is at most this old.
+     */
+    private static final Map<ShardId, Long> COPY_SINCE = new ConcurrentHashMap<>();
 
     /** Record which copy of {@code shard} this node holds, as {@code routing} says. */
     static void copyOf(ShardId shard, ShardRouting routing) {
-        COPIES.put(
-            shard,
-            new Copy(routing.primary(), routing.allocationId() == null ? null : routing.allocationId().getId(), routing.isRelocationTarget())
+        RecoverySource source = routing.recoverySource();
+        Copy copy = new Copy(
+            routing.primary(),
+            routing.allocationId() == null ? null : routing.allocationId().getId(),
+            routing.isRelocationTarget(),
+            routing.primary() && source != null && source.getType() == RecoverySource.Type.EMPTY_STORE
         );
+        if (!copy.equals(COPIES.put(shard, copy))) {
+            COPY_SINCE.put(shard, System.nanoTime());
+        }
+    }
+
+    /**
+     * Nanoseconds from {@code now} until a read of {@code shard}'s table on
+     * this node sees every commit another node made to it, for a read that
+     * arrived at {@code arrival}; zero or less when it does already, or the
+     * read window does not apply. A primary that is no relocation target
+     * writes the table alone since it became that copy, so another node's
+     * commit came before then; any other copy (a read that reached a node
+     * the primary has just left, or no primary at all) cannot know when the
+     * writer last committed, and sees every commit acknowledged before the
+     * read arrived once a whole window has passed since.
+     */
+    static long untilOthersVisible(ShardId shard, long arrival, long now) {
+        if (!InfinoReadWindow.active()) {
+            return 0;
+        }
+        return untilOthersVisible(COPIES.get(shard), COPY_SINCE.get(shard), arrival, now, InfinoReadWindow.window());
+    }
+
+    /** For tests: when this node's copy of {@code shard} last changed ({@link #COPY_SINCE}); null when none is recorded. */
+    static Long copySince(ShardId shard) {
+        return COPY_SINCE.get(shard);
+    }
+
+    /** {@link #untilOthersVisible(ShardId, long, long)} for this node's {@code copy} (null for none), held {@code since}, under a read {@code window}. */
+    static long untilOthersVisible(Copy copy, Long since, long arrival, long now, long window) {
+        boolean writes = copy != null && copy.primary() && !copy.relocationTarget() && since != null;
+        return (writes ? since : arrival) + window - now;
     }
 
     /**
@@ -564,9 +780,13 @@ public class InfinoEngine extends InternalEngine {
         return copy != null && copy.primary() && TOOK_OVER.contains(shard);
     }
 
-    /** {@code shard}'s skeleton holds a document for every row of its table: ids need no lookup. */
-    static void skeletonComplete(ShardId shard) {
-        SKELETON_COMPLETE.add(shard);
+    /**
+     * {@code shard}'s skeleton rebuild has walked the whole table: its
+     * searches answer. Its writes stop looking ids up in the table unless
+     * the shard holds the left-out lease ({@link #looksUpIds}).
+     */
+    static void rebuildWalked(ShardId shard) {
+        REBUILD_WALKED.add(shard);
         for (InfinoEngine engine : BY_TABLE.values()) {
             if (engine.shardId.equals(shard)) {
                 engine.holdLatestWhileLookingUp(false);
@@ -577,8 +797,174 @@ public class InfinoEngine extends InternalEngine {
     /** This node no longer holds a copy of {@code shard}. */
     static void forgetCopy(ShardId shard) {
         COPIES.remove(shard);
+        COPY_SINCE.remove(shard);
         TOOK_OVER.remove(shard);
-        SKELETON_COMPLETE.remove(shard);
+        REBUILD_WALKED.remove(shard);
+    }
+
+    /**
+     * Whether {@code table} holds a row. A count that fails is tried again a
+     * few times, and then fails the shard's start, so the cluster allocates
+     * it again: a primary taken as empty over a table that holds rows would
+     * answer searches short and add a second row for each id it is sent.
+     */
+    private static boolean holdsRows(String table) {
+        long wait = ROW_COUNT_RETRY_MILLIS;
+        for (int tries = 1;; tries++) {
+            try {
+                return InfinoSkeletonAdopter.tableRows(table) > 0;
+            } catch (RuntimeException e) {
+                if (tries >= ROW_COUNT_TRIES) {
+                    throw e;
+                }
+                log.warn("[infino] could not count the rows of {} under a primary starting empty; trying again", table, e);
+            }
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("[infino] interrupted while counting the rows of " + table, e);
+            }
+            wait *= 2;
+        }
+    }
+
+    /** This node's engine for {@code shard}, or null when there is none. */
+    private static InfinoEngine engineOf(ShardId shard) {
+        for (InfinoEngine engine : BY_TABLE.values()) {
+            if (engine.shardId.equals(shard)) {
+                return engine;
+            }
+        }
+        return null;
+    }
+
+    /** Whether the skeleton of this node's copy of {@code shard} is being rebuilt ({@link #rebuilding()}). */
+    static boolean rebuilding(ShardId shard) {
+        InfinoEngine engine = engineOf(shard);
+        return engine != null && engine.rebuilding();
+    }
+
+    /**
+     * Whether the rebuild of this node's copy of {@code shard} walked the
+     * whole table but left rows out, so its writes still look ids up in the
+     * table ({@link #LEFT_OUT_LEASE}): its next primary walks the table again.
+     */
+    static boolean leavesRowsOut(ShardId shard) {
+        InfinoEngine engine = engineOf(shard);
+        return engine != null && engine.holdsLease(LEFT_OUT_LEASE);
+    }
+
+    /**
+     * Whether this copy's skeleton is being rebuilt: the shard holds the
+     * rebuild's lease ({@link #REBUILD_LEASE}), which every copy is given,
+     * or this is a primary that started empty over a table holding rows and
+     * its rebuild has not walked the table ({@link #rebuildWalked}), though
+     * it holds no lease (its tracker would not take one).
+     */
+    private boolean rebuilding() {
+        boolean under = (rebuilt && !REBUILD_WALKED.contains(shardId)) || holdsLease(REBUILD_LEASE);
+        if (under) {
+            sawRebuild = true;
+        }
+        return under;
+    }
+
+    /** Whether this copy holds the lease {@code id}, as it was last given the shard's leases. */
+    private boolean holdsLease(String id) {
+        return config().getGlobalCheckpointSupplier() instanceof ReplicationTracker tracker && tracker.getRetentionLeases().contains(id);
+    }
+
+    /**
+     * Give this copy the rebuild's lease ({@link #REBUILD_LEASE}) and keep it
+     * on disk, while the primary is still recovering, before the shard
+     * starts: a crash before the rebuild could add it would otherwise leave
+     * a copy that starts again from this store, or a replica that recovers
+     * from this one and takes over, not knowing a rebuild is due, answering
+     * short pages and adding a second row for each id it is sent. Until the
+     * shard starts, its tracker takes leases as a replica's does; it keeps
+     * them once the primary takes charge of them, and a replica recovering
+     * from this copy is given them.
+     */
+    private void leaseRebuildBeforeStart(ShardPath path) throws WriteStateException {
+        if (!(config().getGlobalCheckpointSupplier() instanceof ReplicationTracker tracker) || tracker.isPrimaryMode()) {
+            return;
+        }
+        RetentionLeases held = tracker.getRetentionLeases();
+        if (held.contains(REBUILD_LEASE)) {
+            return;
+        }
+        List<RetentionLease> leases = new ArrayList<>(held.leases());
+        leases.add(new RetentionLease(REBUILD_LEASE, REBUILD_LEASE_RETAINING, config().getThreadPool().absoluteTimeInMillis(), REBUILD_LEASE_SOURCE));
+        tracker.updateRetentionLeasesOnReplica(new RetentionLeases(held.primaryTerm(), held.version() + 1, leases));
+        if (path != null) {
+            tracker.persistRetentionLeases(path.getShardStatePath());
+        }
+    }
+
+    /**
+     * Whether a search that returns hits may be answered from this node's
+     * copy of {@code shard} over the skeleton reader of version
+     * {@code readerVersion}. A hit names a document of the skeleton, so a
+     * skeleton being rebuilt (see the class comment) would answer a page
+     * that leaves out the rows it has no document for yet, beside a total
+     * and aggregations read from the table, which hold them. Such a copy
+     * answers once its rebuild has ended, over a reader opened after this
+     * copy knew it had ({@link #wholeFrom}): the rebuild's last documents
+     * reach searches only with the refresh after it, which the rebuild
+     * sends to every copy, and a reader a scroll or a point in time opened
+     * earlier keeps lacking them. A search that returns no hits (a count, an
+     * aggregation) reads the table alone and is not asked.
+     */
+    static boolean answersSearches(ShardId shard, String table, long readerVersion) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null || !engine.shardId.equals(shard)) {
+            return true;
+        }
+        if (engine.rebuilding()) {
+            return false;
+        }
+        if (!engine.sawRebuild) {
+            return true;
+        }
+        long whole = engine.wholeFrom;
+        return whole != NO_READER && readerVersion >= whole;
+    }
+
+    /**
+     * The listener for the internal reader manager that records the first
+     * reader opened once this copy knows its rebuild has ended
+     * ({@link #wholeFrom}). The rebuild's documents are on this copy before
+     * the rebuild removes its lease, so a reader opened after this copy
+     * knows the lease is gone holds them; a refresh that opens none, because
+     * nothing changed, leaves the current reader, which holds every change.
+     * Reader versions only grow, so every later reader holds them too.
+     */
+    private ReferenceManager.RefreshListener wholeReaders() {
+        return new ReferenceManager.RefreshListener() {
+            /** Whether the rebuild was over when the refresh began; guarded by the manager's refresh lock. */
+            private boolean over;
+
+            @Override
+            public void beforeRefresh() {
+                over = !rebuilding();
+                if (!over) {
+                    wholeFrom = NO_READER;
+                }
+            }
+
+            @Override
+            public void afterRefresh(boolean didRefresh) throws IOException {
+                if (over && sawRebuild && wholeFrom == NO_READER) {
+                    OpenSearchDirectoryReader reader = getReferenceManager(SearcherScope.INTERNAL).acquire();
+                    try {
+                        wholeFrom = reader.getVersion();
+                    } finally {
+                        getReferenceManager(SearcherScope.INTERNAL).release(reader);
+                    }
+                }
+            }
+        };
     }
 
     /** Whether this node's copy of the shard is its primary. */
@@ -587,9 +973,24 @@ public class InfinoEngine extends InternalEngine {
         return copy != null && copy.primary();
     }
 
-    /** Whether the skeleton can say which ids the table holds: not while a rebuilt index's skeleton is rebuilt. */
+    /**
+     * Whether the skeleton holds a document for every row its rebuild could
+     * create one for: not while it is rebuilt ({@link #rebuilding()}). A row
+     * the rebuild left out has no document, and is no search's hit.
+     */
     private boolean skeletonKnowsIds() {
-        return !rebuilt || SKELETON_COMPLETE.contains(shardId);
+        return !rebuilding();
+    }
+
+    /**
+     * Whether this copy's writes look ids up in the table, because its
+     * skeleton may lack a document for a row the table holds: while it is
+     * rebuilt, and after while the rebuild left rows out
+     * ({@link #LEFT_OUT_LEASE}), so a client's write of a left-out id
+     * replaces its row rather than being taken as new.
+     */
+    private boolean looksUpIds() {
+        return !skeletonKnowsIds() || holdsLease(LEFT_OUT_LEASE);
     }
 
     /**
@@ -601,7 +1002,7 @@ public class InfinoEngine extends InternalEngine {
      */
     private void holdLatestWhileLookingUp(boolean lookingUp) {
         synchronized (latestHoldLock) {
-            boolean wanted = (lookingUp || !skeletonKnowsIds() || (readsLatest && primaryCopy())) && !leaseRefreshStopped;
+            boolean wanted = (lookingUp || looksUpIds() || (readsLatest && primaryCopy())) && !leaseRefreshStopped;
             if (wanted == holdsLatest) {
                 return;
             }
@@ -623,12 +1024,22 @@ public class InfinoEngine extends InternalEngine {
         super(config);
         this.shardId = config.getShardId();
         this.generation = generation(config.getIndexSettings().getUUID());
-        this.rebuilt = InfinoPlugin.INFINO_REBUILT.get(config.getIndexSettings().getSettings());
         for (int i = 0; i < idLocks.length; i++) {
             idLocks[i] = new Object();
         }
         try {
             this.table = InfinoPlugin.tables().ensure(config.getIndexSettings().getIndexMetadata(), config.getShardId().id());
+            // A primary starting from an empty store over a table that holds rows
+            // has a skeleton that knows none of them: an index the registry
+            // recreated, or a primary allocated empty after every copy was lost.
+            // A primary starting from its own store, or a replica, learns of a
+            // rebuild under way from the rebuild's lease (see rebuilding()), which
+            // this primary takes now, before the shard starts.
+            Copy starting = COPIES.get(shardId);
+            this.rebuilt = starting != null && starting.emptyStore() && holdsRows(table);
+            if (rebuilt) {
+                leaseRebuildBeforeStart(config.getStore().shardPath());
+            }
         } catch (Throwable t) {
             // A bridge that cannot load or a table that cannot be declared fails
             // this shard; as an Error it would take the node down.
@@ -666,6 +1077,7 @@ public class InfinoEngine extends InternalEngine {
             }
         });
         readers.addListener(refreshRelease);
+        getReferenceManager(SearcherScope.INTERNAL).addListener(wholeReaders());
         Copy copy = COPIES.get(shardId);
         this.movedHere = copy != null && copy.relocationTarget();
         this.filled = primaryCopy() && !movedHere;
@@ -865,6 +1277,64 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * The newest write to {@code id} a read of {@code table} may not find in
+     * the table: a pending one ({@link #latestPending}), else one committed
+     * within the hosted service's read window ({@link #recent}), which a
+     * read of the table may still answer from before; null when there is
+     * neither, and the table answers with the latest write.
+     */
+    private static Version latestUnseen(String table, String id) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null) {
+            return null;
+        }
+        synchronized (engine.batchLock) {
+            return unseen(engine.batch, engine.committing, engine.recent, id, System.nanoTime(), InfinoReadWindow.window());
+        }
+    }
+
+    /**
+     * {@link #latestUnseen} over the {@code open} batch, the one
+     * {@code committing} (null for none) and the batches committed within the
+     * read {@code window} at {@code now}, newest first.
+     */
+    static Version unseen(Batch open, Batch committing, InfinoReadWindow.Recent<Batch> recent, String id, long now, long window) {
+        for (Batch b : new Batch[] { open, committing }) {
+            Version v = b == null ? null : b.latest(id);
+            if (v != null) {
+                return v;
+            }
+        }
+        return recent.newest(now, window, (at, b) -> b.latest(id));
+    }
+
+    /**
+     * Nanoseconds from now until a read of {@code table} through a document
+     * rule, which only the table can answer, sees the latest commit of any
+     * of {@code ids} by this node ({@link #recent}) and every commit another
+     * node made ({@link #untilOthersVisible}), for a read that arrived at
+     * {@code arrival}; zero or less when it does already.
+     */
+    static long untilVisible(String table, Collection<String> ids, long arrival) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null || !InfinoReadWindow.active()) {
+            return 0;
+        }
+        long now = System.nanoTime();
+        return Math.max(untilCommittedVisible(engine.recent, ids, now, InfinoReadWindow.window()), untilOthersVisible(engine.shardId, arrival, now));
+    }
+
+    /**
+     * Nanoseconds from {@code now} until the newest of the {@code recent}
+     * batches that wrote any of {@code ids} is visible to every read, under a
+     * read {@code window}; zero or less when none did within the window.
+     */
+    static long untilCommittedVisible(InfinoReadWindow.Recent<Batch> recent, Collection<String> ids, long now, long window) {
+        Long at = recent.newest(now, window, (when, b) -> ids.stream().anyMatch(b.entries::containsKey) ? when : null);
+        return at == null ? 0 : at + window - now;
+    }
+
+    /**
      * Whether an update to {@code table} merges here: this node holds the
      * shard's primary, which has not handed the shard off, and the table
      * holds its history ({@link #filled}). Only that copy's pending writes
@@ -920,16 +1390,16 @@ public class InfinoEngine extends InternalEngine {
     static String sourceForMerge(String table, String id, boolean shardHoldsId) {
         InfinoEngine engine = BY_TABLE.get(table);
         if (engine == null) {
-            throw new InfinoNative.InfinoException("the shard of " + table + " is not open on this node", RestStatus.SERVICE_UNAVAILABLE);
+            throw notOpen(table);
         }
         Version pending;
         synchronized (engine.idLock(id)) {
-            pending = latestPending(table, id);
+            pending = latestUnseen(table, id);
         }
         if (pending != null) {
             return pending.source();
         }
-        if (!shardHoldsId && engine.skeletonKnowsIds()) {
+        if (!shardHoldsId && !engine.looksUpIds()) {
             return null;
         }
         if (engine.readsLatest) {
@@ -939,10 +1409,14 @@ public class InfinoEngine extends InternalEngine {
         return InfinoNative.getSourceFresh(table, id);
     }
 
-    /** {@code id}'s source as a read sees it now: a pending write's, else the table's; null when it is deleted or missing. */
+    /**
+     * {@code id}'s source as a read sees it now: a pending write's or one
+     * the table may not show yet ({@link #latestUnseen}), else the table's;
+     * null when it is deleted or missing.
+     */
     static String currentSource(String table, String id) {
-        Pending p = pending(table, id);
-        return p != null ? p.source() : InfinoNative.getSourceFresh(table, id);
+        Version v = latestUnseen(table, id);
+        return v != null ? v.source() : InfinoNative.getSourceFresh(table, id);
     }
 
     /**
@@ -950,37 +1424,60 @@ public class InfinoEngine extends InternalEngine {
      * null when it is deleted or missing.
      */
     static InfinoNative.Doc currentDoc(String table, String id) {
-        return currentDocs(table, List.of(id)).get(id);
+        return currentDocs(table, List.of(id), System.nanoTime()).get(id);
     }
 
     /**
-     * The documents of {@code ids} as a realtime read sees them now, by id,
-     * each with the sequence number and routing it was written with: a
-     * pending write's, else the table's; an id deleted or missing is absent.
-     * The ids with no pending write are read from the table in one call,
-     * through this node's own connection when it has read every commit
-     * ({@link #readsEveryCommit(String)}), else from the table's latest commit.
+     * The documents of {@code ids} as a realtime read that arrived at
+     * {@code arrival} sees them now, by id, each with the sequence number
+     * and routing it was written with: a pending write's, else the table's;
+     * an id deleted or missing is absent. On the hosted service a write
+     * commits as it is synced, before any refresh, and for the read window
+     * after a commit a read of the table may be answered from before it,
+     * which would pair the row of an older write with the numbers of the
+     * latest; so a write committed within the window is read from memory
+     * too ({@link #latestUnseen}). The other ids are read from the table in
+     * one call, through this node's own connection when it has read every
+     * commit ({@link #readsEveryCommit(String)}), else from the table's
+     * latest commit. Only while a commit another node made may still be
+     * inside its window ({@link #untilOthersVisible}: just after this copy
+     * took over as primary) does that read wait, by throwing
+     * {@link InfinoReadWindow.NotYetVisible} for the caller to run it again.
      */
-    static Map<String, InfinoNative.Doc> currentDocs(String table, Collection<String> ids) {
+    static Map<String, InfinoNative.Doc> currentDocs(String table, Collection<String> ids, long arrival) {
         Map<String, InfinoNative.Doc> out = new HashMap<>();
         List<String> committed = new ArrayList<>();
         for (String id : ids) {
-            Version v = latestPending(table, id);
+            Version v = latestUnseen(table, id);
             if (v == null) {
                 committed.add(id);
             } else if (v.source() != null) {
                 out.put(id, new InfinoNative.Doc(v.source(), v.seq(), v.routing()));
             }
         }
-        if (committed.isEmpty()) {
-            return out;
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (!committed.isEmpty() && engine != null) {
+            InfinoReadWindow.require(untilOthersVisible(engine.shardId, arrival, System.nanoTime()));
         }
-        boolean latest = readsEveryCommit(table) == false;
-        if (latest) {
+        out.putAll(committedDocs(table, committed, readsEveryCommit(table)));
+        return out;
+    }
+
+    /**
+     * The documents of {@code ids} as {@code table}'s commits hold them, by
+     * id, for a realtime read: through this node's own connection when it
+     * {@code readsEveryCommit}, else from the table's latest commit, holding
+     * that connection open for the realtime reads that follow. An id the
+     * table does not hold is absent.
+     */
+    static Map<String, InfinoNative.Doc> committedDocs(String table, Collection<String> ids, boolean readsEveryCommit) {
+        if (ids.isEmpty()) {
+            return new HashMap<>();
+        }
+        if (readsEveryCommit == false) {
             holdLatestForRealtime(table);
         }
-        out.putAll(InfinoNative.docsOf(table, committed, latest));
-        return out;
+        return InfinoNative.docsOf(table, ids, readsEveryCommit == false);
     }
 
     /**
@@ -1136,10 +1633,11 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * The paths of the fields the mapper ignored in {@code id}'s document, as
-     * a read sees it now: a pending write's, else the table's.
+     * a read sees it now: a pending write's or one the table may not show
+     * yet ({@link #latestUnseen}), else the table's.
      */
     static List<String> currentIgnored(String table, String id) {
-        Version v = latestPending(table, id);
+        Version v = latestUnseen(table, id);
         if (v != null && v.source() != null) {
             return v.ignored();
         }
@@ -1159,6 +1657,7 @@ public class InfinoEngine extends InternalEngine {
             next.cancel();
         }
         BY_TABLE.remove(table, this);
+        recent.clear();
         super.close();
     }
 
@@ -1183,6 +1682,137 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * The version, sequence number and primary term of a document's latest
+     * write, as its shard's skeleton holds them and a stock get reports them.
+     */
+    record WrittenNumbers(long version, long seqNo, long primaryTerm) {}
+
+    /**
+     * What a default-mode get reads of the shard behind a table on this
+     * node's copy of it ({@link #shardReads}).
+     */
+    interface ShardReads {
+        /**
+         * {@code id}'s {@link WrittenNumbers}, as a stock get reads them:
+         * realtime, from the shard's live version map and translog, or from
+         * what the latest refresh made visible; null when the shard holds no
+         * such document.
+         */
+        WrittenNumbers written(String id, boolean realtime);
+
+        /**
+         * Wait until every write of {@code id} the shard has applied on this
+         * node is recorded for the table: a read of the document after this
+         * sees every write a {@link #written} before it found.
+         */
+        void awaitRecorded(String id);
+
+        /**
+         * Whether a document the shard does not hold is one the table does
+         * not hold either: not while a rebuilt index's skeleton is rebuilt.
+         */
+        boolean knowsIds();
+    }
+
+    /** The answer to a read of a shard this node does not hold open (yet, or any more), which the client tries again. */
+    static InfinoNative.InfinoException notOpen(String table) {
+        return new InfinoNative.InfinoException("the shard of " + table + " is not open on this node", RestStatus.SERVICE_UNAVAILABLE);
+    }
+
+    /**
+     * The answer to a read of a shard whose copy here is not yet, or no
+     * longer, the primary whose table holds its history, which the client
+     * tries again.
+     */
+    static InfinoNative.InfinoException notServingReads(String table) {
+        return new InfinoNative.InfinoException(
+            "the primary of " + table + " on this node is taking over or handing off, and its table may not hold every write yet; try again shortly",
+            RestStatus.SERVICE_UNAVAILABLE
+        );
+    }
+
+    /**
+     * The {@link ShardReads} of {@code table}'s shard on this node, or a 503
+     * when its engine is not open here (the cluster state may name this
+     * node as the primary's while the engine is still opening, closing or
+     * being reset), or when its copy here does not take updates
+     * ({@link #mergesHere}): a promoted replica's skeleton holds writes its
+     * old primary never committed until the promotion writes them into the
+     * table, so a read before then would pair an older row with newer
+     * numbers; and a copy that has handed the shard off sees no new writes.
+     */
+    static ShardReads shardReads(String table) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null) {
+            throw notOpen(table);
+        }
+        if (!mergesHere(table)) {
+            throw notServingReads(table);
+        }
+        return new ShardReads() {
+            @Override
+            public WrittenNumbers written(String id, boolean realtime) {
+                return engine.writtenNumbers(id, realtime);
+            }
+
+            @Override
+            public void awaitRecorded(String id) {
+                synchronized (engine.idLock(id)) {
+                    // Taken and let go: a write holds the id's lock from its apply to
+                    // its record, so one that held it has recorded itself by now.
+                    assert Thread.holdsLock(engine.idLock(id));
+                }
+            }
+
+            @Override
+            public boolean knowsIds() {
+                return engine.skeletonKnowsIds();
+            }
+        };
+    }
+
+    /**
+     * {@link ShardReads#written}, read through the engine's own searcher, not
+     * the shard's: the security plugin wraps the shard's searcher with the
+     * user's document rule, which the skeleton cannot answer (it holds no
+     * user field); the plugin applies that rule to the table's row instead.
+     * An engine that closes meanwhile answers 503, as one not open does.
+     */
+    private WrittenNumbers writtenNumbers(String id, boolean realtime) {
+        Get get = new Get(realtime, true, id, new Term(IdFieldMapper.NAME, Uid.encodeId(id)));
+        try (GetResult got = get(get, this::acquireSearcher)) {
+            return got.exists() ? new WrittenNumbers(got.version(), got.docIdAndVersion().seqNo, got.docIdAndVersion().primaryTerm) : null;
+        } catch (AlreadyClosedException e) {
+            throw notOpen(table);
+        }
+    }
+
+    /**
+     * Commit {@code table}'s pending writes of {@code ids} on this node's
+     * copy, without refreshing its skeleton: for a read that only the table
+     * can answer (one through a document rule), which must not find a row
+     * older than the numbers it reports. On the hosted service that read
+     * then waits for the commit to become visible ({@link #untilVisible}).
+     * A write that still waits for the shard's copies after the commit
+     * answers 503, which the client tries again, rather than an older row.
+     */
+    static void commitForRead(String table, Collection<String> ids) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null) {
+            throw notOpen(table);
+        }
+        engine.commitThrough(engine.getProcessedLocalCheckpoint());
+        for (String id : ids) {
+            if (latestPending(table, id) != null) {
+                throw new InfinoNative.InfinoException(
+                    "a write of [" + id + "] to " + table + " is not in the table yet; try again shortly",
+                    RestStatus.SERVICE_UNAVAILABLE
+                );
+            }
+        }
+    }
+
+    /**
      * Refuse a new write while more than {@link #MAX_PENDING_BATCHES}
      * batches' worth wait for a commit: the commits are failing, and the
      * writes would otherwise pile up in memory. A replay is not refused; it
@@ -1196,7 +1826,7 @@ public class InfinoEngine extends InternalEngine {
         long bytes;
         synchronized (batchLock) {
             waiting = batch.size() + (committing == null ? 0 : committing.size());
-            bytes = batch.bytes + (committing == null ? 0 : committing.bytes);
+            bytes = batch.bytes + (committing == null ? 0 : committing.bytes) + recent.weight();
         }
         if (waiting >= (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS || bytes >= MAX_PENDING_BATCHES * MAX_BATCH_BYTES) {
             throw new OpenSearchRejectedExecutionException(
@@ -1263,7 +1893,7 @@ public class InfinoEngine extends InternalEngine {
                 return new IndexResult(e, index.version());
             }
             if (why != null) {
-                return new IndexResult(new MapperParsingException("[infino] " + why), index.version());
+                return new IndexResult(InfinoWriter.refusedAtWrite(why), index.version());
             }
         }
         // Lucene keeps the document's identity only: the metadata fields the
@@ -1285,6 +1915,8 @@ public class InfinoEngine extends InternalEngine {
                 if (result.getResultType() != Result.Type.SUCCESS || source == null) {
                     return result;
                 }
+                // Read before the batch lock: it reads the shard's leases, under their own lock.
+                boolean lookUp = looksUpIds();
                 synchronized (batchLock) {
                     boolean recovery = index.origin().isRecovery();
                     // A row a reader may not hold the id of yet carries the sequence number that
@@ -1309,7 +1941,7 @@ public class InfinoEngine extends InternalEngine {
                     }
                     // What the table holds for the id, when the batch has no write of it: a
                     // replay, or a write a rebuilt skeleton takes as new, may find a row there.
-                    Base base = recovery || (!skeletonKnowsIds() && result.isCreated())
+                    Base base = recovery || (lookUp && result.isCreated())
                         ? Base.UNKNOWN
                         : result.isCreated() ? Base.ABSENT : Base.PRESENT;
                     batch.add(id, base, new Version(result.getSeqNo(), !recovery, source, index.routing(), stamp, ignored, mapped));
@@ -1366,7 +1998,7 @@ public class InfinoEngine extends InternalEngine {
                     }
                     return result;
                 }
-                if (skeletonKnowsIds() || !deleteTableOnly(id, result.getSeqNo())) {
+                if (!looksUpIds() || !deleteTableOnly(id, result.getSeqNo())) {
                     return result;
                 }
             }
@@ -1496,7 +2128,9 @@ public class InfinoEngine extends InternalEngine {
      * order they were taken. The translog is synced first (see the class
      * comment). A failure keeps the writes for the next commit and is thrown;
      * false when the table took the commit but not every write of it, which
-     * waits for the next commit (see {@link #notTaken}).
+     * waits for the next commit (see {@link #notTaken}), or when the hosted
+     * service's rate limit holds commits back ({@link RateLimit}): then no
+     * call is made, and the writes wait, but at a close, which tries once.
      */
     private boolean commitBatch() {
         synchronized (commitLock) {
@@ -1507,6 +2141,9 @@ public class InfinoEngine extends InternalEngine {
                 if (batch.isEmpty()) {
                     return true;
                 }
+            }
+            if (!closing && rateLimit.waits(System.nanoTime())) {
+                return false;
             }
             try {
                 translogManager().syncTranslog();
@@ -1540,7 +2177,7 @@ public class InfinoEngine extends InternalEngine {
                     if (retry == null) {
                         batch.putBack(b);
                     } else if (!retry.isEmpty()) {
-                        batch.putBack(retry);
+                        batch.putBack(retry, false); // each write to retry carries its base (see write)
                     }
                 }
             }
@@ -1622,6 +2259,8 @@ public class InfinoEngine extends InternalEngine {
      * renewed within {@code index.soft_deletes.retention_lease.period}, and
      * {@link #holdHistoryThrough} renews only when it moves, so an idle
      * shard, or one whose commits fail, would lose the history it holds.
+     * The rebuild's and the left-out leases ({@link #REBUILD_LEASE},
+     * {@link #LEFT_OUT_LEASE}) are renewed with it.
      */
     private void refreshTableLease() {
         try {
@@ -1630,6 +2269,14 @@ public class InfinoEngine extends InternalEngine {
                     RetentionLease held = tracker.isPrimaryMode() ? tracker.getRetentionLeases().get(TABLE_LEASE) : null;
                     if (held != null) {
                         tracker.renewRetentionLease(TABLE_LEASE, held.retainingSequenceNumber(), TABLE_LEASE_SOURCE);
+                    }
+                    // A rebuild held for longer than the lease period keeps its lease, and
+                    // a shard whose rebuild left rows out keeps looking ids up.
+                    if (tracker.isPrimaryMode() && tracker.getRetentionLeases().contains(REBUILD_LEASE)) {
+                        tracker.renewRetentionLease(REBUILD_LEASE, REBUILD_LEASE_RETAINING, REBUILD_LEASE_SOURCE);
+                    }
+                    if (tracker.isPrimaryMode() && tracker.getRetentionLeases().contains(LEFT_OUT_LEASE)) {
+                        tracker.renewRetentionLease(LEFT_OUT_LEASE, REBUILD_LEASE_RETAINING, LEFT_OUT_LEASE_SOURCE);
                     }
                 } finally {
                     leaseLock.readLock().unlock();
@@ -1730,6 +2377,12 @@ public class InfinoEngine extends InternalEngine {
             () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
             this::withMapped
         );
+        rateLimit.after(w.rateLimited(), System.nanoTime());
+        if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
+            // Kept before the batch stops being the one committing, so a read never
+            // misses its writes. A batch returned whole goes back to wait, as it is.
+            keepForReadWindow(b, InfinoReadWindow.window());
+        }
         InfinoNative.forgetSources(table, w.touched());
         if (!w.touched().isEmpty() && readsLatest) {
             // This node's connection has read the table at its own commit, the latest.
@@ -1740,8 +2393,72 @@ public class InfinoEngine extends InternalEngine {
         return w.retry();
     }
 
-    /** What {@link #write} did: the writes to retry, the ids it wrote or deleted, and how many of each. */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes) {}
+    /**
+     * Keep committed batch {@code b} in memory for the read {@code window}
+     * ({@link #recent}), and have it dropped once the window has passed.
+     * When the batches kept would then hold more than
+     * {@link #MAX_RECENT_BYTES}, {@code b} is not kept: the commit waits out
+     * the window instead, with {@code b} still the batch committing, which
+     * reads see, so a burst of large commits slows to one window each rather
+     * than holding their sources on the heap.
+     */
+    private void keepForReadWindow(Batch b, long window) {
+        if (recent.addNow(b, window, maxRecentBytes)) {
+            dropRecentAfter(window);
+            return;
+        }
+        log.debug("[infino] a commit of {} bytes to {} waits out the read window rather than staying in memory", b.bytes, table);
+        long until = System.nanoTime() + window;
+        long left;
+        while ((left = until - System.nanoTime()) > 0) {
+            LockSupport.parkNanos(left);
+        }
+    }
+
+    /** Drop {@link #recent}'s expired batches after {@code delayNanos}, unless a drop is scheduled already. */
+    private void dropRecentAfter(long delayNanos) {
+        if (recentDropQueued.compareAndSet(false, true) == false) {
+            return;
+        }
+        try {
+            config().getThreadPool()
+                .schedule(this::dropRecent, TimeValue.timeValueMillis(TimeUnit.NANOSECONDS.toMillis(delayNanos) + 1), ThreadPool.Names.GENERIC);
+        } catch (OpenSearchRejectedExecutionException e) {
+            recentDropQueued.set(false); // the node is closing; close() clears the batches
+            log.debug("[infino] dropping the read window's batches of {} was not scheduled", shardId, e);
+        }
+    }
+
+    /**
+     * Drop {@link #recent}'s batches whose read window has passed, and
+     * schedule the next drop while any is left: a shard that is only
+     * searched after a load would otherwise keep its last window's batches
+     * until its next commit or read by id.
+     */
+    private void dropRecent() {
+        recentDropQueued.set(false);
+        long next = recent.dropExpired(System.nanoTime(), InfinoReadWindow.window());
+        if (next > 0 && leaseRefreshStopped == false) {
+            dropRecentAfter(next);
+        }
+    }
+
+    /** For tests: the source bytes of the batches kept for the read window ({@link #recent}). */
+    long keptForReadWindow() {
+        return recent.weight();
+    }
+
+    /** For tests: keep at most {@code bytes} of source for the read window; a negative value restores the default. */
+    static void maxRecentBytes(long bytes) {
+        maxRecentBytes = bytes < 0 ? MAX_RECENT_BYTES : bytes;
+    }
+
+    /**
+     * What {@link #write} did: the writes to retry, the ids it wrote or
+     * deleted, how many of each, and whether the hosted service turned any
+     * call away for the account's request rate.
+     */
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -1752,14 +2469,20 @@ public class InfinoEngine extends InternalEngine {
      * from its source, or null when there are none (see {@link #notTaken}).
      *
      * <p>When the hosted service could not be reached or did not answer the
-     * lookup, the prepare or the append (the bridge marks the error
-     * {@link InfinoNative.InfinoException#unavailable}, whether its status is
-     * 502, 503 or 504), the whole batch is
-     * returned to retry rather than the failure thrown: the write's sync is
-     * acknowledged and the next commit writes the batch, looking each row up
-     * first since the service may have committed the append and only its
-     * answer was lost, so a retried row replaces the one already there
-     * rather than being added again.
+     * lookup, the delete, the prepare or the append (the bridge marks the
+     * error {@link InfinoNative.InfinoException#unavailable}, whether its
+     * status is 502, 503 or 504), or turned one away for the account's
+     * request rate (429), the whole batch is returned to retry rather than
+     * the failure thrown ({@link InfinoNative.InfinoException#retryStatus}):
+     * the write's sync is acknowledged and the next commit writes the batch,
+     * looking each row up first since the service may have committed the
+     * append and only its answer was lost, so a retried row replaces the one
+     * already there rather than being added again; turned away for the
+     * rate, the batch wrote nothing, so each write keeps the base it had. An
+     * append the service ended partway reports the documents it did not
+     * write one by one instead, as not taken ({@link #notTaken}), and only
+     * those are retried. Every write to retry carries the base the next
+     * commit starts from.
      */
     static Written write(
         String table,
@@ -1803,6 +2526,7 @@ public class InfinoEngine extends InternalEngine {
             }
         }
         Batch retry = new Batch();
+        boolean rateLimited = false;
         try {
             // An id this node has no record of may be a row another node wrote:
             // a replayed operation, after a takeover, of a write that node
@@ -1817,7 +2541,7 @@ public class InfinoEngine extends InternalEngine {
             if (!deleted.isEmpty()) {
                 int rc = InfinoNative.deleteOsids(table, deleted.toArray(new String[0]), deleted.size());
                 if (rc != 0) {
-                    throw new IllegalStateException("[infino] delete of " + deleted.size() + " ids from " + table + " returned " + rc);
+                    throw InfinoNative.deleteFailed(table, deleted.size(), rc);
                 }
             }
             if (!ids.isEmpty()) {
@@ -1843,24 +2567,37 @@ public class InfinoEngine extends InternalEngine {
                 Pointer prepared = InfinoNative.prepare(table, ids, sources, routings, seqs, opSeqs, generation, ignored);
                 // The batch carries each row's sequence number from prepare, so the append names none.
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
-                retry = notTaken(table, result.failed(), ids, written, withMapped);
+                retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
+                for (InfinoNative.PreparedFailure f : result.failed()) {
+                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS;
+                }
             }
         } catch (InfinoNative.InfinoException e) {
-            if (!e.unavailable()) {
+            if (e.retryStatus() == null) {
                 throw e;
             }
+            rateLimited = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
             // The hosted service could not be reached or did not answer (a 502, 503
-            // or 504, or no answer at all: the bridge marks each alike). The whole
-            // batch is kept for the next commit, which looks each row up, since the
-            // service may have committed the append and only its answer was lost.
+            // or 504, or no answer at all: the bridge marks each alike), or turned a
+            // call away for the account's request rate (429). The whole batch is kept
+            // for the next commit, which looks each row up, since the service may
+            // have committed the append and only its answer was lost.
             // The write's sync is not failed for it (see commitBeforeSync): a
             // client that retried an auto-id bulk would get its documents twice.
+            // A call turned away for the rate wrote nothing, so each write keeps
+            // its base; one that was not answered may have landed, so each is
+            // looked up.
             log.warn("[infino] the hosted service did not take a commit of {} writes and {} deletes to {}; the next commit tries again: {}", ids.size(), deleted.size(), table, e.getMessage());
+            if (!rateLimited) {
+                for (Entry entry : b.entries.values()) {
+                    entry.base = Base.UNKNOWN;
+                }
+            }
             retry = b;
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size());
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited);
     }
 
     /**
@@ -1877,21 +2614,38 @@ public class InfinoEngine extends InternalEngine {
      * next commit, and the table's
      * hold on the shard's history stays below it until a commit takes it
      * (see {@link #holdHistoryThrough}), so a new primary writes it too.
+     *
+     * <p>A document the write did not reach because the hosted service ended
+     * it carries a status ({@link InfinoNative.PreparedFailure#status}) and is
+     * not checked: the service refused nothing it carries. Turned away for
+     * the account's request rate (429), or refused for a column its batch was
+     * typed without ({@link InfinoNative.PreparedFailure#staleSchema}), it was
+     * not written, so the table holds under its id what this commit found
+     * ({@code replaced} names the ids that hold a row), and the next commit
+     * writes it without looking it up. Any other is looked up, since a call
+     * the service did not answer may have written it. The documents put back are logged in one line.
      */
     private static Batch notTaken(
         String table,
         List<InfinoNative.PreparedFailure> failed,
         List<String> ids,
         List<Version> written,
+        Set<String> replaced,
         BiFunction<String, Version, Version> withMapped
     ) {
         Batch retry = new Batch();
         boolean checkable = true;
+        // The documents put back for the next commit, logged once: how many, how
+        // many of them the service turned away for the rate, and one reason.
+        int again = 0;
+        int limited = 0;
+        String why = null;
         for (InfinoNative.PreparedFailure f : failed) {
             String id = ids.get(f.index());
             Version v = written.get(f.index());
             String refused = f.permanent() ? f.reason() : null;
-            if (refused == null && checkable) {
+            // A document turned away for the account's request rate carries a status: nothing to check.
+            if (refused == null && checkable && f.status() == null) {
                 try {
                     refused = InfinoNative.checkDoc(table, v.forTable(), v.ignored());
                 } catch (InfinoNative.InfinoException e) {
@@ -1910,8 +2664,9 @@ public class InfinoEngine extends InternalEngine {
                         continue;
                     }
                 } catch (InfinoNative.InfinoException e) {
-                    log.warn("[infino] table {} did not take document {} (operation {}); the next commit tries again: {}", table, id, v.seq(), e.getMessage());
                     retry.add(id, Base.UNKNOWN, v);
+                    again++;
+                    why = why == null ? e.getMessage() : why;
                     continue;
                 } catch (RuntimeException e) {
                     log.debug("[infino] the mapper refuses document {} of table {} on replay: {}", id, table, e.getMessage());
@@ -1927,8 +2682,23 @@ public class InfinoEngine extends InternalEngine {
                 );
                 continue;
             }
-            log.warn("[infino] table {} did not take document {} (operation {}); the next commit tries again: {}", table, id, v.seq(), f.reason());
-            retry.add(id, Base.UNKNOWN, v);
+            if (f.status() == RestStatus.TOO_MANY_REQUESTS || f.staleSchema()) {
+                retry.add(id, replaced.contains(id) ? Base.PRESENT : Base.ABSENT, v);
+                limited += f.staleSchema() ? 0 : 1;
+            } else {
+                retry.add(id, Base.UNKNOWN, v);
+            }
+            again++;
+            why = why == null ? f.reason() : why;
+        }
+        if (again > 0) {
+            log.warn(
+                "[infino] table {} did not take {} documents of a commit ({} turned away for the account's request rate); the next commit tries again: {}",
+                table,
+                again,
+                limited,
+                why
+            );
         }
         return retry;
     }
@@ -2082,7 +2852,7 @@ public class InfinoEngine extends InternalEngine {
         int gaps = super.fillSeqNoGaps(primaryTerm);
         if (commitLock != null) {
             Copy copy = COPIES.get(shardId);
-            COPIES.put(shardId, new Copy(true, copy == null ? null : copy.allocationId(), false));
+            COPIES.put(shardId, new Copy(true, copy == null ? null : copy.allocationId(), false, false));
             readsLatest = true;
             fillTable(getSeqNoStats(SequenceNumbers.UNASSIGNED_SEQ_NO).getMaxSeqNo());
             filled = true;

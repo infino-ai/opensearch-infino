@@ -233,9 +233,10 @@
   - match: { _source.extra: "later" }
 
   # op_type create over an existing id conflicts and writes nothing. Each write is given the
-  # next sequence number of its table, which get, mget and search report at primary term 1;
-  # a write conditioned on a document's sequence number conflicts once another write has come
-  # between, and one conditioned on a version is refused.
+  # next sequence number of its table, which get, mget and search report at primary term 1,
+  # and the document's next version, as stock counts them; a write conditioned on a document's
+  # sequence number conflicts once another write has come between, and one with an external
+  # version not above the document's conflicts.
   - do:
       catch: conflict
       create:
@@ -247,15 +248,15 @@
         index: rev1
         id: a1
   - match: { _source.n: 11 }
-  - match: { _version: 1 }
+  - match: { _version: 3 }
   - match: { _primary_term: 1 }
   - set: { _seq_no: read }
   - do:
-      catch: bad_request
+      catch: conflict
       index:
         index: rev1
         id: a1
-        version: 5
+        version: 3
         version_type: external
         body: { n: 99 }
   - do:
