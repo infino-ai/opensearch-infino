@@ -19,6 +19,9 @@ setup:
               dm: { type: date_range, format: "yyyy-MM-dd" }
               ip: { type: ip_range }
               o: { properties: { span: { type: long_range } } }
+              arr: { properties: { span: { type: long_range } } }
+              la: { type: alias, path: lr }
+              dl: { type: date_range, locale: "de" }
               k: { type: keyword }
   - do:
       indices.create:
@@ -33,6 +36,9 @@ setup:
               dm: { type: date_range, format: "yyyy-MM-dd" }
               ip: { type: ip_range }
               o: { properties: { span: { type: long_range } } }
+              arr: { properties: { span: { type: long_range } } }
+              la: { type: alias, path: lr }
+              dl: { type: date_range, locale: "de" }
               k: { type: keyword }
   - do:
       indices.create:
@@ -47,6 +53,9 @@ setup:
               dm: { type: date_range, format: "yyyy-MM-dd" }
               ip: { type: ip_range }
               o: { properties: { span: { type: long_range } } }
+              arr: { properties: { span: { type: long_range } } }
+              la: { type: alias, path: lr }
+              dl: { type: date_range, locale: "de" }
               k: { type: keyword }
   - do:
       bulk:
@@ -54,9 +63,9 @@ setup:
         index: rff_luc
         body:
           - index: { _id: d0 }
-          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } } }
+          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } }, "dl": { "gte": "2016-01-01" } }
           - index: { _id: d1 }
-          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" } }
+          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" }, "arr": [ { "span": { "gte": 3 } }, { "span": { "gte": 5 } } ] }
           - index: { _id: d2 }
           - { "k": "d2" }
   - do:
@@ -65,9 +74,9 @@ setup:
         index: rff_prx
         body:
           - index: { _id: d0 }
-          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } } }
+          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } }, "dl": { "gte": "2016-01-01" } }
           - index: { _id: d1 }
-          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" } }
+          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" }, "arr": [ { "span": { "gte": 3 } }, { "span": { "gte": 5 } } ] }
           - index: { _id: d2 }
           - { "k": "d2" }
   - do:
@@ -76,9 +85,9 @@ setup:
         index: rff_def
         body:
           - index: { _id: d0 }
-          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } } }
+          - { "k": "d0", "lr": { "gte": 1000000, "lte": 1600000 }, "ir": { "gt": 1, "lte": 5 }, "dr": { "gte": "2016-01-01", "lt": 1451692800000 }, "dm": { "gte": "2016-01-01" }, "ip": "10.0.0.0/8", "o": { "span": { "gte": 3 } }, "dl": { "gte": "2016-01-01" } }
           - index: { _id: d1 }
-          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" } }
+          - { "k": "d1", "lr": [ { "gte": 0, "lte": 10 }, { "gte": 20, "lt": 30 } ], "ip": { "gte": "10.0.0.1", "lte": "10.0.0.9" }, "arr": [ { "span": { "gte": 3 } }, { "span": { "gte": 5 } } ] }
           - index: { _id: d2 }
           - { "k": "d2" }
 
@@ -104,11 +113,15 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
   - match:
       hits.hits.1.fields:
         k: [ d1 ]
         lr: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
         ip: [ { gte: "10.0.0.1", lte: "10.0.0.9" } ]
+        la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
+        arr.span: [ { gte: 3 }, { gte: 5 } ]
   - match: { hits.hits.2.fields: { k: [ d2 ] } }
   - do:
       search: { index: rff_prx, body: { sort: [ { k: asc } ], _source: [ k ], fields: [ "*" ] } }
@@ -123,11 +136,15 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
   - match:
       hits.hits.1.fields:
         k: [ d1 ]
         lr: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
         ip: [ { gte: "10.0.0.1", lte: "10.0.0.9" } ]
+        la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
+        arr.span: [ { gte: 3 }, { gte: 5 } ]
   - match: { hits.hits.2.fields: { k: [ d2 ] } }
   - do:
       search: { index: rff_def, body: { sort: [ { k: asc } ], _source: [ k ], fields: [ "*" ] } }
@@ -142,11 +159,15 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
   - match:
       hits.hits.1.fields:
         k: [ d1 ]
         lr: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
         ip: [ { gte: "10.0.0.1", lte: "10.0.0.9" } ]
+        la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ]
+        arr.span: [ { gte: 3 }, { gte: 5 } ]
   - match: { hits.hits.2.fields: { k: [ d2 ] } }
 
 ---
@@ -225,6 +246,8 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
   - do:
       search: { index: rff_prx, body: { size: 0, aggs: { t: { top_hits: { size: 1, sort: [ { k: asc } ], _source: false, fields: [ "*", { field: dr, format: epoch_millis } ] } } } } }
   - match:
@@ -236,6 +259,8 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
   - do:
       search: { index: rff_def, body: { size: 0, aggs: { t: { top_hits: { size: 1, sort: [ { k: asc } ], _source: false, fields: [ "*", { field: dr, format: epoch_millis } ] } } } } }
   - match:
@@ -247,6 +272,8 @@ teardown:
         dm: [ { gte: "2016-01-01" } ]
         ip: [ "10.0.0.0/8" ]
         o.span: [ { gte: 3 } ]
+        la: [ { gte: 1000000, lte: 1600000 } ]
+        dl: [ { gte: "2016-01-01T00:00:00.000Z" } ]
 
 ---
 "A format on a range field that is not a date in a top_hits aggregation's fields fails, as on stock":
@@ -259,3 +286,36 @@ teardown:
   - do:
       catch: /fields \[lr\] with format \[epoch_millis\] reaches \[lr\], a field of type \[long_range\], which takes no format/
       search: { index: rff_def, body: { size: 0, aggs: { by: { terms: { field: k }, aggs: { t: { top_hits: { size: 1, fields: [ { field: lr, format: epoch_millis } ] } } } } } } }
+
+---
+"An alias shows its range field's ranges, and a mapping's locale applies only with its own format":
+  - do:
+      search: { index: rff_luc, body: { sort: [ { k: asc } ], _source: false, fields: [ la, { field: dl, format: "MMM yyyy" } ] } }
+  - match: { hits.hits.0.fields: { la: [ { gte: 1000000, lte: 1600000 } ], dl: [ { gte: "Jan 2016" } ] } }
+  - match: { hits.hits.1.fields: { la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ] } }
+  - is_false: hits.hits.2.fields
+  - do:
+      search: { index: rff_prx, body: { sort: [ { k: asc } ], _source: false, fields: [ la, { field: dl, format: "MMM yyyy" } ] } }
+  - match: { hits.hits.0.fields: { la: [ { gte: 1000000, lte: 1600000 } ], dl: [ { gte: "Jan 2016" } ] } }
+  - match: { hits.hits.1.fields: { la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ] } }
+  - is_false: hits.hits.2.fields
+  - do:
+      search: { index: rff_def, body: { sort: [ { k: asc } ], _source: false, fields: [ la, { field: dl, format: "MMM yyyy" } ] } }
+  - match: { hits.hits.0.fields: { la: [ { gte: 1000000, lte: 1600000 } ], dl: [ { gte: "Jan 2016" } ] } }
+  - match: { hits.hits.1.fields: { la: [ { gte: 0, lte: 10 }, { gte: 20, lt: 30 } ] } }
+  - is_false: hits.hits.2.fields
+
+---
+"A format on a range field that is not a date where no hits are returned is answered, as on stock":
+  - do:
+      search: { index: rff_luc, body: { size: 0, fields: [ { field: lr, format: epoch_millis } ] } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 0 }
+  - do:
+      search: { index: rff_prx, body: { size: 0, fields: [ { field: lr, format: epoch_millis } ] } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 0 }
+  - do:
+      search: { index: rff_def, body: { size: 0, fields: [ { field: lr, format: epoch_millis } ] } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 0 }

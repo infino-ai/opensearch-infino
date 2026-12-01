@@ -19,6 +19,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
@@ -155,12 +156,14 @@ public final class InfinoNative {
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
-    /** A mapping's keys for its fields, a field's type, an alias's target, and a date's format. */
+    /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
     private static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
+    private static final String LOCALE = "locale";
+    private static final String COERCE = "coerce";
     /** The mapping types whose values are dates. */
     private static final Set<String> DATE_TYPES = Set.of("date", "date_nanos");
     /** The mapping types whose values a sort compares as 32-bit floats (stock's float comparator). */
@@ -1245,7 +1248,16 @@ public final class InfinoNative {
                     fieldTypes.put(path, fieldType);
                 }
                 if (field.get(TYPE) instanceof String type && InfinoRangeField.TYPES.contains(type)) {
-                    rangeFields.put(path, new InfinoRangeField.Declared(path, type, field.get(FORMAT) instanceof String format ? format : null));
+                    rangeFields.put(
+                        path,
+                        new InfinoRangeField.Declared(
+                            path,
+                            type,
+                            field.get(FORMAT) instanceof String format ? format : null,
+                            field.get(LOCALE) instanceof String locale ? locale : null,
+                            XContentMapValues.nodeBooleanValue(field.get(COERCE), COERCE, true)
+                        )
+                    );
                 }
                 if (scoresBySimilarity(field)) {
                     similarityFields.add(path);

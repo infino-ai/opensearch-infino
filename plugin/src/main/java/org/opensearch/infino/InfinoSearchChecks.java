@@ -38,6 +38,7 @@ import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
 import org.opensearch.search.rescore.RescorerBuilder;
@@ -82,7 +83,7 @@ final class InfinoSearchChecks {
                 checkIncludeExclude(source.aggregations().getAggregatorFactories(), settings, properties);
             }
             checkTokenCountDocValues(source, properties);
-            checkRangeFetchFields(source, properties);
+            checkRangeFetchFields(source, index.mapping());
             if (source.storedFields() != null) {
                 checkNoStoredFields(source);
                 String stored = storedField(properties, source.storedFields().fieldNames());
@@ -277,26 +278,31 @@ final class InfinoSearchChecks {
      * InfinoRangeFetch#requested}), where hits are returned. A range field
      * reached without a format is served.
      */
-    static void checkRangeFetchFields(SearchSourceBuilder source, Map<String, Object> properties) {
-        InfinoRangeFetch ranges = InfinoRangeFetch.of(properties);
-        if (ranges.isEmpty()) {
-            return;
-        }
-        if (source.size() != 0) {
-            ranges.requested(source.fetchFields());
+    static void checkRangeFetchFields(SearchSourceBuilder source, MappingMetadata mapping) {
+        List<List<FieldAndFormat>> fetched = new ArrayList<>();
+        if (source.size() != 0 && source.fetchFields() != null && !source.fetchFields().isEmpty()) {
+            fetched.add(source.fetchFields());
         }
         if (source.aggregations() != null) {
-            checkTopHitsRangeFetchFields(source.aggregations().getAggregatorFactories(), ranges);
+            topHitsFetchFields(source.aggregations().getAggregatorFactories(), fetched);
+        }
+        // A request with no fields reads nothing of the mapping's range fields.
+        if (fetched.isEmpty()) {
+            return;
+        }
+        InfinoRangeFetch ranges = InfinoRangeFetch.of(mapping);
+        for (List<FieldAndFormat> fields : fetched) {
+            ranges.requested(fields);
         }
     }
 
-    /** {@link #checkRangeFetchFields} over each {@code top_hits} aggregation's {@code fields}. */
-    private static void checkTopHitsRangeFetchFields(Collection<AggregationBuilder> aggregations, InfinoRangeFetch ranges) {
+    /** Each {@code top_hits} aggregation's {@code fields}, at any depth, where it returns hits. */
+    private static void topHitsFetchFields(Collection<AggregationBuilder> aggregations, List<List<FieldAndFormat>> out) {
         for (AggregationBuilder agg : aggregations) {
-            if (agg instanceof TopHitsAggregationBuilder topHits && topHits.size() != 0) {
-                ranges.requested(topHits.fetchFields());
+            if (agg instanceof TopHitsAggregationBuilder topHits && topHits.size() != 0 && topHits.fetchFields() != null && !topHits.fetchFields().isEmpty()) {
+                out.add(topHits.fetchFields());
             }
-            checkTopHitsRangeFetchFields(agg.getSubAggregations(), ranges);
+            topHitsFetchFields(agg.getSubAggregations(), out);
         }
     }
 

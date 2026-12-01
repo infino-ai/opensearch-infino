@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.mapper.ParseContext;
@@ -23,6 +24,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** What a search over a table asks by fields, docvalue_fields and stored_fields, and what each hit shows of it. */
 public class InfinoFetchFieldsTests extends OpenSearchTestCase {
@@ -104,40 +106,45 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         "ip",
         Map.of("type", "ip_range"),
         "k",
-        Map.of("type", "keyword")
+        Map.of("type", "keyword"),
+        "la",
+        Map.of("type", "alias", "path", "r")
     );
+
+    /** {@link #RANGES} as the cluster keeps an index's mapping. */
+    private static final MappingMetadata RANGE_MAPPING = new MappingMetadata("_doc", Map.of("properties", RANGES));
 
     public void testAFormatOnARangeFieldThatIsNotADateIsRefused() {
         for (String field : List.of("r", "*", "ip")) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
-                () -> InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field, "epoch_millis"), RANGES)
+                () -> InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field, "epoch_millis"), RANGE_MAPPING)
             );
             assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] fields [" + field + "] with format [epoch_millis] reaches ["));
         }
         // Without a format, or on a date_range, a range field is served.
         for (String field : List.of("r", "*", "r.*", "o.span", "o.*", "ip")) {
-            InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field), RANGES);
+            InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField(field), RANGE_MAPPING);
         }
-        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("o.*", "epoch_millis"), RANGES);
+        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("o.*", "epoch_millis"), RANGE_MAPPING);
         // A search that returns no hits fetches no fields.
-        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("r", "epoch_millis").size(0), RANGES);
+        InfinoSearchChecks.checkRangeFetchFields(new SearchSourceBuilder().fetchField("r", "epoch_millis").size(0), RANGE_MAPPING);
     }
 
     public void testAFormatOnARangeFieldThatIsNotADateInTopHitsIsRefused() {
         TopHitsAggregationBuilder topHits = AggregationBuilders.topHits("top").fetchField("r", "epoch_millis");
         SearchSourceBuilder nested = new SearchSourceBuilder().size(0)
             .aggregation(AggregationBuilders.terms("by").field("k").subAggregation(topHits));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.checkRangeFetchFields(nested, RANGES));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.checkRangeFetchFields(nested, RANGE_MAPPING));
         assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] fields [r] with format [epoch_millis] reaches [r]"));
         // A date_range takes a format, and top_hits of size 0 fetches no fields.
         InfinoSearchChecks.checkRangeFetchFields(
             new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("top").fetchField("o.span", "epoch_millis")),
-            RANGES
+            RANGE_MAPPING
         );
         InfinoSearchChecks.checkRangeFetchFields(
             new SearchSourceBuilder().aggregation(AggregationBuilders.topHits("top").size(0).fetchField("r", "epoch_millis")),
-            RANGES
+            RANGE_MAPPING
         );
     }
 
@@ -147,7 +154,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             h,
             "{\"k\":\"a\",\"r\":[{\"gte\":1,\"lt\":5},{\"gt\":7}],\"o\":{\"span\":{\"gte\":\"2016-01-01\"}},\"ip\":\"10.0.0.0/8\"}",
             InfinoMappingSource.WHOLE,
-            InfinoRangeFetch.of(RANGES).requested(List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis"))),
+            InfinoRangeFetch.of(RANGE_MAPPING).requested(List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis"))),
             List.of(),
             List.of(field("*"), new FieldAndFormat("o.span", "epoch_millis")),
             Map.of(),
@@ -157,9 +164,29 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of(Map.of("gte", 1L, "lt", 5L), Map.of("gt", 7L)), h.field("r").getValues());
         assertEquals(List.of(Map.of("gte", "1451606400000")), h.field("o.span").getValues());
         assertEquals(List.of("10.0.0.0/8"), h.field("ip").getValues());
+        // An alias shows its target's ranges under its own name.
+        assertEquals(h.field("r").getValues(), h.field("la").getValues());
         assertNull(h.field("r.gte"));
         assertNull(h.field("o.span.gte"));
-        assertEquals(4, h.getDocumentFields().size());
+        assertEquals(5, h.getDocumentFields().size());
+    }
+
+    public void testAMaskedRangeShowsItsHashAsItIs() {
+        // A masked field's values leave as their hash, which no range parses.
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        List<FieldAndFormat> star = List.of(field("*"));
+        InfinoSearch.fillRequested(
+            h,
+            "{\"r\":{\"gte\":\"9f86d081884c7d65\",\"lte\":\"5\"},\"ip\":\"e3b0c44298fc1c14\"}",
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.of(RANGE_MAPPING).requested(star),
+            List.of(),
+            star,
+            Map.of(),
+            List.of()
+        );
+        assertEquals(List.of(Map.of("gte", "9f86d081884c7d65", "lte", "5")), h.field("r").getValues());
+        assertEquals(List.of("e3b0c44298fc1c14"), h.field("ip").getValues());
     }
 
     public void testAnIgnoredRangeFieldAndOneTheSourceLacksGiveNothing() {
@@ -168,13 +195,14 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             h,
             "{\"r\":{\"gte\":1}}",
             InfinoMappingSource.WHOLE,
-            InfinoRangeFetch.of(RANGES).requested(List.of(field("*"))),
+            InfinoRangeFetch.of(RANGE_MAPPING).requested(List.of(field("*"))),
             List.of(),
             List.of(field("*")),
             Map.of(),
             List.of("r")
         );
-        assertTrue(h.getDocumentFields().isEmpty());
+        // Stock skips a field by its own name in _ignored, so an alias to it still shows its value.
+        assertEquals(Set.of("la"), h.getDocumentFields().keySet());
     }
 
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {

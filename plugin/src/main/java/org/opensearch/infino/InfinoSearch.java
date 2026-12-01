@@ -1363,7 +1363,8 @@ public final class InfinoSearch {
         List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
         List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
         InfinoMappingSource stored = withSource || !fetchFields.isEmpty() ? InfinoMappingSource.of(mapping(index)) : InfinoMappingSource.WHOLE;
-        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null
+        // A page of no hits fetches nothing, as stock skips its fetch phase: no range format to refuse.
+        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null || source.size() == 0
             ? InfinoRangeFetch.Requested.NONE
             : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
@@ -2524,7 +2525,8 @@ public final class InfinoSearch {
         InfinoMappingSource stored = (withSource || !fetchFields.isEmpty()) && index != null
             ? InfinoMappingSource.of(mapping(index))
             : InfinoMappingSource.WHOLE;
-        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null
+        // A top_hits of no hits fetches nothing, as on stock: no range format to refuse.
+        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null || size == 0
             ? InfinoRangeFetch.Requested.NONE
             : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
@@ -2618,25 +2620,12 @@ public final class InfinoSearch {
      * phase. A mapping that keeps the source whole reads it once for both.
      * A field the mapper ignored ({@code ignored}, by path) has no value to
      * give either way, as stock indexed none, though the source keeps it.
-     */
-    static void fillRequested(
-        SearchHit h,
-        String src,
-        InfinoMappingSource stored,
-        List<FieldAndFormat> docValueFields,
-        List<FieldAndFormat> fetchFields,
-        Map<String, Column> cols,
-        List<String> ignored
-    ) {
-        fillRequested(h, src, stored, InfinoRangeFetch.Requested.NONE, docValueFields, fetchFields, cols, ignored);
-    }
-
-    /**
-     * {@link #fillRequested} over a mapping with range fields ({@code
-     * ranges}, what the request's {@code fields} reaches of them, resolved
-     * once for the request): {@code fields} gives each range field as stock's
-     * range value fetcher reads it from the source ({@link InfinoRangeFetch}),
-     * never the leaves of its bounds. The kept source is parsed once for both.
+     *
+     * <p>{@code ranges} is what the request's {@code fields} reaches of the
+     * mapping's range fields, resolved once for the request: each range
+     * field shows as stock's range value fetcher reads it from the source
+     * ({@link InfinoRangeFetch}), never as the leaves of its bounds. The kept
+     * source is then parsed once for both.
      */
     static void fillRequested(
         SearchHit h,

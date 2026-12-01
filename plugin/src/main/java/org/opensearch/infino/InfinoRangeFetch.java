@@ -44,25 +44,21 @@ final class InfinoRangeFetch {
     /** A mapping with no range fields. */
     static final InfinoRangeFetch NONE = new InfinoRangeFetch(Map.of());
 
-    /** The mapping parameters a range field is read with. */
-    private static final String TYPE = "type";
-    private static final String PROPERTIES = "properties";
-    private static final String FORMAT = "format";
-    private static final String LOCALE = "locale";
-    private static final String COERCE = "coerce";
-    private static final String ALIAS = "alias";
-    private static final String ALIAS_PATH = "path";
-
-    /** Each mapping's range fields, read once; keyed weakly by the mapping, as {@link InfinoMappingSource} keeps its own. */
+    /**
+     * Each mapping's range fields, read once; keyed weakly by the mapping, as
+     * {@link InfinoMappingSource} keeps its own. Not the table's kept mapping
+     * ({@link InfinoNative#rangeField}): that is keyed by table and held only
+     * where the table is open, which a node checking a request may not be.
+     */
     private static final Map<MappingMetadata, InfinoRangeFetch> READ = Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
-     * A range field as stock's field type holds it: its type, its date
+     * A range field as stock's field type holds it: its range type, its date
      * formatter and the date math parser built from it (both null for a type
      * that is not a date), whether it coerces, and the source path its values
      * are read at (an alias reads its target's).
      */
-    record Field(String type, RangeType rangeType, DateFormatter formatter, DateMathParser parser, boolean coerce, String sourcePath) {
+    record Field(RangeType rangeType, DateFormatter formatter, DateMathParser parser, boolean coerce, String sourcePath) {
 
         /**
          * The field's values in {@code source}, a date's bounds printed by
@@ -83,10 +79,24 @@ final class InfinoRangeFetch {
                 if (value instanceof List<?> list) {
                     queue.addAll(list);
                 } else {
-                    values.add(parsed(value, printer));
+                    values.add(shown(value, printer));
                 }
             }
             return values;
+        }
+
+        /**
+         * One range as stock gives it back ({@link #parsed}), or the value as
+         * it is when it does not parse: a value the mapper took always
+         * parses, so one that does not is a masked field's hash, which the
+         * user is shown as it is.
+         */
+        private Object shown(Object value, DateFormatter printer) {
+            try {
+                return parsed(value, printer);
+            } catch (RuntimeException e) {
+                return value;
+            }
         }
 
         /** One range as stock gives it back: its bounds by the names the source gives them, parsed and formatted. */
@@ -119,18 +129,19 @@ final class InfinoRangeFetch {
         }
         InfinoRangeFetch read = READ.get(mapping);
         if (read == null) {
-            read = of(InfinoSearchChecks.properties(mapping));
+            read = of(InfinoNative.Mapping.of(mapping.source().string()));
             READ.put(mapping, read);
         }
         return read;
     }
 
-    /** The range fields of a mapping's {@code properties}, through objects and nested objects. */
-    static InfinoRangeFetch of(Map<String, Object> properties) {
+    /** The range fields {@code mapping} declares, through objects and nested objects, and the aliases naming them. */
+    private static InfinoRangeFetch of(InfinoNative.Mapping mapping) {
         Map<String, Field> fields = new LinkedHashMap<>();
-        Map<String, String> aliases = new LinkedHashMap<>();
-        collect("", properties, fields, aliases);
-        for (Map.Entry<String, String> alias : aliases.entrySet()) {
+        for (InfinoRangeField.Declared declared : mapping.rangeFields().values()) {
+            fields.put(declared.path(), field(declared));
+        }
+        for (Map.Entry<String, String> alias : mapping.aliases().entrySet()) {
             Field target = fields.get(alias.getValue());
             if (target != null) {
                 fields.put(alias.getKey(), target);
@@ -139,39 +150,22 @@ final class InfinoRangeFetch {
         return fields.isEmpty() ? NONE : new InfinoRangeFetch(fields);
     }
 
-    @SuppressWarnings("unchecked")
-    private static void collect(String prefix, Map<String, Object> properties, Map<String, Field> fields, Map<String, String> aliases) {
-        for (Map.Entry<String, Object> e : properties.entrySet()) {
-            if (!(e.getValue() instanceof Map<?, ?> m)) {
-                continue;
-            }
-            String path = prefix + e.getKey();
-            Object type = m.get(TYPE);
-            if (type instanceof String t && InfinoRangeField.TYPES.contains(t)) {
-                fields.put(path, field(path, t, m));
-            } else if (ALIAS.equals(type) && m.get(ALIAS_PATH) instanceof String target) {
-                aliases.put(path, target);
-            } else if (m.get(PROPERTIES) instanceof Map<?, ?> children) {
-                collect(path + ".", (Map<String, Object>) children, fields, aliases);
-            }
-        }
-    }
-
-    /** A range field declared at {@code path} as {@code type} by {@code mapping}, as stock builds its field type. */
-    private static Field field(String path, String type, Map<?, ?> mapping) {
-        RangeType rangeType = Arrays.stream(RangeType.values()).filter(r -> r.name.equals(type)).findFirst().orElseThrow();
+    /**
+     * A declared range field as stock builds its field type: a date's
+     * formatter is the mapping's format in the mapping's locale, and the
+     * default formatter (in the root locale) when the mapping names no
+     * format, whatever locale it names.
+     */
+    private static Field field(InfinoRangeField.Declared declared) {
+        RangeType rangeType = Arrays.stream(RangeType.values()).filter(r -> r.name.equals(declared.type())).findFirst().orElseThrow();
         DateFormatter formatter = null;
         if (rangeType == RangeType.DATE) {
-            Object format = mapping.get(FORMAT);
-            Object locale = mapping.get(LOCALE);
-            formatter = format == null && locale == null
+            formatter = declared.format() == null
                 ? DateFieldMapper.getDefaultDateTimeFormatter()
-                : DateFormatter.forPattern(format == null ? DateFieldMapper.getDefaultDateTimeFormatter().pattern() : format.toString())
-                    .withLocale(locale == null ? Locale.ROOT : LocaleUtils.parse(locale.toString()));
+                : DateFormatter.forPattern(declared.format())
+                    .withLocale(declared.locale() == null ? Locale.ROOT : LocaleUtils.parse(declared.locale()));
         }
-        // The index's coerce default only decides what a document may hold; a value it took parses the same either way.
-        boolean coerce = XContentMapValues.nodeBooleanValue(mapping.get(COERCE), COERCE, true);
-        return new Field(type, rangeType, formatter, formatter == null ? null : formatter.toDateMathParser(), coerce, path);
+        return new Field(rangeType, formatter, formatter == null ? null : formatter.toDateMathParser(), declared.coerce(), declared.path());
     }
 
     /** Whether the mapping has no range field. */
@@ -179,11 +173,15 @@ final class InfinoRangeFetch {
         return fields.isEmpty();
     }
 
-    /** Whether {@code path}, a leaf of the source, is a range field's value or one of its bounds. */
+    /**
+     * Whether {@code path}, a leaf of the source, is a range field's value,
+     * one of its bounds, or an array of objects holding a range field (the
+     * source's leaves stop at an array): stock shows none of them as a field.
+     */
     boolean covers(String path) {
         for (Map.Entry<String, Field> e : fields.entrySet()) {
             String own = e.getValue().sourcePath();
-            if (path.equals(own) || path.startsWith(own + ".")) {
+            if (path.equals(own) || path.startsWith(own + ".") || own.startsWith(path + ".")) {
                 return true;
             }
         }
@@ -220,7 +218,7 @@ final class InfinoRangeFetch {
                             + "] reaches ["
                             + e.getKey()
                             + "], a field of type ["
-                            + field.type()
+                            + field.rangeType().name
                             + "], which takes no format"
                     );
                 }
