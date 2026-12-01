@@ -24,10 +24,12 @@ crate-type = ["cdylib", "rlib"]
 # text columns, and reads a limited scan of at most two batches in file order,
 # which the unsorted pages rely on; 0.12.0 hands up at most LIMIT rows from each
 # superfile in an ordered `token_match` / `exact_match` walk, and answers =, IN,
-# GROUP BY and DISTINCT on a keyword column from its term index. Since 0.11.26
+# GROUP BY and DISTINCT on a keyword column from its term index; 0.13.1 stops a
+# value count carried between snapshots from holding every superseded summaries
+# section, which grew a node's native memory with each commit. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { version = "=0.12.0", features = ["remote", "graph-index"] }
+infino = { version = "=0.13.1", features = ["remote", "graph-index"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"

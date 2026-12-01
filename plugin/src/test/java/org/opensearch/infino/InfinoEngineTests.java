@@ -30,10 +30,12 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -344,11 +346,215 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             assertEquals(new InfinoNative.Doc("{}", 3, "r"), doc);
             assertEquals(List.of("infino_get_docs_latest [d1]"), calls);
             calls.clear();
-            Map<String, InfinoNative.Doc> docs = InfinoEngine.currentDocs("not_held_here", List.of("d1", "d2"));
+            Map<String, InfinoNative.Doc> docs = InfinoEngine.currentDocs("not_held_here", List.of("d1", "d2"), System.nanoTime());
             assertEquals(Map.of("d1", new InfinoNative.Doc("{}", 3, "r")), docs);
             assertEquals("one call for both ids", List.of("infino_get_docs_latest [d1, d2]"), calls);
         } finally {
             InfinoNative.useLib(null);
+        }
+    }
+
+    /** The read window of the hosted-like tables below. */
+    private static final long HOSTED_READ_WINDOW = TimeUnit.SECONDS.toNanos(1);
+    private static final long MS = TimeUnit.MILLISECONDS.toNanos(1);
+
+    /** A batch holding one write of each of {@code ids}, with source {@code {"n":n}} and sequence number {@code n}. */
+    private static InfinoEngine.Batch batchOf(long n, String... ids) {
+        InfinoEngine.Batch b = new InfinoEngine.Batch();
+        for (String id : ids) {
+            b.add(id, InfinoEngine.Base.PRESENT, new InfinoEngine.Version(n, true, "{\"n\":" + n + "}", null, -1, null));
+        }
+        return b;
+    }
+
+    /**
+     * On the hosted service a read inside the read window after a commit may
+     * be answered from before it. A write commits as it is synced, before any
+     * refresh, so once it has left the batch a get would read its row from
+     * the table while its numbers come from the skeleton, pairing the row of
+     * the write before with the numbers of this one. So a write committed
+     * within the window is read from memory, the newest commit's first, and
+     * with no wait; a pending write comes before both; once the window has
+     * passed, the table is read. A document written over and over is read
+     * from memory each time, never from the table, however often it is.
+     */
+    public void testAWriteCommittedWithinTheReadWindowIsReadFromMemory() {
+        InfinoReadWindow.Recent<InfinoEngine.Batch> recent = new InfinoReadWindow.Recent<>();
+        long at = System.nanoTime();
+        for (int n = 1; n <= 5; n++) {
+            recent.add(at + n * 200 * MS, batchOf(n, "hot"), HOSTED_READ_WINDOW);
+        }
+        recent.add(at + 1100 * MS, batchOf(9, "other"), HOSTED_READ_WINDOW);
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        long now = at + 1150 * MS;
+        assertEquals("{\"n\":5}", InfinoEngine.unseen(open, null, recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("{\"n\":9}", InfinoEngine.unseen(open, null, recent, "other", now, HOSTED_READ_WINDOW).source());
+        assertNull("committed before the window: the table has it", InfinoEngine.unseen(open, null, recent, "cold", now, HOSTED_READ_WINDOW));
+        assertEquals("the one committing", "{\"n\":6}", InfinoEngine.unseen(open, batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("a pending write", "{\"n\":7}", InfinoEngine.unseen(batchOf(7, "hot"), batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertNull("the window has passed", InfinoEngine.unseen(open, null, recent, "hot", at + 2001 * MS, HOSTED_READ_WINDOW));
+    }
+
+    /**
+     * A get through a document rule reads only the table, so it waits for
+     * the latest commit of the ids it reads to become visible, and only for
+     * that: a commit of another document keeps it from nothing.
+     */
+    public void testARuleReadWaitsForTheLatestCommitOfItsIdsOnly() {
+        InfinoReadWindow.Recent<InfinoEngine.Batch> recent = new InfinoReadWindow.Recent<>();
+        long now = System.nanoTime();
+        recent.add(now - 700 * MS, batchOf(1, "d1"), HOSTED_READ_WINDOW);
+        recent.add(now - 100 * MS, batchOf(2, "d2"), HOSTED_READ_WINDOW);
+        assertEquals(300 * MS, InfinoEngine.untilCommittedVisible(recent, List.of("d1"), now, HOSTED_READ_WINDOW));
+        assertEquals(900 * MS, InfinoEngine.untilCommittedVisible(recent, List.of("d1", "d2"), now, HOSTED_READ_WINDOW));
+        assertTrue(InfinoEngine.untilCommittedVisible(recent, List.of("d3"), now, HOSTED_READ_WINDOW) <= 0);
+    }
+
+    /**
+     * In default mode a commit the hosted service turned away for the
+     * account's request rate is not a failure either: turned away whole (a
+     * lookup or a prepare answered 429), the batch comes back to retry; with
+     * its documents turned away one by one, those come back, unchecked,
+     * since the service refused nothing they carry. The next commit takes
+     * them, once.
+     */
+    public void testADefaultModeCommitTheServiceRateLimitsIsRetried() {
+        String whole = "{\"error\":\"backend: append: server returned 429: rate limit exceeded\",\"status\":429}";
+        String each = "{\"ok\":0,\"failed\":["
+            + "{\"b\":0,\"i\":0,\"reason\":\"backend: append: server returned 429: rate limit exceeded\",\"permanent\":false,\"status\":429},"
+            + "{\"b\":0,\"i\":1,\"reason\":\"backend: append: server returned 429: rate limit exceeded\",\"permanent\":false,\"status\":429}]}";
+        for (String first : new String[] { whole, each }) {
+            List<String> ids = List.of("a", "b");
+            AtomicInteger appends = new AtomicInteger();
+            InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+                case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+                case "infino_sql_latest" -> string("[]");
+                case "infino_append_prepared" -> string(appends.incrementAndGet() == 1 ? first : "{\"ok\":2,\"failed\":[]}");
+                case "infino_check_doc" -> throw new AssertionError("a document turned away for the rate was checked");
+                default -> null; // the latest hold and its release, and the frees
+            }));
+            try {
+                InfinoEngine.Batch batch = new InfinoEngine.Batch();
+                for (int i = 0; i < ids.size(); i++) {
+                    batch.add(ids.get(i), InfinoEngine.Base.ABSENT, new InfinoEngine.Version(i, true, "{\"n\":" + i + "}", null, -1, null));
+                }
+
+                InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+                assertEquals(first, Set.copyOf(ids), written.retry().entries.keySet());
+
+                InfinoEngine.Batch open = new InfinoEngine.Batch();
+                open.putBack(written.retry());
+                assertTrue(first, InfinoEngine.write("t", 1, open, held -> {}, () -> {}, (id, v) -> null).retry().isEmpty());
+                assertEquals(first, 2, appends.get());
+            } finally {
+                InfinoNative.useLib(null);
+            }
+        }
+    }
+
+    /**
+     * In default mode a document the hosted service turned away for the
+     * account's request rate was not written, so it comes back with what the
+     * commit found under its id, and the next commit writes it without
+     * looking its row up again: one lookup across both commits. One whose
+     * call the service did not answer (503) may have landed, so it is looked
+     * up again. The commit says whether the service rate limited it, and
+     * until the pause that follows ends, a commit makes no call at all.
+     */
+    public void testADefaultModeRateLimitKeepsEachBaseAndPausesTheNextCall() {
+        String limited = "backend: append: server returned 429: rate limit exceeded";
+        String unanswered = "the hosted service could not be reached or did not answer in time; try again later: unavailable: append: timeout";
+        for (int status : new int[] { 429, 503 }) {
+            String reason = status == 429 ? limited : unanswered;
+            String each = "{\"ok\":0,\"failed\":["
+                + "{\"b\":0,\"i\":0,\"reason\":\"" + reason + "\",\"permanent\":false,\"status\":" + status + "},"
+                + "{\"b\":0,\"i\":1,\"reason\":\"" + reason + "\",\"permanent\":false,\"status\":" + status + "}]}";
+            AtomicInteger appends = new AtomicInteger();
+            AtomicInteger lookups = new AtomicInteger();
+            InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+                case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+                case "infino_sql_latest" -> {
+                    lookups.incrementAndGet();
+                    yield string("[{\"osid\":\"old\"}]"); // "old" holds a row, "new" none
+                }
+                case "infino_append_prepared" -> string(appends.incrementAndGet() == 1 ? each : "{\"ok\":2,\"failed\":[]}");
+                case "infino_check_doc" -> throw new AssertionError("a document the service ended the write for was checked");
+                default -> null; // the latest hold and its release, and the frees
+            }));
+            try {
+                InfinoEngine.Batch batch = new InfinoEngine.Batch();
+                batch.add("new", InfinoEngine.Base.UNKNOWN, new InfinoEngine.Version(0, true, "{\"n\":0}", null, -1, null));
+                batch.add("old", InfinoEngine.Base.UNKNOWN, new InfinoEngine.Version(1, true, "{\"n\":1}", null, -1, null));
+
+                InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+                assertEquals(status == 429, written.rateLimited());
+                assertEquals(Set.of("new", "old"), written.retry().entries.keySet());
+                InfinoEngine.Base absent = status == 429 ? InfinoEngine.Base.ABSENT : InfinoEngine.Base.UNKNOWN;
+                InfinoEngine.Base present = status == 429 ? InfinoEngine.Base.PRESENT : InfinoEngine.Base.UNKNOWN;
+                assertEquals(absent, written.retry().entries.get("new").base);
+                assertEquals(present, written.retry().entries.get("old").base);
+                assertEquals(1, lookups.get());
+
+                InfinoEngine.Batch open = new InfinoEngine.Batch();
+                open.putBack(written.retry(), false);
+                InfinoEngine.Written again = InfinoEngine.write("t", 1, open, held -> {}, () -> {}, (id, v) -> null);
+                assertTrue(again.retry().isEmpty());
+                assertFalse(again.rateLimited());
+                assertEquals(2, appends.get());
+                assertEquals("a rate limited document is not looked up again", status == 429 ? 1 : 2, lookups.get());
+            } finally {
+                InfinoNative.useLib(null);
+            }
+        }
+    }
+
+    /**
+     * After a commit the hosted service rate limited, the next commit waits:
+     * the pause doubles for each commit turned away in a row, from a second
+     * up to its cap, and a random part of it is taken, between half and
+     * all. Until it ends a commit makes no call (the counted calls stay put);
+     * a commit the service takes clears it.
+     */
+    public void testARateLimitPausesTheNextCommitDoublingUpToItsCap() {
+        long min = InfinoEngine.RATE_LIMIT_PAUSE_MIN_NANOS;
+        long max = InfinoEngine.RATE_LIMIT_PAUSE_MAX_NANOS;
+        InfinoEngine.RateLimit whole = new InfinoEngine.RateLimit(pause -> pause);
+        assertFalse("no limit yet", whole.waits(0));
+        long now = 0;
+        long expected = min;
+        for (int turnedAway = 0; turnedAway < 8; turnedAway++) {
+            whole.after(true, now);
+            assertTrue(whole.waits(now));
+            assertTrue(whole.waits(now + expected - 1));
+            assertFalse(whole.waits(now + expected));
+            now += expected;
+            expected = Math.min(max, expected * 2);
+        }
+        assertEquals("capped", max, expected);
+        whole.after(false, now);
+        assertFalse("cleared by a commit the service takes", whole.waits(now));
+
+        // A commit loop as the engine's: it calls the service only when the pause allows.
+        InfinoEngine.RateLimit limit = new InfinoEngine.RateLimit(pause -> pause);
+        AtomicInteger calls = new AtomicInteger();
+        LongConsumer commitAt = at -> {
+            if (!limit.waits(at)) {
+                calls.incrementAndGet();
+                limit.after(true, at); // turned away again
+            }
+        };
+        commitAt.accept(0);
+        commitAt.accept(1);
+        commitAt.accept(min - 1);
+        assertEquals("no call before the pause ends", 1, calls.get());
+        commitAt.accept(min);
+        assertEquals("one call once it has", 2, calls.get());
+        // With the random part, the pause is at least half and at most all of it.
+        for (int i = 0; i < 100; i++) {
+            InfinoEngine.RateLimit random = new InfinoEngine.RateLimit();
+            random.after(true, 0);
+            assertTrue(random.waits(min / 2 - 1));
+            assertFalse(random.waits(min));
         }
     }
 

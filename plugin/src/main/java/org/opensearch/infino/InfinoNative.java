@@ -19,6 +19,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
@@ -126,6 +127,15 @@ public final class InfinoNative {
      * it again. Never the answer of a missing document.
      */
     private static final RestStatus READ_FAILED = RestStatus.SERVICE_UNAVAILABLE;
+    /**
+     * What the engine's error says when it refuses a statement past its
+     * limit of AND / OR connectives ({@link #MAX_CONNECTIVES}): too large a
+     * query, a caller's mistake, so a 400 rather than the engine's internal
+     * error.
+     */
+    static final String CONNECTIVE_LIMIT = "AND/OR connectives";
+    /** The most AND / OR connectives the engine takes in one statement. */
+    static final int MAX_CONNECTIVES = 1024;
 
     private static volatile InfinoLib lib;
     /** Where the engine caches what it reads from the node's own storage (see {@link InfinoPlugin#CACHE_DIR}); null for none. */
@@ -146,12 +156,14 @@ public final class InfinoNative {
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
-    /** A mapping's keys for its fields, a field's type, an alias's target, and a date's format. */
+    /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
     private static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
+    private static final String LOCALE = "locale";
+    private static final String COERCE = "coerce";
     /** The mapping types whose values are dates. */
     private static final Set<String> DATE_TYPES = Set.of("date", "date_nanos");
     /** The mapping types whose values a sort compares as 32-bit floats (stock's float comparator). */
@@ -502,6 +514,20 @@ public final class InfinoNative {
             return unavailable;
         }
 
+        /**
+         * The status that tells a client to send the call again, or null
+         * when this is no such error: 503 when the hosted service could not
+         * be reached or did not answer ({@link #unavailable}), whatever
+         * status it gave, and 429 when it turned the call away for the
+         * account's request rate. A call turned away wrote nothing.
+         */
+        public RestStatus retryStatus() {
+            if (unavailable) {
+                return RestStatus.SERVICE_UNAVAILABLE;
+            }
+            return status == RestStatus.TOO_MANY_REQUESTS ? status : null;
+        }
+
         @Override
         public RestStatus status() {
             return status;
@@ -549,6 +575,13 @@ public final class InfinoNative {
      * changes a few times in a node's life at most.
      */
     public static void init() {
+        // A node that does not see the cluster's storage answers from none of it.
+        InfinoStorageIdentity.refuseIfUnshared();
+        connect();
+    }
+
+    /** {@link #init}, on a node whether or not it sees the cluster's storage: the storage check and a switch of it open through this. */
+    private static void connect() {
         Target target = wanted;
         if (conn != null && target.equals(opened)) {
             return;
@@ -613,8 +646,9 @@ public final class InfinoNative {
             return;
         }
         wanted = target;
+        InfinoStorageIdentity.storageChanged();
         if (conn != null) {
-            init();
+            connect();
         }
     }
 
@@ -663,7 +697,7 @@ public final class InfinoNative {
     static String checkStorage(TimeValue timeout) {
         lib();
         Target target = wanted;
-        if (MEMORY_URIS.contains(target.uri())) {
+        if (inMemory(target)) {
             return null;
         }
         StorageFailure failure = within(timeout, () -> probeStorage(target));
@@ -713,7 +747,7 @@ public final class InfinoNative {
      */
     private static StorageFailure probeStorage(Target target) {
         try {
-            init();
+            connect();
         } catch (InfinoException e) {
             String opening = "cannot open " + target.name() + ": ";
             String why = e.getMessage().startsWith(opening) ? e.getMessage().substring(opening.length()) : e.getMessage();
@@ -791,6 +825,11 @@ public final class InfinoNative {
         return "Check the node's credentials for this storage and that they may list it.";
     }
 
+    /** Whether {@code target} is a catalog in the node's own memory. */
+    static boolean inMemory(Target target) {
+        return !target.hosted() && MEMORY_URIS.contains(target.uri());
+    }
+
     /** Whether {@code uri} names local storage: {@code file://}, or a path with no scheme. */
     private static boolean local(String uri) {
         return uri.startsWith(FILE_SCHEME) || (!uri.contains(SCHEME_END) && !MEMORY_URIS.contains(uri));
@@ -811,6 +850,11 @@ public final class InfinoNative {
     /** Take {@code window} as how long a hosted read may trail a write, at boot. */
     static void readWindow(TimeValue window) {
         readWindowNanos = window.nanos();
+    }
+
+    /** How long a hosted read may trail a write, in nanoseconds ({@link InfinoPlugin#PLATFORM_READ_WINDOW}). */
+    static long readWindowNanos() {
+        return readWindowNanos;
     }
 
     /**
@@ -1092,6 +1136,15 @@ public final class InfinoNative {
             InfinoRequestCache.changed(name);
             wrote(name);
         }
+        keepMapping(name, mappingJson, defaultBm25);
+    }
+
+    /**
+     * Keep what {@code mappingJson} declares beyond the columns of table
+     * {@code name} ({@link Mapping}), read under the index's default
+     * similarity being the default BM25 when {@code defaultBm25}.
+     */
+    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         COLUMNS.remove(name);
@@ -1127,6 +1180,7 @@ public final class InfinoNative {
         Map<String, FieldType> fieldTypes,
         Set<String> multiFields,
         Set<String> normalized,
+        Map<String, InfinoRangeField.Declared> rangeFields,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1154,6 +1208,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new HashSet<>(),
                 new HashSet<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = object(mappingJson);
@@ -1191,6 +1246,18 @@ public final class InfinoNative {
                 FieldType fieldType = FieldType.of(field);
                 if (fieldType != null) {
                     fieldTypes.put(path, fieldType);
+                }
+                if (field.get(TYPE) instanceof String type && InfinoRangeField.TYPES.contains(type)) {
+                    rangeFields.put(
+                        path,
+                        new InfinoRangeField.Declared(
+                            path,
+                            type,
+                            field.get(FORMAT) instanceof String format ? format : null,
+                            field.get(LOCALE) instanceof String locale ? locale : null,
+                            XContentMapValues.nodeBooleanValue(field.get(COERCE), COERCE, true)
+                        )
+                    );
                 }
                 if (scoresBySimilarity(field)) {
                     similarityFields.add(path);
@@ -1262,6 +1329,23 @@ public final class InfinoNative {
     }
 
     /**
+     * The range field {@code field} of {@code table} names, directly or
+     * through a field alias ({@link InfinoRangeField}); null when its
+     * mapping declares none there, or no mapping has been declared yet.
+     */
+    static InfinoRangeField.Declared rangeField(String table, String field) {
+        Mapping mapping = table == null ? null : MAPPINGS.get(table);
+        if (mapping == null || field == null) {
+            return null;
+        }
+        InfinoRangeField.Declared declared = mapping.rangeFields().get(field);
+        if (declared == null && mapping.aliases().get(field) instanceof String target) {
+            declared = mapping.rangeFields().get(target);
+        }
+        return declared;
+    }
+
+    /**
      * Why a query on {@code field} of {@code table} cannot be answered from
      * its columns, or null when it can: a keyword or wildcard field with a
      * normalizer, whose column holds the values as written, not as the
@@ -1281,7 +1365,20 @@ public final class InfinoNative {
         if (mapping.multiFields().contains(field) && !columns(table).containsKey(field)) {
             return "a multi-field the table keeps no column of";
         }
+        if (rangeField(table, field) instanceof InfinoRangeField.Declared range) {
+            return "a field of type [" + range.type() + "]";
+        }
         return null;
+    }
+
+    /**
+     * The multi-fields of {@code table}'s mapping, each named by its path
+     * ({@code title.raw}); empty for a table no mapping has declared yet.
+     * Those the table keeps no column of are {@link #unservedField}s.
+     */
+    static Set<String> multiFields(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Set.of() : mapping.multiFields();
     }
 
     /**
@@ -1317,7 +1414,8 @@ public final class InfinoNative {
             return cached;
         }
         String json = take(lib.infino_columns(conn, name));
-        if (json == null || json.isEmpty()) {
+        // A table that could not be read lists no columns here, as one that does not exist.
+        if (json == null || json.isEmpty() || json.startsWith("{\"error\"")) {
             return Collections.emptyMap();
         }
         Mapping mapping = MAPPINGS.get(name);
@@ -1380,6 +1478,24 @@ public final class InfinoNative {
         return view;
     }
 
+    /**
+     * The names of table {@code name}'s columns, in the table's order, read
+     * from the table now; empty when it does not exist. A read that fails for
+     * any other reason throws, so the caller never takes it for a missing table.
+     */
+    static List<String> columnNames(String name) {
+        init();
+        String json = takeOrThrow(lib.infino_columns(conn, name), RestStatus.SERVICE_UNAVAILABLE);
+        if (json.isEmpty()) {
+            return List.of();
+        }
+        List<String> out = new ArrayList<>();
+        for (Map<String, Object> c : rows(json)) {
+            out.add((String) c.get("name"));
+        }
+        return out;
+    }
+
     /** Whether {@code key} names {@code column} by an alias rather than by the column's own name. */
     static boolean isAlias(String key, Column column) {
         return !key.equals(InfinoQueryTranslator.keyOf(column.name()));
@@ -1398,6 +1514,7 @@ public final class InfinoNative {
         } finally {
             InfinoRequestCache.changed(name);
             WRITTEN.remove(name); // nothing of it is left to see
+            InfinoReadWindow.dropped(name);
         }
     }
 
@@ -1519,9 +1636,33 @@ public final class InfinoNative {
      * One refused document of a prepared batch: which batch, which document,
      * why, and whether the table refuses what it carries ({@code permanent}),
      * so every later try is refused the same way. One not permanent failed
-     * for a reason of the moment and a later try may take it.
+     * for a reason of the moment and a later try may take it. {@code status}
+     * is null for a refusal of the document; else the write did not reach
+     * the document because the hosted service ended it, and the client sends
+     * it again: 429 when the service turned a call away for the account's
+     * request rate, so the document was not written, and 503 when it did not
+     * answer a call, which may have written it. {@code staleSchema} marks a
+     * 503 for a document the hosted service refused for a column its batch
+     * was typed without: the service did not write it either, and a later
+     * try types it afresh. A document the bridge refused because its
+     * table's mapping does not hold one of its fields yet carries no status
+     * and is found by its reason ({@link #notMappedYet}).
      */
-    public record PreparedFailure(int batch, int index, String reason, boolean permanent) {}
+    public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema) {}
+
+    /**
+     * How the bridge starts the reason it refuses a document with when the
+     * document gives a value to a field its table has no column for and the
+     * table's mapping does not hold yet (the bridge's {@code NOT_MAPPED_YET}):
+     * nothing of it was written, and it is written once the table is declared
+     * from a mapping that holds the field.
+     */
+    static final String NOT_MAPPED_YET = "not mapped yet: ";
+
+    /** Whether the bridge refused a document for {@code reason} as one whose field is not mapped yet ({@link #NOT_MAPPED_YET}). */
+    static boolean notMappedYet(String reason) {
+        return reason != null && reason.startsWith(NOT_MAPPED_YET);
+    }
 
     /** Outcome of appending prepared batches. */
     public record PreparedResult(int ok, List<PreparedFailure> failed) {}
@@ -1660,7 +1801,9 @@ public final class InfinoNative {
                     ((Number) f.get("b")).intValue(),
                     ((Number) f.get("i")).intValue(),
                     (String) f.get("reason"),
-                    Boolean.TRUE.equals(f.get("permanent"))
+                    Boolean.TRUE.equals(f.get("permanent")),
+                    f.get("status") instanceof Number n ? RestStatus.fromCode(n.intValue()) : null,
+                    Boolean.TRUE.equals(f.get("stale_schema"))
                 )
             );
         }
@@ -1716,7 +1859,37 @@ public final class InfinoNative {
         return new BatchResult(((Number) out.get("ok")).intValue(), failed);
     }
 
-    /** Tombstone every row with one of these ids, in one mutation. */
+    /** What {@link #deleteOsids} returns for a delete the hosted service turned away for the account's request rate. */
+    static final int DELETE_RATE_LIMITED = -3;
+    /** What {@link #deleteOsids} returns for a delete the hosted service could not be reached for, or did not answer. */
+    static final int DELETE_UNAVAILABLE = -4;
+
+    /**
+     * Why a delete of {@code ids} ids from {@code table} failed with the code
+     * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
+     * again when the hosted service turned it away or did not answer, else
+     * an internal error.
+     */
+    public static RuntimeException deleteFailed(String table, int ids, int rc) {
+        String what = "[infino] delete of " + ids + " ids from " + table;
+        return switch (rc) {
+            case DELETE_RATE_LIMITED -> new InfinoException(
+                what + " was turned away for the account's request rate; try again later",
+                RestStatus.TOO_MANY_REQUESTS
+            );
+            case DELETE_UNAVAILABLE -> new InfinoException(
+                what + ": the hosted service could not be reached or did not answer in time; try again later",
+                RestStatus.SERVICE_UNAVAILABLE,
+                true
+            );
+            default -> new IllegalStateException(what + " returned " + rc);
+        };
+    }
+
+    /**
+     * Tombstone every row with one of these ids, in one mutation. 0 when it
+     * did, else a negative code ({@link #deleteFailed} says what it means).
+     */
     public static int deleteOsids(String name, String[] osids, int n) {
         init();
         InfinoRequestCache.changed(name);
@@ -1892,6 +2065,15 @@ public final class InfinoNative {
      * scans the id column, as {@link #prefetchSources} does.
      */
     public static Map<String, Doc> docs(String name, Collection<String> osids, String where) {
+        return docs(name, osids, where, false);
+    }
+
+    /**
+     * {@link #docs(String, Collection, String)}, as of the table's latest
+     * commit when {@code latest} ({@link #latestRows}): for a node that may
+     * not have read the last commit another node made.
+     */
+    public static Map<String, Doc> docs(String name, Collection<String> osids, String where, boolean latest) {
         Map<String, Doc> out = new HashMap<>();
         if (osids.isEmpty()) {
             return out;
@@ -1900,7 +2082,8 @@ public final class InfinoNative {
         if (columns(name).containsKey(InfinoQueryTranslator.ROUTING)) {
             columns += ", " + InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.ROUTING);
         }
-        for (Map<String, Object> row : sqlRows(byIds(name, columns, osids, where))) {
+        String q = byIds(name, columns, osids, where);
+        for (Map<String, Object> row : latest ? latestRows(q) : sqlRows(q)) {
             Object id = row.get(InfinoQueryTranslator.OSID);
             Object source = row.get(InfinoQueryTranslator.SOURCE);
             Object routing = row.get(InfinoQueryTranslator.ROUTING);
@@ -1914,7 +2097,10 @@ public final class InfinoNative {
     /**
      * The sources of these ids, by id, each looked up through the id
      * column's index: a page's worth costs what its ids do, whatever the
-     * table holds, where one statement over the ids would read the whole id
+     * table holds. On a hosted account, where each lookup is a request the
+     * service counts against the account's rate, the bridge reads the ids in
+     * one statement for each few hundred of them instead, which the engine
+     * also answers from the id column's index rather than by reading the
      * column. An id the table does not hold is absent; a lookup that fails
      * throws, so a failed read is never taken for a deleted document.
      */
@@ -1992,9 +2178,34 @@ public final class InfinoNative {
 
     public static String sql(String q) {
         init();
-        String out = takeOrThrow(lib.infino_sql(conn, q));
+        String out;
+        try {
+            out = takeOrThrow(lib.infino_sql(conn, q));
+        } catch (InfinoException e) {
+            throw tooManyConnectives(e);
+        }
         log.debug("[infino] sql: {} -> {} chars", q, out.length());
         return out;
+    }
+
+    /**
+     * {@code e} as a 400 naming the limit when the engine refused the
+     * statement for its count of AND / OR connectives, which a query past
+     * what the plugin can write short reaches (a few hundred pairs of text
+     * matches under one should, say); {@code e} itself otherwise. Stock
+     * limits each bool's clauses instead, so it may serve such a query.
+     */
+    static InfinoException tooManyConnectives(InfinoException e) {
+        String message = e.getMessage();
+        if (message == null || !message.contains(CONNECTIVE_LIMIT) || e.status() != RestStatus.INTERNAL_SERVER_ERROR) {
+            return e;
+        }
+        return new InfinoException(
+            "[infino] query too large for the table: written as SQL it has more than "
+                + MAX_CONNECTIVES
+                + " AND/OR connectives, the engine's limit per statement; use terms queries or fewer clauses",
+            RestStatus.BAD_REQUEST
+        );
     }
 
     /**
@@ -2121,7 +2332,9 @@ public final class InfinoNative {
      * value (under the column's name, null for the rows without one) with its
      * count under {@link #VALUE_COUNT}. The engine reads them from the table's
      * statistics when those count every row exactly, and runs the grouped
-     * count otherwise. Null when there are more than {@code maxRows}.
+     * count otherwise. Null when there are more than {@code maxRows}, or
+     * they hold more than the bridge carries across (32 MiB), as long values
+     * may.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
         init();
@@ -2310,13 +2523,20 @@ public final class InfinoNative {
         return ignoredOf(name, List.of(id)).getOrDefault(id, List.of());
     }
 
+    /** {@link #ignoredOf(String, Collection, boolean)} through the node's own view of the table. */
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+        return ignoredOf(name, ids, false);
+    }
+
     /**
      * {@link #ignoredOf(String, String)} for each of these ids that has any,
      * by id: through the id column's term index as {@link #existingOsids}
      * finds ids, and only over rows that hold the column; none when the
-     * table holds no such column.
+     * table holds no such column. As of the table's latest commit when
+     * {@code latest} ({@link #latestRows}): for a node that may not have read
+     * the last commit another node made.
      */
-    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids, boolean latest) {
         if (ids.isEmpty() || InfinoQueryTranslator.ignoredColumn(columns(name)) == null) {
             return Map.of();
         }
@@ -2341,7 +2561,7 @@ public final class InfinoNative {
         }
         Map<String, List<String>> out = new HashMap<>();
         for (String sql : statements) {
-            for (Map<String, Object> row : sqlRows(sql)) {
+            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
                 List<String> paths = InfinoIgnored.split(row.get(InfinoQueryTranslator.IGNORED));
                 if (id != null && wanted.contains(id.toString()) && !paths.isEmpty()) {
