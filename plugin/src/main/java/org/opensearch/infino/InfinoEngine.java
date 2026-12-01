@@ -33,6 +33,7 @@ import org.opensearch.index.engine.EngineException;
 import org.opensearch.index.engine.FlushFailedEngineException;
 import org.opensearch.index.engine.InternalEngine;
 import org.opensearch.index.mapper.IdFieldMapper;
+import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.ParseContext.Document;
 import org.opensearch.index.mapper.SourceFieldMapper;
@@ -1268,11 +1269,6 @@ public class InfinoEngine extends InternalEngine {
         }
     }
 
-    /** Whether the write being applied is a skeleton-only one, whose row the table holds already. */
-    private boolean skeletonOnly() {
-        return config().getThreadPool().getThreadContext().getHeader(InfinoSkeletonAdopter.SKELETON_ONLY) != null;
-    }
-
     public InfinoEngine(EngineConfig config) {
         super(config);
         this.shardId = config.getShardId();
@@ -1923,11 +1919,28 @@ public class InfinoEngine extends InternalEngine {
      * has written.
      */
     private boolean writesTable(Operation.Origin origin) {
+        return writesTable(origin, primaryCopy());
+    }
+
+    /** {@link #writesTable(Operation.Origin)} for a copy that is the shard's primary or not ({@code primary}). */
+    static boolean writesTable(Operation.Origin origin, boolean primary) {
         return switch (origin) {
             case PRIMARY -> true;
-            case LOCAL_TRANSLOG_RECOVERY -> primaryCopy();
+            case LOCAL_TRANSLOG_RECOVERY -> primary;
             default -> false;
         };
+    }
+
+    /**
+     * Whether an index operation of this origin, which
+     * {@link InfinoSkeletonAdopter#kind} takes for {@code kind}, is written to
+     * the table by a copy that is the shard's primary or not
+     * ({@code primary}). A skeleton rebuild's create never is, whether the
+     * primary applies it or replays it from its translog after a restart:
+     * the table holds its row already.
+     */
+    static boolean writesRow(Operation.Origin origin, boolean primary, InfinoSkeletonAdopter.Kind kind) {
+        return writesTable(origin, primary) && kind != InfinoSkeletonAdopter.Kind.REBUILD;
     }
 
     /** The lock that orders the writes of {@code id}. */
@@ -2107,7 +2120,24 @@ public class InfinoEngine extends InternalEngine {
 
     @Override
     public IndexResult index(Index index) throws IOException {
-        boolean toTable = writesTable(index.origin()) && !skeletonOnly();
+        // A skeleton rebuild's create, whose row the table holds already, is
+        // written to Lucene alone. The primary knows it by content: this node's
+        // rebuild of the shard has it in flight. It carries a mark in its source
+        // that the translog and the shard's history keep (the primary puts it
+        // back when a plugin wrote the source anew), so a replay after a restart
+        // and a copy taking over leave the table alone for it too (see
+        // fillTable). A primary write that carries the mark but is no rebuild's
+        // is refused, so a client cannot keep a write out of the table with it.
+        InfinoSkeletonAdopter.Kind kind = InfinoSkeletonAdopter.kind(shardId, index);
+        if (kind == InfinoSkeletonAdopter.Kind.FORGED) {
+            return new IndexResult(
+                new MapperParsingException(
+                    "[infino] a document may not open with " + InfinoSkeletonAdopter.MARK + ": it marks the documents a rebuild creates"
+                ),
+                index.version()
+            );
+        }
+        boolean toTable = writesRow(index.origin(), primaryCopy(), kind);
         if (toTable) {
             refuseWhileBacklogged(index.origin());
         }
@@ -3411,6 +3441,9 @@ public class InfinoEngine extends InternalEngine {
                 switch (op.opType()) {
                     case INDEX, CREATE -> {
                         Translog.Index index = (Translog.Index) op;
+                        if (InfinoSkeletonAdopter.isMarked(index.source())) {
+                            continue; // a skeleton rebuild's create: the table holds its row
+                        }
                         id = index.id();
                         String source = InfinoBulkActionFilter.sourceAsJson(
                             index.source(),
