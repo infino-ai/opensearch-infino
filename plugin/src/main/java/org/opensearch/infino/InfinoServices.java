@@ -312,6 +312,9 @@ public final class InfinoServices extends AbstractLifecycleComponent {
 
     @Override
     protected void doStop() {
+        // The registry's scheduled drain is dropped with the node's delayed tasks:
+        // what moved since is written now, or a fresh node would come up without it.
+        InfinoRegistry.drainOnStop();
         InfinoScrolls.stop();
     }
 
