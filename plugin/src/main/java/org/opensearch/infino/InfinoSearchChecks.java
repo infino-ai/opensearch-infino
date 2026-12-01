@@ -27,12 +27,16 @@ import org.opensearch.index.query.functionscore.ScriptScoreQueryBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.composite.CompositeValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValueType;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
@@ -41,7 +45,6 @@ import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -80,7 +83,7 @@ final class InfinoSearchChecks {
                 checkIncludeExclude(source.aggregations().getAggregatorFactories(), settings, properties);
             }
             checkTokenCountDocValues(source, properties);
-            checkRangeFetchFields(source, properties);
+            checkRangeFetchFields(source, index.mapping());
             if (source.storedFields() != null) {
                 checkNoStoredFields(source);
                 String stored = storedField(properties, source.storedFields().fieldNames());
@@ -267,45 +270,39 @@ final class InfinoSearchChecks {
     }
 
     /**
-     * A {@code fields} entry, by name or pattern, reaching a range field:
-     * stock answers each range parsed from the source, its bounds formatted
-     * by the field's type, where the source read flattened would give its
-     * bounds as fields of their own. Refused until it is served, when the
-     * request returns hits.
+     * A {@code fields} entry with a {@code format}, by name or pattern,
+     * reaching a range field that is not a {@code date_range}, in the
+     * request's own {@code fields} or a {@code top_hits} aggregation's at
+     * any depth: stock's range fetcher has no date format to apply it to and
+     * fails the request. Refused before the search runs ({@link
+     * InfinoRangeFetch#requested}), where hits are returned. A range field
+     * reached without a format is served.
      */
-    static void checkRangeFetchFields(SearchSourceBuilder source, Map<String, Object> properties) {
-        if (source.fetchFields() == null || source.fetchFields().isEmpty() || source.size() == 0) {
+    static void checkRangeFetchFields(SearchSourceBuilder source, MappingMetadata mapping) {
+        List<List<FieldAndFormat>> fetched = new ArrayList<>();
+        if (source.size() != 0 && source.fetchFields() != null && !source.fetchFields().isEmpty()) {
+            fetched.add(source.fetchFields());
+        }
+        if (source.aggregations() != null) {
+            topHitsFetchFields(source.aggregations().getAggregatorFactories(), fetched);
+        }
+        // A request with no fields reads nothing of the mapping's range fields.
+        if (fetched.isEmpty()) {
             return;
         }
-        Map<String, String> ranges = new LinkedHashMap<>();
-        rangeFields("", properties, ranges);
-        for (FieldAndFormat f : source.fetchFields()) {
-            for (Map.Entry<String, String> range : ranges.entrySet()) {
-                String path = range.getKey();
-                // A pattern reaching the range's own bounds, as the flattened source names them, is refused too.
-                if (Regex.simpleMatch(f.field, path) || Regex.simpleMatch(f.field, path + ".gte") || Regex.simpleMatch(f.field, path + ".lt")
-                    || Regex.simpleMatch(f.field, path + ".gt") || Regex.simpleMatch(f.field, path + ".lte")) {
-                    throw new IllegalArgumentException(
-                        "[infino] fields [" + f.field + "] reaches [" + path + "], a field of type [" + range.getValue() + "], which is not served"
-                    );
-                }
-            }
+        InfinoRangeFetch ranges = InfinoRangeFetch.of(mapping);
+        for (List<FieldAndFormat> fields : fetched) {
+            ranges.requested(fields);
         }
     }
 
-    /** The range fields under {@code prefix} of {@code properties}, by path, each with its type. */
-    @SuppressWarnings("unchecked")
-    private static void rangeFields(String prefix, Map<String, Object> properties, Map<String, String> out) {
-        for (Map.Entry<String, Object> e : properties.entrySet()) {
-            if (!(e.getValue() instanceof Map<?, ?> m)) {
-                continue;
+    /** Each {@code top_hits} aggregation's {@code fields}, at any depth, where it returns hits. */
+    private static void topHitsFetchFields(Collection<AggregationBuilder> aggregations, List<List<FieldAndFormat>> out) {
+        for (AggregationBuilder agg : aggregations) {
+            if (agg instanceof TopHitsAggregationBuilder topHits && topHits.size() != 0 && topHits.fetchFields() != null && !topHits.fetchFields().isEmpty()) {
+                out.add(topHits.fetchFields());
             }
-            String path = prefix + e.getKey();
-            if (m.get("type") instanceof String type && InfinoRangeField.TYPES.contains(type)) {
-                out.put(path, type);
-            } else if (m.get("properties") instanceof Map<?, ?> children) {
-                rangeFields(path + ".", (Map<String, Object>) children, out);
-            }
+            topHitsFetchFields(agg.getSubAggregations(), out);
         }
     }
 
@@ -412,6 +409,85 @@ final class InfinoSearchChecks {
 
     private static boolean stringField(Map<String, Object> field) {
         return field != null && STRING_TYPES.contains(String.valueOf(field.get("type")));
+    }
+
+    /** The mapped types whose per-document values a shard does not read for an aggregation, unless the field maps {@code fielddata: true}. */
+    private static final Set<String> TEXT_TYPES = Set.of("text", "match_only_text");
+
+    /** The mapped types a shard reads as strings or addresses, which the aggregations of {@link #NUMERIC_AGGREGATIONS} do not read. */
+    private static final Set<String> NOT_NUMERIC_TYPES = Set.of("keyword", "constant_keyword", "wildcard", "version", "ip");
+
+    /** The aggregations a shard builds over numbers, dates and booleans only. */
+    private static final Set<String> NUMERIC_AGGREGATIONS = Set.of(
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "stats",
+        "extended_stats",
+        "percentiles",
+        "percentile_ranks",
+        "median_absolute_deviation",
+        "histogram",
+        "date_histogram",
+        "range",
+        "date_range"
+    );
+
+    /**
+     * Why a shard of an index mapped as {@code properties} fails to build the
+     * aggregations of {@code source}, with stock's message, or null when it
+     * builds them: one of them, at any depth, reads a text field without
+     * {@code fielddata: true}, or reads a keyword or ip field where it reads
+     * numbers (an avg, a percentiles, a histogram). Stock fails each shard of
+     * such an index, and over several indices answers from the others and
+     * reports the failed shards; the proxy-mode search fails such an index
+     * the same way ({@link InfinoSearch#search}).
+     */
+    static String unaggregatable(SearchSourceBuilder source, Map<String, Object> properties) {
+        if (source == null || source.aggregations() == null) {
+            return null;
+        }
+        return unaggregatable(source.aggregations().getAggregatorFactories(), properties);
+    }
+
+    private static String unaggregatable(Collection<AggregationBuilder> aggregations, Map<String, Object> properties) {
+        for (AggregationBuilder agg : aggregations) {
+            List<String> names = new ArrayList<>();
+            if (agg instanceof ValuesSourceAggregationBuilder<?> v && v.field() != null) {
+                names.add(v.field());
+            } else if (agg instanceof CompositeAggregationBuilder c) {
+                for (CompositeValuesSourceBuilder<?> s : c.sources()) {
+                    if (s.field() != null) {
+                        names.add(s.field());
+                    }
+                }
+            }
+            for (String name : names) {
+                Map<String, Object> field = field(properties, name);
+                if (field == null) {
+                    continue;
+                }
+                String type = String.valueOf(field.get("type"));
+                // Stock names the field the shard reads: an alias's target.
+                Map<String, Object> named = lookup(properties, name);
+                String path = named != null && "alias".equals(named.get("type")) && named.get("path") instanceof String p ? p : name;
+                if (TEXT_TYPES.contains(type) && Boolean.parseBoolean(String.valueOf(field.get("fielddata"))) == false) {
+                    return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
+                        + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on ["
+                        + path
+                        + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory.";
+                }
+                if (NOT_NUMERIC_TYPES.contains(type) && NUMERIC_AGGREGATIONS.contains(agg.getType())) {
+                    return "Field [" + path + "] of type [" + type + "] is not supported for aggregation [" + agg.getType() + "]";
+                }
+            }
+            String under = unaggregatable(agg.getSubAggregations(), properties);
+            if (under != null) {
+                return under;
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")

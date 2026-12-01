@@ -19,6 +19,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
@@ -155,12 +156,14 @@ public final class InfinoNative {
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
-    /** A mapping's keys for its fields, a field's type, an alias's target, and a date's format. */
+    /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
     private static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
+    private static final String LOCALE = "locale";
+    private static final String COERCE = "coerce";
     /** The mapping types whose values are dates. */
     private static final Set<String> DATE_TYPES = Set.of("date", "date_nanos");
     /** The mapping types whose values a sort compares as 32-bit floats (stock's float comparator). */
@@ -849,6 +852,11 @@ public final class InfinoNative {
         readWindowNanos = window.nanos();
     }
 
+    /** How long a hosted read may trail a write, in nanoseconds ({@link InfinoPlugin#PLATFORM_READ_WINDOW}). */
+    static long readWindowNanos() {
+        return readWindowNanos;
+    }
+
     /**
      * Note a write to {@code name}. On the hosted service a read may be
      * answered from a snapshot taken before it, for up to the read window;
@@ -1240,7 +1248,16 @@ public final class InfinoNative {
                     fieldTypes.put(path, fieldType);
                 }
                 if (field.get(TYPE) instanceof String type && InfinoRangeField.TYPES.contains(type)) {
-                    rangeFields.put(path, new InfinoRangeField.Declared(path, type, field.get(FORMAT) instanceof String format ? format : null));
+                    rangeFields.put(
+                        path,
+                        new InfinoRangeField.Declared(
+                            path,
+                            type,
+                            field.get(FORMAT) instanceof String format ? format : null,
+                            field.get(LOCALE) instanceof String locale ? locale : null,
+                            XContentMapValues.nodeBooleanValue(field.get(COERCE), COERCE, true)
+                        )
+                    );
                 }
                 if (scoresBySimilarity(field)) {
                     similarityFields.add(path);
@@ -1352,6 +1369,16 @@ public final class InfinoNative {
             return "a field of type [" + range.type() + "]";
         }
         return null;
+    }
+
+    /**
+     * The multi-fields of {@code table}'s mapping, each named by its path
+     * ({@code title.raw}); empty for a table no mapping has declared yet.
+     * Those the table keeps no column of are {@link #unservedField}s.
+     */
+    static Set<String> multiFields(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Set.of() : mapping.multiFields();
     }
 
     /**
@@ -1487,6 +1514,7 @@ public final class InfinoNative {
         } finally {
             InfinoRequestCache.changed(name);
             WRITTEN.remove(name); // nothing of it is left to see
+            InfinoReadWindow.dropped(name);
         }
     }
 
@@ -1616,9 +1644,25 @@ public final class InfinoNative {
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
-     * try types it afresh.
+     * try types it afresh. A document the bridge refused because its
+     * table's mapping does not hold one of its fields yet carries no status
+     * and is found by its reason ({@link #notMappedYet}).
      */
     public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema) {}
+
+    /**
+     * How the bridge starts the reason it refuses a document with when the
+     * document gives a value to a field its table has no column for and the
+     * table's mapping does not hold yet (the bridge's {@code NOT_MAPPED_YET}):
+     * nothing of it was written, and it is written once the table is declared
+     * from a mapping that holds the field.
+     */
+    static final String NOT_MAPPED_YET = "not mapped yet: ";
+
+    /** Whether the bridge refused a document for {@code reason} as one whose field is not mapped yet ({@link #NOT_MAPPED_YET}). */
+    static boolean notMappedYet(String reason) {
+        return reason != null && reason.startsWith(NOT_MAPPED_YET);
+    }
 
     /** Outcome of appending prepared batches. */
     public record PreparedResult(int ok, List<PreparedFailure> failed) {}
@@ -1734,8 +1778,18 @@ public final class InfinoNative {
      * {@code seqs} (null for none) is the sequence number of every document,
      * batch after batch in order, stored beside its row.
      */
-    @SuppressWarnings("unchecked")
     public static PreparedResult appendPrepared(String name, List<Pointer> prepared, Collection<String> replaced, long[] seqs) {
+        return appendPrepared(name, prepared, replaced, seqs, null);
+    }
+
+    /**
+     * {@link #appendPrepared(String, List, Collection, long[])}, each document
+     * also stored at its version in {@code versions} (null for none; read only
+     * with {@code seqs}), as proxy mode counts them
+     * ({@link InfinoDocumentVersion}).
+     */
+    @SuppressWarnings("unchecked")
+    public static PreparedResult appendPrepared(String name, List<Pointer> prepared, Collection<String> replaced, long[] seqs, long[] versions) {
         init();
         COLUMNS.remove(name); // the batch may have added paths to the schema
         String[] ids = replaced.toArray(new String[0]);
@@ -1744,7 +1798,7 @@ public final class InfinoNative {
         Map<String, Object> out;
         try {
             out = object(
-                takeOrThrow(lib.infino_append_prepared(conn, name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount))
+                takeOrThrow(lib.infino_append_prepared(conn, name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
             );
         } finally {
             InfinoRequestCache.changed(name);
@@ -1934,10 +1988,16 @@ public final class InfinoNative {
 
     /**
      * One document as the table holds it: its source, the sequence number it
-     * was written under, and the routing value it was written with (null for
-     * none), which a get reports as {@code _routing}.
+     * was written under, the routing value it was written with (null for
+     * none), which a get reports as {@code _routing}, and in proxy mode its
+     * version ({@link InfinoDocumentVersion}).
      */
-    public record Doc(String source, long seq, String routing) {}
+    public record Doc(String source, long seq, String routing, long version) {
+        /** A document whose row holds no version: it reports {@link InfinoDocumentVersion#VERSION}. */
+        public Doc(String source, long seq, String routing) {
+            this(source, seq, routing, InfinoDocumentVersion.VERSION);
+        }
+    }
 
     /**
      * One id's document from the table, never from the prefetch; null when
@@ -2011,7 +2071,7 @@ public final class InfinoNative {
     private static Doc doc(Map<?, ?> doc) {
         Object source = doc.get("source");
         Object routing = doc.get("routing");
-        return new Doc(source == null ? null : source.toString(), seq(doc.get("seq")), routing == null ? null : routing.toString());
+        return new Doc(source == null ? null : source.toString(), seq(doc.get("seq")), routing == null ? null : routing.toString(), version(doc.get("version")));
     }
 
     /**
@@ -2021,20 +2081,42 @@ public final class InfinoNative {
      * scans the id column, as {@link #prefetchSources} does.
      */
     public static Map<String, Doc> docs(String name, Collection<String> osids, String where) {
+        return docs(name, osids, where, false);
+    }
+
+    /**
+     * {@link #docs(String, Collection, String)}, as of the table's latest
+     * commit when {@code latest} ({@link #latestRows}): for a node that may
+     * not have read the last commit another node made.
+     */
+    public static Map<String, Doc> docs(String name, Collection<String> osids, String where, boolean latest) {
         Map<String, Doc> out = new HashMap<>();
         if (osids.isEmpty()) {
             return out;
         }
         String columns = InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SOURCE + ", " + InfinoQueryTranslator.SEQ;
-        if (columns(name).containsKey(InfinoQueryTranslator.ROUTING)) {
+        Map<String, Column> held = columns(name);
+        if (held.containsKey(InfinoQueryTranslator.ROUTING)) {
             columns += ", " + InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.ROUTING);
         }
-        for (Map<String, Object> row : sqlRows(byIds(name, columns, osids, where))) {
+        if (held.containsKey(InfinoQueryTranslator.VER)) {
+            columns += ", " + InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.VER);
+        }
+        String q = byIds(name, columns, osids, where);
+        for (Map<String, Object> row : latest ? latestRows(q) : sqlRows(q)) {
             Object id = row.get(InfinoQueryTranslator.OSID);
             Object source = row.get(InfinoQueryTranslator.SOURCE);
             Object routing = row.get(InfinoQueryTranslator.ROUTING);
             if (id != null && source != null) {
-                out.put(id.toString(), new Doc(source.toString(), seq(row.get(InfinoQueryTranslator.SEQ)), routing == null ? null : routing.toString()));
+                out.put(
+                    id.toString(),
+                    new Doc(
+                        source.toString(),
+                        seq(row.get(InfinoQueryTranslator.SEQ)),
+                        routing == null ? null : routing.toString(),
+                        version(row.get(InfinoQueryTranslator.VER))
+                    )
+                );
             }
         }
         return out;
@@ -2083,6 +2165,11 @@ public final class InfinoNative {
     /** A sequence number as a row holds it: a row written without one reads as {@link InfinoDocumentVersion#UNTRACKED_SEQ_NO}. */
     static long seq(Object value) {
         return value instanceof Number n ? n.longValue() : InfinoDocumentVersion.UNTRACKED_SEQ_NO;
+    }
+
+    /** A version as a row holds it: a row written without one reads as {@link InfinoDocumentVersion#VERSION}. */
+    static long version(Object value) {
+        return value instanceof Number n ? n.longValue() : InfinoDocumentVersion.VERSION;
     }
 
     /**
@@ -2366,17 +2453,32 @@ public final class InfinoNative {
      * an id the table does not hold is absent.
      */
     public static Map<String, Long> storedSeqs(String name, Collection<String> osids) {
-        return probe(name, osids, true, false);
+        Map<String, Long> out = new HashMap<>();
+        stored(name, osids, false).forEach((id, s) -> out.put(id, s.seq()));
+        return out;
     }
 
-    /** {@link #storedSeqs} as of the table's latest commit ({@link #latestRows}). */
-    public static Map<String, Long> storedSeqsLatest(String name, Collection<String> osids) {
-        return probe(name, osids, true, true);
+    /** The sequence number and version a row stores ({@link #stored}). */
+    public record Stored(long seq, long version) {}
+
+    /**
+     * The sequence number and version of each of these ids the table holds,
+     * by id, the same probe as {@link #existingOsids} reading those columns
+     * too: an id the table does not hold is absent. As of the table's latest
+     * commit when {@code latest} ({@link #latestRows}).
+     */
+    public static Map<String, Stored> stored(String name, Collection<String> osids, boolean latest) {
+        return probe(name, osids, true, latest);
     }
 
-    private static Map<String, Long> probe(String name, Collection<String> osids, boolean withSeqs, boolean latest) {
+    private static Map<String, Stored> probe(String name, Collection<String> osids, boolean withSeqs, boolean latest) {
         Set<String> wanted = new HashSet<>(osids);
-        Map<String, Long> found = new HashMap<>();
+        Map<String, Stored> found = new HashMap<>();
+        if (wanted.isEmpty()) {
+            return found;
+        }
+        // A table made before the plugin kept versions gains the column when its index is declared again.
+        boolean withVersions = withSeqs && columns(name).containsKey(InfinoQueryTranslator.VER);
         List<String> batch = new ArrayList<>(PROBE_IDS_PER_STATEMENT);
         // A latest probe's statements share one connection.
         if (latest) {
@@ -2386,12 +2488,12 @@ public final class InfinoNative {
             for (String id : wanted) {
                 batch.add(id);
                 if (batch.size() == PROBE_IDS_PER_STATEMENT) {
-                    probe(name, batch, withSeqs, latest, wanted, found);
+                    probe(name, batch, withSeqs, withVersions, latest, wanted, found);
                     batch.clear();
                 }
             }
             if (!batch.isEmpty()) {
-                probe(name, batch, withSeqs, latest, wanted, found);
+                probe(name, batch, withSeqs, withVersions, latest, wanted, found);
             }
         } finally {
             if (latest) {
@@ -2405,11 +2507,15 @@ public final class InfinoNative {
         String name,
         List<String> ids,
         boolean withSeqs,
+        boolean withVersions,
         boolean latest,
         Set<String> wanted,
-        Map<String, Long> found
+        Map<String, Stored> found
     ) {
         String columns = withSeqs ? InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SEQ : InfinoQueryTranslator.OSID;
+        if (withVersions) {
+            columns += ", " + InfinoQueryTranslator.VER;
+        }
         // An id with no letter or digit indexes as no term, so the term index
         // cannot find it: those are compared by value over the id column.
         List<String> termed = new ArrayList<>(ids.size());
@@ -2431,7 +2537,7 @@ public final class InfinoNative {
             for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
                 if (id != null && wanted.contains(id.toString())) {
-                    found.put(id.toString(), seq(row.get(InfinoQueryTranslator.SEQ)));
+                    found.put(id.toString(), new Stored(seq(row.get(InfinoQueryTranslator.SEQ)), version(row.get(InfinoQueryTranslator.VER))));
                 }
             }
         }
@@ -2469,13 +2575,20 @@ public final class InfinoNative {
         return ignoredOf(name, List.of(id)).getOrDefault(id, List.of());
     }
 
+    /** {@link #ignoredOf(String, Collection, boolean)} through the node's own view of the table. */
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+        return ignoredOf(name, ids, false);
+    }
+
     /**
      * {@link #ignoredOf(String, String)} for each of these ids that has any,
      * by id: through the id column's term index as {@link #existingOsids}
      * finds ids, and only over rows that hold the column; none when the
-     * table holds no such column.
+     * table holds no such column. As of the table's latest commit when
+     * {@code latest} ({@link #latestRows}): for a node that may not have read
+     * the last commit another node made.
      */
-    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids) {
+    public static Map<String, List<String>> ignoredOf(String name, Collection<String> ids, boolean latest) {
         if (ids.isEmpty() || InfinoQueryTranslator.ignoredColumn(columns(name)) == null) {
             return Map.of();
         }
@@ -2500,7 +2613,7 @@ public final class InfinoNative {
         }
         Map<String, List<String>> out = new HashMap<>();
         for (String sql : statements) {
-            for (Map<String, Object> row : sqlRows(sql)) {
+            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
                 List<String> paths = InfinoIgnored.split(row.get(InfinoQueryTranslator.IGNORED));
                 if (id != null && wanted.contains(id.toString()) && !paths.isEmpty()) {

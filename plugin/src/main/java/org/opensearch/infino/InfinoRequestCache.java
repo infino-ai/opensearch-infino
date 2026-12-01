@@ -323,8 +323,18 @@ final class InfinoRequestCache {
         );
     }
 
-    /** Keep {@code response} under {@code key} for {@code lifetime}. */
+    /**
+     * Keep {@code response} under {@code key} for {@code lifetime}. A response
+     * some index failed is not kept, as the shard request cache keeps no failed
+     * shard's result: a hit is served without failures ({@link #get}), so it
+     * would report a partial answer as whole. A repeat reads again, and reports
+     * the failure again, or answers whole once the index can (its mapping, which
+     * the key does not hold, given fielddata).
+     */
     void put(String key, SearchResponse response, TimeValue lifetime) {
+        if (response.getFailedShards() > 0) {
+            return;
+        }
         responses.put(key, new Entry(response, System.nanoTime() + lifetime.nanos()));
     }
 

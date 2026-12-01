@@ -46,7 +46,7 @@ final class InfinoLuceneQuery {
 
     /**
      * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
-     * {@code run} when the term is one word of a run of bare words with no operator between them, which stock's
+     * {@code run} when the term is a run of bare words with no operator between them, joined by a space, which stock's
      * parser (not splitting on whitespace) reads as one text for each field: on a field that keeps a value whole,
      * such as {@code _index}, the run is one value with spaces in it, never one of its words.
      */
@@ -77,6 +77,43 @@ final class InfinoLuceneQuery {
     }
 
     /**
+     * Whether a clause of {@code n}, at any depth, names no field and so
+     * searches the query's default fields; the fields the other clauses
+     * name are added to {@code named}. {@code *} and {@code *:*} name none
+     * and search none: they match every document.
+     */
+    static boolean searchesDefaultFields(Node n, List<String> named) {
+        String field;
+        if (n instanceof Bool b) {
+            boolean any = false;
+            for (List<Node> clauses : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node c : clauses) {
+                    any |= searchesDefaultFields(c, named);
+                }
+            }
+            return any;
+        } else if (n instanceof Term t) {
+            field = t.field();
+        } else if (n instanceof Wildcard w) {
+            field = w.field();
+        } else if (n instanceof Regex r) {
+            field = r.field();
+        } else if (n instanceof Range r) {
+            if ("*".equals(r.field()) && r.from() == null && r.to() == null) {
+                return false; // *:* inside a larger query
+            }
+            field = r.field();
+        } else {
+            return false;
+        }
+        if (field == null) {
+            return true;
+        }
+        named.add(field);
+        return false;
+    }
+
+    /**
      * The tree of a whole query string, and whether Lucene reads it as a
      * clause list of one required clause: a lone clause with {@code +}
      * ({@code +alpha}, {@code +(alpha beta)}) is a list where the same
@@ -86,10 +123,18 @@ final class InfinoLuceneQuery {
      */
     record Parsed(Node node, boolean requiredAlone) {}
 
+    /** As {@link #parse}, with {@link Parsed#requiredAlone()}. */
+    static Parsed parseTop(String query, Operator op) {
+        return parseTop(query, op, false);
+    }
+
     /**
-     * As {@link #parse}, with {@link Parsed#requiredAlone()}; with {@code runs}
-     * the words of each run of bare words are marked ({@link Term#run}), as
-     * query_string reads them (simple_query_string splits on whitespace).
+     * As {@link #parseTop(String, Operator)}; with {@code runs}, each run
+     * ({@link #hasRun}) is one term of its words joined by a space, as
+     * Lucene's parser reads it, rather than a term per word. The two read
+     * alike on text fields, where the run's words are analyzed together;
+     * on a keyword field, and on {@code _index}, the run is one value. The
+     * run's term is marked {@link Term#run}.
      */
     static Parsed parseTop(String query, Operator op, boolean runs) {
         Parser p = new Parser(query, op, runs);
@@ -98,6 +143,50 @@ final class InfinoLuceneQuery {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
         }
         return new Parsed(n, p.requiredAlone);
+    }
+
+    /**
+     * Whether {@code query} holds a run: two or more plain words with no
+     * operator between them, which Lucene's parser (splitting on operators,
+     * not on white space) reads as one clause, its words analyzed together.
+     * A run starts at a word that no sigil, {@code AND}, {@code OR} or field
+     * prefix comes right before (the word right after an {@code OR} is a
+     * clause of its own), and a word right before a field prefix, an
+     * {@code AND} or an {@code OR}, or one with a boost or a fuzziness, is
+     * no part of it. The tree ({@link #parse}) has a clause per word either
+     * way.
+     */
+    static boolean hasRun(String query) {
+        List<Token> tokens = tokenize(query);
+        for (int i = 0; i + 2 < tokens.size(); i++) {
+            Kind before = i == 0 ? null : tokens.get(i - 1).kind();
+            if (before == Kind.PLUS || before == Kind.MINUS || before == Kind.NOT || before == Kind.COLON || before == Kind.AND || before == Kind.OR) {
+                continue;
+            }
+            if (plainWord(tokens.get(i)) && inRun(tokens, i + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the word at {@code i} joins the run before it: a plain word
+     * with no field prefix, {@code AND} or {@code OR} right after it, which
+     * would make it the start of a clause of its own.
+     */
+    private static boolean inRun(List<Token> tokens, int i) {
+        if (i + 1 >= tokens.size() || !plainWord(tokens.get(i))) {
+            return false;
+        }
+        Kind after = tokens.get(i + 1).kind();
+        return after != Kind.COLON && after != Kind.AND && after != Kind.OR;
+    }
+
+    /** Whether a token is a plain word, one a run may hold: no pattern, comparison, boost or fuzziness. */
+    private static boolean plainWord(Token t) {
+        String w = t.text();
+        return t.kind() == Kind.WORD && t.suffix() == null && w.indexOf('*') < 0 && w.indexOf('?') < 0 && !w.startsWith(">") && !w.startsWith("<");
     }
 
     // ---- tokens ----
@@ -277,20 +366,12 @@ final class InfinoLuceneQuery {
 
     /** One clause of a group with how it sits, settled once the next clause's operator is known. */
     private static final class Clause {
-        Node node;
+        final Node node;
         Occur occur;
         /** Written with {@code +}. */
         final boolean plus;
         /** A parenthesized group, with or without a field prefix. */
         final boolean group;
-
-        /**
-         * A bare word that may stand in a run: a plain term with no field,
-         * operator, sigil, {@code ~} or {@code ^} of its own.
-         */
-        boolean bare;
-        /** Whether the token after the clause lets a run take it: no {@code AND}, {@code OR} or lone {@code *} follows it. */
-        boolean joins;
 
         Clause(Node node, Occur occur, boolean plus, boolean group) {
             this.node = node;
@@ -304,7 +385,7 @@ final class InfinoLuceneQuery {
         final List<Token> tokens;
         final Operator op;
         final String query;
-        /** Whether runs of bare words are marked ({@link Term#run}). */
+        /** Whether a run is one term ({@link #parseTop(String, Operator, boolean)}). */
         final boolean runs;
         int pos;
         /**
@@ -360,15 +441,8 @@ final class InfinoLuceneQuery {
                     at += 2;
                 }
                 boolean paren = tokens.get(at).kind() == Kind.LPAREN;
-                Token first = tokens.get(at);
-                boolean fielded = at != pos;
-                Node value = clauseValue();
-                boolean bare = conj == null
-                    && mod == null
-                    && !fielded
-                    && first.kind() == Kind.WORD
-                    && first.suffix() == null
-                    && value instanceof Term;
+                // A run starts at a plain word no operator or sigil comes before.
+                Node value = runs && conj == null && mod == null && plainWord(peek()) && inRun(tokens, pos + 1) ? run() : clauseValue();
                 // The operator before this clause settles the clause before it.
                 if (!clauses.isEmpty() && conj == Kind.AND) {
                     Clause last = clauses.get(clauses.size() - 1);
@@ -390,13 +464,7 @@ final class InfinoLuceneQuery {
                 } else {
                     occur = conj == Kind.OR && mod != Kind.PLUS ? Occur.SHOULD : Occur.MUST;
                 }
-                Clause added = new Clause(value, occur, mod == Kind.PLUS, paren);
-                added.bare = bare;
-                added.joins = !at(Kind.AND) && !at(Kind.OR) && !(at(Kind.WORD) && peek().text().equals("*"));
-                clauses.add(added);
-            }
-            if (runs) {
-                markRuns(clauses);
+                clauses.add(new Clause(value, occur, mod == Kind.PLUS, paren));
             }
             if (clauses.isEmpty()) {
                 requiredAlone = false;
@@ -425,31 +493,13 @@ final class InfinoLuceneQuery {
             return new Bool(must, should, mustNot);
         }
 
-        /**
-         * Marks the words of each run in {@code clauses}, as Lucene's parser
-         * (not splitting on whitespace) groups them: a bare word followed by
-         * one or more bare words, each of those not followed by {@code AND},
-         * {@code OR} or a lone {@code *}. A word after an operator stands alone, and a word
-         * before {@code AND} or {@code OR} ends the run before it
-         * ({@code a b OR c} is three clauses, {@code a b -c} a run and a clause).
-         */
-        private static void markRuns(List<Clause> clauses) {
-            int i = 0;
-            while (i < clauses.size()) {
-                int end = i + 1;
-                if (clauses.get(i).bare) {
-                    while (end < clauses.size() && clauses.get(end).bare && clauses.get(end).joins) {
-                        end++;
-                    }
-                }
-                if (end - i >= 2) {
-                    for (int k = i; k < end; k++) {
-                        Term t = (Term) clauses.get(k).node;
-                        clauses.get(k).node = new Term(t.field(), t.text(), t.quoted(), t.slop(), t.fuzzy(), true);
-                    }
-                }
-                i = end;
+        /** A run's words, as one term on the default fields: Lucene joins them with a space and analyzes them together. */
+        private Node run() {
+            StringBuilder words = new StringBuilder(take().text());
+            while (inRun(tokens, pos)) {
+                words.append(' ').append(take().text());
             }
+            return new Term(null, words.toString(), false, 0, 0, true);
         }
 
         /** A field prefix, then a group, range, phrase, regex or term. */

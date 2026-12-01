@@ -10,9 +10,10 @@
 //! not name are typed by the engine from the documents as they arrive
 //! (`Supertable::append_rows` adds unknown paths to the schema itself).
 //!
-//! Three reserved columns are always present: `osid` (the OpenSearch `_id`),
-//! `source` (the raw `_source` JSON, served back on fetch) and `osseq` (the
-//! sequence number the plugin wrote the row under).
+//! Four reserved columns are always present: `osid` (the OpenSearch `_id`),
+//! `source` (the raw `_source` JSON, served back on fetch), `osseq` (the
+//! sequence number the plugin wrote the row under) and `osver` (the
+//! document's `_version` in proxy mode).
 //!
 //! Documents are checked against the declared columns before they reach
 //! the engine, OpenSearch-style: a value a column cannot hold fails that
@@ -32,6 +33,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod attached;
+mod narrow;
 mod range_field;
 mod read_sql;
 
@@ -89,6 +91,11 @@ const ROUTING: &str = "osrouting";
 /// search over a reader that does not hold that write yet leaves the row
 /// out. Null for a row written without one (it reads as 0).
 const SEQ: &str = "osseq";
+/// The `_version` of the document the row holds, in proxy mode: the plugin
+/// counts each document's writes as stock does and stamps the count here.
+/// Null for a row written without one (a default-mode row, or one written
+/// before the plugin kept versions); it reads as 1.
+const VER: &str = "osver";
 /// The sequence number of the operation that wrote a row, when the writer
 /// records one: the highest in a table says how far into the writer's
 /// history the table holds every write.
@@ -108,13 +115,19 @@ const IGNORED_SEPARATOR: char = '\n';
 /// The columns every table keeps for itself. A document's field of the same
 /// name is kept in a column of its own, named [`OWN_COLUMN_PREFIX`] and the
 /// field's name: no mapping can name a field so.
-const RESERVED: [&str; 4] = [OSID, SOURCE, SEQ, IGNORED];
+const RESERVED: [&str; 5] = [OSID, SOURCE, SEQ, VER, IGNORED];
 const OWN_COLUMN_PREFIX: &str = ".";
 /// Where a table's mapping declares, as `properties` declares fields, the
 /// columns the plugin's engine writes beside a document's fields in default
 /// mode ([`ROUTING`], [`OP`], [`GEN`]). Like [`RESERVED`], they hold no
 /// field: a document's field of the same name gets a column of its own.
 const ENGINE_COLUMNS: &str = "_engine_columns";
+/// Set (true) at the root of a table's mapping when every new field a
+/// document brings is mapped before the document is written, as a proxy
+/// index maps it: a document that still gives a value to a path the table
+/// has no column for and the mapping would map is refused for a later try
+/// ([`not_mapped_yet`]) instead of the path being typed by the engine.
+const MAPPED_FIRST: &str = "_mapped_first";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -838,6 +851,10 @@ impl Bridge {
         conn: &Connection,
         sql: &str,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
+        // A text lookup the statement tests ids against reads the whole
+        // table unless it is given the statement's filters; see `narrow`.
+        let narrowed = narrow::text_subqueries(sql);
+        let sql = narrowed.as_deref().unwrap_or(sql);
         let Some(viewed) = self.attached_sql(sql) else {
             return conn.query_sql(sql);
         };
@@ -2303,6 +2320,9 @@ struct Indexed {
     /// Whether this object, or one under it, leaves anything out or keeps a
     /// field whole: when none does, a row is flattened as it comes.
     acts: bool,
+    /// At the root: the mapping maps every new field before its document is
+    /// written ([`MAPPED_FIRST`]).
+    mapped_first: bool,
 }
 
 /// One property of an object of a mapping ([`Indexed`]).
@@ -2393,12 +2413,18 @@ enum Step<'a> {
     Held,
     /// Flattened by this rule.
     Into(Rule<'a>),
+    /// No property maps it, and the `dynamic` in force maps a new field: the
+    /// document's mapping update maps it before it is written. Flattened as
+    /// it comes.
+    New,
 }
 
 impl Indexed {
     /// What `mapping` indexes, from its root object ([`root_of`]).
     fn of(mapping: &Value) -> Self {
-        root_of(mapping).map(Self::object).unwrap_or_default()
+        let mut rule: Self = root_of(mapping).map(Self::object).unwrap_or_default();
+        rule.mapped_first = mapping.get(MAPPED_FIRST).and_then(Value::as_bool) == Some(true);
+        rule
     }
 
     /// The rule of one object of the mapping, or of its root.
@@ -2429,6 +2455,7 @@ impl Indexed {
             dynamic,
             properties,
             acts: false,
+            mapped_first: false,
         };
         rule.acts = rule.acting();
         rule
@@ -2506,7 +2533,7 @@ impl Indexed {
             match found {
                 None => {
                     return match dynamic {
-                        Dynamic::Kept => Step::Into(Rule::All),
+                        Dynamic::Kept => Step::New,
                         Dynamic::Dropped => Step::Drop,
                         Dynamic::Held => Step::Held,
                     }
@@ -2533,6 +2560,18 @@ impl Indexed {
                 }
             }
         }
+    }
+
+    /// Whether the flattened `path` is a new field to this mapping, one
+    /// the document's mapping update maps before it is written
+    /// ([`Step::New`]): no property maps it or any path above it, and the
+    /// `dynamic` in force there maps a new field.
+    fn maps_new(&self, path: &str) -> bool {
+        !self.disabled
+            && matches!(
+                self.step(path, self.dynamic.unwrap_or(Dynamic::Kept)),
+                Step::New
+            )
     }
 
     /// Whether the flattened `path` is indexed at all.
@@ -2847,6 +2886,15 @@ fn declare_table(
                         .with_nullable(true),
                 );
             }
+            // Likewise a table made before the plugin kept versions; its rows
+            // read as version 1.
+            if schema.field_with_name(VER).is_err() {
+                patches.push(
+                    FieldPatch::named(VER.to_string())
+                        .with_type(DataType::Int64)
+                        .with_nullable(true),
+                );
+            }
             let added = patches.len();
             if added > 0 {
                 let patch = SchemaPatch::new(patches);
@@ -2869,6 +2917,7 @@ fn declare_table(
                 Field::new(OSID, DataType::LargeUtf8, false),
                 Field::new(SOURCE, DataType::LargeUtf8, true),
                 Field::new(SEQ, DataType::Int64, true),
+                Field::new(VER, DataType::Int64, true),
             ];
             // The id column carries an FTS index: a GET by id is then a term
             // lookup (`exact_match`) instead of a scan of the column, and the
@@ -3215,6 +3264,7 @@ fn flatten_by(
                     continue;
                 }
                 Step::Into(next) => next,
+                Step::New => Rule::All,
             },
         };
         flatten_value(path(), v, next, out, f);
@@ -4049,6 +4099,9 @@ fn conform_doc(
         }
     }
     let mut lists: Vec<(String, Value)> = Vec::new();
+    // The paths with no value and no column that a new field's mapping would
+    // give one ([`MAPPED_FIRST`]), left out of the row.
+    let mut valueless: Vec<String> = Vec::new();
     for (path, value) in flat.iter_mut() {
         let field = columns.field(path);
         // A field the mapping declares with a scalar or string column reads
@@ -4080,6 +4133,25 @@ fn conform_doc(
                 return Err(format!(
                     "field [{path}]: the table holds [{column}] as a column of its own, and no field can be added beneath it"
                 ));
+            }
+            // Where every new field is mapped before its document is written
+            // ([`MAPPED_FIRST`]), a value at a path the mapping would map and
+            // the table has no column for means the table was declared from a
+            // mapping older than the one the document was checked against.
+            // Typed here, the column would be the engine's (a string without a
+            // text index, or a list), and the mapping, once it holds the
+            // field, could no longer be applied to the table: every later
+            // request on it would fail. The document is refused for a later
+            // try instead, when the table holds the field. A path with no value
+            // there (a null, or an array of nothing else) adds nothing to the
+            // mapping, as in OpenSearch, and is left out of the row so the
+            // engine types no column from it either.
+            let own = path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path);
+            if indexed.mapped_first && indexed.maps_new(own) {
+                if given_values(value) > 0 {
+                    return Err(not_mapped_yet(path));
+                }
+                valueless.push(path.clone());
             }
             continue;
         };
@@ -4154,10 +4226,33 @@ fn conform_doc(
             other => fit(other).map_err(why)?,
         };
     }
+    for path in valueless {
+        flat.remove(&path);
+    }
     for (path, values) in lists {
         flat.insert(path, values);
     }
     Ok(flat)
+}
+
+/// What starts the reason a document is refused with when it gives a value
+/// to a path its table has no column for, in a table whose mapping maps every
+/// new field first ([`MAPPED_FIRST`]): the caller tries the document again
+/// once the table is declared from a mapping that holds the field. The
+/// plugin reads a refusal by this start.
+const NOT_MAPPED_YET: &str = "not mapped yet: ";
+
+/// Why a document is refused for a value at `path`, which its table has no
+/// column for and its mapping does not hold yet ([`NOT_MAPPED_YET`]).
+fn not_mapped_yet(path: &str) -> String {
+    format!(
+        "{NOT_MAPPED_YET}field [{path}] is not in the mapping its table was declared from; the document is written once it is"
+    )
+}
+
+/// Whether `why` is a refusal of [`not_mapped_yet`].
+fn is_not_mapped_yet(why: &str) -> bool {
+    why.starts_with(NOT_MAPPED_YET)
 }
 
 /// Declare the list columns ([`LIST_SUFFIX`]) the rows need and the table
@@ -4515,8 +4610,8 @@ fn append_typed(
     values: &[Value],
 ) -> Result<(), InfinoError> {
     match typed_by {
-        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?),
-        None => table.append_rows(values),
+        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?, None),
+        None => table.append_rows(values, None),
     }
 }
 
@@ -5124,6 +5219,7 @@ pub unsafe extern "C" fn infino_index_batch_buf(
             vec![prepared],
             &[],
             &[],
+            &[],
             conn.id_list_bytes(),
             &mut recheck,
         ) {
@@ -5500,13 +5596,25 @@ impl NotTaken {
 }
 
 /// Stamp each document of a prepared batch with its sequence number,
-/// `seqs[i]` for document `i` of the batch: in the row it falls back to, and
-/// in its Arrow batch, where the column is replaced when the batch carries
-/// it and added when it does not.
-fn stamp_seqs(p: &mut Prepared, seqs: &[i64]) -> Result<(), String> {
+/// `seqs[i]` for document `i` of the batch, and with its version,
+/// `versions[i]`, when the caller counts versions (empty when it does not):
+/// in the row it falls back to, and in its Arrow batch.
+fn stamp_seqs(p: &mut Prepared, seqs: &[i64], versions: &[i64]) -> Result<(), String> {
+    stamp_column(p, SEQ, seqs)?;
+    if !versions.is_empty() {
+        stamp_column(p, VER, versions)?;
+    }
+    Ok(())
+}
+
+/// Stamp each document of a prepared batch with `values[i]` under the
+/// `Int64` column `name`, for document `i` of the batch: in the row it falls
+/// back to, and in its Arrow batch, where the column is replaced when the
+/// batch carries it and added when it does not.
+fn stamp_column(p: &mut Prepared, name: &str, values: &[i64]) -> Result<(), String> {
     for (j, v) in p.values.iter_mut().enumerate() {
-        if let (Some(seq), Value::Object(row)) = (seqs.get(p.index_of[j]), v) {
-            row.insert(SEQ.into(), json!(seq));
+        if let (Some(value), Value::Object(row)) = (values.get(p.index_of[j]), v) {
+            row.insert(name.into(), json!(value));
         }
     }
     let Some(batch) = p.batch.take() else {
@@ -5515,16 +5623,16 @@ fn stamp_seqs(p: &mut Prepared, seqs: &[i64]) -> Result<(), String> {
     let column: Arc<dyn Array> = Arc::new(Int64Array::from(
         p.index_of
             .iter()
-            .map(|&i| seqs.get(i).copied())
+            .map(|&i| values.get(i).copied())
             .collect::<Vec<Option<i64>>>(),
     ));
     let schema = batch.schema();
     let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
     let mut columns = batch.columns().to_vec();
-    match schema.index_of(SEQ) {
+    match schema.index_of(name) {
         Ok(at) => columns[at] = column,
         Err(_) => {
-            fields.push(Arc::new(Field::new(SEQ, DataType::Int64, true)));
+            fields.push(Arc::new(Field::new(name, DataType::Int64, true)));
             columns.push(column);
         }
     }
@@ -5760,8 +5868,8 @@ fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> 
 /// time, as do the rows of a batch that could not be converted: appends
 /// through [`append_checked`], replaces through [`replace_rows_checked`],
 /// each naming the documents the engine refuses. `seqs[b]`, when given,
-/// holds the sequence number of each document of batch `b`
-/// ([`stamp_seqs`]). Returns every document not taken ([`NotTaken`]).
+/// holds the sequence number of each document of batch `b`, and
+/// `versions[b]`, when given, its version ([`stamp_seqs`]). Returns every document not taken ([`NotTaken`]).
 ///
 /// A write the hosted service ends ([`ends_the_write`]) is not an error of
 /// the call: no call is made after it, the documents the calls before it
@@ -5784,17 +5892,22 @@ fn append_prepared(
     mut prepared: Vec<Prepared>,
     replaced: &[String],
     seqs: &[Vec<i64>],
+    versions: &[Vec<i64>],
     id_bytes: usize,
     recheck: &mut Recheck,
 ) -> Result<Vec<NotTaken>, InfinoError> {
     let mut failed: Vec<NotTaken> = Vec::new();
     for (b, p) in prepared.iter_mut().enumerate() {
-        // Refused by the columns before conversion, as every try would be.
+        // Refused by the columns before conversion, as every try would be;
+        // except a document whose field the table's mapping does not hold
+        // yet, which a later try writes once it does. The plugin reads that
+        // refusal by its reason ([`NOT_MAPPED_YET`]).
         for (i, why) in &p.failed {
-            failed.push(NotTaken::new(b, *i, why.clone(), true, None));
+            failed.push(NotTaken::new(b, *i, why.clone(), !is_not_mapped_yet(why), None));
         }
         if let Some(seqs) = seqs.get(b) {
-            if let Err(why) = stamp_seqs(p, seqs) {
+            let versions = versions.get(b).map_or(&[][..], Vec::as_slice);
+            if let Err(why) = stamp_seqs(p, seqs, versions) {
                 for i in &p.index_of {
                     failed.push(NotTaken::new(
                         b,
@@ -5838,7 +5951,7 @@ fn append_prepared(
         if replaced.is_empty() {
             let _pass = gate.append();
             fresh_landed = landed(
-                noting_mismatch(waiting(|| table.append(batch)), &mut mismatch),
+                noting_mismatch(waiting(|| table.append(batch, None)), &mut mismatch),
                 &mut stop,
             );
             replaced_landed = true;
@@ -5869,7 +5982,7 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(waiting(|| table.append(&fresh)), &mut mismatch),
+                                noting_mismatch(waiting(|| table.append(&fresh, None)), &mut mismatch),
                                 &mut stop,
                             )
                         });
@@ -6129,12 +6242,28 @@ pub unsafe extern "C" fn infino_prepare_batch_meta(
     .unwrap_or(ptr::null_mut())
 }
 
+/// `all`, one value per document of `owned` in order, split by batch.
+fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
+    let mut at = 0;
+    owned
+        .iter()
+        .map(|p| {
+            let these = all[at..at + p.n].to_vec();
+            at += p.n;
+            these
+        })
+        .collect()
+}
+
 /// Append prepared batches in one commit (see [`append_prepared`]) and
 /// release them; the rows whose ids are among the `replaced_count` strings
 /// of `replaced` (null for none) replace the table's rows under those ids
 /// in the same mutation. `seqs` (null for none) holds `seqs_count` sequence
 /// numbers, one per document of every batch, batch after batch in order: the
-/// number each document is written under. Returns
+/// number each document is written under. `versions` (null for none) holds
+/// `versions_count` versions, as many as `seqs` holds and only beside them:
+/// the `_version` each document is written at, kept in [`VER`]; any other
+/// count writes nothing. Returns
 /// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..}]}`,
 /// where `b` indexes `prepared`, `i` the documents of that batch,
 /// `permanent` says every later try is refused the same way ([`NotTaken`]),
@@ -6154,6 +6283,8 @@ pub unsafe extern "C" fn infino_append_prepared(
     replaced_count: c_int,
     seqs: *const i64,
     seqs_count: c_int,
+    versions: *const i64,
+    versions_count: c_int,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         if prepared.is_null() || count <= 0 {
@@ -6190,16 +6321,17 @@ pub unsafe extern "C" fn infino_append_prepared(
         } else if seqs_count as usize != n {
             return err_json(&format!("{seqs_count} sequence numbers for {n} documents"));
         } else {
-            let all = unsafe { std::slice::from_raw_parts(seqs, n) };
-            let mut at = 0;
-            owned
-                .iter()
-                .map(|p| {
-                    let these = all[at..at + p.n].to_vec();
-                    at += p.n;
-                    these
-                })
-                .collect()
+            per_document(unsafe { std::slice::from_raw_parts(seqs, n) }, &owned)
+        };
+        // A version for each document wherever a sequence number is given.
+        let per_batch_versions: Vec<Vec<i64>> = if versions.is_null() || versions_count <= 0 {
+            Vec::new()
+        } else if per_batch.is_empty() || versions_count as usize != n {
+            return err_json(&format!(
+                "{versions_count} versions for {n} documents and {seqs_count} sequence numbers"
+            ));
+        } else {
+            per_document(unsafe { std::slice::from_raw_parts(versions, n) }, &owned)
         };
         let adds_columns = owned.iter().any(|p| p.adds_columns);
         let mut recheck = Recheck::new(conn, name, &owned);
@@ -6209,6 +6341,7 @@ pub unsafe extern "C" fn infino_append_prepared(
             owned,
             &replaced,
             &per_batch,
+            &per_batch_versions,
             conn.id_list_bytes(),
             &mut recheck,
         ) {
@@ -6368,14 +6501,19 @@ struct Row {
     source: String,
     seq: i64,
     routing: Option<String>,
+    /// The document's version ([`VER`]); None for a row written without one.
+    version: Option<i64>,
 }
 
 impl Row {
-    /// The row as `{"source", "seq"}`, with `"routing"` when it has one.
+    /// The row as `{"source", "seq"}`, with `"routing"` and `"version"` when it has them.
     fn doc_json(self) -> Value {
         let mut doc = json!({ "source": self.source, "seq": self.seq });
         if let Some(routing) = self.routing {
             doc["routing"] = Value::String(routing);
+        }
+        if let Some(version) = self.version {
+            doc["version"] = json!(version);
         }
         doc
     }
@@ -6399,6 +6537,7 @@ fn attached_row(conn: &Bridge, name: &str, osid: &str) -> Result<Option<Row>, St
         source: attached::source_json(b, 0),
         seq: 0,
         routing: None,
+        version: None,
     }))
 }
 
@@ -6502,6 +6641,7 @@ fn rows_of(
                         source,
                         seq: 0,
                         routing: None,
+                        version: None,
                     },
                 )),
                 _ => None,
@@ -6580,18 +6720,23 @@ fn row_in(
 }
 
 /// The columns a get reads of a row of `table` ([`Row`]): the source, the
-/// sequence number and, where the table has taken a routed write, the
-/// routing.
+/// sequence number, where the table has taken a routed write the routing,
+/// and where the table keeps versions the version.
 fn row_columns(table: &Supertable) -> &'static [&'static str] {
-    if table.schema().field_with_name(ROUTING).is_ok() {
-        &[SOURCE, SEQ, ROUTING]
-    } else {
-        &[SOURCE, SEQ]
+    let schema = table.schema();
+    match (
+        schema.field_with_name(ROUTING).is_ok(),
+        schema.field_with_name(VER).is_ok(),
+    ) {
+        (true, true) => &[SOURCE, SEQ, ROUTING, VER],
+        (true, false) => &[SOURCE, SEQ, ROUTING],
+        (false, true) => &[SOURCE, SEQ, VER],
+        (false, false) => &[SOURCE, SEQ],
     }
 }
 
-/// Row `r` of `b` as a get reads it ([`Row`]), from its [`SOURCE`], [`SEQ`]
-/// and [`ROUTING`] columns; None when the row has no source.
+/// Row `r` of `b` as a get reads it ([`Row`]), from its [`SOURCE`], [`SEQ`],
+/// [`ROUTING`] and [`VER`] columns; None when the row has no source.
 fn row_at(b: &RecordBatch, r: usize) -> Option<Row> {
     let source = b
         .column_by_name(SOURCE)
@@ -6604,10 +6749,16 @@ fn row_at(b: &RecordBatch, r: usize) -> Option<Row> {
     let routing = b
         .column_by_name(ROUTING)
         .and_then(|c| string_at(c.as_ref(), r));
+    let version = b
+        .column_by_name(VER)
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .filter(|a| !a.is_null(r))
+        .map(|a| a.value(r));
     Some(Row {
         source,
         seq,
         routing,
+        version,
     })
 }
 
@@ -7968,6 +8119,9 @@ mod tests {
     const WRITABLE_DIR: u32 = 0o755;
     /// How long a test waits for a service that may never answer.
     const SHORT_WAIT: Duration = Duration::from_millis(300);
+    /// Where the plugin's side of the bridge lives, from this crate's root:
+    /// it keeps its own copy of the reasons it reads refusals by.
+    const PLUGIN_NATIVE_SOURCE: &str = "../plugin/src/main/java/org/opensearch/infino/InfinoNative.java";
 
     /// How many catalogs [`open_logs`] has made in this process: part of
     /// each one's directory name, since tests running at once can read the
@@ -8948,7 +9102,7 @@ mod tests {
                 json!({"time": "2025-05-08T18:00:00", "title": "Pope \"Leo\" XIV", "hits": 9, "page_id": 7}),
                 json!({"time": "2025-05-08T19:00:00", "title": "India national team", "hits": 5, "page_id": null}),
                 json!({"time": "2025-05-08T20:00:00", "title": "India", "hits": 3, "page_id": 2}),
-            ])
+            ], None)
             .unwrap();
         let before = bridge.conn.open_table("plain").unwrap().schema();
         let out = attach_plain(
@@ -9092,7 +9246,7 @@ mod tests {
                 json!({"title": "India national team", "status": "in progress", "hits": 9}),
                 json!({"title": "India", "status": "progress in review", "hits": 5}),
                 json!({"title": "Pope Leo XIV", "status": "done", "hits": 3}),
-            ])
+            ], None)
             .unwrap();
     }
 
@@ -9144,6 +9298,8 @@ mod tests {
                 0,
                 ptr::null(),
                 0,
+                ptr::null(),
+                0,
             )
         });
         assert!(out.contains(refused), "{out}");
@@ -9169,6 +9325,36 @@ mod tests {
         assert_eq!(bridge.conn.open_table("plain").unwrap().schema(), before);
         // A table of the plugin's own is written as before.
         assert_eq!(index(h, &[("a", r#"{"level":"info"}"#)])["ok"], 1);
+        close(h);
+    }
+
+    #[test]
+    fn a_lookup_narrowed_by_the_filters_beside_it_gives_the_same_rows() {
+        let h = open_logs();
+        plain_table(bridge_ref(h).unwrap());
+        assert!(attach_plain(h, PLAIN_MAPPING).contains("\"added\":0"));
+        let lookup = "osid IN (SELECT osid FROM token_match('plain', 'title', 'india', 'and'))";
+        let titles = |statement: &str| -> Vec<String> {
+            let rows = sql(h, statement);
+            rows.as_array()
+                .unwrap_or_else(|| panic!("{rows}"))
+                .iter()
+                .map(|row| row["title"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // Each statement is one `narrow::text_subqueries` changes, so what
+        // ran is the narrowed one.
+        for (condition, kept) in [
+            (format!("{lookup} AND \"hits\" > 4"), vec!["India national team", "India"]),
+            (format!("{lookup} AND \"hits\" > 6"), vec!["India national team"]),
+            (format!("NOT ({lookup}) AND \"hits\" < 6"), vec!["Pope Leo XIV"]),
+            (format!("({lookup} OR \"hits\" < 4) AND \"hits\" < 6"), vec!["India", "Pope Leo XIV"]),
+        ] {
+            let statement =
+                format!("SELECT \"title\" AS title FROM \"plain\" WHERE {condition} ORDER BY \"hits\" DESC");
+            assert!(narrow::text_subqueries(&statement).is_some(), "{statement}");
+            assert_eq!(titles(&statement), kept, "{statement}");
+        }
         close(h);
     }
 
@@ -9696,6 +9882,117 @@ mod tests {
         close(h);
     }
 
+    /// A table whose mapping maps every new field before its document is
+    /// written ([`MAPPED_FIRST`]) never types a column from a document: a
+    /// document giving a value to a field the declared mapping lacks is
+    /// refused for a later try, and once the mapping holds the field as text
+    /// the table takes that mapping, its text index, and the document. A
+    /// field with no value adds nothing; one a mapping maps without a column
+    /// of its own, or leaves out, is kept or left out as before.
+    #[test]
+    fn a_field_the_declared_mapping_lacks_is_never_typed_by_the_table() {
+        let h = open_logs();
+        let declared = r#"{"_mapped_first":true,"dynamic":true,"properties":{"level":{"type":"keyword"},
+            "loc":{"type":"geo_point"},"quiet":{"type":"object","dynamic":false}}}"#;
+        let out = ensure(h, declared);
+        assert!(!out.contains("error"), "{out}");
+        let p = prepared(
+            h,
+            &[
+                ("a", r#"{"level":"x","t_a":"wool coat"}"#),
+                ("b", r#"{"level":"y","x":{"h1":{"k2":["silk","wool"]}}}"#),
+                ("c", r#"{"level":"z","none":null,"empty":[],"nulls":[null],"loc":"1,2","quiet":{"q":1}}"#),
+            ],
+        );
+        let out = append_replacing(h, p, &[]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let failed = out["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2, "{out}");
+        for (f, path) in failed.iter().zip(["t_a", "x.h1.k2"]) {
+            let reason = f["reason"].as_str().unwrap();
+            assert!(is_not_mapped_yet(reason) && reason.contains(&format!("[{path}]")), "{f}");
+            assert_eq!(f["permanent"], false, "{f}");
+            assert_eq!(f["status"], Value::Null, "{f}");
+            assert_eq!(f["stale_schema"], false, "{f}");
+        }
+        let held = columns(h).to_string();
+        for path in ["t_a", "x.h1.k2", "none", "empty", "nulls", "quiet.q"] {
+            assert!(!held.contains(&format!("\"{path}\"")), "{path}: {held}");
+        }
+        // The check of one document, as an update's is checked, reaches the same verdict.
+        assert!(is_not_mapped_yet(&check(h, r#"{"t_a":"wool"}"#)));
+        // Once the mapping holds the fields, the table takes it and the documents.
+        let out = ensure(
+            h,
+            r#"{"_mapped_first":true,"dynamic":true,"properties":{"level":{"type":"keyword"},
+            "loc":{"type":"geo_point"},"quiet":{"type":"object","dynamic":false},"t_a":{"type":"text"},
+            "x":{"properties":{"h1":{"properties":{"k2":{"type":"text"}}}}}}}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        let p = prepared(
+            h,
+            &[
+                ("a", r#"{"level":"x","t_a":"wool coat"}"#),
+                ("b", r#"{"level":"y","x":{"h1":{"k2":["silk","wool"]}}}"#),
+            ],
+        );
+        let out = append_replacing(h, p, &[]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let hits = bm25(h, "t_a", "wool");
+        assert!(hits.contains("\"a\""), "{hits}");
+        close(h);
+
+        // Without the setting, such a field is typed by the table, as before.
+        let h = open_logs();
+        let out = ensure(h, r#"{"properties":{"level":{"type":"keyword"}}}"#);
+        assert!(!out.contains("error"), "{out}");
+        assert_eq!(check(h, r#"{"t_a":"wool"}"#), "");
+        close(h);
+    }
+
+    /// Which paths are new to a mapping: none a property maps, at or above
+    /// them, and none where `dynamic` maps no new field.
+    #[test]
+    fn a_path_is_new_where_no_property_maps_it_and_dynamic_maps_one() {
+        let rule = Indexed::of(&json!({
+            "_mapped_first": true,
+            "properties": {
+                "o": {"properties": {"a": {"type": "keyword"}, "a.b": {"type": "keyword"}}},
+                "off": {"type": "object", "dynamic": false},
+                "templated": {"type": "object", "dynamic": "false_allow_templates"},
+                "strict": {"type": "object", "dynamic": "strict"},
+                "flat": {"type": "flat_object"},
+                "loc": {"type": "geo_point"},
+                "gone": {"type": "object", "enabled": false}
+            }
+        }));
+        assert!(rule.mapped_first);
+        for new in ["n", "n.m", "o.b", "o.a2", "strict.s"] {
+            assert!(rule.maps_new(new), "{new}");
+        }
+        for old in ["o", "o.a", "o.a.b", "off.x", "templated.x", "flat.k.j", "loc", "loc.lat", "gone.x"] {
+            assert!(!rule.maps_new(old), "{old}");
+        }
+        assert!(!Indexed::of(&json!({"properties": {}})).mapped_first);
+        let off = Indexed::of(&json!({"_mapped_first": true, "dynamic": false, "properties": {}}));
+        assert!(!off.maps_new("n"));
+        let disabled = Indexed::of(&json!({"_mapped_first": true, "enabled": false}));
+        assert!(!disabled.maps_new("n"));
+    }
+
+    /// The plugin finds a refusal of [`not_mapped_yet`] by the start of its
+    /// reason, from its own copy of [`NOT_MAPPED_YET`]. The two must match:
+    /// were one renamed alone, a document the plugin should map and send
+    /// again would reach the client as a refusal it does not retry.
+    #[test]
+    fn the_plugin_finds_a_not_mapped_yet_refusal_by_the_same_start() {
+        let java = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
+            .expect("the plugin's InfinoNative.java");
+        let declared = format!("static final String NOT_MAPPED_YET = \"{NOT_MAPPED_YET}\";");
+        assert!(java.contains(&declared), "InfinoNative.java does not declare: {declared}");
+        assert!(is_not_mapped_yet(&not_mapped_yet("a.b")));
+    }
+
     /// A keyword field gets an index without positions, at creation and when
     /// mapped later: still a keyword to the plugin, and `=` and `IN` still
     /// match whole values exactly, case and all.
@@ -9870,6 +10167,8 @@ mod tests {
                 c("logs").as_ptr(),
                 [p].as_ptr(),
                 1,
+                ptr::null(),
+                0,
                 ptr::null(),
                 0,
                 ptr::null(),
@@ -10715,7 +11014,7 @@ mod tests {
                 let batch = rows_to_batch(&values, &table_schema).unwrap();
                 t_rows_to_batch += t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                table.append(&batch).unwrap();
+                table.append(&batch, None).unwrap();
                 t_append += t.elapsed().as_secs_f64();
             }
             let per = |x: f64| x / (BATCHES as f64 / 2.0) * 1000.0;
@@ -11099,6 +11398,18 @@ mod tests {
         replaced: &[&str],
         seqs: &[i64],
     ) -> Value {
+        append_with_versions(h, handles, replaced, seqs, &[])
+    }
+
+    /// [`append_with_seqs`], each document also at its version in `versions`
+    /// (none when empty), as the plugin's writer does in proxy mode.
+    fn append_with_versions(
+        h: *mut Bridge,
+        handles: &[*mut Prepared],
+        replaced: &[&str],
+        seqs: &[i64],
+        versions: &[i64],
+    ) -> Value {
         let ids: Vec<CString> = replaced.iter().map(|x| c(x)).collect();
         let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
         let out = take(unsafe {
@@ -11119,6 +11430,12 @@ mod tests {
                     seqs.as_ptr()
                 },
                 seqs.len() as c_int,
+                if versions.is_empty() {
+                    ptr::null()
+                } else {
+                    versions.as_ptr()
+                },
+                versions.len() as c_int,
             )
         });
         serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
@@ -11521,6 +11838,39 @@ mod tests {
         close(h);
     }
 
+    /// Each document is stored at the version it was appended with, beside
+    /// its sequence number, and a get reads it back; a replacement carries
+    /// its new version; a row written without one reports none (the plugin
+    /// reads it as 1); and a document field named like the version column
+    /// stays out of it.
+    #[test]
+    fn appended_rows_keep_their_versions() {
+        let h = open_logs();
+        let out = index(h, &[("v0", r#"{"level":"info","status":1}"#)]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let first = prepared(h, &[("v1", r#"{"level":"info","status":2}"#)]);
+        let second = prepared(h, &[("v2", r#"{"level":"info","status":3,"osver":"mine"}"#)]);
+        let out = append_with_versions(h, &[first, second], &[], &[7, 8], &[1, 4]);
+        assert_eq!(out["ok"], 2, "{out}");
+        assert!(get_doc(h, "v0").get("version").is_none(), "{}", get_doc(h, "v0"));
+        assert_eq!(get_doc(h, "v1")["version"], 1, "{}", get_doc(h, "v1"));
+        assert_eq!(get_doc(h, "v2")["version"], 4, "{}", get_doc(h, "v2"));
+        // The document's own `osver` field stays out of the column, which keeps the version.
+        let rows = sql(h, "SELECT osver FROM logs WHERE osid = 'v2'");
+        assert_eq!(rows[0]["osver"], 4, "{rows}");
+        let replacing = prepared(h, &[("v1", r#"{"level":"error","status":22}"#)]);
+        let out = append_with_versions(h, &[replacing], &["v1"], &[9], &[2]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let doc = get_doc(h, "v1");
+        assert_eq!((doc["seq"].clone(), doc["version"].clone()), (json!(9), json!(2)), "{doc}");
+        // A count of versions that does not match the documents writes nothing.
+        let miscounted = prepared(h, &[("v3", r#"{"level":"info","status":5}"#)]);
+        let out = append_with_versions(h, &[miscounted], &[], &[10], &[3, 4]);
+        assert!(out.get("error").is_some(), "{out}");
+        assert_eq!(get_doc(h, "v3"), Value::Null);
+        close(h);
+    }
+
     /// Two batches of different shape (the second adds a path the mapping
     /// does not name) replacing an existing id go in as one mutation: the
     /// replaced row is gone, its new row and the other batch's rows are
@@ -11808,7 +12158,7 @@ mod tests {
                 ]
             })
             .collect();
-        table.append_rows(&twice).expect("append twice");
+        table.append_rows(&twice, None).expect("append twice");
         let ids: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
         assert_eq!(id_runs(&ids, budget).len(), 3);
         let rows: Vec<(usize, Value)> = (0..12)
@@ -11863,6 +12213,7 @@ mod tests {
             vec![take_prepared()],
             &ids,
             &[],
+            &[],
             budget,
             &mut Recheck::none(),
         )
@@ -11879,6 +12230,7 @@ mod tests {
             &Gate::default(),
             vec![take_prepared()],
             &ids,
+            &[],
             &[],
             budget,
             &mut Recheck::none(),
@@ -13953,7 +14305,7 @@ mod tests {
 
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0)
+            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");
@@ -13976,6 +14328,8 @@ mod tests {
                 1,
                 replaced.as_ptr(),
                 replaced.len() as c_int,
+                ptr::null(),
+                0,
                 ptr::null(),
                 0,
             )
@@ -14220,7 +14574,7 @@ mod tests {
         let append = |h: *mut Bridge| -> Value {
             let p = prepare_logs(h, &ids);
             let out = take(unsafe {
-                infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0)
+                infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
             });
             serde_json::from_str(&out).unwrap()
         };
@@ -14269,7 +14623,7 @@ mod tests {
             appends_answered(&[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, SERVICE_UNAVAILABLE]);
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0)
+            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");

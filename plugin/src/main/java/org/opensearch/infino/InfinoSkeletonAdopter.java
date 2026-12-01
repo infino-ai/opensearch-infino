@@ -17,6 +17,7 @@ import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.routing.OperationRouting;
 import org.opensearch.cluster.service.ClusterService;
@@ -34,14 +35,17 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.gateway.WriteStateException;
 import org.opensearch.index.engine.Engine;
 import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.Uid;
+import org.opensearch.index.seqno.RetentionLeaseNotFoundException;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexShardState;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -61,18 +65,30 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
- * Rebuilds the Lucene skeleton of a default-mode index the registry
- * recreated over a table that holds rows ({@link InfinoPlugin#INFINO_REBUILT}).
- * A search hit names a document of the skeleton, so until every row has
- * one, the index's searches miss the rows written before the rebuild.
+ * Rebuilds the Lucene skeleton of a default-mode shard whose primary started
+ * empty over a table that holds rows: an index the registry recreated
+ * ({@link InfinoPlugin#INFINO_REBUILT}), or a primary allocated empty after
+ * its copies were lost. A search hit names a document of the skeleton, so
+ * until the rebuild is done, the shard's searches that return hits answer
+ * 503 ({@link InfinoEngine#answersSearches}) rather than a page that leaves
+ * out the rows written before the rebuild.
+ *
+ * <p>The rebuild is under way while the shard holds the rebuild's retention
+ * lease ({@link InfinoEngine#REBUILD_LEASE}), which the primary takes before
+ * the shard starts and which every copy is given: a replica refuses those
+ * searches too, and a replica that takes over as primary, or a primary that
+ * starts again from its own store, finishes the rebuild. The rebuild is done
+ * once it has walked the whole table, whatever rows it had to leave out, and
+ * it then refreshes every copy so their searches see its last documents,
+ * with refresh off as with it on.
  *
  * <p>When the shard's primary starts (or a replica takes over as primary),
  * the shard's table is walked a page of ids at a time in id order, and every
  * row the skeleton lacks is created through the cluster's own write path,
  * from the row's own source, so each of the shard's copies gets it as it
  * gets any write, routed by the routing value the row was written with when
- * it was written with one. Every start walks the whole table: no count of
- * the skeleton's documents can say it lacks no row, since Lucene counts each
+ * it was written with one. A walk reads the whole table: no count of the
+ * skeleton's documents can say it lacks no row, since Lucene counts each
  * nested object as a document of its own and a document whose row the table
  * no longer holds still counts. The walk reads ids alone, and the sources
  * only of the rows the skeleton lacks ({@link #BATCH_BYTES} of them at a
@@ -99,9 +115,16 @@ import java.util.function.Supplier;
  * shard's skeleton may lack a row, its engine looks ids up in the table
  * ({@link InfinoEngine#looksUpIds}).
  *
- * <p>While {@link #PAUSED} is set, a rebuild waits before it reads the
- * table: the index's searches miss the rows written before the rebuild, and
- * its engine goes on looking ids up in the table.
+ * <p>A row the rebuild cannot create a document for (a source the mapping
+ * now refuses, a row with no source) is left out: it is counted and logged,
+ * and it no longer keeps searches back. The shard then holds the left-out
+ * lease ({@link InfinoEngine#LEFT_OUT_LEASE}), which every copy is given, so
+ * its writes go on looking ids up in the table and a client's write of a
+ * left-out id replaces its row rather than adding a second one. Each time
+ * the shard's primary starts again, it walks the table again, holding no
+ * search back, and only a walk that leaves nothing out removes that lease.
+ * A row that routes to another shard and keeps no routing value, or that has
+ * no id, is logged too: no write of this shard can name it.
  *
  * <p>A request that fails for a reason that passes (a rate limit, the
  * hosted service not reached or not answering, a shard or thread pool that
@@ -111,21 +134,14 @@ import java.util.function.Supplier;
  * stopped at the first would leave the index's searches short until the
  * node starts again. Any other failure, or one that passes but goes on for
  * {@link #GIVE_UP_MILLIS} with no request going through, stops the rebuild
- * with an error; the shard closing (the index deleted, the node stopping)
+ * with an error, and the shard's searches that return hits answer 503
+ * until the shard starts again (the index closed and opened, or the node
+ * restarted); the shard closing (the index deleted, the node stopping)
  * stops it quietly.
  *
- * <p>A row the rebuild cannot create a document for (a create the shard
- * refuses, a conflict aside, which is a client's write that got there first;
- * a row with no source, or one that is no JSON object) is left out: it is
- * counted and logged, with the first few by id and why. The rebuild still
- * ends once it has walked the whole table ({@link InfinoEngine#rebuildWalked}),
- * but the skeleton stays incomplete, so the shard's writes go on looking ids
- * up in the table and a client's write of a left-out id replaces its row
- * rather than adding a second one. Each time the shard's primary starts
- * again, it walks the table again, and only a walk that leaves nothing out
- * makes the skeleton complete ({@link InfinoEngine#skeletonComplete}). A row
- * that routes to another shard and keeps no routing value, or that has no
- * id, is logged too: no write of this shard can name it.
+ * <p>While {@link #PAUSED} is set, a rebuild waits before it reads the
+ * table: the shard holds the rebuild's lease, its searches that return hits
+ * answer 503, and its engine goes on looking ids up in the table.
  */
 final class InfinoSkeletonAdopter {
 
@@ -194,6 +210,10 @@ final class InfinoSkeletonAdopter {
     );
     /** How often a paused rebuild looks whether it may go on. */
     private static final long PAUSE_POLL_MILLIS = 200;
+    /** Pages read between two log lines of a rebuild's progress. */
+    private static final int PROGRESS_PAGES = 10;
+    /** How many times a finished rebuild tries to refresh the shard's copies. */
+    private static final int REFRESH_TRIES = 3;
 
     /** The first wait after a request fails. */
     static final long FIRST_BACKOFF_MILLIS = 500;
@@ -219,7 +239,15 @@ final class InfinoSkeletonAdopter {
 
     private InfinoSkeletonAdopter() {}
 
-    /** Rebuild {@code shard}'s skeleton from {@code table} on the generic pool, unless it is being rebuilt already. */
+    /**
+     * Rebuild {@code shard}'s skeleton from {@code table} on the generic pool,
+     * or walk the table again when the shard's rebuild left rows out, unless
+     * a walk of it runs already. A request that fails for a reason that
+     * passes is tried again ({@link Retrier}); any other failure, or one that
+     * goes on for {@link #GIVE_UP_MILLIS}, stops the walk, as does the shard
+     * closing or this copy no longer being the primary (a copy that takes
+     * over walks the table again).
+     */
     static void start(IndexShard shard, String table) {
         ThreadPool threadPool = InfinoServices.threadPool();
         ShardId shardId = shard.shardId();
@@ -249,12 +277,22 @@ final class InfinoSkeletonAdopter {
                     log.info("[infino] the skeleton rebuild of {} stopped: the shard closed", shardId, e);
                     return;
                 }
+                boolean primaryHere = shard.isPrimaryMode();
+                String then;
+                if (primaryHere && InfinoEngine.rebuilding(shardId)) {
+                    then = "; it stops, and the shard's searches that return hits answer 503 until the shard starts again (close and open the "
+                        + "index, or restart the node)";
+                } else if (primaryHere) {
+                    then = "; it stops, and the shard's writes go on looking ids up in the table until a walk leaves no row out";
+                } else {
+                    then = "";
+                }
                 log.error(
                     "[infino] the skeleton of {} could not be rebuilt from table {}: a request was refused, or failed for longer than the "
-                        + "rebuild tries again; the rebuild stops and the index's searches miss the rows written before it until the shard "
-                        + "starts again (close and open the index, or restart the node)",
+                        + "rebuild tries again{}",
                     shardId,
                     table,
+                    then,
                     e
                 );
             } finally {
@@ -265,7 +303,10 @@ final class InfinoSkeletonAdopter {
 
     private static void adopt(IndexShard shard, String table) throws IOException {
         ShardId shardId = shard.shardId();
-        if (!waitWhilePaused(shard)) {
+        // A walk again over a skeleton whose rebuild left rows out holds no
+        // search back: the skeleton has every other row.
+        boolean rebuild = InfinoEngine.rebuilding(shardId);
+        if ((rebuild && !holdLease(shard, InfinoEngine.REBUILD_LEASE, InfinoEngine.REBUILD_LEASE_SOURCE)) || !waitWhilePaused(shard)) {
             return;
         }
         Retrier retrier = new Retrier(
@@ -276,18 +317,25 @@ final class InfinoSkeletonAdopter {
         );
         IndexMetadata md = shard.indexSettings().getIndexMetadata();
         long rows = retrier.call("counting its rows", () -> tableRows(table));
-        log.info("[infino] rebuilding the skeleton of {}: walking the {} rows of table {}", shardId, rows, table);
+        // Every walk reads the whole table: no count of the skeleton's
+        // documents can say it lacks no row. Lucene counts each nested object
+        // as a document of its own, and a document whose row the table no
+        // longer holds still counts.
+        log.info(
+            "[infino] {} the skeleton of {}: walking the {} rows of table {}",
+            rebuild ? "rebuilding" : "walking again, for the rows its rebuild left out,",
+            shardId,
+            rows,
+            table
+        );
         // A row written with a routing value keeps it; a table that never
         // had one has no column for it.
         boolean routed = retrier.call("reading its columns", () -> columnsOf(table)).containsKey(InfinoQueryTranslator.ROUTING);
-        // Rows of this shard the skeleton has no document for, which a write of this shard may name.
-        Named leftOut = new Named();
-        // Rows no write of this shard can name: no id, or an id that routes to another shard.
-        Named unreachable = new Named();
+        Tally tally = new Tally();
         Batches batches = new Batches(
             shardId,
             table,
-            leftOut,
+            tally.leftOut,
             retrier,
             ids -> InfinoNative.docs(table, ids, null),
             ids -> InfinoNative.existingOsidsLatest(table, ids),
@@ -295,23 +343,23 @@ final class InfinoSkeletonAdopter {
                 shardId,
                 table,
                 batch,
-                leftOut,
+                tally.leftOut,
                 retrier,
                 InfinoSkeletonAdopter::run,
                 ids -> InfinoNative.existingOsidsLatest(table, ids)
             )
         );
-        long pages = 0;
         String after = null;
         while (true) {
+            tally.pages++;
             String sql = idPageSql(table, after, routed);
             List<Map<String, Object>> page = retrier.call("reading a page of its ids", () -> InfinoNative.sqlRows(sql));
-            pages++;
             try (Engine.Searcher searcher = shard.acquireSearcher("infino_skeleton")) {
                 for (Map<String, Object> row : page) {
+                    tally.walked++;
                     Object id = row.get(InfinoQueryTranslator.OSID);
                     if (id == null) {
-                        unreachable.add("a row", "has no id");
+                        tally.unreachable.add("a row", "has no id");
                         continue;
                     }
                     after = id.toString();
@@ -320,7 +368,7 @@ final class InfinoSkeletonAdopter {
                     if (OperationRouting.generateShardId(md, after, routing) != shardId.id()) {
                         // Written with a routing value before the table kept them: there
                         // is no routing that brings it back to this shard.
-                        unreachable.add(after, "routes to another shard by its id and keeps no routing value");
+                        tally.unreachable.add(after, "routes to another shard by its id and keeps no routing value");
                         continue;
                     }
                     if (searcher.count(new TermQuery(new Term(IdFieldMapper.NAME, Uid.encodeId(after)))) == 0) {
@@ -329,49 +377,235 @@ final class InfinoSkeletonAdopter {
                 }
             }
             batches.createFull();
+            tally.created = batches.created;
             if (page.size() < ID_PAGE_ROWS) {
                 break;
             }
+            if (tally.pages % PROGRESS_PAGES == 0) {
+                log.info("[infino] rebuilding the skeleton of {}: walked {} of about {} rows, created {} documents", shardId, tally.walked, rows, tally.created);
+            }
         }
         batches.createAll();
-        // The whole table is walked. A row left out keeps the skeleton
-        // incomplete: taken as whole, it would let a client's write of a
-        // left-out row's id be appended as a new row beside the table's.
-        InfinoEngine.rebuildWalked(shardId);
-        if (leftOut.count > 0) {
-            log.error(
-                "[infino] the skeleton of {} has no document for {} rows of table {}: {}. The index's searches miss those rows; the "
-                    + "shard's writes go on looking ids up in the table, so a write of one of those ids replaces its row. Fix the cause "
-                    + "(or delete those ids): each time the shard's primary starts again (close and open the index, or restart the node) "
-                    + "it walks the table again, and a walk that leaves nothing out ends the lookups",
-                shardId,
-                leftOut.count,
-                table,
-                leftOut
-            );
-        } else {
-            InfinoEngine.skeletonComplete(shardId);
+        tally.created = batches.created;
+        tally.batches = batches.read;
+        finish(shard, table, rebuild, tally, retrier);
+    }
+
+    /**
+     * The whole table is walked: the rebuild is done, whatever it left out,
+     * so the shard's searches answer. A row left out keeps the shard's writes
+     * looking ids up in the table: the left-out lease is taken before the
+     * rebuild's is let go, so no write in between takes such an id as new. A
+     * walk that leaves nothing out ends that. A copy that is no longer the
+     * primary leaves both leases to the one that is, which walks again.
+     */
+    private static void finish(IndexShard shard, String table, boolean rebuild, Tally tally, Retrier retrier) {
+        ShardId shardId = shard.shardId();
+        boolean primary = tally.leftOut.count > 0
+            ? holdLease(shard, InfinoEngine.LEFT_OUT_LEASE, InfinoEngine.LEFT_OUT_LEASE_SOURCE)
+            : releaseLease(shard, InfinoEngine.LEFT_OUT_LEASE);
+        if (!primary) {
+            return;
         }
-        if (unreachable.count > 0) {
-            log.warn(
-                "[infino] the skeleton of {} has no document for {} rows of table {} that no write of this shard can name, which the "
-                    + "index's searches miss: {}",
+        InfinoEngine.rebuildWalked(shardId);
+        if (rebuild) {
+            releaseLease(shard, InfinoEngine.REBUILD_LEASE);
+            refreshCopies(shardId);
+        }
+        if (tally.leftOut.count > 0) {
+            log.error(
+                "[infino] the skeleton of {} has no document for {} rows of table {}: {}. Searches answer, and their hits miss those rows; "
+                    + "the shard's writes go on looking ids up in the table, so a write of one of those ids replaces its row. Fix the "
+                    + "cause (or delete those ids): each time the shard's primary starts again (close and open the index, or restart the "
+                    + "node) it walks the table again, and a walk that leaves nothing out ends the lookups",
                 shardId,
-                unreachable.count,
+                tally.leftOut.count,
                 table,
-                unreachable
+                tally.leftOut
+            );
+        }
+        if (tally.unreachable.count > 0) {
+            log.warn(
+                "[infino] the skeleton of {} has no document for {} rows of table {} that no write of this shard can name, which its "
+                    + "searches' hits miss: {}",
+                shardId,
+                tally.unreachable.count,
+                table,
+                tally.unreachable
             );
         }
         log.info(
-            "[infino] rebuilt the skeleton of {}: created {} documents from table {}, reading {} pages of ids and {} batches of "
-                + "sources, trying {} failed requests again",
-            shardId,
-            batches.created,
+            "[infino] walked {} rows of table {} for the skeleton of {}, created {} documents, reading {} pages of ids and {} batches "
+                + "of sources, trying {} failed requests again",
+            tally.walked,
             table,
-            pages,
-            batches.read,
+            shardId,
+            tally.created,
+            tally.pages,
+            tally.batches,
             retrier.retried()
         );
+    }
+
+    /** What a walk of the table walked, created and left out. */
+    private static final class Tally {
+        long walked;
+        long created;
+        /** Pages of ids read, and batches of sources read. */
+        long pages;
+        long batches;
+        /** Rows of this shard the skeleton has no document for, which a write of this shard may name. */
+        final Named leftOut = new Named();
+        /** Rows no write of this shard can name: no id, or an id that routes to another shard. */
+        final Named unreachable = new Named();
+    }
+
+    /**
+     * The walks of the table running on this node, one per shard, each with
+     * the copy of the shard it walks for. A copy that closes and starts again
+     * (from its own store, say) is a new copy of the same shard, whose walk
+     * may begin before the earlier copy's walk has noticed the close and
+     * ended: it must wait for that walk, not be taken for it.
+     */
+    static final class Walks {
+
+        /** Whether a walk may begin ({@link #begin}). */
+        enum Begin {
+            /** No walk of the shard runs: this one runs, until {@link #end}. */
+            NOW,
+            /** This copy's walk runs already. */
+            RUNNING,
+            /** An earlier copy's walk of the shard runs still: try again later. */
+            LATER
+        }
+
+        private final Map<ShardId, Object> running = new ConcurrentHashMap<>();
+
+        /** Whether the walk of {@code shard} for {@code copy} may begin now. */
+        Begin begin(ShardId shard, Object copy) {
+            Object walking = running.putIfAbsent(shard, copy);
+            return walking == null ? Begin.NOW : walking == copy ? Begin.RUNNING : Begin.LATER;
+        }
+
+        /** The walk of {@code shard} for {@code copy} has ended. */
+        void end(ShardId shard, Object copy) {
+            running.remove(shard, copy);
+        }
+    }
+
+    /**
+     * Rows counted, the first {@link #NAMED_ROWS} by id and why: what a walk
+     * left out, for its log.
+     */
+    static final class Named {
+        long count;
+        final List<String> named = new ArrayList<>();
+
+        void add(String id, String why) {
+            count++;
+            if (named.size() < NAMED_ROWS) {
+                named.add(id + " (" + why + ")");
+            }
+        }
+
+        @Override
+        public String toString() {
+            long more = count - named.size();
+            return String.join(", ", named) + (more > 0 ? ", and " + more + " more" : "");
+        }
+    }
+
+    /**
+     * Add the lease {@code id} (the rebuild's, {@link InfinoEngine#REBUILD_LEASE},
+     * or the left-out one, {@link InfinoEngine#LEFT_OUT_LEASE}) unless the
+     * shard holds it already (a rebuild resumed, or one its primary took
+     * before the shard started), keep it on disk, and wait until the shard's
+     * copies hold it too: from then on a copy that takes over, or this one
+     * starting again from its store, knows of it. False when this copy is no
+     * longer the primary: the one that is walks the table again.
+     */
+    private static boolean holdLease(IndexShard shard, String id, String source) {
+        if (shard.getRetentionLeases().contains(id)) {
+            return true;
+        }
+        PlainActionFuture<ReplicationResponse> synced = PlainActionFuture.newFuture();
+        try {
+            if (!shard.isPrimaryMode()) {
+                return false;
+            }
+            shard.addRetentionLease(id, InfinoEngine.REBUILD_LEASE_RETAINING, source, synced);
+        } catch (AssertionError e) {
+            // The shard moved off this node, or a copy took over, between the check and the add.
+            log.info("[infino] the skeleton walk of {} stops here: this copy is no longer its primary", shard.shardId());
+            return false;
+        }
+        synced.actionGet();
+        try {
+            shard.persistRetentionLeases();
+        } catch (WriteStateException e) {
+            throw new UncheckedIOException(e);
+        }
+        return true;
+    }
+
+    /**
+     * Remove the lease {@code id} and wait until the shard's copies no longer
+     * hold it. False when this copy is no longer the primary (its shard
+     * moved, or a replica took over): it leaves the lease to the new primary,
+     * which walks the table again.
+     */
+    private static boolean releaseLease(IndexShard shard, String id) {
+        PlainActionFuture<ReplicationResponse> synced = PlainActionFuture.newFuture();
+        try {
+            if (!shard.isPrimaryMode()) {
+                return false;
+            }
+            shard.removeRetentionLease(id, synced);
+        } catch (RetentionLeaseNotFoundException e) {
+            return true;
+        } catch (AssertionError e) {
+            log.info("[infino] the skeleton walk of {} ends; the copy that took over as primary releases its lease", shard.shardId());
+            return false;
+        }
+        synced.actionGet();
+        return true;
+    }
+
+    /**
+     * Refresh every copy of {@code index}, so the rebuild's last documents
+     * reach searches with refresh off as with it on; a copy knows its
+     * rebuild has ended before this refresh opens its reader
+     * ({@link InfinoEngine#answersSearches}). Tried a few times; a copy it
+     * still misses answers once its next refresh runs.
+     */
+    private static void refreshCopies(ShardId shardId) {
+        ThreadContext context = InfinoServices.threadPool().getThreadContext();
+        long wait = FIRST_BACKOFF_MILLIS;
+        for (int tries = 1;; tries++) {
+            try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                PlainActionFuture<Void> refreshed = PlainActionFuture.newFuture();
+                InfinoClient.refresh(shardId.getIndexName(), refreshed);
+                refreshed.actionGet();
+                return;
+            } catch (RuntimeException e) {
+                if (tries >= REFRESH_TRIES) {
+                    log.warn(
+                        "[infino] the skeleton of {} is rebuilt, but not every copy was refreshed; a copy not refreshed answers searches "
+                            + "that return hits with 503 until its next refresh",
+                        shardId,
+                        e
+                    );
+                    return;
+                }
+            }
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            wait *= 2;
+        }
     }
 
     /**
@@ -530,61 +764,6 @@ final class InfinoSkeletonAdopter {
     }
 
     /**
-     * The walks of the table running on this node, one per shard, each with
-     * the copy of the shard it walks for. A copy that closes and starts again
-     * (from its own store, say) is a new copy of the same shard, whose walk
-     * may begin before the earlier copy's walk has noticed the close and
-     * ended: it must wait for that walk, not be taken for it.
-     */
-    static final class Walks {
-
-        /** Whether a walk may begin ({@link #begin}). */
-        enum Begin {
-            /** No walk of the shard runs: this one runs, until {@link #end}. */
-            NOW,
-            /** This copy's walk runs already. */
-            RUNNING,
-            /** An earlier copy's walk of the shard runs still: try again later. */
-            LATER
-        }
-
-        private final Map<ShardId, Object> running = new ConcurrentHashMap<>();
-
-        /** Whether the walk of {@code shard} for {@code copy} may begin now. */
-        Begin begin(ShardId shard, Object copy) {
-            Object walking = running.putIfAbsent(shard, copy);
-            return walking == null ? Begin.NOW : walking == copy ? Begin.RUNNING : Begin.LATER;
-        }
-
-        /** The walk of {@code shard} for {@code copy} has ended. */
-        void end(ShardId shard, Object copy) {
-            running.remove(shard, copy);
-        }
-    }
-
-    /**
-     * Rows counted, the first {@link #NAMED_ROWS} by id and why: what a walk
-     * left out, for its log.
-     */
-    static final class Named {
-        long count;
-        final List<String> named = new ArrayList<>();
-
-        void add(String id, String why) {
-            count++;
-            if (named.size() < NAMED_ROWS) {
-                named.add(id + " (" + why + ")");
-            }
-        }
-
-        @Override
-        public String toString() {
-            long more = count - named.size();
-            return String.join(", ", named) + (more > 0 ? ", and " + more + " more" : "");
-        }
-    }
-
-    /**
      * The table's columns. The bridge answers none when it cannot read
      * them, as it does for a table that does not exist. A table that does
      * not exist fails the row count first, which is read just before; so
@@ -601,7 +780,7 @@ final class InfinoSkeletonAdopter {
     }
 
     /** The table's rows. */
-    private static long tableRows(String table) {
+    static long tableRows(String table) {
         List<Map<String, Object>> out = InfinoNative.sqlRows("SELECT COUNT(*) AS " + COUNT_ALIAS + " FROM " + InfinoQueryTranslator.quoteIdent(table));
         return out.isEmpty() ? 0 : InfinoAggregationProcessor.asLong(out.get(0).get(COUNT_ALIAS));
     }

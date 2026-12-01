@@ -31,7 +31,7 @@ fn make(uri: &str, table: &str) -> Result<(), InfinoError> {
         json!({"title": "Pope Leo XIV", "lang": "en", "hits": 9}),
         json!({"title": "India national team", "lang": "en", "hits": 5}),
         json!({"title": "Papa Leone XIV", "lang": "it", "hits": 3}),
-    ])?;
+    ], None)?;
     Ok(())
 }
 

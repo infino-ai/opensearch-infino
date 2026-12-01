@@ -238,6 +238,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             null,
             null,
             null,
+            true,
             null,
             System.nanoTime()
         );
