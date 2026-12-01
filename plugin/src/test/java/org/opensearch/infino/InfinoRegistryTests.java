@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -264,6 +265,60 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
             assertEquals(1, bridge.appends.get());
         } finally {
             InfinoRegistry.forget("stopped");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testAStopWaitsForADrainAlreadyWriting() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread drainer = null;
+        Thread stopper = null;
+        try {
+            bind(clusterService, null, bridge);
+            IndexMetadata md = index("in_flight", "in-flight-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), md));
+            bridge.failing = true;
+            InfinoRegistry.record(md);
+            bridge.failing = false;
+            // A drain takes the pending row and holds its write open: pending is empty meanwhile.
+            bridge.onAppend = () -> {
+                writing.countDown();
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            drainer = new Thread(InfinoRegistry::drainOnStop);
+            drainer.start();
+            assertTrue(writing.await(10, TimeUnit.SECONDS));
+            bridge.onAppend = () -> {};
+            // The stop comes while that drain writes: it waits for it rather than finding nothing pending.
+            AtomicBoolean stopped = new AtomicBoolean();
+            stopper = new Thread(() -> {
+                InfinoRegistry.drainOnStop();
+                stopped.set(true);
+            });
+            stopper.start();
+            Thread.sleep(200);
+            assertFalse("the stop waits for the drain under way", stopped.get());
+            release.countDown();
+            stopper.join(10_000);
+            assertTrue(stopped.get());
+            assertEquals(1, bridge.appended.size());
+        } finally {
+            release.countDown();
+            if (drainer != null) {
+                drainer.join(10_000);
+            }
+            if (stopper != null) {
+                stopper.join(10_000);
+            }
+            InfinoRegistry.forget("in_flight");
             unbind(clusterService, threadPool);
         }
     }

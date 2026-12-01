@@ -224,11 +224,13 @@ final class InfinoRegistry {
      * delayed tasks, and a single node that starts fresh from the registry
      * would come up without an index created, or with a mapping changed, just
      * before the stop. A row waiting out a failed write's delay is tried too,
-     * once. Only the elected manager writes; a failure is logged, not thrown,
-     * so the stop goes on.
+     * once. A drain already running holds the drain's lock, so the stop waits
+     * for it, and tries again what it failed to write; whether pending is
+     * empty is asked only under that lock. Only the elected manager writes; a
+     * failure is logged, not thrown, so the stop goes on.
      */
     static void drainOnStop() {
-        if (pending.isEmpty() || !electedManager()) {
+        if (!electedManager()) {
             return;
         }
         try {
