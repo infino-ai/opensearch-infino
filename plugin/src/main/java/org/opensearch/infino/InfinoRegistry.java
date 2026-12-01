@@ -259,14 +259,6 @@ final class InfinoRegistry {
             return;
         }
         if (!drainedWithin(stopWait)) {
-            Set<String> unwritten = new TreeSet<>(pending.keySet());
-            unwritten.addAll(writing);
-            log.warn(
-                "[infino] the registry write did not finish within {} of the node stopping; {} registry rows were not written: {}",
-                stopWait,
-                unwritten.size(),
-                unwritten
-            );
             return;
         }
         if (!pending.isEmpty()) {
@@ -276,8 +268,9 @@ final class InfinoRegistry {
 
     /**
      * Run the stop's drain and wait for it at most {@code wait}; whether it
-     * finished. With no pool to run it on (no node, or a pool shutting down),
-     * it runs on this thread, unbounded.
+     * finished. If it did not, the rows not yet written are logged. With no
+     * pool to run it on (no node, or a pool shutting down), it runs on this
+     * thread, unbounded.
      */
     private static boolean drainedWithin(TimeValue wait) {
         Runnable stopDrain = () -> {
@@ -306,14 +299,34 @@ final class InfinoRegistry {
             done.get(wait.millis(), TimeUnit.MILLISECONDS);
             return true;
         } catch (TimeoutException e) {
+            Set<String> unwritten = unwritten();
+            log.warn(
+                "[infino] the registry write did not finish within {} of the node stopping; {} registry rows were not written: {}",
+                wait,
+                unwritten.size(),
+                unwritten
+            );
             return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            Set<String> unwritten = unwritten();
+            log.warn(
+                "[infino] the stop was interrupted while waiting for the registry write; {} registry rows were not written: {}",
+                unwritten.size(),
+                unwritten
+            );
             return false;
         } catch (ExecutionException e) {
             log.warn("[infino] the registry could not be written before the node stopped", e.getCause());
             return true;
         }
+    }
+
+    /** The rows not yet written, in name order: those pending, and those the drain under way has yet to write. */
+    private static Set<String> unwritten() {
+        Set<String> unwritten = new TreeSet<>(pending.keySet());
+        unwritten.addAll(writing);
+        return unwritten;
     }
 
     /**
@@ -364,8 +377,9 @@ final class InfinoRegistry {
             }
             // Read as the cluster holds each index just before its group is written, so an
             // index deleted while an earlier group was written is not written back.
+            List<IndexMetadata> slice = due.subList(from, Math.min(due.size(), from + rowsPerWrite));
             List<IndexMetadata> group = new ArrayList<>();
-            for (IndexMetadata md : due.subList(from, Math.min(due.size(), from + rowsPerWrite))) {
+            for (IndexMetadata md : slice) {
                 IndexMetadata current = current(md);
                 if (current == null) {
                     String name = md.getIndex().getName();
@@ -378,6 +392,10 @@ final class InfinoRegistry {
             }
             if (!group.isEmpty()) {
                 record(group);
+            }
+            // This group is done: written, gone, or pending again for a retry.
+            for (IndexMetadata md : slice) {
+                writing.remove(md.getIndex().getName());
             }
         }
     }
