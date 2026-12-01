@@ -9,6 +9,7 @@ import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.ConstantScoreQueryBuilder;
 import org.opensearch.index.query.MatchPhrasePrefixQueryBuilder;
@@ -29,6 +30,7 @@ import org.opensearch.search.builder.SearchSourceBuilder;
 
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,7 +54,10 @@ import java.util.regex.Pattern;
  * <p>Held to the span: a search that returns hits, and a search whose
  * aggregations are anything but plain numbers over the matching rows. Not
  * held: a count, and a sum, average, minimum, maximum, value count or stats
- * with no hits beside them, which the table answers over any span.
+ * with no hits beside them, which the table answers over any span. Such a
+ * count is held too when its query compares words with keyword, number or
+ * date fields it does not name one by one ({@link #comparesUnnamedValues}):
+ * that comparison reads each row of the span.
  *
  * <p>A span is measured as the statement will read it: each end of a range
  * through {@link InfinoQueryTranslator#dateBoundMillis}, the reading the
@@ -87,6 +92,26 @@ final class InfinoSearchWindow {
     /** The mapped types whose values are searched as text, a phrase among the ways. */
     private static final Set<String> TEXT_TYPES = Set.of("text", "match_only_text");
 
+    /** The mapped types a full-text query's word is compared with whole, as a term on the field is. */
+    private static final Set<String> VALUE_TYPES = Set.of(
+        "keyword",
+        "constant_keyword",
+        "wildcard",
+        "long",
+        "integer",
+        "short",
+        "byte",
+        "double",
+        "float",
+        "half_float",
+        "scaled_float",
+        "unsigned_long",
+        "date",
+        "date_nanos",
+        "ip",
+        "boolean"
+    );
+
     /** A rounding of an inclusive upper end that fills no more than this is the end's own precision, not a wider span. */
     private static final long PRECISION_MILLIS = 1000;
 
@@ -118,9 +143,16 @@ final class InfinoSearchWindow {
         }
         String field = FIELD.get(settings);
         TimeValue max = MAX.get(settings);
-        if (field.isEmpty() || max.millis() < 0 || !limited(source)) {
+        if (field.isEmpty() || max.millis() < 0) {
             return;
         }
+        boolean listing = limited(source);
+        if (!listing && !comparesUnnamedValues(source, settings, properties)) {
+            return;
+        }
+        // A count held only for the fields it reaches is told to name its fields, not to drop its hits.
+        String what = listing ? "lists documents and breaks them into groups" : "compares a search's words with keyword, number and date fields";
+        String otherwise = listing ? "ask for a count or a total alone" : "name the fields to search";
         Map<String, Object> mapped = InfinoSearchChecks.field(properties, field);
         String format = mapped != null && mapped.get("format") instanceof String f ? f : null;
         long[] span = { Long.MIN_VALUE, Long.MAX_VALUE };
@@ -133,13 +165,17 @@ final class InfinoSearchWindow {
             throw new IllegalArgumentException(
                 "[infino] index ["
                     + name
-                    + "] lists documents and breaks them into groups over at most ["
+                    + "] "
+                    + what
+                    + " over at most ["
                     + max
                     + "] of ["
                     + field
                     + "] in one search, and this search names no such range; add a range on ["
                     + field
-                    + "] with both ends, or ask for a count or a total alone ["
+                    + "] with both ends, or "
+                    + otherwise
+                    + " ["
                     + MAX.getKey()
                     + "]"
             );
@@ -154,13 +190,17 @@ final class InfinoSearchWindow {
             throw new IllegalArgumentException(
                 "[infino] index ["
                     + name
-                    + "] lists documents and breaks them into groups over at most ["
+                    + "] "
+                    + what
+                    + " over at most ["
                     + max
                     + "] of ["
                     + field
                     + "] in one search, and this search asks for ["
                     + (asked == Long.MAX_VALUE ? "more than can be measured" : TimeValue.timeValueMillis(asked).toString())
-                    + "]; narrow the range, or ask for a count or a total alone ["
+                    + "]; narrow the range, or "
+                    + otherwise
+                    + " ["
                     + MAX.getKey()
                     + "]"
             );
@@ -245,6 +285,101 @@ final class InfinoSearchWindow {
     }
 
     /**
+     * Whether the search holds a full-text query over fields it does not
+     * name one by one, and that reaches a keyword, number or date field: a
+     * {@code query_string}, {@code multi_match} or
+     * {@code simple_query_string} that names no fields, and so searches the
+     * index's {@code index.query.default_field} ({@code *} unless set), or
+     * that names fields by a pattern. Each word is compared with every value
+     * of such a field: where its column has no index of its own (a number or
+     * a date, and every column of a table attached from elsewhere) that reads
+     * each row of the span, for a count as much as for a listing. A search
+     * that names its fields one by one is held as any other query on them is,
+     * and so is a query string that matches everything ({@code *}) or whose
+     * every clause names its own field ({@code level:error}).
+     */
+    static boolean comparesUnnamedValues(SearchSourceBuilder source, Settings settings, Map<String, Object> properties) {
+        if (source == null) {
+            return false;
+        }
+        List<String> defaults = IndexSettings.DEFAULT_FIELD_SETTING.get(settings);
+        return InfinoSearchChecks.queries(source).stream().anyMatch(q -> comparesUnnamedValues(q, defaults, properties));
+    }
+
+    private static boolean comparesUnnamedValues(QueryBuilder query, List<String> defaults, Map<String, Object> properties) {
+        if (query instanceof QueryStringQueryBuilder string) {
+            // A query string that matches everything, or whose every clause
+            // names its field (level:error, status:500), compares no word
+            // with the default fields; a field named by a pattern still may.
+            String q = string.queryString() == null ? "" : string.queryString().trim();
+            if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
+                return false;
+            }
+            List<String> named = new ArrayList<>();
+            boolean byDefault;
+            try {
+                byDefault = InfinoLuceneQuery.searchesDefaultFields(InfinoLuceneQuery.parse(q, string.defaultOperator()), named);
+            } catch (InfinoLuceneQuery.Malformed e) {
+                return false; // refused where the query is read, with the reason
+            }
+            if (reachesValues(named, true, properties)) {
+                return true;
+            }
+            if (!byDefault) {
+                return false;
+            }
+            if (string.defaultField() != null) {
+                return reachesValues(List.of(string.defaultField()), true, properties);
+            }
+            return string.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(string.fields().keySet(), true, properties);
+        }
+        if (query instanceof MultiMatchQueryBuilder multi) {
+            return multi.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(multi.fields().keySet(), true, properties);
+        }
+        if (query instanceof SimpleQueryStringBuilder simple) {
+            String q = simple.value() == null ? "" : simple.value().trim();
+            if (q.isEmpty() || "*".equals(q)) {
+                return false; // matches every document
+            }
+            return simple.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(simple.fields().keySet(), true, properties);
+        }
+        for (QueryBuilder inner : InfinoSearchChecks.inner(query)) {
+            if (comparesUnnamedValues(inner, defaults, properties)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code names} (each with an optional {@code ^boost}) reach a
+     * field compared by its whole value: a pattern matching one, or, unless
+     * {@code patternsOnly}, a name mapped as one.
+     */
+    private static boolean reachesValues(Collection<String> names, boolean patternsOnly, Map<String, Object> properties) {
+        List<String> values = null;
+        for (String entry : names) {
+            int boost = entry.lastIndexOf('^');
+            String name = boost < 0 ? entry : entry.substring(0, boost);
+            if (Regex.isSimpleMatchPattern(name)) {
+                if (values == null) {
+                    values = new ArrayList<>();
+                    fields("", properties, VALUE_TYPES, values);
+                }
+                if (values.stream().anyMatch(v -> Regex.simpleMatch(name, v))) {
+                    return true;
+                }
+            } else if (!patternsOnly) {
+                Map<String, Object> mapped = InfinoSearchChecks.field(properties, name);
+                if (mapped != null && VALUE_TYPES.contains(String.valueOf(mapped.get("type")))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Whether the search asks for a phrase on a text field anywhere the
      * table would look one up: any query it holds (see
      * {@link InfinoSearchChecks#queries}).
@@ -324,28 +459,28 @@ final class InfinoSearchWindow {
     private static boolean text(Map<String, Object> properties, String field) {
         if (field.indexOf('*') >= 0) {
             List<String> texts = new ArrayList<>();
-            textFields("", properties, texts);
+            fields("", properties, TEXT_TYPES, texts);
             return texts.stream().anyMatch(name -> Regex.simpleMatch(field, name));
         }
         Map<String, Object> mapped = InfinoSearchChecks.field(properties, field);
         return mapped != null && TEXT_TYPES.contains(String.valueOf(mapped.get("type")));
     }
 
-    /** The full names of the text fields under {@code properties}: object fields' own, and a field's sub-fields. */
+    /** The full names of the fields of {@code types} under {@code properties}: object fields' own, and a field's sub-fields. */
     @SuppressWarnings("unchecked")
-    private static void textFields(String prefix, Map<String, Object> properties, List<String> into) {
+    private static void fields(String prefix, Map<String, Object> properties, Set<String> types, List<String> into) {
         for (Map.Entry<String, Object> e : properties.entrySet()) {
             if (!(e.getValue() instanceof Map<?, ?> raw)) {
                 continue;
             }
             Map<String, Object> mapped = (Map<String, Object>) raw;
             String name = prefix + e.getKey();
-            if (TEXT_TYPES.contains(String.valueOf(mapped.get("type")))) {
+            if (types.contains(String.valueOf(mapped.get("type")))) {
                 into.add(name);
             }
             for (String nested : List.of("properties", "fields")) {
                 if (mapped.get(nested) instanceof Map<?, ?> inner) {
-                    textFields(name + ".", (Map<String, Object>) inner, into);
+                    fields(name + ".", (Map<String, Object>) inner, types, into);
                 }
             }
         }

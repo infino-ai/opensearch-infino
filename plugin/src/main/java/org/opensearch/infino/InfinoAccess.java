@@ -247,6 +247,7 @@ record InfinoAccess(
             }
             boolean reserved = name.equals(InfinoQueryTranslator.OSID)
                 || name.equals(InfinoQueryTranslator.SEQ)
+                || name.equals(InfinoQueryTranslator.VER)
                 || name.equals(InfinoQueryTranslator.IGNORED);
             String field = InfinoQueryTranslator.fieldOf(name);
             if (!reserved && restrictsFields() && !fieldVisible.test(field)) {

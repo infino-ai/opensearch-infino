@@ -23,14 +23,22 @@ import org.opensearch.index.seqno.SequenceNumbers;
  * locks that way) is checked against the stored number then, and refused
  * with the conflict stock reports when another write came between. The
  * primary term is always 1, since the table has no primary to fail over.
- * The table keeps no per-document version: every document reports version
- * 1, and a condition on any other version, or on an external one, is
- * refused.
+ *
+ * <p>Each document's version is counted as stock counts it and stored beside
+ * its row: a write of an id takes the version the id stands at to the next
+ * ({@link VersionType#updateVersion}: one past it, 1 for a new id, or the
+ * requested one under external versioning), and a delete does too. Stock
+ * remembers a deleted id's version for {@code index.gc_deletes}, so a write
+ * soon after continues the count; the writer keeps the same memory
+ * ({@link InfinoWriter}). A row written without a version (before the
+ * plugin kept them) reports 1. An external version is checked as stock
+ * checks it ({@link VersionType#isVersionConflictForWrites}) when the write
+ * is made.
  */
 final class InfinoDocumentVersion {
     private InfinoDocumentVersion() {}
 
-    /** The version every document reports. */
+    /** The version of a row written without one, and of a new document's first write. */
     static final long VERSION = 1L;
     /** The primary term every document reports. */
     static final long PRIMARY_TERM = 1L;
@@ -39,15 +47,44 @@ final class InfinoDocumentVersion {
     /** The primary term stock reports for a document a conditional write finds missing. */
     private static final long NO_DOCUMENT_TERM = 0L;
 
-    /** Why a write's version condition cannot be served, or null when it has none (sequence-number conditions are checked when it is written). */
+    /**
+     * Why a write's version condition cannot be served, or null when it is
+     * served: an external version, and a sequence-number condition, are
+     * checked when the write is made ({@link #versionConflict}, {@link #conflict}).
+     */
     static String conditioned(DocWriteRequest<?> item) {
+        if (item.versionType() == VersionType.EXTERNAL || item.versionType() == VersionType.EXTERNAL_GTE) {
+            return null;
+        }
         // An op_type create carries the "match deleted" marker as its version; that is the create, not a condition.
-        boolean unversioned = item.version() == Versions.MATCH_ANY || item.version() == Versions.MATCH_DELETED || item.version() == VERSION;
+        boolean unversioned = item.version() == Versions.MATCH_ANY || item.version() == Versions.MATCH_DELETED;
         if (!unversioned || item.versionType() != VersionType.INTERNAL) {
-            return "version " + item.version() + " (" + item.versionType() + ") cannot match: the table reports every document at version " + VERSION
-                + " and keeps no per-document version";
+            return "version " + item.version() + " (" + item.versionType() + ") cannot be checked: use if_seq_no and if_primary_term";
         }
         return null;
+    }
+
+    /**
+     * The conflict an externally versioned write meets, or null when there is
+     * none, as stock checks it: {@code current} is the version the id stands
+     * at ({@link Versions#NOT_FOUND} for an id never written or forgotten
+     * since its delete) and {@code deleted} whether it stands deleted.
+     */
+    static VersionConflictEngineException versionConflict(ShardId shardId, DocWriteRequest<?> item, long current, boolean deleted) {
+        VersionType type = item.versionType();
+        if (type == VersionType.INTERNAL || !type.isVersionConflictForWrites(current, item.version(), deleted)) {
+            return null;
+        }
+        return new VersionConflictEngineException(shardId, item.id(), type.explainConflictForWrites(current, item.version(), deleted));
+    }
+
+    /**
+     * The version a write takes its document to, as stock counts it: one
+     * past {@code current} (1 when {@link Versions#NOT_FOUND}), or the
+     * requested version under external versioning.
+     */
+    static long next(DocWriteRequest<?> item, long current) {
+        return item.versionType().updateVersion(current, item.version());
     }
 
     /** Whether a write is conditioned on a sequence number and primary term. */

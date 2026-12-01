@@ -1,0 +1,1116 @@
+# Over several indices that map a field as different types. A shard of an
+# index that maps the field as text (without fielddata) cannot aggregate it,
+# so stock fails that index's shards and answers from the others, reporting
+# the failure in _shards; with no other index, the search fails. Default and
+# proxy mode answer as the Lucene twin does. The requests of the first
+# cases are the ones a dashboard sends for a unique count, a table of terms
+# with metrics, a table of terms on _index and a row of metrics, over a
+# mapped index and a dynamically mapped one (ip against text, keyword
+# against text). Where both indices can aggregate the field but map it as
+# different kinds of value (keyword and ip, long and keyword, date and long),
+# a cardinality is refused with both types named: stock counts each kind's
+# values apart, which one answer over the rows read as one cannot do. A
+# .keyword sub-field one index has and another index's plain field of the
+# same name is refused too, as the union reads one column per name. The
+# last cases follow a failed index further, as stock does: a scroll's later
+# pages leave it out, a repeated request reports its failure again, and a
+# search that does not take a partial answer fails whole.
+---
+"Panels over a mapped and a dynamically mapped index, a Lucene twin":
+  - skip:
+      features: allowed_warnings
+  - do:
+      indices.create:
+        index: amt_m_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date }, service: { type: keyword }, host: { type: keyword }, latency: { type: float }, status: { type: long }, client: { properties: { ip: { type: ip } } }, user: { properties: { name: { type: text, fields: { keyword: { type: keyword, ignore_above: 256 } } } } }, request: { properties: { bytes: { type: long } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_m_luc
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T10:00:00Z", service: checkout, host: web-01, latency: 10.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 100 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-25T11:00:00Z", service: cart, host: web-02, latency: 20.0, status: 503, client: { ip: 10.0.0.2 }, user: { name: bob jones }, request: { bytes: 200 } }
+          - index: { _id: "3" }
+          - { "@timestamp": "2026-11-26T10:00:00Z", service: checkout, host: web-01, latency: 30.25, status: 200, client: { ip: 10.0.0.2 }, user: { name: alice smith }, request: { bytes: 300 } }
+  - do:
+      indices.create:
+        index: amt_d_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_d_luc
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T12:00:00Z", service: search, host: web-03, latency: 40.5, status: 404, client: { ip: 10.0.0.3 }, user: { name: carol white }, request: { bytes: 400 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-27T10:00:00Z", service: checkout, host: web-01, latency: 50.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 500 } }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { aggs: { "5": { terms: { field: service, order: { _count: desc }, missing: __missing__, size: 5 }, aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: user.name.keyword } }, "4": { max: { field: status } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.5.buckets: 2 }
+  - match: { aggregations.5.buckets.0.key: checkout }
+  - match: { aggregations.5.buckets.0.doc_count: 2 }
+  - match: { aggregations.5.buckets.0.2.value: 20.375 }
+  - match: { aggregations.5.buckets.0.3.value: 1 }
+  - match: { aggregations.5.buckets.0.4.value: 200.0 }
+  - match: { aggregations.5.buckets.1.key: cart }
+  - match: { aggregations.5.buckets.1.doc_count: 1 }
+  - match: { aggregations.5.buckets.1.2.value: 20.0 }
+  - match: { aggregations.5.buckets.1.3.value: 1 }
+  - match: { aggregations.5.buckets.1.4.value: 503.0 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { aggs: { "3": { terms: { field: _index, order: { _count: desc }, size: 5 }, aggs: { "2": { cardinality: { field: client.ip } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.3.buckets: 1 }
+  - match: { aggregations.3.buckets.0.key: amt_m_luc }
+  - match: { aggregations.3.buckets.0.doc_count: 3 }
+  - match: { aggregations.3.buckets.0.2.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: client.ip } }, "4": { cardinality: { field: host } }, "5": { sum: { field: request.bytes } }, "6": { min: { field: latency } }, "7": { max: { field: latency } }, "8": { percentiles: { field: latency, percents: [ 50 ] } }, "9": { cardinality: { field: user.name.keyword } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 20.25 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - match: { aggregations.5.value: 600.0 }
+  - match: { aggregations.6.value: 10.5 }
+  - match: { aggregations.7.value: 30.25 }
+  - match: { aggregations.8.values.50\.0: 20.0 }
+  - match: { aggregations.9.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_d_luc,amt_m_luc"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { size: 0, aggs: { t: { terms: { field: client.ip } }, v: { value_count: { field: service } }, s: { avg: { field: status } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.v.value: 3 }
+  - match: { aggregations.s.value: 301.0 }
+  - do:
+      search:
+        index: "amt_m_luc,amt_d_luc"
+        body: { size: 0, aggs: { u: { cardinality: { field: user.name.keyword } } } }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.u.value: 3 }
+  - do:
+      catch: bad_request
+      search:
+        index: "amt_d_luc"
+        body: { size: 0, aggs: { t: { terms: { field: service } } } }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.root_cause.0.reason: '/^Text\ fields\ are\ not\ optimised\ .*\ set\ fielddata=true\ on\ \[service\]/' }
+---
+"Panels over a mapped and a dynamically mapped index, default mode":
+  - skip:
+      features: allowed_warnings
+  - do:
+      indices.create:
+        index: amt_m_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date }, service: { type: keyword }, host: { type: keyword }, latency: { type: float }, status: { type: long }, client: { properties: { ip: { type: ip } } }, user: { properties: { name: { type: text, fields: { keyword: { type: keyword, ignore_above: 256 } } } } }, request: { properties: { bytes: { type: long } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_m_def
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T10:00:00Z", service: checkout, host: web-01, latency: 10.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 100 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-25T11:00:00Z", service: cart, host: web-02, latency: 20.0, status: 503, client: { ip: 10.0.0.2 }, user: { name: bob jones }, request: { bytes: 200 } }
+          - index: { _id: "3" }
+          - { "@timestamp": "2026-11-26T10:00:00Z", service: checkout, host: web-01, latency: 30.25, status: 200, client: { ip: 10.0.0.2 }, user: { name: alice smith }, request: { bytes: 300 } }
+  - do:
+      indices.create:
+        index: amt_d_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_d_def
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T12:00:00Z", service: search, host: web-03, latency: 40.5, status: 404, client: { ip: 10.0.0.3 }, user: { name: carol white }, request: { bytes: 400 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-27T10:00:00Z", service: checkout, host: web-01, latency: 50.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 500 } }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { aggs: { "5": { terms: { field: service, order: { _count: desc }, missing: __missing__, size: 5 }, aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: user.name.keyword } }, "4": { max: { field: status } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.5.buckets: 2 }
+  - match: { aggregations.5.buckets.0.key: checkout }
+  - match: { aggregations.5.buckets.0.doc_count: 2 }
+  - match: { aggregations.5.buckets.0.2.value: 20.375 }
+  - match: { aggregations.5.buckets.0.3.value: 1 }
+  - match: { aggregations.5.buckets.0.4.value: 200.0 }
+  - match: { aggregations.5.buckets.1.key: cart }
+  - match: { aggregations.5.buckets.1.doc_count: 1 }
+  - match: { aggregations.5.buckets.1.2.value: 20.0 }
+  - match: { aggregations.5.buckets.1.3.value: 1 }
+  - match: { aggregations.5.buckets.1.4.value: 503.0 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { aggs: { "3": { terms: { field: _index, order: { _count: desc }, size: 5 }, aggs: { "2": { cardinality: { field: client.ip } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.3.buckets: 1 }
+  - match: { aggregations.3.buckets.0.key: amt_m_def }
+  - match: { aggregations.3.buckets.0.doc_count: 3 }
+  - match: { aggregations.3.buckets.0.2.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: client.ip } }, "4": { cardinality: { field: host } }, "5": { sum: { field: request.bytes } }, "6": { min: { field: latency } }, "7": { max: { field: latency } }, "8": { percentiles: { field: latency, percents: [ 50 ] } }, "9": { cardinality: { field: user.name.keyword } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 20.25 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - match: { aggregations.5.value: 600.0 }
+  - match: { aggregations.6.value: 10.5 }
+  - match: { aggregations.7.value: 30.25 }
+  - match: { aggregations.8.values.50\.0: 20.0 }
+  - match: { aggregations.9.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_d_def,amt_m_def"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { size: 0, aggs: { t: { terms: { field: client.ip } }, v: { value_count: { field: service } }, s: { avg: { field: status } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.v.value: 3 }
+  - match: { aggregations.s.value: 301.0 }
+  - do:
+      search:
+        index: "amt_m_def,amt_d_def"
+        body: { size: 0, aggs: { u: { cardinality: { field: user.name.keyword } } } }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.u.value: 3 }
+  - do:
+      catch: bad_request
+      search:
+        index: "amt_d_def"
+        body: { size: 0, aggs: { t: { terms: { field: service } } } }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.root_cause.0.reason: '/^Text\ fields\ are\ not\ optimised\ .*\ set\ fielddata=true\ on\ \[service\]/' }
+---
+"Panels over a mapped and a dynamically mapped index, proxy mode":
+  - skip:
+      features: allowed_warnings
+  - do:
+      indices.create:
+        index: amt_m_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date }, service: { type: keyword }, host: { type: keyword }, latency: { type: float }, status: { type: long }, client: { properties: { ip: { type: ip } } }, user: { properties: { name: { type: text, fields: { keyword: { type: keyword, ignore_above: 256 } } } } }, request: { properties: { bytes: { type: long } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_m_prx
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T10:00:00Z", service: checkout, host: web-01, latency: 10.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 100 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-25T11:00:00Z", service: cart, host: web-02, latency: 20.0, status: 503, client: { ip: 10.0.0.2 }, user: { name: bob jones }, request: { bytes: 200 } }
+          - index: { _id: "3" }
+          - { "@timestamp": "2026-11-26T10:00:00Z", service: checkout, host: web-01, latency: 30.25, status: 200, client: { ip: 10.0.0.2 }, user: { name: alice smith }, request: { bytes: 300 } }
+  - do:
+      indices.create:
+        index: amt_d_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        index: amt_d_prx
+        body:
+          - index: { _id: "1" }
+          - { "@timestamp": "2026-11-25T12:00:00Z", service: search, host: web-03, latency: 40.5, status: 404, client: { ip: 10.0.0.3 }, user: { name: carol white }, request: { bytes: 400 } }
+          - index: { _id: "2" }
+          - { "@timestamp": "2026-11-27T10:00:00Z", service: checkout, host: web-01, latency: 50.5, status: 200, client: { ip: 10.0.0.1 }, user: { name: alice smith }, request: { bytes: 500 } }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { aggs: { "5": { terms: { field: service, order: { _count: desc }, missing: __missing__, size: 5 }, aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: user.name.keyword } }, "4": { max: { field: status } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.5.buckets: 2 }
+  - match: { aggregations.5.buckets.0.key: checkout }
+  - match: { aggregations.5.buckets.0.doc_count: 2 }
+  - match: { aggregations.5.buckets.0.2.value: 20.375 }
+  - match: { aggregations.5.buckets.0.3.value: 1 }
+  - match: { aggregations.5.buckets.0.4.value: 200.0 }
+  - match: { aggregations.5.buckets.1.key: cart }
+  - match: { aggregations.5.buckets.1.doc_count: 1 }
+  - match: { aggregations.5.buckets.1.2.value: 20.0 }
+  - match: { aggregations.5.buckets.1.3.value: 1 }
+  - match: { aggregations.5.buckets.1.4.value: 503.0 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { aggs: { "3": { terms: { field: _index, order: { _count: desc }, size: 5 }, aggs: { "2": { cardinality: { field: client.ip } } } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.3.buckets: 1 }
+  - match: { aggregations.3.buckets.0.key: amt_m_prx }
+  - match: { aggregations.3.buckets.0.doc_count: 3 }
+  - match: { aggregations.3.buckets.0.2.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { aggs: { "2": { avg: { field: latency } }, "3": { cardinality: { field: client.ip } }, "4": { cardinality: { field: host } }, "5": { sum: { field: request.bytes } }, "6": { min: { field: latency } }, "7": { max: { field: latency } }, "8": { percentiles: { field: latency, percents: [ 50 ] } }, "9": { cardinality: { field: user.name.keyword } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { hits.total.value: 3 }
+  - match: { aggregations.2.value: 20.25 }
+  - match: { aggregations.3.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - match: { aggregations.5.value: 600.0 }
+  - match: { aggregations.6.value: 10.5 }
+  - match: { aggregations.7.value: 30.25 }
+  - match: { aggregations.8.values.50\.0: 20.0 }
+  - match: { aggregations.9.value: 2 }
+  - do:
+      allowed_warnings:
+        - "Expected at least one value for an array of [excludes]"
+        - "An empty object was provided as [_source]. Provide at least one of [includes] or [excludes] or use `_source: true` to fetch the entire source."
+      search:
+        index: "amt_d_prx,amt_m_prx"
+        body: { aggs: { "2": { cardinality: { field: client.ip } }, "3": { cardinality: { field: user.name.keyword } }, "4": { cardinality: { field: host } } }, size: 0, stored_fields: [ "*" ], script_fields: {}, docvalue_fields: [ { field: "@timestamp", format: date_time } ], _source: { excludes: [] }, query: { bool: { must: [], filter: [ { match_all: {} }, { range: { "@timestamp": { gte: "2026-11-23T00:00:00.000Z", lte: "2026-12-01T00:00:00.000Z", format: strict_date_optional_time } } } ], should: [], must_not: [] } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - match: { aggregations.2.value: 2 }
+  - match: { aggregations.4.value: 2 }
+  - do:
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { size: 0, aggs: { t: { terms: { field: client.ip } }, v: { value_count: { field: service } }, s: { avg: { field: status } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amt_d_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Text\ fields\ are\ not\ optimised\ for\ operations\ that\ require\ per-document\ field\ data/' }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.v.value: 3 }
+  - match: { aggregations.s.value: 301.0 }
+  - do:
+      search:
+        index: "amt_m_prx,amt_d_prx"
+        body: { size: 0, aggs: { u: { cardinality: { field: user.name.keyword } } } }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.u.value: 3 }
+  - do:
+      catch: bad_request
+      search:
+        index: "amt_d_prx"
+        body: { size: 0, aggs: { t: { terms: { field: service } } } }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.root_cause.0.reason: '/^Text\ fields\ are\ not\ optimised\ .*\ set\ fielddata=true\ on\ \[service\]/' }
+---
+"Fields both indices can aggregate, mapped as different types, a Lucene twin":
+  - do:
+      indices.create:
+        index: amx_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: keyword }, n: { type: long }, d: { type: date }, kw: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_a_luc
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.1, n: 5, d: "2026-01-01T00:00:00Z", kw: a }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.2, n: 6, d: "2026-01-02T00:00:00Z", kw: b }
+  - do:
+      indices.create:
+        index: amx_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: ip }, n: { type: keyword }, d: { type: long }, kw: { type: text, fields: { keyword: { type: keyword } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_b_luc
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.2, n: "5", d: 1767225600000, kw: b }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.3, n: "7", d: 5, kw: c }
+  - do:
+      search:
+        index: "amx_a_luc,amx_b_luc"
+        body: { size: 0, aggs: { c: { cardinality: { field: addr } } } }
+  - match: { _shards.failed: 0 }
+  - match: { aggregations.c.value: 4 }
+  - do:
+      search:
+        index: "amx_a_luc,amx_b_luc"
+        body: { size: 0, aggs: { c: { cardinality: { field: n } } } }
+  - match: { _shards.failed: 0 }
+  - match: { aggregations.c.value: 4 }
+  - do:
+      search:
+        index: "amx_a_luc,amx_b_luc"
+        body: { size: 0, aggs: { c: { cardinality: { field: d } } } }
+  - match: { _shards.failed: 0 }
+  - match: { aggregations.c.value: 3 }
+  - do:
+      search:
+        index: "amx_a_luc,amx_b_luc"
+        body: { size: 0, aggs: { c: { cardinality: { field: kw.keyword } } } }
+  - match: { _shards.failed: 0 }
+  - match: { aggregations.c.value: 2 }
+  - do:
+      search:
+        index: "amx_a_luc,amx_b_luc"
+        body: { size: 0, aggs: { s: { avg: { field: n } }, p: { percentiles: { field: n, percents: [ 0, 100 ] } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amx_b_luc }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Field\ \[n\]\ of\ type\ \[keyword\]\ is\ not\ supported\ for\ aggregation\ \[(avg|percentiles)\]$/' }
+  - match: { hits.total.value: 2 }
+  - match: { aggregations.s.value: 5.5 }
+  - match: { aggregations.p.values.0\.0: 5.0 }
+  - match: { aggregations.p.values.100\.0: 6.0 }
+---
+"Fields both indices can aggregate, mapped as different types, default mode":
+  - do:
+      indices.create:
+        index: amx_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: keyword }, n: { type: long }, d: { type: date }, kw: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_a_def
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.1, n: 5, d: "2026-01-01T00:00:00Z", kw: a }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.2, n: 6, d: "2026-01-02T00:00:00Z", kw: b }
+  - do:
+      indices.create:
+        index: amx_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: ip }, n: { type: keyword }, d: { type: long }, kw: { type: text, fields: { keyword: { type: keyword } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_b_def
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.2, n: "5", d: 1767225600000, kw: b }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.3, n: "7", d: 5, kw: c }
+  - do:
+      catch: '/aggregation \[c\] on \[addr\] over several indices that map it as different types is not served: \[keyword\] in \[amx_a_def\], \[ip\] in \[amx_b_def\]/'
+      search:
+        index: "amx_a_def,amx_b_def"
+        body: { size: 0, aggs: { c: { cardinality: { field: addr } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[n\] over several indices that map it as different types is not served: \[long\] in \[amx_a_def\], \[keyword\] in \[amx_b_def\]/'
+      search:
+        index: "amx_a_def,amx_b_def"
+        body: { size: 0, aggs: { c: { cardinality: { field: n } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[d\] over several indices that map it as different types is not served: \[date\] in \[amx_a_def\], \[long\] in \[amx_b_def\]/'
+      search:
+        index: "amx_a_def,amx_b_def"
+        body: { size: 0, aggs: { c: { cardinality: { field: d } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[kw.keyword\] over several indices that do not map it to the same field is not served/'
+      search:
+        index: "amx_a_def,amx_b_def"
+        body: { size: 0, aggs: { c: { cardinality: { field: kw.keyword } } } }
+  - do:
+      search:
+        index: "amx_a_def,amx_b_def"
+        body: { size: 0, aggs: { s: { avg: { field: n } }, p: { percentiles: { field: n, percents: [ 0, 100 ] } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amx_b_def }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Field\ \[n\]\ of\ type\ \[keyword\]\ is\ not\ supported\ for\ aggregation\ \[(avg|percentiles)\]$/' }
+  - match: { hits.total.value: 2 }
+  - match: { aggregations.s.value: 5.5 }
+  - match: { aggregations.p.values.0\.0: 5.0 }
+  - match: { aggregations.p.values.100\.0: 6.0 }
+---
+"Fields both indices can aggregate, mapped as different types, proxy mode":
+  - do:
+      indices.create:
+        index: amx_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: keyword }, n: { type: long }, d: { type: date }, kw: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_a_prx
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.1, n: 5, d: "2026-01-01T00:00:00Z", kw: a }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.2, n: 6, d: "2026-01-02T00:00:00Z", kw: b }
+  - do:
+      indices.create:
+        index: amx_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { addr: { type: ip }, n: { type: keyword }, d: { type: long }, kw: { type: text, fields: { keyword: { type: keyword } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: amx_b_prx
+        body:
+          - index: { _id: "1" }
+          - { addr: 10.0.0.2, n: "5", d: 1767225600000, kw: b }
+          - index: { _id: "2" }
+          - { addr: 10.0.0.3, n: "7", d: 5, kw: c }
+  - do:
+      catch: '/aggregation \[c\] on \[addr\] over several indices that map it as different types is not served: \[keyword\] in \[amx_a_prx\], \[ip\] in \[amx_b_prx\]/'
+      search:
+        index: "amx_a_prx,amx_b_prx"
+        body: { size: 0, aggs: { c: { cardinality: { field: addr } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[n\] over several indices that map it as different types is not served: \[long\] in \[amx_a_prx\], \[keyword\] in \[amx_b_prx\]/'
+      search:
+        index: "amx_a_prx,amx_b_prx"
+        body: { size: 0, aggs: { c: { cardinality: { field: n } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[d\] over several indices that map it as different types is not served: \[date\] in \[amx_a_prx\], \[long\] in \[amx_b_prx\]/'
+      search:
+        index: "amx_a_prx,amx_b_prx"
+        body: { size: 0, aggs: { c: { cardinality: { field: d } } } }
+  - do:
+      catch: '/aggregation \[c\] on \[kw.keyword\] over several indices that do not map it to the same field is not served/'
+      search:
+        index: "amx_a_prx,amx_b_prx"
+        body: { size: 0, aggs: { c: { cardinality: { field: kw.keyword } } } }
+  - do:
+      search:
+        index: "amx_a_prx,amx_b_prx"
+        body: { size: 0, aggs: { s: { avg: { field: n } }, p: { percentiles: { field: n, percents: [ 0, 100 ] } } } }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amx_b_prx }
+  - match: { _shards.failures.0.reason.type: illegal_argument_exception }
+  - match: { _shards.failures.0.reason.reason: '/^Field\ \[n\]\ of\ type\ \[keyword\]\ is\ not\ supported\ for\ aggregation\ \[(avg|percentiles)\]$/' }
+  - match: { hits.total.value: 2 }
+  - match: { aggregations.s.value: 5.5 }
+  - match: { aggregations.p.values.0\.0: 5.0 }
+  - match: { aggregations.p.values.100\.0: 6.0 }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, a Lucene twin":
+  - do:
+      indices.create:
+        index: amp_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_luc, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_luc, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_luc, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_luc, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_luc, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_luc, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_luc }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_luc }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_luc"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_luc,amp_b_luc", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_luc }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_luc,amp_b_luc"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, default mode":
+  - do:
+      indices.create:
+        index: amp_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_def, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_def, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_def, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_def, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_def, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_def, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_def }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_def }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_def"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_def,amp_b_def", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_def,amp_b_def"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_def }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_def,amp_b_def"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
+---
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, proxy mode":
+  - do:
+      indices.create:
+        index: amp_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: amp_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: 60s }
+          mappings: { properties: { service: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: amp_a_prx, _id: a1 }
+          - { service: checkout, n: 1 }
+          - index: { _index: amp_a_prx, _id: a2 }
+          - { service: cart, n: 2 }
+          - index: { _index: amp_a_prx, _id: a3 }
+          - { service: checkout, n: 3 }
+          - index: { _index: amp_b_prx, _id: b1 }
+          - { service: search, n: 11 }
+          - index: { _index: amp_b_prx, _id: b2 }
+          - { service: search, n: 12 }
+          - index: { _index: amp_b_prx, _id: b3 }
+          - { service: search, n: 13 }
+  - match: { errors: false }
+
+  # A scroll: the index that fails the first page's aggregations takes no part
+  # in the later pages, as a shard that fails the query phase opens no scroll
+  # context; they read only the index that answered, and count only its shard.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - set: { _scroll_id: sid }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_prx }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.1._id: a2 }
+  - length: { aggregations.s.buckets: 2 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 0 }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: a3 }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { _shards.total: 1 }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The request a dashboard panel sends (size 0, kept by the request cache when
+  # it answers whole) twice: the second answer reports the failure as the first does.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.total: 2 }
+  - match: { _shards.successful: 1 }
+  - match: { _shards.failed: 1 }
+  - match: { _shards.failures.0.index: amp_b_prx }
+  - match: { aggregations.s.buckets.0.key: checkout }
+
+  # A search that does not take a partial answer fails whole, by the request's
+  # parameter, by the cluster's default, over a scroll and in a multi-search.
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { status: 400 }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.phase: query }
+  - match: { error.grouped: true }
+  - match: { error.root_cause.0.type: illegal_argument_exception }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  - match: { error.failed_shards.0.reason.type: illegal_argument_exception }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: false
+        scroll: 1m
+        body: { size: 2, sort: [ { n: asc } ], aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_b_prx"
+        allow_partial_search_results: false
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.type: search_phase_execution_exception }
+  - match: { error.reason: "all shards failed" }
+  - match: { error.caused_by.type: illegal_argument_exception }
+  - do:
+      msearch:
+        body:
+          - { index: "amp_a_prx,amp_b_prx", allow_partial_search_results: false }
+          - { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { responses.0.status: 400 }
+  - match: { responses.0.error.type: search_phase_execution_exception }
+  - match: { responses.0.error.reason: "Partial shards failure" }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: false } }
+  - do:
+      catch: bad_request
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { error.reason: "Partial shards failure" }
+  - match: { error.failed_shards.0.index: amp_b_prx }
+  # The request's own parameter decides over the cluster's default.
+  - do:
+      search:
+        index: "amp_a_prx,amp_b_prx"
+        allow_partial_search_results: true
+        body: { size: 0, aggs: { s: { terms: { field: service } } } }
+  - match: { _shards.failed: 1 }
+  - match: { aggregations.s.buckets.0.key: checkout }
+  - do:
+      cluster.put_settings:
+        body: { transient: { search.default_allow_partial_results: null } }
