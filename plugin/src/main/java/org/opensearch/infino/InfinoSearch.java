@@ -11,6 +11,9 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
+import org.opensearch.OpenSearchException;
+import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchResponseSections;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -20,6 +23,8 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.regex.Regex;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.time.DateFormatters;
 import org.opensearch.common.util.BigArrays;
@@ -46,6 +51,7 @@ import org.opensearch.script.ScriptService;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.InternalAggregation;
@@ -2228,13 +2234,17 @@ public final class InfinoSearch {
      * best of those. When the text clause is optional (a should beside no
      * ranked clause), the hits it does not match score their bonus alone,
      * the best of them read by it. With no text clause at all, the bonus is
-     * the score.
+     * the score. Under {@link Scoring#best} a hit scores the greater of its
+     * BM25 and its bonus rather than their sum, as a dis_max of the two; a
+     * band shares one bonus, so its least score still bounds what it cut off.
      *
      * <p>Sorted by the score then fields, hits that tie on the score come in
      * the fields' order, so a band's ranked search reads {@code window}
      * candidates rather than the page: the hits it cuts off score no more
      * than its last, and those tied with the page's last could still come
-     * before it. Each hit carries the greatest score such a cut-off hit could
+     * before it. Under {@link Scoring#best} the same holds unsorted: a
+     * band's hits whose BM25 is below its bonus all score the bonus, and
+     * stock orders them as they were written, not by their BM25. Each hit carries the greatest score such a cut-off hit could
      * have, as {@link #SCORE_FLOOR}, for the caller to rank every candidate
      * when the page reaches it ({@link #windowCutsPage}).
      */
@@ -2288,14 +2298,18 @@ public final class InfinoSearch {
         boolean afterRanking = narrowsAfterRanking(q, where);
         // Each branch's columns past the hit's; a ranked band's carry its
         // number, so its cut can be told where it matters: under a sort by
-        // the score then fields, or a step after the ranking.
-        boolean banded = sorted || afterRanking;
+        // the score then fields, a step after the ranking, or a dis_max
+        // (Scoring#best), where every hit of a band whose BM25 is below its
+        // bonus scores that bonus alike, so those hits tie and come in the
+        // order they were written, not by BM25.
+        boolean banded = sorted || afterRanking || scoring.best();
         String unbanded = banded ? ", -1 AS infino_band" : "";
         List<String> branches = new ArrayList<>();
         int k = window;
         // The greatest score a hit a band's ranked read cut off could have,
         // past the least of those it read: a band's hits share their bonus.
-        String bandFloorOf = "MIN(infino_bm25 + infino_bonus) OVER (PARTITION BY infino_band)";
+        String score = scoring.best() ? "GREATEST(infino_bm25, infino_bonus)" : "infino_bm25 + infino_bonus";
+        String bandFloorOf = "MIN(" + score + ") OVER (PARTITION BY infino_band)";
         if (text == null) {
             branches.add(
                 "SELECT " + hit + ", 0.0 AS infino_bm25, " + bonus + " AS infino_bonus, " + rowId + " AS infino_row" + unbanded + " FROM " + q.from() + joins + " WHERE " + where
@@ -2314,13 +2328,15 @@ public final class InfinoSearch {
                 for (Bonus b : scoring.bonuses()) {
                     maxBonus += Math.max(0, b.values().stream().mapToDouble(Double::doubleValue).max().orElse(0));
                 }
-                bandFloorOf = "MIN(infino_bm25) OVER (PARTITION BY infino_band) + " + InfinoQueryTranslator.scoreLiteral(maxBonus);
+                String least = "MIN(infino_bm25) OVER (PARTITION BY infino_band)";
+                String most = InfinoQueryTranslator.scoreLiteral(maxBonus);
+                bandFloorOf = scoring.best() ? "GREATEST(" + least + ", " + most + ")" : least + " + " + most;
                 branches.add(
                     "SELECT " + hit + ", score AS infino_bm25, " + bonus + " AS infino_bonus, " + rowId + " AS infino_row" + (banded ? ", 0 AS infino_band" : "") + " FROM "
                         + q.rankedFrom(text, window) + joins + " WHERE " + ranked
                 );
             } else {
-                k = sorted || afterRanking ? window : fetch;
+                k = banded ? window : fetch;
                 for (int i = 0; i < sums.size(); i++) {
                     // The band around this sum: from halfway to the one below, to halfway to the one above.
                     List<String> band = new ArrayList<>();
@@ -2352,7 +2368,7 @@ public final class InfinoSearch {
         // they were written, as stock orders them by their place in the index.
         String order = "score " + (scoring.ascending() ? "ASC" : "DESC") + ", " + tieOrder;
         if (!banded) {
-            return "SELECT " + String.join(", ", names) + ", infino_bm25 + infino_bonus AS score FROM (" + union + ") AS infino_scored ORDER BY " + order + " LIMIT " + fetch;
+            return "SELECT " + String.join(", ", names) + ", " + score + " AS score FROM (" + union + ") AS infino_scored ORDER BY " + order + " LIMIT " + fetch;
         }
         // A band whose ranked read came back full (or was narrowed after it,
         // so may have been) cut hits scoring no more than its least. A
@@ -2365,7 +2381,7 @@ public final class InfinoSearch {
             ? ", CASE WHEN infino_band >= 0 AND infino_row = MIN(infino_row) OVER (PARTITION BY infino_band) THEN 1 ELSE 0 END AS infino_band_seen"
             : "";
         String bands = afterRanking ? ", SUM(infino_band_seen) OVER () AS " + SCORE_BANDS : "";
-        return "SELECT " + String.join(", ", names) + ", score, MAX(infino_band_floor) OVER () AS " + SCORE_FLOOR + bands + " FROM (SELECT *, infino_bm25 + infino_bonus AS score, "
+        return "SELECT " + String.join(", ", names) + ", score, MAX(infino_band_floor) OVER () AS " + SCORE_FLOOR + bands + " FROM (SELECT *, " + score + " AS score, "
             + bandFloor + " AS infino_band_floor" + seen + " FROM (" + union + ") AS infino_scored) AS infino_banded ORDER BY " + order + " LIMIT " + fetch;
     }
 
@@ -2890,21 +2906,66 @@ public final class InfinoSearch {
      * The response for a request over these indices: each index answers its
      * own page and aggregations, the pages merge in the request's order
      * (sort values, else score) and the aggregations reduce once, which is
-     * also where pipeline aggregations are computed.
+     * also where pipeline aggregations are computed. An index whose shards
+     * cannot build the aggregations answers nothing and is reported as a
+     * failed shard, as stock reports it ({@link InfinoSearchChecks#unaggregatable}),
+     * unless {@code allowPartial} is false ({@link #allowPartial}): then the
+     * search fails, as stock fails it.
      */
     static SearchResponse search(
         List<Index> indices,
         Function<Index, String> tableOf,
         Function<Index, InfinoAccess> accessOf,
         SearchSourceBuilder source,
+        boolean allowPartial,
         ScriptService scripts,
         long startNanos
     ) {
-        return search(indices, tableOf, accessOf, source, null, null, null, scripts, startNanos).response();
+        return search(indices, tableOf, accessOf, source, null, null, null, allowPartial, scripts, startNanos).response();
     }
 
-    /** A response and, for a scroll, the cursor it stopped at: the sort values of the last hit handed out from each index. */
-    record Searched(SearchResponse response, Map<Index, Object[]> after) {}
+    /**
+     * A response, the indices that answered it (those named, less any that
+     * failed), and, for a scroll, the cursor it stopped at: the sort values
+     * of the last hit handed out from each index.
+     */
+    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after) {}
+
+    /**
+     * Whether a search may answer when some of its shards fail: the request's
+     * {@code allow_partial_search_results}, else the cluster's
+     * {@code search.default_allow_partial_results}, as stock resolves it.
+     */
+    static boolean allowPartial(SearchRequest search, ClusterSettings settings) {
+        Boolean asked = search.allowPartialSearchResults();
+        if (asked != null) {
+            return asked;
+        }
+        return settings == null
+            ? SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS.getDefault(Settings.EMPTY)
+            : settings.get(SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS);
+    }
+
+    /** {@link #allowPartial(SearchRequest, ClusterSettings)} under this node's cluster settings. */
+    static boolean allowPartial(SearchRequest search) {
+        ClusterService clusters = InfinoServices.clusterService();
+        return allowPartial(search, clusters == null ? null : clusters.getClusterSettings());
+    }
+
+    /**
+     * Fail the search as stock fails it when its query phase ends with
+     * failed shards: when none answered, or when some failed and the search
+     * does not take a partial answer. The cause is the first failure's root
+     * cause, as stock reports it.
+     */
+    static void refuseFailures(int answered, List<ShardSearchFailure> failures, boolean allowPartial) {
+        if (answered > 0 && (failures.isEmpty() || allowPartial)) {
+            return;
+        }
+        ShardSearchFailure[] failed = failures.toArray(ShardSearchFailure[]::new);
+        Throwable cause = failed.length == 0 ? null : OpenSearchException.guessRootCauses(failed[0].getCause())[0];
+        throw new SearchPhaseExecutionException("query", answered == 0 ? "all shards failed" : "Partial shards failure", cause, failed);
+    }
 
     /**
      * Refuse a page past an index's {@code index.max_result_window}, as a
@@ -2942,7 +3003,7 @@ public final class InfinoSearch {
     }
 
     /** The buckets one request may build, as the cluster sets {@code search.max_buckets}. */
-    private static int maxBuckets() {
+    static int maxBuckets() {
         ClusterService clusters = InfinoServices.clusterService();
         return clusters == null
             ? MultiBucketConsumerService.DEFAULT_MAX_BUCKETS
@@ -2957,26 +3018,74 @@ public final class InfinoSearch {
      * now), {@code scrollId} what the response carries.
      */
     static Searched search(
-        List<Index> indices,
+        List<Index> named,
         Function<Index, String> tableOf,
         Function<Index, InfinoAccess> accessOf,
         SearchSourceBuilder source,
         Map<Index, Object[]> after,
         TotalHits total,
         String scrollId,
+        boolean allowPartial,
         ScriptService scripts,
         long startNanos
     ) {
-        checkResultWindow(indices, source, after != null);
+        checkResultWindow(named, source, after != null);
+        // An index whose shards cannot build the aggregations (one reads a text
+        // field without fielddata) fails, as each of its shards fails in stock;
+        // the others answer, and the response reports the failure. Each index
+        // stands for one shard here, as the response counts them.
+        List<Index> indices = new ArrayList<>(named.size());
+        List<ShardSearchFailure> failures = new ArrayList<>();
+        for (Index index : named) {
+            String why = InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index)));
+            if (why == null) {
+                indices.add(index);
+            } else {
+                failures.add(new ShardSearchFailure(new IllegalArgumentException(why), target(index)));
+            }
+        }
+        refuseFailures(indices.size(), failures, allowPartial);
         long now = System.currentTimeMillis();
         List<Page> pages = new ArrayList<>();
         List<InternalAggregations> aggs = new ArrayList<>();
         Collection<AggregationBuilder> builders = builders(source);
+        // A cardinality or percentiles result is built from the engine's exact
+        // values, and two indices' results cannot be merged into the exact one
+        // over both: over several indices such an aggregation is answered once,
+        // over every index's rows read as one (overAll), as the coordinating
+        // node answers it over default-mode shards (InfinoExactAggregation).
+        // An index the search reads no row of (the security plugin's own index)
+        // adds nothing to such an answer, so it takes no part in it: over one
+        // index that reads rows, each index answers its own, as for any other
+        // aggregation.
+        List<Index> read = new ArrayList<>();
+        for (Index index : indices) {
+            if (!accessOf.apply(index).readsNothing()) {
+                read.add(index);
+            }
+        }
+        Set<Index> reads = new HashSet<>(read);
+        List<AggregationBuilder> perIndexBuilders = new ArrayList<>();
+        List<AggregationBuilder> overAll = new ArrayList<>();
+        for (AggregationBuilder b : builders) {
+            if (read.size() > 1 && InfinoAggregationProcessor.needsExactValues(List.of(b))) {
+                overAll.add(b);
+            } else {
+                perIndexBuilders.add(b);
+            }
+        }
+        List<Plan> readPlans = new ArrayList<>();
+        // The rows the indices read match, each counted by its own aggregations
+        // below: the population of an aggregation over all of them (overAll).
+        long readTotal = 0;
         List<SortSpec> sorts = List.of();
         boolean terminatedEarly = false;
         for (Index index : indices) {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
+            if (reads.contains(index)) {
+                readPlans.add(plan);
+            }
             if (after != null && plan.ranksByScore()) {
                 throw new IllegalArgumentException(SCORE_SORT_SCROLL);
             }
@@ -2995,11 +3104,14 @@ public final class InfinoSearch {
             Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
             if (!builders.isEmpty()) {
                 InfinoAggregationProcessor.Counted counted = new InfinoAggregationProcessor(index).evaluate(
-                    builders,
+                    perIndexBuilders,
                     plan,
                     sharedTotal && !countWithAggs ? page.total() : null
                 );
                 aggs.add(counted.aggregations());
+                if (reads.contains(index)) {
+                    readTotal += counted.total();
+                }
                 if (countWithAggs) {
                     page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
                 }
@@ -3031,6 +3143,9 @@ public final class InfinoSearch {
         if (source.storedFields() != null && !source.storedFields().fetchFields()) {
             hits = withoutIds(hits);
         }
+        if (!overAll.isEmpty()) {
+            aggs.set(0, withOverAll(aggs.get(0), overAll, builders, read, readPlans, accessOf, readTotal));
+        }
         InternalAggregations reduced = null;
         if (!aggs.isEmpty()) {
             // The buckets are counted against search.max_buckets as a stock reduce
@@ -3050,14 +3165,55 @@ public final class InfinoSearch {
         SearchResponse response = new SearchResponse(
             sections,
             scrollId,
-            indices.size(),
+            named.size(),
             indices.size(),
             0,
             tookMillis,
-            ShardSearchFailure.EMPTY_ARRAY,
+            failures.toArray(ShardSearchFailure[]::new),
             SearchResponse.Clusters.EMPTY
         );
-        return new Searched(response, cursor);
+        return new Searched(response, indices, cursor);
+    }
+
+    /**
+     * {@code first}, the first index's aggregations, with each of
+     * {@code overAll} answered over the rows each of {@code indices} (those
+     * the search reads rows of) matches under its plan, of {@code plans},
+     * read as one ({@link InfinoAggregationProcessor#evaluateOver}), all in the
+     * order {@code builders} names them. No other index holds a part of those
+     * answers, so the reduce takes each as it is. {@code total} is the rows
+     * they match, as each index counted its own. Refused as over default-mode
+     * shards: with a top_hits under it, over an index read under a field or
+     * masking rule, or with a significant_terms over an index read under a
+     * document rule (see {@link InfinoExactAggregation#refuseRestrictedOverSeveral}).
+     * A document rule otherwise holds in each index's plan.
+     */
+    private static InternalAggregations withOverAll(
+        InternalAggregations first,
+        List<AggregationBuilder> overAll,
+        Collection<AggregationBuilder> builders,
+        List<Index> indices,
+        List<Plan> plans,
+        Function<Index, InfinoAccess> accessOf,
+        long total
+    ) {
+        List<String> names = new ArrayList<>(indices.size());
+        for (Index index : indices) {
+            names.add(index.getName());
+        }
+        for (AggregationBuilder b : overAll) {
+            InfinoExactAggregation.refuseTopHitsOverSeveral(b);
+            for (Index index : indices) {
+                InfinoExactAggregation.refuseRestrictedOverSeveral(b, index.getName(), accessOf.apply(index));
+            }
+        }
+        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total).aggregations();
+        List<InternalAggregation> ordered = new ArrayList<>(builders.size());
+        for (AggregationBuilder b : builders) {
+            InternalAggregation a = overAll.contains(b) ? answered.get(b.getName()) : first.get(b.getName());
+            ordered.add(a);
+        }
+        return InternalAggregations.from(ordered);
     }
 
     /**

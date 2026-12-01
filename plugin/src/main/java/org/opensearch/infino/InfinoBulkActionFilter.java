@@ -153,6 +153,15 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     private static final long DROPPED_PRIMARY_TERM = 0L;
     /** How long an update whose primary is not yet ready to take its writes waits before it is sent on again. */
     private static final TimeValue MERGE_WAIT = TimeValue.timeValueMillis(100);
+    /**
+     * How many tries of a proxy bulk may end with none of the items sent
+     * written while the bridge refuses them for a field their table's mapping
+     * does not hold yet ({@link InfinoDynamicMapping.NotMappedYet}); past that,
+     * such an item is answered with that refusal, a 429 the client sends
+     * again. A try that writes some of the items an earlier try refused does
+     * not count ({@link #write}).
+     */
+    private static final int NOT_MAPPED_TRIES = 3;
 
     private final Supplier<ClusterService> clusterService;
     private final InfinoTables tables;
@@ -1591,7 +1600,11 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * the thread that delivered the bulk; a write pool whose queue is full
      * refuses the bulk with 429, as a stock bulk's is. The fields the
      * documents add to the mapping are mapped before that, as a shard maps
-     * them ({@link InfinoDynamicMapping}).
+     * them ({@link InfinoDynamicMapping}). An item the bridge refused because
+     * its table's mapping did not hold one of its fields yet
+     * ({@link InfinoDynamicMapping.NotMappedYet}) goes round again, its
+     * fields mapped first, while the tries {@link #NOT_MAPPED_TRIES} allows
+     * last.
      */
     static void serve(
         BulkRequest bulk,
@@ -1603,19 +1616,102 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         ActionListener<BulkResponse> client
     ) {
         long start = System.nanoTime();
+        // Every try's waits for a mapping end at the bulk's own timeout, counted from its start.
+        long deadline = start + bulk.timeout().nanos();
         ActionListener<BulkResponse> listener = refreshing(bulk.getRefreshPolicy(), answered, infino.values(), tables, client);
-        InfinoServices.fork(ThreadPool.Names.WRITE, listener::onFailure, () -> {
+        Attempt attempt = (part, partConcrete, partAnswered, made, then) -> InfinoServices.fork(ThreadPool.Names.WRITE, then::onFailure, () -> {
             // The fields the documents add are mapped first, as a shard maps them, so
             // each table is declared from the mapping that holds them before its rows land.
-            BulkItemResponse[] items = answered.clone();
+            BulkItemResponse[] items = partAnswered.clone();
             InfinoDynamicMapping.apply(
-                bulk,
-                concrete,
+                part,
+                partConcrete,
                 infino,
                 items,
-                ActionListener.wrap(mapped -> stageAndSubmit(bulk, concrete, mapped, items, writes, tables, listener, start), listener::onFailure)
+                made,
+                deadline,
+                ActionListener.wrap(mapped -> stageAndSubmit(part, partConcrete, mapped, items, writes, tables, then, start), then::onFailure)
             );
         });
+        write(bulk, concrete, answered, Map.of(), NOT_MAPPED_TRIES, false, start, attempt, listener);
+    }
+
+    /**
+     * One try of a bulk's items ({@link #serve}): their new fields mapped
+     * first, then written, each item answered in its slot of {@code bulk},
+     * or the whole failed. {@code answered} holds the items answered before
+     * any write, and {@code made}, by slot, the document an update made on
+     * the try before ({@link InfinoDynamicMapping#apply}).
+     */
+    @FunctionalInterface
+    interface Attempt {
+        void write(BulkRequest bulk, List<String> concrete, BulkItemResponse[] answered, Map<Integer, String> made, ActionListener<BulkResponse> listener);
+    }
+
+    /**
+     * Write {@code bulk} by {@code attempt}, and send again, as a bulk of
+     * their own in their order, the items refused for a field not mapped yet
+     * ({@link InfinoDynamicMapping.NotMappedYet}) while {@code tries} allows;
+     * each answer goes back to its item's slot. Past the last try such an
+     * item is answered with that refusal, a 429 the client sends again.
+     *
+     * <p>A try of items sent {@code again} that writes some of them does not
+     * count against {@code tries}. The later writes of an id an update was
+     * refused for are refused with it, unwritten ({@link InfinoWriter#heldBack}),
+     * so a bulk of updates of one id that each add a field maps one update's
+     * fields per try: each try writes one of them, and every update of the
+     * chain lands, in the bulk's order. Each such try leaves fewer items to
+     * send, so the tries still end; a try that writes none of them counts.
+     */
+    static void write(
+        BulkRequest bulk,
+        List<String> concrete,
+        BulkItemResponse[] answered,
+        Map<Integer, String> made,
+        int tries,
+        boolean again,
+        long start,
+        Attempt attempt,
+        ActionListener<BulkResponse> listener
+    ) {
+        attempt.write(bulk, concrete, answered, made, ActionListener.wrap(response -> {
+            BulkItemResponse[] items = response.getItems();
+            List<Integer> slots = new ArrayList<>();
+            Map<Integer, String> documents = new HashMap<>();
+            for (int slot = 0; slot < items.length; slot++) {
+                BulkItemResponse item = items[slot];
+                if (item != null
+                    && item.isFailed()
+                    && ExceptionsHelper.unwrapCause(item.getFailure().getCause()) instanceof InfinoDynamicMapping.NotMappedYet refused) {
+                    if (refused.document() != null) {
+                        documents.put(slots.size(), refused.document());
+                    }
+                    slots.add(slot);
+                }
+            }
+            // A try that wrote some of the items an earlier try refused leaves the tries as they were.
+            int left = again && slots.size() < items.length ? tries : tries - 1;
+            if (slots.isEmpty() || left < 1) {
+                listener.onResponse(response);
+                return;
+            }
+            log.debug("[infino] {} items of a bulk wait for their fields to be mapped and go again", slots.size());
+            List<String> partConcrete = new ArrayList<>(slots.size());
+            for (int slot : slots) {
+                partConcrete.add(concrete.get(slot));
+            }
+            write(
+                partOf(bulk, slots),
+                partConcrete,
+                new BulkItemResponse[slots.size()],
+                documents,
+                left,
+                true,
+                start,
+                attempt,
+                slotted(bulk, concrete, slots, items, new AtomicInteger(1), start, listener)
+            );
+        }, listener::onFailure));
     }
 
     /**

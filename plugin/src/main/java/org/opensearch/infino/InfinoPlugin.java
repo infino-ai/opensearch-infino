@@ -257,8 +257,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * How long a read on the hosted service may be answered from a snapshot
      * taken before a write. A refresh waits this long after the last write it
      * covers before it returns, so the search after it sees the writes, as
-     * {@code refresh=true} and {@code wait_for} promise. Zero waits for
-     * nothing. The node's own storage reads every write at once and never waits.
+     * {@code refresh=true} and {@code wait_for} promise. A get or multi-get
+     * of a document written within it reads the write from memory, or waits
+     * for the rest of it ({@link InfinoReadWindow}). Zero waits for nothing.
+     * The node's own storage reads every write at once and never waits.
      */
     public static final Setting<TimeValue> PLATFORM_READ_WINDOW = Setting.timeSetting(
         "infino.platform.read_window",

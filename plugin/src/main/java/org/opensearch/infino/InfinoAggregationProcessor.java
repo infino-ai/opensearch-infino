@@ -11,6 +11,9 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Rounding;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
@@ -67,6 +70,7 @@ import org.opensearch.search.aggregations.bucket.range.InternalDateRange;
 import org.opensearch.search.aggregations.bucket.range.InternalRange;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregator;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.LongTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
@@ -109,19 +113,23 @@ import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -177,6 +185,14 @@ public class InfinoAggregationProcessor {
      * about fifteen hundred.
      */
     private static final int MAX_GROUPS_PICKED_HERE = 1_000;
+
+    /**
+     * The most distinct values of a keyword column read across to be kept by
+     * a terms level's include/exclude here ({@link #filteredValueCounts});
+     * past it the level's statement tests the pattern instead.
+     */
+    private static final int MAX_VALUES_FILTERED_HERE = 100_000;
+
     /** The alias the request's total takes when it is read beside the root metrics. */
     private static final String TOTAL_ALIAS = "request_total";
     /** Parent buckets a nested grouped level is restricted to; past this the key list is not worth a predicate. */
@@ -199,6 +215,9 @@ public class InfinoAggregationProcessor {
     private static final String UNMAPPED_DATE_TYPE = "Timestamp(ms, \"UTC\")";
     /** How bucket keys are printed when the request names no format. */
     private static final String DEFAULT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
+
+    /** An hour in milliseconds: what a daylight-saving change adds to a date bucket at most. */
+    private static final long HOUR_MILLIS = 3_600_000L;
     /** The t-digest compression OpenSearch uses when the request names none. */
     private static final double DEFAULT_TDIGEST_COMPRESSION = 100.0;
     /** A percentiles metric's significant digits when it uses the t-digest method, not HDR. */
@@ -216,9 +235,13 @@ public class InfinoAggregationProcessor {
     /** Stand-in for a missing key in a tuple's string form. */
     private static final String NULL_KEY = "\u0000";
     /** The column of {@link #unionOf} naming which shard's table a row came from. */
-    private static final String SHARD_COLUMN = "_infino_shard";
+    static final String SHARD_COLUMN = "_infino_shard";
+    /** The column of {@link #unionOf} holding the name of the index a row's table backs: its {@code _index}. */
+    private static final String INDEX_COLUMN = "_infino_index";
     /** The alias of {@link #unionOf}'s relation. */
     private static final String UNION_ALIAS = "_infino_shards";
+    /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
+    private static final String UNION_AS = " AS " + quoteIdent(UNION_ALIAS);
     /** The alias of a significant_terms level's background rows. */
     private static final String BACKGROUND_ALIAS = "_infino_background";
     /** What separates a field's name from the name of one of its per-document figures ({@link Values#figure}). */
@@ -314,11 +337,12 @@ public class InfinoAggregationProcessor {
     /** Most distinct values a background is read whole for (see {@link #wholeTableBackground}). */
     private static final int MAX_BACKGROUND_VALUES = 10_000;
     /**
-     * Columns, by table and column, whose value counts came back past
-     * {@link #MAX_BACKGROUND_VALUES} lately. The engine counts every value
-     * before the bridge sees there are too many, so a background on such a
-     * column is read by the statements alone until the entry expires, rather
-     * than paying that count again on every request.
+     * Columns, by table, column and the most values asked for, whose value
+     * counts came back past that many, or too long to carry across, lately
+     * ({@link #narrowValueCounts}).
+     * The engine counts every value before the bridge sees there are too
+     * many, so a read of such a column is left to the statements until the
+     * entry expires, rather than paying that count again on every request.
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -349,13 +373,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         String column = s.source.column();
-        String wide = s.table + "\u0000" + column;
-        if (WIDE_COLUMNS.get(wide) != null) {
-            return null;
-        }
-        List<Map<String, Object>> rows = InfinoNative.valueCounts(s.table, column, MAX_BACKGROUND_VALUES);
+        List<Map<String, Object>> rows = narrowValueCounts(s.table, column, MAX_BACKGROUND_VALUES);
         if (rows == null) {
-            WIDE_COLUMNS.put(wide, Boolean.TRUE);
             return null;
         }
         long size = 0;
@@ -372,6 +391,24 @@ public class InfinoAggregationProcessor {
         bg.counts.putAll(counts);
         bg.complete = true;
         return bg;
+    }
+
+    /**
+     * A column's value counts ({@link InfinoNative#valueCounts}) when it has
+     * at most {@code maxRows} values; null when it has more (or they are too
+     * long to carry across, {@link InfinoNative#valueCounts}), and without
+     * asking the engine again while {@link #WIDE_COLUMNS} remembers it so.
+     */
+    private static List<Map<String, Object>> narrowValueCounts(String table, String column, int maxRows) {
+        String wide = table + "\u0000" + column + "\u0000" + maxRows;
+        if (WIDE_COLUMNS.get(wide) != null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = InfinoNative.valueCounts(table, column, maxRows);
+        if (rows == null) {
+            WIDE_COLUMNS.put(wide, Boolean.TRUE);
+        }
+        return rows;
     }
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
@@ -442,7 +479,19 @@ public class InfinoAggregationProcessor {
      */
     Counted evaluate(Collection<AggregationBuilder> builders, Plan plan, Long total) {
         Translation q = plan.query();
-        return evaluate(builders, plan, List.of(plan.table()), q.from(), q.where(), predicates(plan), () -> InfinoSearch.count(plan.table(), q), q, shardOfMany, total);
+        return evaluate(
+            builders,
+            plan,
+            plan.cols(),
+            List.of(plan.table()),
+            q.from(),
+            q.where(),
+            predicates(plan),
+            () -> InfinoSearch.count(plan.table(), q),
+            q,
+            shardOfMany,
+            total
+        );
     }
 
     /**
@@ -453,29 +502,298 @@ public class InfinoAggregationProcessor {
      * values, which cannot be merged from the shards' parts; the
      * coordinating node answers such an aggregation once this way (see
      * {@link InfinoExactAggregation}). {@code plan} is the first shard's,
-     * which the aggregations are planned against.
+     * whose access and time the aggregations are planned under; they read
+     * the columns of every plan ({@link #columnsOver}). {@code shardIndices}
+     * names the index of each plan's table, which an aggregation on
+     * {@code _index} reads per row. {@code total} is the number of rows the
+     * union holds when the caller has counted them already (each plan's own
+     * count, added up), else null: each plan then counts its own, when the
+     * count is needed.
      */
-    Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans) {
-        String from = unionOf(shardPlans);
+    Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
+        // The aggregations read every plan's columns, and _index from the
+        // union's own column rather than as the first plan's name.
+        Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
+        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols));
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
             shardTables.add(p.table());
         }
         Function<QueryBuilder, String> predicates = qb -> perShard(qb, shardPlans);
-        Supplier<Long> counter = () -> asLong(oneRow("SELECT COUNT(*) AS c FROM " + from).get("c"));
+        // Uncounted, each plan counts its own rows, as a search of each index
+        // would: a count over the union would read every branch's columns.
+        Supplier<Long> counter = total != null ? () -> total : () -> {
+            long sum = 0;
+            for (Plan p : shardPlans) {
+                sum += InfinoSearch.count(p.table(), p.query());
+            }
+            return sum;
+        };
+        cols.put(INDEX_COLUMN, new Column(INDEX_COLUMN, "str", false, false));
         // One answer for the whole index: each terms level at its final size.
-        return evaluate(builders, plan, shardTables, from, InfinoQueryTranslator.ALL, predicates, counter, null, false, null);
+        return evaluate(builders, plan, cols, shardTables, from, InfinoQueryTranslator.ALL, predicates, counter, null, false, null);
+    }
+
+    /**
+     * The columns aggregations over several plans' tables read as one
+     * ({@link #unionOf}) are planned against: every column any of the plans
+     * has. A field one index does not map is then read from the indices that
+     * map it, as stock reads a field unmapped in some of the indices it
+     * searches; planned against one plan's columns, the field read as
+     * unmapped in all of them and the answer came back empty.
+     *
+     * <p>A field the aggregations read that two of the tables hold as
+     * different kinds of value (a keyword in one, a number in the other; a
+     * long and a double) is refused: stock answers each index by its own
+     * mapping and merges the parts by value type, so a cardinality counts a
+     * keyword "5" and a long 5 as two values, while the union holds one type.
+     * Integers of any width are one kind, as stock reads them all as longs.
+     * Such a column is left out, so a script cannot read it either.
+     *
+     * <p>A field every table holds as numbers, of different kinds (a long in
+     * one, a float or double in another), is read as doubles instead, as
+     * stock merges such parts: a terms level's long keys become double keys,
+     * and a percentile reads every value as a double. Only an aggregation
+     * keyed on the exact value of each kind is refused on it: a cardinality,
+     * which counts a long 5 and a double 5.0 as two values, and a composite.
+     * A field some document of each table gives several values of, as longs
+     * in one and doubles in another, is refused: its list column cannot be
+     * read as doubles, and without it a metric would leave out every
+     * document that gave the field several values.
+     *
+     * <p>A field that names different columns in different tables (a field
+     * renamed in one index, with an alias under its old name; an alias to
+     * one field here and to another there), or that one table maps and
+     * another does not while holding the column it reads, is refused
+     * whatever its kind. The union carries one column per name, so the
+     * field would read one table's values and nothing, or a column that
+     * does not exist, for the others; stock reads each index's own column.
+     */
+    static Map<String, Column> columnsOver(Collection<AggregationBuilder> builders, List<Plan> plans, List<String> indices) {
+        Map<String, Column> cols = new LinkedHashMap<>();
+        Set<String> mixed = new HashSet<>();
+        Set<String> apart = new HashSet<>();
+        List<Map<String, Column>> each = new ArrayList<>(plans.size());
+        List<Set<String>> held = new ArrayList<>(plans.size());
+        for (Plan p : plans) {
+            each.add(p.cols());
+            Set<String> names = new HashSet<>();
+            held.add(names);
+            // Keyed as the plan keys them, by field: a keyword multi-field
+            // (user.keyword) and a field alias name a column under their own key.
+            for (Map.Entry<String, Column> e : p.cols().entrySet()) {
+                names.add(e.getValue().name());
+                Column seen = cols.putIfAbsent(e.getKey(), e.getValue());
+                if (seen == null) {
+                    continue;
+                }
+                if (!seen.name().equals(e.getValue().name())) {
+                    apart.add(e.getKey());
+                } else if (!sameKind(seen, e.getValue())) {
+                    mixed.add(e.getKey());
+                }
+            }
+        }
+        // The union carries one column per name. A key one table lacks while
+        // that table holds its column under another key (user.keyword where
+        // the field is a plain keyword; an alias one index does not map)
+        // would read that table's values, which stock reads as unmapped.
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            for (int i = 0; i < each.size(); i++) {
+                if (!each.get(i).containsKey(e.getKey()) && held.get(i).contains(e.getValue().name())) {
+                    apart.add(e.getKey());
+                }
+            }
+        }
+        Set<String> numbers = new HashSet<>();
+        for (String name : mixed) {
+            String list = cols.get(name).name() + InfinoQueryTranslator.LIST_SUFFIX;
+            if (!apart.contains(name) && numbersOnly(name, each) && !mixed.contains(list)) {
+                numbers.add(name);
+            }
+        }
+        refuseMixed(builders, plans, indices, cols, mixed, numbers, apart);
+        for (String name : numbers) {
+            cols.put(name, asDouble(cols.get(name)));
+        }
+        mixed.removeAll(numbers);
+        cols.keySet().removeAll(mixed);
+        cols.keySet().removeAll(apart);
+        return cols;
+    }
+
+    /**
+     * Whether every table of {@code tables} that has column {@code name}
+     * holds numbers in it, one value or several alike: read as doubles, one
+     * union column carries them all.
+     */
+    static boolean numbersOnly(String name, List<Map<String, Column>> tables) {
+        Column first = null;
+        for (Map<String, Column> cols : tables) {
+            Column c = cols.get(name);
+            if (c == null) {
+                continue;
+            }
+            if (!c.isNumeric() || c.fts() || c.vector()) {
+                return false;
+            }
+            if (first == null) {
+                first = c;
+            } else if (!Objects.equals(first.elem(), c.elem())) {
+                return false;
+            }
+        }
+        return first != null;
+    }
+
+    /**
+     * The key of {@code cols} an aggregation on {@code field} reads, as
+     * {@link InfinoSearch#columnFor} finds it: the field's own, else for
+     * {@code name.keyword} the string field {@code name}'s.
+     */
+    private static String keyOf(Map<String, Column> cols, String field) {
+        if (!cols.containsKey(field) && field.endsWith(".keyword")) {
+            String base = field.substring(0, field.length() - ".keyword".length());
+            Column c = cols.get(base);
+            if (c != null && c.isString()) {
+                return base;
+            }
+        }
+        return field;
+    }
+
+    /** {@code c} read as doubles, of no narrower mapping type. */
+    private static Column asDouble(Column c) {
+        return new Column(
+            c.name(),
+            "f64",
+            c.fts(),
+            c.vector(),
+            c.mask(),
+            c.dateFormat(),
+            c.elem(),
+            c.similarity(),
+            c.otherSimilarity(),
+            c.ranged(),
+            null
+        );
+    }
+
+    /** Whether two tables' columns of one field hold the same kind of value, which one union column can carry for both. */
+    static boolean sameKind(Column a, Column b) {
+        return a.type().equals(b.type())
+            && Objects.equals(a.elem(), b.elem())
+            && a.fts() == b.fts()
+            && Objects.equals(a.fieldType(), b.fieldType());
+    }
+
+    /**
+     * Refuses an aggregation of {@code builders}, at any depth, whose field
+     * is of {@code mixed} (see {@link #columnsOver}) or is one a plan's table
+     * does not serve. A field of {@code numbers}, read as doubles, is refused
+     * only to an aggregation keyed on each kind's exact value. A field of
+     * {@code apart}, which the tables do not map to one column, is refused
+     * to every aggregation. A range field in every table is left to
+     * {@link InfinoRangeField}, which reads each table's ranges; one that
+     * some tables map as a range and others do not is refused.
+     */
+    private static void refuseMixed(
+        Collection<AggregationBuilder> builders,
+        List<Plan> plans,
+        List<String> indices,
+        Map<String, Column> cols,
+        Set<String> mixed,
+        Set<String> numbers,
+        Set<String> apart
+    ) {
+        for (AggregationBuilder b : builders) {
+            List<String> fields = new ArrayList<>();
+            if (b instanceof ValuesSourceAggregationBuilder<?> v && v.field() != null) {
+                fields.add(v.field());
+            }
+            if (b instanceof CompositeAggregationBuilder c) {
+                for (CompositeValuesSourceBuilder<?> s : c.sources()) {
+                    if (s.field() != null) {
+                        fields.add(s.field());
+                    }
+                }
+            }
+            for (String field : fields) {
+                if (InfinoIndexField.NAME.equals(field)) {
+                    continue;
+                }
+                int ranged = 0;
+                for (Plan p : plans) {
+                    if (InfinoNative.rangeField(p.table(), field) != null) {
+                        ranged++;
+                    }
+                }
+                if (ranged == plans.size()) {
+                    // A range field has no column of its own; InfinoRangeField reads every table's ranges.
+                    continue;
+                }
+                if (ranged > 0) {
+                    throw mixedTypes(b, field, indices);
+                }
+                for (Plan p : plans) {
+                    refuseUnserved("aggregation [" + b.getName() + "]", p.table(), field);
+                }
+                String key = keyOf(cols, field);
+                if (apart.contains(key)) {
+                    throw new Unsupported(
+                        "aggregation [" + b.getName() + "] on [" + field + "] over several indices that do not map it to the same field is not served"
+                    );
+                }
+                boolean asDoubles = numbers.contains(key)
+                    && !(b instanceof CardinalityAggregationBuilder)
+                    && !(b instanceof CompositeAggregationBuilder);
+                if (mixed.contains(key) && !asDoubles) {
+                    throw mixedTypes(b, field, indices);
+                }
+            }
+            refuseMixed(b.getSubAggregations(), plans, indices, cols, mixed, numbers, apart);
+        }
+    }
+
+    /**
+     * The refusal of {@code b} on {@code field}, which {@code indices} map as
+     * different types, naming each type and the indices that map it so.
+     */
+    private static Unsupported mixedTypes(AggregationBuilder b, String field, List<String> indices) {
+        Map<String, List<String>> byType = new LinkedHashMap<>();
+        ClusterService clusters = InfinoServices.clusterService();
+        if (clusters != null) {
+            Metadata metadata = clusters.state().metadata();
+            // Sorted, so the message names the types in the same order on every run.
+            for (String index : new TreeSet<>(indices)) {
+                IndexMetadata md = metadata.index(index);
+                Map<String, Object> mapped = md == null ? null : InfinoSearchChecks.field(InfinoSearchChecks.properties(md.mapping()), field);
+                if (mapped != null) {
+                    byType.computeIfAbsent(String.valueOf(mapped.get("type")), t -> new ArrayList<>()).add(index);
+                }
+            }
+        }
+        List<String> named = new ArrayList<>();
+        for (Map.Entry<String, List<String>> e : byType.entrySet()) {
+            named.add("[" + e.getKey() + "] in " + e.getValue());
+        }
+        return new Unsupported(
+            "aggregation [" + b.getName() + "] on [" + field + "] over several indices that map it as different types is not served"
+                + (named.size() > 1 ? ": " + String.join(", ", named) : "")
+        );
     }
 
     /**
      * The aggregations over {@code from WHERE where}. When the count is
      * needed it comes from a top terms level's own groups if the relation is
      * the plan's own query ({@code own}, null when it is not; see
-     * {@link #totalFromTopTerms}), else from {@code counter}.
+     * {@link #totalFromTopTerms}), else from {@code counter}. The
+     * aggregations are planned against {@code cols}.
      */
     private Counted evaluate(
         Collection<AggregationBuilder> builders,
         Plan plan,
+        Map<String, Column> cols,
         List<String> tables,
         String from,
         String where,
@@ -491,7 +809,7 @@ public class InfinoAggregationProcessor {
         List<Spec> specs = new ArrayList<>();
         int position = 0;
         for (AggregationBuilder b : builders) {
-            specs.add(Spec.of(b, plan.cols(), plan.table(), predicates, plan.access(), position++, shardSized, plan.nowMillis()));
+            specs.add(Spec.of(b, cols, plan.table(), tables, predicates, plan.access(), position++, shardSized, plan.nowMillis()));
         }
         // A metric over a field some document gives several values reads each
         // document's figures over them, joined in once for the whole request.
@@ -514,6 +832,9 @@ public class InfinoAggregationProcessor {
             }
             if (total == null) {
                 total = own == null ? null : totalFromTopTerms(spec, own);
+            } else if (own != null) {
+                // The total is known; a later filtered level still reads its kept groups so.
+                filteredTopTerms(spec, own);
             }
             if (total == null) {
                 total = counter.get();
@@ -567,34 +888,143 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * The columns of {@link #unionOf} that {@code builders} read, at any
+     * depth, planned against {@code cols}: each field's column and, where some
+     * document gives the field several values, its list column, with the id
+     * column a metric over such a field joins on. Null when an aggregation
+     * reads what is not told apart here (a script, a query of its own such as
+     * a filter or a significant_terms background, several sources): the union
+     * then carries every column. Over many indices of many fields the union is
+     * otherwise a statement of indices times fields columns to parse and plan.
+     */
+    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols) {
+        Set<String> read = new HashSet<>();
+        read.add(InfinoQueryTranslator.OSID);
+        return columnsRead(builders, cols, read) ? read : null;
+    }
+
+    /** Adds to {@code read} the columns {@code builders} read; false when one reads what is not told apart. */
+    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, Set<String> read) {
+        for (AggregationBuilder b : builders) {
+            List<String> fields = new ArrayList<>();
+            if (b instanceof SignificantTermsAggregationBuilder st && st.backgroundFilter() != null) {
+                return false;
+            }
+            if (b instanceof ValuesSourceAggregationBuilder<?> v) {
+                if (v.script() != null) {
+                    return false;
+                }
+                if (v.field() != null) {
+                    fields.add(v.field());
+                }
+            } else if (b instanceof CompositeAggregationBuilder c) {
+                for (CompositeValuesSourceBuilder<?> source : c.sources()) {
+                    if (source.script() != null) {
+                        return false;
+                    }
+                    if (source.field() != null) {
+                        fields.add(source.field());
+                    }
+                }
+            } else {
+                return false;
+            }
+            for (String field : fields) {
+                if (InfinoIndexField.NAME.equals(field)) {
+                    continue; // the union's own column
+                }
+                Column c = InfinoSearch.columnFor(cols, field);
+                if (c == null) {
+                    // A range field has no column of its own: its bounds' columns are read.
+                    Column from = cols.get(field + "." + InfinoRangeField.FROM);
+                    Column to = cols.get(field + "." + InfinoRangeField.TO);
+                    if (from == null || to == null) {
+                        return false; // not told apart here (an alias of a range field, or no table maps it)
+                    }
+                    for (Column bound : List.of(from, to)) {
+                        read.add(bound.name());
+                        Column boundList = InfinoQueryTranslator.listOf(cols, bound);
+                        if (boundList != null) {
+                            read.add(boundList.name());
+                        }
+                    }
+                    continue;
+                }
+                read.add(c.name());
+                Column list = c.isList() ? null : InfinoQueryTranslator.listOf(cols, c);
+                if (list != null) {
+                    read.add(list.name());
+                }
+            }
+            if (!columnsRead(b.getSubAggregations(), cols, read)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * The rows of each plan's relation, every column any of the tables has
      * but vectors (which no aggregation reads), as one relation: a column a
-     * table lacks is null in its rows, and {@link #SHARD_COLUMN} says which
-     * plan a row came from.
+     * table lacks is null in its rows, typed as the column ({@link #nullOf}),
+     * {@link #SHARD_COLUMN} says which plan a row came from, and
+     * {@link #INDEX_COLUMN} holds its index's name, of {@code indices} (one
+     * per plan).
      */
-    static String unionOf(List<Plan> plans) {
+    static String unionOf(List<Plan> plans, List<String> indices) {
+        return unionOf(plans, indices, null);
+    }
+
+    /** {@link #unionOf(List, List)} carrying only the columns of {@code only} (see {@link #columnsRead}); every column when it is null. */
+    static String unionOf(List<Plan> plans, List<String> indices, Set<String> only) {
         Map<String, Column> all = new LinkedHashMap<>();
         List<Map<String, Column>> each = new ArrayList<>();
         for (Plan p : plans) {
             Map<String, Column> cols = InfinoNative.columns(p.table());
             each.add(cols);
             for (Column c : cols.values()) {
-                if (!c.vector()) {
+                if (!c.vector() && (only == null || only.contains(c.name()))) {
                     all.putIfAbsent(c.name(), c);
                 }
             }
+        }
+        // A field the tables hold as numbers of different kinds is read as doubles (see columnsOver).
+        Set<String> doubles = new HashSet<>();
+        for (Map<String, Column> cols : each) {
+            for (Column c : cols.values()) {
+                Column seen = all.get(c.name());
+                if (seen != null && !sameKind(seen, c) && numbersOnly(c.name(), each)) {
+                    doubles.add(c.name());
+                }
+            }
+        }
+        for (String name : doubles) {
+            all.put(name, asDouble(all.get(name)));
         }
         List<String> branches = new ArrayList<>();
         for (int i = 0; i < plans.size(); i++) {
             List<String> select = new ArrayList<>();
             select.add(i + " AS " + quoteIdent(SHARD_COLUMN));
+            select.add(literal(indices.get(i)) + " AS " + quoteIdent(INDEX_COLUMN));
             for (String name : all.keySet()) {
-                select.add(each.get(i).containsKey(name) ? quoteIdent(name) : "NULL AS " + quoteIdent(name));
+                String held = doubles.contains(name) ? "CAST(" + quoteIdent(name) + " AS DOUBLE)" : quoteIdent(name);
+                select.add((each.get(i).containsKey(name) ? held : nullOf(all.get(name))) + " AS " + quoteIdent(name));
             }
             Translation q = plans.get(i).query();
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
         }
-        return "(" + String.join(" UNION ALL ", branches) + ") AS " + quoteIdent(UNION_ALIAS);
+        return "(" + String.join(" UNION ALL ", branches) + ")" + UNION_AS;
+    }
+
+    /**
+     * A null of {@code c}'s type, which a table without the column gives in
+     * {@link #unionOf}. An untyped null in the union's first branch would type
+     * the column as null, which a numeric function such as a percentile
+     * refuses to read.
+     */
+    private static String nullOf(Column c) {
+        SqlType type = InfinoScriptTranslator.typeOf(c);
+        return type == SqlType.UNKNOWN ? "NULL" : Source.unmapped(c.name(), type).expr();
     }
 
     /**
@@ -646,6 +1076,13 @@ public class InfinoAggregationProcessor {
      * multi-valued field's values per document.
      */
     static String perDocument(String from, Collection<Source> fields) {
+        List<String> key = documentKey(from);
+        List<String> docs = new ArrayList<>(key.size());
+        List<String> docsAs = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            docs.add(FIGURE_DOC + j);
+            docsAs.add(key.get(j) + " AS " + FIGURE_DOC + j);
+        }
         StringBuilder select = new StringBuilder("SELECT " + METRIC_DOCS + ".*");
         StringBuilder joins = new StringBuilder();
         List<String> done = new ArrayList<>();
@@ -671,12 +1108,44 @@ public class InfinoAggregationProcessor {
                 computed.add(figure.getValue() + " AS " + v.figure(figure.getKey()));
                 select.append(", ").append(alias).append('.').append(v.figure(figure.getKey()));
             }
-            String values = "SELECT " + InfinoQueryTranslator.OSID + " AS " + FIGURE_DOC + ", unnest(" + v.each(s.expr()) + ") AS " + FIGURE_VALUE + " FROM "
-                + quoteIdent(v.table());
-            joins.append(" LEFT JOIN (SELECT " + FIGURE_DOC + ", " + String.join(", ", computed) + " FROM (" + values + ") GROUP BY " + FIGURE_DOC + ") " + alias)
-                .append(" ON " + alias + "." + FIGURE_DOC + " = " + METRIC_DOCS + "." + InfinoQueryTranslator.OSID);
+            // Over one table its every row; over several read as one, the union's rows, each table's own.
+            String values = "SELECT " + String.join(", ", docsAs) + ", unnest(" + v.each(s.expr()) + ") AS " + FIGURE_VALUE + " FROM "
+                + (v.table() == null ? from : quoteIdent(v.table()));
+            joins.append(
+                " LEFT JOIN (SELECT " + String.join(", ", docs) + ", " + String.join(", ", computed) + " FROM (" + values + ") GROUP BY "
+                    + String.join(", ", docs) + ") " + alias
+            ).append(" ON " + sameDocument(alias, docs, METRIC_DOCS, key));
         }
-        return "(" + select + " FROM " + from + " " + METRIC_DOCS + joins + ")";
+        // Still the union's rows, under its alias, so what reads them tells its documents apart the same way.
+        return "(" + select + " FROM " + aliased(from, METRIC_DOCS) + joins + ")" + (isUnion(from) ? UNION_AS : "");
+    }
+
+    /**
+     * The columns naming one document of {@code from}: its id, and over
+     * several tables read as one ({@link #unionOf}) the table it came from
+     * too, as one id can name a document of each index.
+     */
+    static List<String> documentKey(String from) {
+        return isUnion(from) ? List.of(quoteIdent(SHARD_COLUMN), InfinoQueryTranslator.OSID) : List.of(InfinoQueryTranslator.OSID);
+    }
+
+    /** {@code left.leftCols[j] = right.rightCols[j]} for every j: the same document on both sides. */
+    private static String sameDocument(String left, List<String> leftCols, String right, List<String> rightCols) {
+        List<String> eq = new ArrayList<>(leftCols.size());
+        for (int j = 0; j < leftCols.size(); j++) {
+            eq.add(left + "." + leftCols.get(j) + " = " + right + "." + rightCols.get(j));
+        }
+        return String.join(" AND ", eq);
+    }
+
+    /** Whether {@code from} is several tables read as one ({@link #unionOf}). */
+    static boolean isUnion(String from) {
+        return from.endsWith(UNION_AS);
+    }
+
+    /** {@code from} read under {@code alias}: a table's name, or the union under that alias in place of its own. */
+    static String aliased(String from, String alias) {
+        return (isUnion(from) ? from.substring(0, from.length() - UNION_AS.length()) : from) + " " + alias;
     }
 
     /**
@@ -687,14 +1156,18 @@ public class InfinoAggregationProcessor {
      * over the rows keys every value a document has.
      */
     static String valuesRelation(String from, Collection<Source> multi) {
-        String relation = from;
+        String relation = aliasable(from);
         List<String> done = new ArrayList<>();
         for (Source s : multi) {
             if (done.contains(s.expr())) {
                 continue;
             }
-            relation = "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
-                + done.size() + ")";
+            InfinoRangeField.Samples samples = s.values().samples();
+            relation = samples != null
+                // A range field has no column of its own: its values are read beside the row's columns.
+                ? samples.relation(relation, s.expr(), VALUE_LAYER + done.size())
+                : "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
+                    + done.size() + ")";
             done.add(s.expr());
         }
         return relation;
@@ -723,13 +1196,28 @@ public class InfinoAggregationProcessor {
         for (int j = 0; j < keyCols.size(); j++) {
             keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
         }
-        String perDocument = "SELECT DISTINCT " + InfinoQueryTranslator.OSID + " AS " + BUCKET_DOC + ", " + String.join(", ", keyCols) + " FROM "
+        // A document is its id, and over several tables read as one its table too.
+        List<String> key = documentKey(from);
+        List<String> docs = new ArrayList<>(key.size());
+        List<String> docsAs = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            docs.add(BUCKET_DOC + j);
+            docsAs.add(key.get(j) + " AS " + BUCKET_DOC + j);
+        }
+        String perDocument = "SELECT DISTINCT " + String.join(", ", docsAs) + ", " + String.join(", ", keyCols) + " FROM "
             + valuesRelation(from, multi) + " " + VALUE_ROWS + " WHERE " + where;
-        String documents = metrics.isEmpty()
-            ? ""
-            : " JOIN " + from + " " + BUCKET_DOCS + " ON " + BUCKET_DOCS + "." + InfinoQueryTranslator.OSID + " = " + BUCKET_KEYS + "." + BUCKET_DOC;
+        String documents = metrics.isEmpty() ? "" : " JOIN " + aliased(from, BUCKET_DOCS) + " ON " + sameDocument(BUCKET_DOCS, key, BUCKET_KEYS, docs);
         return "SELECT " + String.join(", ", keys) + ", COUNT(*) AS doc_count" + tail + " FROM (" + perDocument + ") " + BUCKET_KEYS + documents + " GROUP BY "
             + positions + having;
+    }
+
+    /**
+     * {@code from} as a relation an alias may follow: a table as it is, and
+     * anything else, such as {@link #unionOf}'s relation, which carries an
+     * alias of its own, read through a subquery.
+     */
+    static String aliasable(String from) {
+        return from.startsWith("\"") ? from : "(SELECT * FROM " + from + ")";
     }
 
     // ---- servability (shared with the hit path's plan) ----
@@ -738,7 +1226,7 @@ public class InfinoAggregationProcessor {
     static void check(Collection<AggregationBuilder> builders, Plan plan) {
         int position = 0;
         for (AggregationBuilder b : builders) {
-            Spec.of(b, plan.cols(), plan.table(), predicates(plan), plan.access(), position++, false, plan.nowMillis());
+            Spec.of(b, plan.cols(), plan.table(), List.of(plan.table()), predicates(plan), plan.access(), position++, false, plan.nowMillis());
         }
     }
 
@@ -788,12 +1276,14 @@ public class InfinoAggregationProcessor {
          * {@link Unsupported} reason; {@code shardOfMany} as the processor's,
          * {@code now} the time {@code now} means in the request;
          * {@code predicates} turns an aggregation's own query into a
-         * predicate over the relation the aggregations read.
+         * predicate over the relation the aggregations read; {@code tables}
+         * are the tables that relation reads, {@code table} first.
          */
         static Spec of(
             AggregationBuilder b,
             Map<String, Column> cols,
             String table,
+            List<String> tables,
             Function<QueryBuilder, String> predicates,
             InfinoAccess access,
             int index,
@@ -821,7 +1311,7 @@ public class InfinoAggregationProcessor {
             List<BucketSpec> children = new ArrayList<>();
             int i = 0;
             for (AggregationBuilder sub : b.getSubAggregations()) {
-                Spec s = of(sub, cols, table, predicates, access, i++, shardOfMany, now);
+                Spec s = of(sub, cols, table, tables, predicates, access, i++, shardOfMany, now);
                 if (s instanceof Metric m) {
                     metrics.add(m);
                 } else if (s instanceof TopHits t) {
@@ -836,10 +1326,10 @@ public class InfinoAggregationProcessor {
                 return Grouped.terms(t, cols, table, leaves, child, shardOfMany, now);
             }
             if (b instanceof DateHistogramAggregationBuilder dh) {
-                return Grouped.dateHistogram(dh, cols, table, leaves, child, now);
+                return Grouped.dateHistogram(dh, cols, table, tables, leaves, child, now);
             }
             if (b instanceof HistogramAggregationBuilder h) {
-                return Grouped.histogram(h, cols, table, leaves, child, now);
+                return Grouped.histogram(h, cols, table, tables, leaves, child, now);
             }
             if (b instanceof FilterAggregationBuilder f) {
                 return Explicit.filter(f, predicates, leaves, child);
@@ -873,6 +1363,16 @@ public class InfinoAggregationProcessor {
          * cannot be read.
          */
         static Source sourceOf(ValuesSourceAggregationBuilder<?> b, Map<String, Column> cols, String table, long now) {
+            if (InfinoIndexField.NAME.equals(b.field())) {
+                if (b.script() != null) {
+                    throw new Unsupported("aggregation [" + b.getName() + "] has a script beside [" + b.field() + "], which is not served");
+                }
+                if (!(b instanceof TermsAggregationBuilder || b instanceof ValueCountAggregationBuilder || b instanceof CardinalityAggregationBuilder)) {
+                    throw new Unsupported("aggregation [" + b.getName() + "] of type [" + b.getType() + "] on [" + b.field() + "] is not served");
+                }
+                // Every document has one, so a missing value never stands in.
+                return indexSource(cols, table);
+            }
             Column c = null;
             if (b.field() != null) {
                 refuseUnserved("aggregation [" + b.getName() + "]", table, b.field());
@@ -894,6 +1394,24 @@ public class InfinoAggregationProcessor {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
             }
             return withMissing(b, Source.of(c, cols, table), now);
+        }
+
+        /**
+         * What an aggregation on the {@code _index} metadata field reads, as
+         * stock reads it: the name of the index each row belongs to. Over one
+         * table that is one value ({@link InfinoIndexField}), so a terms level
+         * keys one bucket holding every row, a value_count counts every row
+         * and a cardinality is 1 where any row is. Over several shards' tables
+         * read as one ({@link #unionOf}) each row's own index's, from the
+         * column the relation carries it in.
+         */
+        static Source indexSource(Map<String, Column> cols, String table) {
+            String label = "[" + InfinoIndexField.NAME + "]";
+            Column perRow = cols.get(INDEX_COLUMN);
+            if (perRow != null) {
+                return new Source(quoteIdent(perRow.name()), SqlType.STRING, label, null);
+            }
+            return new Source(literal(InfinoIndexField.indexOf(table)), SqlType.STRING, label, null);
         }
 
         /**
@@ -976,7 +1494,9 @@ public class InfinoAggregationProcessor {
         /** A field's column, and the list column it keeps several values in when a document gives it some. */
         static Source of(Column c, Map<String, Column> cols, String table) {
             Column list = c.isList() ? c : InfinoQueryTranslator.listOf(cols, c);
-            Values values = list == null ? null : new Values(c.name(), quoteIdent(list.name()), c.isList(), table);
+            // Over several tables read as one (which carries the index column) no one table holds the values.
+            String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
+            Values values = list == null ? null : new Values(c.name(), quoteIdent(list.name()), c.isList(), valuesTable);
             return new Source(
                 quoteIdent(c.name()),
                 InfinoScriptTranslator.typeOf(c.element()),
@@ -1003,6 +1523,12 @@ public class InfinoAggregationProcessor {
             if (values == null) {
                 return test.apply(expr);
             }
+            if (values.table() == null) {
+                // The subquery reads one table's lists by id; over several read as one an id names a document of each.
+                throw new Unsupported(
+                    "a bucket over " + label + ", which documents give several values, read per document over several indices read as one is not served"
+                );
+            }
             return InfinoQueryTranslator.anyValue(values.table(), values.listOnly() ? null : expr, values.list(), test);
         }
 
@@ -1016,21 +1542,29 @@ public class InfinoAggregationProcessor {
 
         /** A field the index does not map: no value in any document, of the type the aggregation reads. */
         static Source unmapped(String field, SqlType type) {
-            String nothing = switch (type) {
+            return new Source(nothing(type), type, "[" + field + "]" + UNMAPPED, null);
+        }
+
+        /** No value, of {@code type}: what an unmapped field reads. */
+        private static String nothing(SqlType type) {
+            return switch (type) {
                 case DATE -> "arrow_cast(NULL, '" + UNMAPPED_DATE_TYPE + "')";
                 case STRING -> "CAST(NULL AS VARCHAR)";
                 case BOOL -> "CAST(NULL AS BOOLEAN)";
                 case INT -> "CAST(NULL AS BIGINT)";
                 default -> "CAST(NULL AS DOUBLE)";
             };
-            return new Source(nothing, type, "[" + field + "]" + UNMAPPED, null);
         }
 
         private static final String UNMAPPED = " (unmapped)";
 
-        /** Whether this is a field the index does not map, with no {@code missing} value standing in. */
+        /**
+         * Whether this is a field the index does not map, with no {@code missing}
+         * value standing in: it reads no value at all, as no other source does
+         * (one with a stand-in, under a filter or not, reads the stand-in).
+         */
         boolean unmappedField() {
-            return label.endsWith(UNMAPPED) && expr.startsWith("COALESCE(") == false;
+            return label.endsWith(UNMAPPED) && expr.equals(nothing(type));
         }
 
         /** This source where {@code predicate} holds and no value elsewhere: what a metric under a filter reads. */
@@ -1079,11 +1613,22 @@ public class InfinoAggregationProcessor {
      * {@code field} its name, {@code list} its list column (quoted),
      * {@code listOnly} whether the field has no column of its own (one the
      * mapping does not name, which the engine made a list), and the
-     * {@code table} a subquery over the list reads. A metric reads such a
+     * {@code table} a subquery over the list reads (null over several
+     * tables read as one, {@link #unionOf}, whose rows are read in place of
+     * it). A metric reads such a
      * field from each document's own figures over its values, which
      * {@link #perDocument} joins in under {@link #figure}.
      */
-    record Values(String field, String list, boolean listOnly, String table) {
+    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples) {
+        Values(String field, String list, boolean listOnly, String table) {
+            this(field, list, listOnly, table, null);
+        }
+
+        /** A range field's values as a histogram reads them ({@link InfinoRangeField#samples}): no list of its own. */
+        static Values ofRanges(InfinoRangeField.Samples samples) {
+            return new Values(samples.range().field, null, false, samples.range().table, samples);
+        }
+
         /** A document's figure over its values, as the column {@link #perDocument} names it. */
         String figure(String what) {
             return quoteIdent(field + PER_DOCUMENT + what);
@@ -1804,6 +2349,14 @@ public class InfinoAggregationProcessor {
      */
     record HistKey(double interval, double offset, boolean keyed, DocValueFormat format, double min, double max) {}
 
+    /**
+     * A terms level's include/exclude ({@code filter}, which keeps some keys
+     * only). {@code column} is the keyword column the key is when its values
+     * may be read and kept outside a statement: no document gives the field
+     * several values and no missing value stands in; null otherwise.
+     */
+    record Filtering(InfinoIncludeExclude.KeyFilter filter, String column) {}
+
     /** A grouped bucket level: terms, date_histogram or histogram. */
     static final class Grouped extends BucketSpec {
         final Source source;
@@ -1815,6 +2368,14 @@ public class InfinoAggregationProcessor {
         final String orderTemplate;
         final DateKey date;
         final HistKey hist;
+        /** A terms level's include/exclude; null for none, or for one that keeps every key. */
+        final Filtering filtering;
+        /**
+         * A loose range on the level's column that every row with a key
+         * passes, so the engine can skip the files that hold none (a date
+         * histogram's hard bounds); null when there is none.
+         */
+        final String within;
 
         private Grouped(
             AggregationBuilder b,
@@ -1828,7 +2389,9 @@ public class InfinoAggregationProcessor {
             long minDocCount,
             String orderTemplate,
             DateKey date,
-            HistKey hist
+            HistKey hist,
+            Filtering filtering,
+            String within
         ) {
             super(b, leaves, child);
             this.source = source;
@@ -1840,6 +2403,8 @@ public class InfinoAggregationProcessor {
             this.orderTemplate = orderTemplate;
             this.date = date;
             this.hist = hist;
+            this.filtering = filtering;
+            this.within = within;
             // A level's top hits are a window over the documents partitioned by its key,
             // which a document with several values would stand in once per value.
             if (source.multi() && !leaves.hits().isEmpty()) {
@@ -1863,10 +2428,6 @@ public class InfinoAggregationProcessor {
             long now
         ) {
             Source c = sourceOf(t, cols, table, now);
-            if (t.includeExclude() != null) {
-                // Read as Lucene reads them (its regular expressions, its partitions), which the table does not.
-                throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude, which is not served");
-            }
             if (t.size() > MAX_TERMS_SIZE) {
                 throw new Unsupported("aggregation [" + t.getName() + "] asks for " + t.size() + " buckets; at most " + MAX_TERMS_SIZE + " are served");
             }
@@ -1878,12 +2439,55 @@ public class InfinoAggregationProcessor {
                 // The stand-in is ordered as an address, so it must be one; refused with stock's message.
                 InfinoIp.keyOf(t.missing());
             }
+            String keyExpr = c.expr();
+            Filtering filtering = null;
+            // On a field the index does not map, stock reads no values and builds no filter, so it is no test.
+            if (t.includeExclude() != null && !c.unmappedField()) {
+                // A key the include/exclude drops is no key: the level sees no
+                // value there, so it takes no bucket and counts as other to no
+                // one, as stock never collects the term.
+                if (c.masked()) {
+                    throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude over " + c.label() + ", a field masked for this user, which is not served");
+                }
+                if (t.format() != null) {
+                    throw new Unsupported("aggregation [" + t.getName() + "] has include/exclude with a format, which is not served");
+                }
+                InfinoIncludeExclude.KeyFilter f = InfinoIncludeExclude.keyTest(t.getName(), bodyOf(t, TermsAggregationBuilder.NAME), keyType(t, cols, kind));
+                if (f.test() != null) {
+                    if (c.multi()) {
+                        // The key is read per value, under the field's own name (groupStatement).
+                        keyExpr = "CASE WHEN " + f.test().apply(c.expr()) + " THEN " + c.expr() + " END";
+                        filtering = new Filtering(f, null);
+                    } else {
+                        boolean bare = c.column() != null && c.expr().equals(quoteIdent(c.column()));
+                        filtering = new Filtering(f, bare && f.strings() != null ? c.column() : null);
+                        c = c.where(f.test().apply(c.expr()));
+                        keyExpr = c.expr();
+                    }
+                }
+            }
             String order = orderClause(t.order(), leaves.metrics());
             if (order == null) {
                 throw new Unsupported("aggregation [" + t.getName() + "] has an order the table cannot sort by: " + t.order());
             }
             long minDocCount = shardOfMany ? Math.min(t.shardMinDocCount(), t.minDocCount()) : t.minDocCount();
-            return new Grouped(t, leaves, child, c, c.expr(), kind, true, shardSize(t), minDocCount, order, null, null);
+            return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, null, null, filtering, null);
+        }
+
+        /** How a terms level's include/exclude values are read against its key of {@code kind}: an ip field's as addresses. */
+        private static InfinoIncludeExclude.KeyType keyType(TermsAggregationBuilder t, Map<String, Column> cols, KeyKind kind) {
+            return switch (kind) {
+                case STR -> {
+                    Column col = t.field() == null || t.script() != null ? null : InfinoSearch.columnFor(cols, t.field());
+                    InfinoNative.FieldType type = col == null ? null : col.element().fieldType();
+                    yield type != null && type.isIp() ? InfinoIncludeExclude.KeyType.IP : InfinoIncludeExclude.KeyType.KEYWORD;
+                }
+                case IP -> InfinoIncludeExclude.KeyType.IP;
+                case BOOL -> InfinoIncludeExclude.KeyType.BOOLEAN;
+                case LONG -> InfinoIncludeExclude.KeyType.LONG;
+                case DOUBLE -> InfinoIncludeExclude.KeyType.DOUBLE;
+                case DATE -> InfinoIncludeExclude.KeyType.DATE;
+            };
         }
 
         /**
@@ -1908,16 +2512,73 @@ public class InfinoAggregationProcessor {
             DateHistogramAggregationBuilder dh,
             Map<String, Column> cols,
             String table,
+            List<String> tables,
             Leaves leaves,
             BucketSpec child,
             long now
         ) {
-            Source c = sourceOf(dh, cols, table, now);
+            ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
+            // The hard bounds as epoch milliseconds, read by the request's format, else the field's.
+            InfinoRangeField.Declared declared = dh.field() == null || dh.script() != null ? null : InfinoNative.rangeField(table, dh.field());
+            Column column = dh.field() == null ? null : InfinoSearch.columnFor(cols, dh.field());
+            String boundsFormat = dh.format() != null ? dh.format()
+                : declared != null ? declared.format()
+                : column == null ? null
+                : column.dateFormat();
+            Long hardMin = dateBound(dh, "min", boundsFormat, tz, now);
+            Long hardMax = dateBound(dh, "max", boundsFormat, tz, now);
+            Source c = rangeSource(dh, cols, table, tables, now, (ranges, maxBuckets) -> {
+                if (ranges.kind != InfinoRangeField.Kind.DATE) {
+                    throw new Unsupported("aggregation [" + dh.getName() + "] needs a date value, [" + dh.field() + "] is of type [" + ranges.type + "]");
+                }
+                double step = narrowestBucketMillis(dh.getFixedInterval(), dh.getCalendarInterval(), tz);
+                // As stock: each range is cut to the hard bounds, both kept, and counts in every bucket what is left reaches.
+                Double low = hardMin == null ? null : (double) hardMin;
+                Double high = hardMax == null ? null : (double) hardMax;
+                long perBucket = (long) Math.ceil(widestBucketMillis(dh.getFixedInterval(), dh.getCalendarInterval()) / step);
+                return ranges.samples(dh.getName(), step, low, high, (maxBuckets + 1) * perBucket, maxBuckets);
+            });
             if (c.masked()) {
                 throw masked(dh, c);
             }
-            ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
-            DateExpr expr = dateExpr(dh.getName(), c, tz, dh.getFixedInterval(), dh.getCalendarInterval(), dh.offset());
+            // Bounds in epoch milliseconds (what dashboards send) say where the request's dates fall.
+            LongBounds span = dh.extendedBounds();
+            DateExpr expr = dateExpr(
+                dh.getName(),
+                c,
+                tz,
+                dh.getFixedInterval(),
+                dh.getCalendarInterval(),
+                dh.offset(),
+                span == null ? null : span.getMin(),
+                span == null ? null : span.getMax()
+            );
+            String within = null;
+            if ((hardMin != null || hardMax != null) && declared == null && c.column() != null && c.isTimestamp() && !c.multi() && dh.missing() == null) {
+                // A key is never above its value, and a value is below the bucket after its key's:
+                // a row whose key the bounds keep is inside this range, on the column itself.
+                Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
+                List<String> loose = new ArrayList<>();
+                if (hardMin != null) {
+                    loose.add(c.expr() + " >= " + timestampLiteral(hardMin));
+                }
+                if (hardMax != null) {
+                    loose.add(c.expr() + " < " + timestampLiteral(prepared.nextRoundingValue(prepared.round(hardMax - 1))));
+                }
+                within = String.join(" AND ", loose);
+            }
+            if ((hardMin != null || hardMax != null) && declared == null) {
+                // As stock: a bucket is kept when its key is at the lower hard bound or after,
+                // and before the upper one. A range field's ranges are cut to the bounds instead.
+                List<String> inside = new ArrayList<>();
+                if (hardMin != null) {
+                    inside.add(expr.keyExpr() + " >= " + timestampLiteral(hardMin));
+                }
+                if (hardMax != null) {
+                    inside.add(expr.keyExpr() + " < " + timestampLiteral(hardMax));
+                }
+                expr = new DateExpr("CASE WHEN " + String.join(" AND ", inside) + " THEN " + expr.keyExpr() + " END", expr.rounding());
+            }
             DocValueFormat format = dateFormat(dh.format(), c, tz);
             LongBounds bounds = null;
             if (dh.extendedBounds() != null) {
@@ -1932,11 +2593,27 @@ public class InfinoAggregationProcessor {
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
-            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null);
+            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
 
-        static Grouped histogram(HistogramAggregationBuilder h, Map<String, Column> cols, String table, Leaves leaves, BucketSpec child, long now) {
-            Source c = sourceOf(h, cols, table, now);
+        static Grouped histogram(
+            HistogramAggregationBuilder h,
+            Map<String, Column> cols,
+            String table,
+            List<String> tables,
+            Leaves leaves,
+            BucketSpec child,
+            long now
+        ) {
+            DoubleBounds hardBounds = histBounds(h, Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            Source c = rangeSource(h, cols, table, tables, now, (ranges, maxBuckets) -> {
+                // Every bucket is the interval wide: one value per interval reaches each.
+                // As stock: each range is cut to the hard bounds, both kept.
+                double interval = h.interval();
+                Double low = hardBounds == null ? null : hardBounds.getMin();
+                Double high = hardBounds == null ? null : hardBounds.getMax();
+                return ranges.samples(h.getName(), interval, low, high, maxBuckets + 1, maxBuckets);
+            });
             if (c.masked()) {
                 throw masked(h, c);
             }
@@ -1944,7 +2621,8 @@ public class InfinoAggregationProcessor {
             if (h.order() != null && !InternalOrder.isKeyOrder(h.order())) {
                 throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by key");
             }
-            DoubleBounds hard = histBounds(h, Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            DoubleBounds hard = hardBounds;
+            boolean ranged = c.values() != null && c.values().samples() != null;
             if (hard != null) {
                 checkInside(hard, histBounds(h, Histogram.EXTENDED_BOUNDS_FIELD.getPreferredName()));
                 // As stock: a bucket is kept when its start, before the offset is added back,
@@ -1957,7 +2635,8 @@ public class InfinoAggregationProcessor {
                 if (hard.getMax() != null) {
                     inside.add(start + " <= " + hard.getMax());
                 }
-                if (!inside.isEmpty()) {
+                // A range field's ranges are cut to the bounds instead, as stock cuts them.
+                if (!inside.isEmpty() && !ranged) {
                     keyExpr = "CASE WHEN " + String.join(" AND ", inside) + " THEN " + keyExpr + " END";
                 }
             }
@@ -1968,7 +2647,102 @@ public class InfinoAggregationProcessor {
                 : h.format() == null ? DocValueFormat.RAW
                 : new DocValueFormat.Decimal(h.format());
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), format, h.minBound(), h.maxBound());
-            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist);
+            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, null);
+        }
+
+        /** How a histogram reads a range field's values, given the field and the most buckets one request may build. */
+        @FunctionalInterface
+        interface RangeSampling {
+            InfinoRangeField.Samples of(InfinoRangeField ranges, long maxBuckets);
+        }
+
+        /**
+         * What a histogram reads ({@link #sourceOf}), or for a range field
+         * ({@link InfinoRangeField}) the values {@code sampling} reads from
+         * each document's ranges, so the document counts once in each bucket
+         * a range of it reaches, as stock counts it. Over several
+         * {@code tables} read as one relation, every table's ranges are read.
+         */
+        static Source rangeSource(
+            ValuesSourceAggregationBuilder<?> b,
+            Map<String, Column> cols,
+            String table,
+            List<String> tables,
+            long now,
+            RangeSampling sampling
+        ) {
+            InfinoRangeField ranges = b.field() == null || b.script() != null ? null : InfinoRangeField.of(table, cols, b.field());
+            if (ranges == null) {
+                return sourceOf(b, cols, table, now);
+            }
+            ranges = ranges.over(tables, InfinoNative::columns);
+            if (b.missing() != null) {
+                throw new Unsupported("aggregation [" + b.getName() + "] has [missing] over the range field [" + b.field() + "], which is not served");
+            }
+            InfinoRangeField.Samples samples = sampling.of(ranges, InfinoSearch.maxBuckets());
+            SqlType type = ranges.kind == InfinoRangeField.Kind.DATE ? SqlType.DATE : SqlType.FLOAT;
+            return new Source(quoteIdent(b.field()), type, "[" + b.field() + "]", null, null, ranges.format, Values.ofRanges(samples), null);
+        }
+
+        /**
+         * A date histogram's hard bound {@code end} ({@code min} or
+         * {@code max}) as epoch milliseconds, a date read by {@code format};
+         * null when none is given. The builder keeps its bounds without a
+         * getter for one given as a date, so they are read back from its own
+         * JSON form.
+         */
+        private static Long dateBound(DateHistogramAggregationBuilder dh, String end, String format, ZoneId tz, long now) {
+            Object bounds = bodyOf(dh, DateHistogramAggregationBuilder.NAME).get(Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            if (!(bounds instanceof Map<?, ?> m) || m.get(end) == null) {
+                return null;
+            }
+            Object v = m.get(end);
+            if (v instanceof Number n) {
+                return n.longValue();
+            }
+            DocValueFormat read = new DocValueFormat.DateTime(
+                DateFormatter.forPattern(format != null ? format : DEFAULT_DATE_FORMAT),
+                tz,
+                DateFieldMapper.Resolution.MILLISECONDS
+            );
+            return read.parseLong(v.toString(), false, () -> now);
+        }
+
+        /**
+         * The narrowest bucket a date histogram makes at its interval, in
+         * milliseconds: a fixed interval is its length and a calendar one
+         * its shortest unit (a month of 28 days), halved in a zone other
+         * than UTC, where a daylight-saving change shortens a bucket by up to
+         * half its unit.
+         */
+        static double narrowestBucketMillis(DateHistogramInterval fixed, DateHistogramInterval calendar, ZoneId tz) {
+            double ms = fixed != null ? fixed.estimateMillis() : calendarMillis(calendar, true);
+            boolean zoned = !ZoneOffset.UTC.equals(tz) && !"UTC".equals(tz.getId());
+            return zoned ? ms / 2 : ms;
+        }
+
+        /** The widest bucket a date histogram makes at its interval, in milliseconds, a daylight-saving change's hour included. */
+        static double widestBucketMillis(DateHistogramInterval fixed, DateHistogramInterval calendar) {
+            double ms = fixed != null ? fixed.estimateMillis() : calendarMillis(calendar, false);
+            return ms + HOUR_MILLIS;
+        }
+
+        /** A calendar interval's shortest ({@code shortest}) or longest unit in milliseconds. */
+        private static double calendarMillis(DateHistogramInterval calendar, boolean shortest) {
+            String unit = calendar == null ? null : calendarUnit(calendar);
+            if (unit == null) {
+                throw new Unsupported("date_histogram names no interval served over a range field");
+            }
+            long day = 86_400_000L;
+            return switch (unit) {
+                case "minute" -> 60_000L;
+                case "hour" -> HOUR_MILLIS;
+                case "day" -> day;
+                case "week" -> 7 * day;
+                case "month" -> (shortest ? 28 : 31) * day;
+                case "quarter" -> (shortest ? 90 : 92) * day;
+                default -> (shortest ? 365 : 366) * day;
+            };
         }
 
         /**
@@ -2013,16 +2787,41 @@ public class InfinoAggregationProcessor {
 
         /** The date bucket of {@code c} at the interval given, in the request's zone; the aggregation's name is for the refusal. */
         static DateExpr dateExpr(String agg, Source c, ZoneId tz, DateHistogramInterval fixed, DateHistogramInterval calendar, long offset) {
+            return dateExpr(agg, c, tz, fixed, calendar, offset, null, null);
+        }
+
+        /**
+         * As {@link #dateExpr(String, Source, ZoneId, DateHistogramInterval, DateHistogramInterval, long)},
+         * with the span of time the request says its dates fall in
+         * ({@code from} to {@code to}, epoch milliseconds, either null for
+         * unknown). The span only chooses which dates take the cheaper
+         * arithmetic of {@link #steadyBin}; a date outside it is bucketed all
+         * the same.
+         */
+        static DateExpr dateExpr(
+            String agg,
+            Source c,
+            ZoneId tz,
+            DateHistogramInterval fixed,
+            DateHistogramInterval calendar,
+            long offset,
+            Long from,
+            Long to
+        ) {
             if (!c.isTimestamp()) {
                 throw new Unsupported("aggregation [" + agg + "] needs a date value, " + c.label() + " is " + c.typeName());
             }
-            String source = "(" + c.expr() + ")";
+            String plain = "(" + c.expr() + ")";
+            String source = plain;
             boolean zoned = !ZoneOffset.UTC.equals(tz) && !"UTC".equals(tz.getId());
             String zone = "'Timestamp(Millisecond, Some(\"" + tz.getId() + "\"))'";
             if (zoned) {
                 // Bucket boundaries fall on local time in the request's zone; the
-                // epoch value of each boundary is unchanged.
-                source = "arrow_cast(" + source + ", " + zone + ")";
+                // epoch value of each boundary is unchanged. The date is read as
+                // UTC first: a table written elsewhere may keep its dates with no
+                // zone, and a cast straight to the zone would take such a date for
+                // local time there, and move every bucket by the zone's offset.
+                source = "arrow_cast(arrow_cast(" + source + ", " + UTC_MILLIS + "), " + zone + ")";
             }
             String keyExpr;
             DateIntervalWrapper wrapper = new DateIntervalWrapper();
@@ -2032,7 +2831,7 @@ public class InfinoAggregationProcessor {
                     throw new Unsupported("aggregation [" + agg + "] has an interval of no length");
                 }
                 if (zoned) {
-                    keyExpr = zonedBin(source, zone, ms, offset);
+                    keyExpr = steadyBin(plain, tz, zone, ms, offset, from, to, zonedBin(source, zone, ms, offset));
                 } else {
                     keyExpr = utcBin(source, ms, offset);
                 }
@@ -2054,11 +2853,135 @@ public class InfinoAggregationProcessor {
                     String shift = "INTERVAL '" + offset + " milliseconds'";
                     keyExpr = "(date_trunc('" + unit + "', " + source + " - " + shift + ") + " + shift + ")";
                 }
+                if (zoned && unitMillis > 0) {
+                    keyExpr = steadyBin(plain, tz, zone, unitMillis, offset, from, to, keyExpr);
+                }
                 wrapper.calendarInterval(calendar);
             } else {
                 throw new Unsupported("aggregation [" + agg + "] names no interval");
             }
             return new DateExpr(keyExpr, wrapper.createRounding(tz, offset));
+        }
+
+        /** The most stretches of a zone's time one key spells out; a date in none of them takes the zone's own reading. */
+        private static final int MAX_STEADY = 4;
+
+        /** The longest a zone's clocks have moved at one change, with room to spare. */
+        private static final long DAY_MILLIS = 86_400_000L;
+
+        /**
+         * A stretch of a zone's time over which its offset from UTC does not
+         * change: from {@code from} up to {@code until} (epoch milliseconds,
+         * null for no end on that side), at {@code offsetMillis}.
+         */
+        record Steady(Long from, Long until, long offsetMillis) {
+            /**
+             * The earliest date (epoch milliseconds) whose bucket of length
+             * {@code ms} surely starts in this stretch, the request's
+             * {@code offset} allowed for; null for no limit.
+             */
+            Long first(long ms, long offset) {
+                if (from == null) {
+                    return null;
+                }
+                try {
+                    return Math.addExact(from, Math.addExact(ms, Math.addExact(DAY_MILLIS, offset < 0 ? Math.negateExact(offset) : offset)));
+                } catch (ArithmeticException tooFar) {
+                    // An interval or offset longer than time itself: no date qualifies.
+                    return Long.MAX_VALUE;
+                }
+            }
+
+            /** The latest date (epoch milliseconds) that is in this stretch once moved by the request's {@code offset}; null for no limit. */
+            Long last(long offset) {
+                if (until == null) {
+                    return null;
+                }
+                try {
+                    return Math.subtractExact(until, Math.addExact(offset < 0 ? Math.negateExact(offset) : offset, 1L));
+                } catch (ArithmeticException tooFar) {
+                    return Long.MIN_VALUE;
+                }
+            }
+        }
+
+        /**
+         * The stretches of {@code tz} that {@link #steadyBin} spells out.
+         * With a span given, the ones it touches, earliest first, up to
+         * {@link #MAX_STEADY}. With none, the stretch that runs on from the
+         * zone's last change, for a zone that no longer changes its clocks;
+         * a zone that still does has no such stretch, and gets none.
+         */
+        static List<Steady> steady(ZoneId tz, Long from, Long to) {
+            ZoneRules rules = tz.getRules();
+            List<Steady> out = new ArrayList<>();
+            if (from != null && to != null && from <= to) {
+                Instant at = Instant.ofEpochMilli(from);
+                while (out.size() < MAX_STEADY) {
+                    // previousTransition reads strictly before, so a change at this very instant is found from a millisecond on.
+                    ZoneOffsetTransition before = rules.previousTransition(at.plusMillis(1));
+                    ZoneOffsetTransition after = rules.nextTransition(at);
+                    Long start = before == null ? null : before.getInstant().toEpochMilli();
+                    Long end = after == null ? null : after.getInstant().toEpochMilli();
+                    out.add(new Steady(start, end, rules.getOffset(at).getTotalSeconds() * 1000L));
+                    if (end == null || end > to) {
+                        break;
+                    }
+                    at = after.getInstant();
+                }
+                return out;
+            }
+            if (rules.getTransitionRules().isEmpty()) {
+                List<ZoneOffsetTransition> changes = rules.getTransitions();
+                if (changes.isEmpty()) {
+                    out.add(new Steady(null, null, rules.getOffset(Instant.EPOCH).getTotalSeconds() * 1000L));
+                } else {
+                    ZoneOffsetTransition last = changes.get(changes.size() - 1);
+                    out.add(new Steady(last.getInstant().toEpochMilli(), null, last.getOffsetAfter().getTotalSeconds() * 1000L));
+                }
+            }
+            return out;
+        }
+
+        /**
+         * The bucket of {@code plain}, a date not yet read in any zone, at a
+         * length of {@code ms} that is the same everywhere (a fixed interval,
+         * or a calendar minute, hour or day) with its boundaries on local
+         * time in {@code tz}: {@code zonedKey}, the key worked out through
+         * the zone, with a shortcut for the dates that need no zone.
+         *
+         * <p>Over a stretch where the zone keeps one offset from UTC, local
+         * time is the instant plus that offset, and the bucket's start is a
+         * floor in UTC with the origin moved by it: {@link #utcBin}, which
+         * reads no zone for any row. Reading each row's local time is by far
+         * the larger cost of a zoned histogram, so the dates inside such a
+         * stretch take the floor and only the rest go through the zone. The
+         * key is the same either way, and of the same type.
+         *
+         * <p>A date takes the floor only when its bucket's start falls in
+         * the stretch with it: an interval after the stretch begins, and a
+         * day more, which is longer than any zone's clocks have moved at one
+         * change, so that a local time that happened twice across the change
+         * is never the start. The request's offset moves the instant before
+         * it is floored, so it narrows both ends by its size.
+         */
+        static String steadyBin(String plain, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey) {
+            String epoch = epochMillis(plain);
+            StringBuilder cases = new StringBuilder();
+            for (Steady s : steady(tz, from, to)) {
+                String floor = "arrow_cast(" + utcBin(plain, ms, offset - s.offsetMillis()) + ", " + zone + ")";
+                Long lo = s.first(ms, offset);
+                Long hi = s.last(offset);
+                if (lo == null && hi == null) {
+                    return floor;
+                }
+                if (lo != null && hi != null && lo > hi) {
+                    continue;
+                }
+                String inside = lo == null ? epoch + " <= " + hi : hi == null ? epoch + " >= " + lo : epoch + " BETWEEN " + lo + " AND " + hi;
+                cases.append(" WHEN ").append(inside).append(" THEN ").append(floor);
+            }
+            return cases.length() == 0 ? zonedKey : "CASE" + cases + " ELSE " + zonedKey + " END";
         }
 
         /**
@@ -2269,6 +3192,19 @@ public class InfinoAggregationProcessor {
         String docPredicate(Object key) {
             if (!source.multi()) {
                 return rowPredicate(key);
+            }
+            InfinoRangeField.Samples samples = source.values().samples();
+            if (samples != null) {
+                // A document's range reaches the bucket.
+                if (key == null) {
+                    return samples.noValue();
+                }
+                if (date != null) {
+                    long start = asLong(key);
+                    return samples.reaching(start, date.rounding().prepareForUnknown().nextRoundingValue(start));
+                }
+                double low = asDouble(key, 0.0);
+                return samples.reaching(low, low + hist.interval());
             }
             if (key == null) {
                 return source.noValue();
@@ -2915,7 +3851,13 @@ public class InfinoAggregationProcessor {
         private static CompositeSource source(String agg, CompositeValuesSourceBuilder<?> s, Map<String, Column> cols, String table, long now) {
             Column column = null;
             Source unmapped = null;
-            if (s.field() != null) {
+            Source onIndex = null;
+            if (InfinoIndexField.NAME.equals(s.field())) {
+                if (s.script() != null || !(s instanceof TermsValuesSourceBuilder)) {
+                    throw new Unsupported("aggregation [" + agg + "] source [" + s.name() + "] on [" + s.field() + "] is not served; a terms source without a script is");
+                }
+                onIndex = Spec.indexSource(cols, table);
+            } else if (s.field() != null) {
                 refuseUnserved("aggregation [" + agg + "] source [" + s.name() + "]", table, s.field());
                 column = InfinoSearch.columnFor(cols, s.field());
                 if (column == null && !InfinoNative.maps(table, s.field())) {
@@ -2928,7 +3870,9 @@ public class InfinoAggregationProcessor {
                 }
             }
             Source c;
-            if (unmapped != null) {
+            if (onIndex != null) {
+                c = onIndex;
+            } else if (unmapped != null) {
                 c = unmapped;
             } else if (s.script() != null) {
                 // A script reads values themselves, so it sees no masked column, the value script's included.
@@ -3876,6 +4820,12 @@ public class InfinoAggregationProcessor {
             cursor = g.child;
         }
         BucketSpec leafChild = cursor;
+        for (Grouped level : chain) {
+            InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
+            if (samples != null) {
+                samples.refuseWide(from, where);
+            }
+        }
 
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
@@ -4447,7 +5397,7 @@ public class InfinoAggregationProcessor {
         List<String> keyCols = levelKeyCols(chain, i);
         List<Source> multi = levelMultiKeys(chain, i);
         String metrics = level.metrics.isEmpty() ? "" : metricColumns(level.metrics);
-        String keep = present ? " AND " + presence(level.keyExpr, level.source) : "";
+        String keep = (present ? " AND " + presence(level.keyExpr, level.source) : "") + (level.within == null ? "" : " AND " + level.within);
         String having = level.minDocCount > 1 ? " HAVING COUNT(*) >= " + level.minDocCount : "";
         return groupStatement(keyCols, metrics, from, where + restriction + keep, multi, having);
     }
@@ -4490,11 +5440,16 @@ public class InfinoAggregationProcessor {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
             return null;
         }
-        if (!(spec instanceof Grouped level) || !level.terms || level.minDocCount > 1 || level.source.multi() || termsOrder(level) == null) {
+        if (!picksTopTerms(spec)) {
             return null;
         }
+        Grouped level = (Grouped) spec;
         List<Grouped> chain = List.of(level);
         String picked = levelInner(chain, 0, q.from(), q.where(), "", true);
+        Long filteredTotal = filteredValueCounts(level, q, picked);
+        if (filteredTotal != null) {
+            return filteredTotal;
+        }
         if (!readsValueCounts(level, q)) {
             Long fusedTotal = fusedTopTerms(level, q, picked);
             if (fusedTotal != null) {
@@ -4587,6 +5542,78 @@ public class InfinoAggregationProcessor {
         readAhead.put(picked, groups);
         fusedKeyedTotals.put(picked, keyed);
         fused.put(s, new Fused(q.from(), q.where(), rows));
+        return total;
+    }
+
+    /**
+     * Whether {@code spec} is a top terms level whose buckets are picked from
+     * its groups, read ahead and summed to the request's total
+     * ({@link #totalFromTopTerms}).
+     */
+    private static boolean picksTopTerms(Spec spec) {
+        return spec instanceof Grouped level && level.terms && level.minDocCount <= 1 && !level.source.multi() && termsOrder(level) != null;
+    }
+
+    /**
+     * {@link #filteredValueCounts} for a top terms level of a request whose
+     * total is already known, so the level picks its kept groups from the
+     * column's value counts as the first level does; nothing for any other.
+     */
+    private void filteredTopTerms(Spec spec, Translation q) {
+        if (spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
+            filteredValueCounts(level, q, levelInner(List.of(level), 0, q.from(), q.where(), "", true));
+        }
+    }
+
+    /**
+     * The request's total and a filtered terms level's groups over the whole
+     * table, read from its column's value counts and kept by stock's own
+     * include/exclude filter here, rather than by a statement that tests the
+     * pattern on every row: the engine counts a keyword column's values from
+     * its term index, so only the column's distinct values cross. The groups
+     * kept are read ahead for the level to pick its buckets from
+     * ({@link #pickTopTerms}), with their rows as its keyed total, so
+     * {@code sum_other_doc_count} counts the kept groups left out, as the
+     * statement would; every row, kept or not, counts toward the total.
+     *
+     * <p>Only for a request that does not filter the table, over a level with
+     * no metrics whose key is a keyword column it may filter so
+     * ({@link Filtering#column}). Null otherwise, and when the column has
+     * more than {@link #MAX_VALUES_FILTERED_HERE} values or they are too long
+     * to carry across ({@link InfinoNative#valueCounts}), for the level's own
+     * statement to filter them.
+     */
+    private Long filteredValueCounts(Grouped level, Translation q, String picked) {
+        if (level.filtering == null
+            || level.filtering.column() == null
+            || q.principal() != null
+            || !InfinoQueryTranslator.ALL.equals(q.where())
+            || !level.metrics.isEmpty()) {
+            return null;
+        }
+        String column = level.filtering.column();
+        List<Map<String, Object>> counts = narrowValueCounts(q.table(), column, MAX_VALUES_FILTERED_HERE);
+        if (counts == null) {
+            return null;
+        }
+        IncludeExclude.StringFilter keep = level.filtering.filter().strings();
+        long total = 0;
+        long keyedTotal = 0;
+        List<Map<String, Object>> kept = new ArrayList<>();
+        for (Map<String, Object> row : counts) {
+            long count = asLong(row.get(InfinoNative.VALUE_COUNT));
+            total += count;
+            Object key = row.get(column);
+            if (key != null && keep.accept(new BytesRef(key.toString()))) {
+                Map<String, Object> group = new HashMap<>();
+                group.put("k0", key);
+                group.put("doc_count", count);
+                kept.add(group);
+                keyedTotal += count;
+            }
+        }
+        readAhead.put(picked, kept);
+        fusedKeyedTotals.put(picked, keyedTotal);
         return total;
     }
 
