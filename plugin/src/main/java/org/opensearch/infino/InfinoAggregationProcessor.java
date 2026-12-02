@@ -2594,6 +2594,9 @@ public class InfinoAggregationProcessor {
                 Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
+            if (dh.order() != null && !byCountOrKey(dh.order())) {
+                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count or key");
+            }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
             return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
@@ -2622,8 +2625,8 @@ public class InfinoAggregationProcessor {
                 throw masked(h, c);
             }
             String keyExpr = histExpr(h.getName(), c, h.interval(), h.offset());
-            if (h.order() != null && !InternalOrder.isKeyOrder(h.order())) {
-                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by key");
+            if (h.order() != null && !byCountOrKey(h.order())) {
+                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count or key");
             }
             String within = null;
             if (hardBounds != null) {
@@ -2632,9 +2635,23 @@ public class InfinoAggregationProcessor {
                 boolean ranged = c.values() != null && c.values().samples() != null;
                 within = ranged ? null : hardBoundsWhere(c, h.interval(), h.offset(), hardBounds);
             }
-            String order = h.order() != null && InternalOrder.isKeyDesc(h.order()) ? "{key} DESC" : "{key} ASC";
+            // As a stock shard sends them: by key, ascending. The reduce fills the empty buckets
+            // between the keys, then sorts every bucket by the requested order.
+            String order = "{key} ASC";
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), histFormat(h, c, cols, table), h.minBound(), h.maxBound());
             return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, within);
+        }
+
+        /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
+        static boolean byCountOrKey(BucketOrder order) {
+            List<BucketOrder> elements = order instanceof InternalOrder.CompoundOrder compound ? compound.orderElements() : List.of(order);
+            for (BucketOrder element : elements) {
+                boolean count = InternalOrder.isCountDesc(element) || element.equals(BucketOrder.count(true));
+                if (!count && !InternalOrder.isKeyOrder(element)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /**
@@ -3361,6 +3378,7 @@ public class InfinoAggregationProcessor {
             return InfinoAggregationWire.dateHistogram(
                 builder.getName(),
                 metadataOf(builder),
+                ((DateHistogramAggregationBuilder) builder).order(),
                 buckets,
                 minDocCount,
                 date.offset(),
