@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.get.GetResponse;
@@ -51,7 +50,7 @@ import java.util.function.Supplier;
  */
 public class InfinoMultiGetActionFilter implements ActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoMultiGetActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoMultiGetActionFilter.class);
 
     private final Supplier<ClusterService> clusterService;
     private final Supplier<IndexNameExpressionResolver> resolver;

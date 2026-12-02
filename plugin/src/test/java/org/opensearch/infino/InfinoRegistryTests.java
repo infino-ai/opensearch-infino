@@ -7,6 +7,8 @@ package org.opensearch.infino;
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.cluster.ClusterState;
@@ -19,6 +21,7 @@ import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.ClusterServiceUtils;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
@@ -43,6 +46,14 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
 
     /** The index settings a node with no plugin knows. */
     private static final IndexScopedSettings KNOWN = new IndexScopedSettings(Settings.EMPTY, IndexScopedSettings.BUILT_IN_INDEX_SETTINGS);
+    /** How long a stop waits for the registry write in these tests, short so a hung write does not slow them. */
+    private static final TimeValue STOP_WAIT_IN_TESTS = TimeValue.timeValueMillis(500);
+    /** How much longer than its wait a stop may take, for a slow test machine. */
+    private static final long STOP_SLACK_MILLIS = 5_000;
+    /** How long a hung write in these tests waits to be released before it ends on its own. */
+    private static final long HUNG_WRITE_LIMIT_SECONDS = 30;
+    /** Which of a drain's writes hangs, counting from one, in the test of a drain whose last group hangs. */
+    private static final int HUNG_GROUP = 3;
 
     public void testSettingsTheClusterDoesNotKnowOrCannotTakeAreLeftOutAndNamed() {
         Settings given = Settings.builder()
@@ -319,6 +330,154 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
                 stopper.join(10_000);
             }
             InfinoRegistry.forget("in_flight");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testAStopWaitsABoundedTimeForADrainThatHangs() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread drainer = null;
+        InfinoRegistry.stopWait(STOP_WAIT_IN_TESTS);
+        try {
+            // No pool while the rows are queued: no retry runs on its own.
+            bind(clusterService, null, bridge);
+            IndexMetadata held = index("held", "held-uuid", 1);
+            IndexMetadata queued = index("queued", "queued-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), held, queued));
+            bridge.failing = true;
+            InfinoRegistry.record(held);
+            bridge.failing = false;
+            // A drain takes the held row and its write hangs, as on a service that does not answer.
+            bridge.onAppend = () -> {
+                writing.countDown();
+                try {
+                    release.await(HUNG_WRITE_LIMIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            drainer = new Thread(InfinoRegistry::drainOnStop);
+            drainer.start();
+            assertTrue(writing.await(10, TimeUnit.SECONDS));
+            // Another row is queued meanwhile, and waits behind that drain.
+            bridge.failing = true;
+            InfinoRegistry.record(queued);
+            bridge.failing = false;
+            bridge.onAppend = () -> {};
+            // The node stops with its pool still up, as OpenSearch stops a node before it closes the pools.
+            InfinoServices.bind(clusterService, threadPool);
+            long started = System.nanoTime();
+            InfinoRegistry.drainOnStop();
+            long tookMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            assertTrue("the stop returned after " + tookMillis + " ms", tookMillis < STOP_WAIT_IN_TESTS.millis() + STOP_SLACK_MILLIS);
+            assertFalse("the queued row is not written yet", bridge.appended.stream().anyMatch(s -> "queued".equals(InfinoNative.object(s).get("name"))));
+            // Once the write frees, the rows are written after all: the stop left them pending.
+            release.countDown();
+            assertBusy(() -> {
+                assertTrue(bridge.appended.stream().anyMatch(s -> "held".equals(InfinoNative.object(s).get("name"))));
+                assertTrue(bridge.appended.stream().anyMatch(s -> "queued".equals(InfinoNative.object(s).get("name"))));
+            }, 10, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            if (drainer != null) {
+                drainer.join(10_000);
+            }
+            InfinoRegistry.stopWait(InfinoRegistry.STOP_WAIT);
+            InfinoRegistry.forget("held");
+            InfinoRegistry.forget("queued");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testAStopThatGivesUpNamesOnlyTheRowsNotWritten() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread drainer = null;
+        InfinoRegistry.stopWait(STOP_WAIT_IN_TESTS);
+        // One row per write: three rows are three groups.
+        InfinoRegistry.rowsPerWrite(1);
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(InfinoRegistry.class))) {
+            bind(clusterService, null, bridge);
+            List<IndexMetadata> indices = List.of(
+                index("group_a", "group-a-uuid", 1),
+                index("group_b", "group-b-uuid", 1),
+                index("group_c", "group-c-uuid", 1)
+            );
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), indices.toArray(new IndexMetadata[0])));
+            bridge.failing = true;
+            for (IndexMetadata md : indices) {
+                InfinoRegistry.record(md);
+            }
+            bridge.failing = false;
+            // The first two groups commit; the third one's write hangs.
+            bridge.onAppend = () -> {
+                if (bridge.appends.get() < HUNG_GROUP) {
+                    return;
+                }
+                writing.countDown();
+                try {
+                    release.await(HUNG_WRITE_LIMIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            drainer = new Thread(InfinoRegistry::drainOnStop);
+            drainer.start();
+            assertTrue(writing.await(10, TimeUnit.SECONDS));
+            String hung = (String) InfinoNative.object(bridge.appended.get(HUNG_GROUP - 1)).get("name");
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "only the hung group's row",
+                    InfinoRegistry.class.getName(),
+                    Level.WARN,
+                    "*did not finish within*; 1 registry rows were not written: [" + hung + "]"
+                )
+            );
+            InfinoServices.bind(clusterService, threadPool);
+            InfinoRegistry.drainOnStop();
+            appender.assertAllExpectationsMatched();
+        } finally {
+            release.countDown();
+            if (drainer != null) {
+                drainer.join(10_000);
+            }
+            InfinoRegistry.stopWait(InfinoRegistry.STOP_WAIT);
+            InfinoRegistry.rowsPerWrite(InfinoRegistry.MAX_ROWS_PER_WRITE);
+            InfinoRegistry.forget("group_a");
+            InfinoRegistry.forget("group_b");
+            InfinoRegistry.forget("group_c");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    public void testAStopOnANodeWithItsPoolWritesEveryPendingRowBeforeItReturns() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            bind(clusterService, null, bridge);
+            IndexMetadata a = index("stop_a", "stop-a-uuid", 1);
+            IndexMetadata b = index("stop_b", "stop-b-uuid", 1);
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), a, b));
+            bridge.failing = true;
+            InfinoRegistry.record(a);
+            InfinoRegistry.record(b);
+            bridge.failing = false;
+            // The stop drains on the generic pool, and waits for it.
+            InfinoServices.bind(clusterService, threadPool);
+            InfinoRegistry.drainOnStop();
+            assertEquals(2, bridge.appended.size());
+            assertEquals(1, bridge.appends.get());
+        } finally {
+            InfinoRegistry.forget("stop_a");
+            InfinoRegistry.forget("stop_b");
             unbind(clusterService, threadPool);
         }
     }

@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
@@ -80,7 +79,7 @@ import java.util.function.Supplier;
  */
 public class InfinoGetActionFilter implements ActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoGetActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoGetActionFilter.class);
     /**
      * The header of a read sent on to the node holding its shard's primary.
      * Only a node sets it: it is no REST header, so no client request carries it.

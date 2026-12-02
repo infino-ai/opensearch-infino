@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.DocWriteRequest;
@@ -84,7 +83,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class InfinoDynamicMapping {
 
-    private static final Logger log = LogManager.getLogger(InfinoDynamicMapping.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoDynamicMapping.class);
     /**
      * How many rounds a document's update may go in. A document that would
      * still add a field after that is refused, never written with a field the

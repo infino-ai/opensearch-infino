@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
@@ -59,7 +58,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class InfinoTables {
 
-    private static final Logger log = LogManager.getLogger(InfinoTables.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoTables.class);
     /** What a shard's table adds to the index's table name, before the shard's number. */
     private static final String SHARD_SUFFIX = "_shard";
     /** Where an index's settings name its default similarity. */

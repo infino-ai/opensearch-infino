@@ -6,7 +6,6 @@ package org.opensearch.infino;
 
 import com.sun.jna.Pointer;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.DocWriteRequest;
@@ -120,7 +119,7 @@ import java.util.function.Supplier;
  */
 public final class InfinoWriter {
 
-    private static final Logger log = LogManager.getLogger(InfinoWriter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoWriter.class);
     /** Documents a batch may hold while an append runs; past this, arriving bulks are refused with 429 until the append takes them. */
     private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 50_000);
     /** Source bytes a batch may hold while an append runs. */

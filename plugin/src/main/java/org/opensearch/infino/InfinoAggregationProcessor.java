@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchSecurityException;
 import org.apache.lucene.search.ScoreDoc;
@@ -176,7 +175,7 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  */
 public class InfinoAggregationProcessor {
 
-    private static final Logger log = LogManager.getLogger(InfinoAggregationProcessor.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoAggregationProcessor.class);
     /** Buckets a terms level may return; past this the window is not worth a GROUP BY. */
     private static final int MAX_TERMS_SIZE = 10_000;
     /**

@@ -6,7 +6,6 @@ package org.opensearch.infino;
 
 import com.sun.jna.Pointer;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.admin.indices.alias.Alias;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
@@ -38,7 +37,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -73,7 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class InfinoRegistry {
 
-    private static final Logger log = LogManager.getLogger(InfinoRegistry.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoRegistry.class);
 
     /** The registry table, in the same database as the indices' tables. */
     static final String TABLE = "os_index";
@@ -102,6 +107,8 @@ final class InfinoRegistry {
     private static final Map<String, Long> recorded = new ConcurrentHashMap<>();
     /** Indices whose metadata moved and are not yet recorded, by name; the latest metadata wins. */
     private static final Map<String, IndexMetadata> pending = new ConcurrentHashMap<>();
+    /** The indices the drain under way took from {@link #pending} and has not finished writing. */
+    private static final Set<String> writing = ConcurrentHashMap.newKeySet();
     /** How many writes of each index's row have failed in a row, for how long to wait before the next. */
     private static final Map<String, Integer> failures = new ConcurrentHashMap<>();
     /** When each row whose write failed may be tried again ({@link System#nanoTime}); a drain before then leaves it pending. */
@@ -122,6 +129,17 @@ final class InfinoRegistry {
     static final TimeValue DRAIN_DELAY = TimeValue.timeValueSeconds(1);
     /** The wait {@link #drainSoon} uses: {@link #DRAIN_DELAY}, shorter in tests. */
     private static volatile TimeValue drainDelay = DRAIN_DELAY;
+    /**
+     * The longest a node's stop waits for the registry write: a drain already
+     * under way, then its own. The same 10 s OpenSearch gives its pools' tasks
+     * when the node closes ({@code Node#close} calls
+     * {@code ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS)}) before it
+     * interrupts them. A write to a slow or unreachable service would
+     * otherwise hold the stop for as long as it hangs.
+     */
+    static final TimeValue STOP_WAIT = TimeValue.timeValueSeconds(10);
+    /** The wait {@link #drainOnStop} uses: {@link #STOP_WAIT}, shorter in tests. */
+    private static volatile TimeValue stopWait = STOP_WAIT;
     /** Whether a drain is scheduled and has not started: one at a time, however often the metadata moves meanwhile. */
     private static final AtomicBoolean drainScheduled = new AtomicBoolean();
     /**
@@ -228,19 +246,86 @@ final class InfinoRegistry {
      * for it, and tries again what it failed to write; whether pending is
      * empty is asked only under that lock. Only the elected manager writes; a
      * failure is logged, not thrown, so the stop goes on.
+     *
+     * <p>The stop waits at most {@link #STOP_WAIT} for all of this. What is not
+     * written by then is logged and left to the drain, which goes on writing
+     * after the stop returns; the next manager writes every index it holds
+     * when it starts, but a cluster that comes up from the registry alone
+     * comes up without those rows.
      */
     static void drainOnStop() {
         if (!electedManager()) {
             return;
         }
-        try {
-            drain(true);
-        } catch (RuntimeException e) {
-            log.warn("[infino] the registry could not be written before the node stopped", e);
+        if (!drainedWithin(stopWait)) {
+            return;
         }
         if (!pending.isEmpty()) {
             log.warn("[infino] {} registry rows were not written before the node stopped: {}", pending.size(), pending.keySet());
         }
+    }
+
+    /**
+     * Run the stop's drain and wait for it at most {@code wait}; whether it
+     * finished. If it did not, the rows not yet written are logged. With no
+     * pool to run it on (no node, or a pool shutting down), it runs on this
+     * thread, unbounded.
+     */
+    private static boolean drainedWithin(TimeValue wait) {
+        Runnable stopDrain = () -> {
+            try {
+                drain(true);
+            } catch (RuntimeException e) {
+                log.warn("[infino] the registry could not be written before the node stopped", e);
+            }
+        };
+        ThreadPool threadPool = InfinoServices.threadPool();
+        Future<?> done = null;
+        if (threadPool != null) {
+            try {
+                // On another thread, so the stop can give up waiting: a synchronized drain cannot time out,
+                // and this bounds the stop's own write too, while every other drain keeps the lock as it is.
+                done = threadPool.generic().submit(stopDrain);
+            } catch (RejectedExecutionException e) {
+                log.debug("[infino] the registry drain could not be handed to the generic pool; draining on the stopping thread", e);
+            }
+        }
+        if (done == null) {
+            stopDrain.run();
+            return true;
+        }
+        try {
+            done.get(wait.millis(), TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException e) {
+            Set<String> unwritten = unwritten();
+            log.warn(
+                "[infino] the registry write did not finish within {} of the node stopping; {} registry rows were not written: {}",
+                wait,
+                unwritten.size(),
+                unwritten
+            );
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Set<String> unwritten = unwritten();
+            log.warn(
+                "[infino] the stop was interrupted while waiting for the registry write; {} registry rows were not written: {}",
+                unwritten.size(),
+                unwritten
+            );
+            return false;
+        } catch (ExecutionException e) {
+            log.warn("[infino] the registry could not be written before the node stopped", e.getCause());
+            return true;
+        }
+    }
+
+    /** The rows not yet written, in name order: those pending, and those the drain under way has yet to write. */
+    private static Set<String> unwritten() {
+        Set<String> unwritten = new TreeSet<>(pending.keySet());
+        unwritten.addAll(writing);
+        return unwritten;
     }
 
     /**
@@ -267,8 +352,18 @@ final class InfinoRegistry {
             IndexMetadata md = pending.remove(name);
             if (md != null) {
                 due.add(md);
+                writing.add(name);
             }
         }
+        try {
+            writeDue(due);
+        } finally {
+            writing.clear();
+        }
+    }
+
+    /** Write {@code due}, taken from {@link #pending} by {@link #drain(boolean)}, in groups of {@link #rowsPerWrite}. */
+    private static void writeDue(List<IndexMetadata> due) {
         for (int from = 0; from < due.size(); from += rowsPerWrite) {
             if (!electedManager()) {
                 // The elected manager records every index from its own state; what
@@ -281,8 +376,9 @@ final class InfinoRegistry {
             }
             // Read as the cluster holds each index just before its group is written, so an
             // index deleted while an earlier group was written is not written back.
+            List<IndexMetadata> slice = due.subList(from, Math.min(due.size(), from + rowsPerWrite));
             List<IndexMetadata> group = new ArrayList<>();
-            for (IndexMetadata md : due.subList(from, Math.min(due.size(), from + rowsPerWrite))) {
+            for (IndexMetadata md : slice) {
                 IndexMetadata current = current(md);
                 if (current == null) {
                     String name = md.getIndex().getName();
@@ -295,6 +391,10 @@ final class InfinoRegistry {
             }
             if (!group.isEmpty()) {
                 record(group);
+            }
+            // This group is done: written, gone, or pending again for a retry.
+            for (IndexMetadata md : slice) {
+                writing.remove(md.getIndex().getName());
             }
         }
     }
@@ -730,6 +830,11 @@ final class InfinoRegistry {
     /** For tests: how long a drain waits after the metadata moves; {@link #DRAIN_DELAY} restores it. */
     static void drainDelay(TimeValue delay) {
         drainDelay = delay;
+    }
+
+    /** For tests: the longest a stop waits for the registry write; {@link #STOP_WAIT} restores it. */
+    static void stopWait(TimeValue wait) {
+        stopWait = wait;
     }
 
     /** For tests: the next call declares the registry table again, as on a node that has just started. */
