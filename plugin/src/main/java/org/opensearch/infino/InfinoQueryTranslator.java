@@ -1725,6 +1725,13 @@ final class InfinoQueryTranslator {
             }
             // A term on a text column is one indexed term, as in Lucene; on an exact column the value.
             Column c = column(t.fieldName());
+            if (c != null && c.fts() && pattern(c) && t.value() != null) {
+                // The field's terms are lowercase runs of [a-z0-9_] (InfinoPatternAnalyzer): no other value is one of them.
+                String value = String.valueOf(t.value());
+                if (!InfinoPatternAnalyzer.token(t.caseInsensitive() ? value.toLowerCase(Locale.ROOT) : value)) {
+                    return NONE;
+                }
+            }
             if (c != null && c.fts()) {
                 String terms = plainTerms(String.valueOf(t.value()));
                 return terms.isEmpty() ? NONE : textClause(c.name(), terms, "and", false);
@@ -1794,9 +1801,11 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof MatchQueryBuilder m) {
             unfuzzy("match", m.fieldName(), m.fuzziness());
+            refuseOwnAnalyzer(m.fieldName(), m.analyzer());
             return text(m.fieldName(), String.valueOf(m.value()), m.operator(), positive);
         }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
+            refuseOwnAnalyzer(mp.fieldName(), mp.analyzer());
             // A quoted query is a phrase to the engine: the terms adjacent, in order.
             return text(mp.fieldName(), String.valueOf(mp.value()), Operator.AND, positive, true);
         }
@@ -2895,6 +2904,31 @@ final class InfinoQueryTranslator {
         return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
     }
 
+    /** Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}). */
+    private boolean pattern(Column c) {
+        return c != null && c.fts() && InfinoNative.patternFields(table).contains(c.name());
+    }
+
+    /**
+     * Refuses a query on a {@code pattern} field that names an analyzer of its
+     * own: the table reads the field's words with the analyzer its index was
+     * built with.
+     */
+    private void refuseOwnAnalyzer(String field, String analyzer) {
+        if (analyzer == null || PATTERN_ANALYZER.equals(analyzer) || !pattern(column(field))) {
+            return;
+        }
+        throw new IllegalArgumentException(
+            "[infino] a query on [" + field + "] with analyzer [" + analyzer + "] is not served: the table reads the field's words with its mapping's pattern analyzer"
+        );
+    }
+
+    /** The name of OpenSearch's built-in default pattern analyzer. */
+    private static final String PATTERN_ANALYZER = "pattern";
+
+    /** How a field clause of a query string reads several tokens of one term: the query's default operator. */
+    private String atomMode = "and";
+
     private String textClause(String column, String query, String mode, boolean positive) {
         if (columnValuesOnly) {
             throw new IllegalArgumentException(
@@ -3317,6 +3351,11 @@ final class InfinoQueryTranslator {
         }
         if (!c.fts()) {
             throw new IllegalArgumentException("Can only use phrase prefix queries on text fields - not on [" + field + "]");
+        }
+        if (pattern(c)) {
+            throw new IllegalArgumentException(
+                "[infino] match_phrase_prefix on [" + field + "] is not served: the field's pattern analyzer splits its words where the table's phrase prefix does not"
+            );
         }
         if (q.analyzer() != null && !STANDARD_ANALYZER.equals(q.analyzer())) {
             throw new IllegalArgumentException(
@@ -4470,6 +4509,7 @@ final class InfinoQueryTranslator {
                 // run ranks by its BM25 where a clause there may, as its words would.
                 return textOnFields(List.of(t.field()), t.text(), op, positive, false, true);
             }
+            atomMode = op == Operator.AND ? "and" : "or";
             return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted()));
         }
         if (n instanceof Wildcard w) {
@@ -4552,6 +4592,10 @@ final class InfinoQueryTranslator {
      * index ({@link InfinoLuceneQuery.Term#run}).
      */
     private boolean composable(Bool b, List<String> targets) {
+        if (splitsAWord(b, targets)) {
+            // One engine clause per word cannot say "any of this word's tokens".
+            return false;
+        }
         if (!targets.contains(InfinoIndexField.NAME)) {
             return true;
         }
@@ -4563,6 +4607,29 @@ final class InfinoQueryTranslator {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether a plain word of {@code b} is several tokens on a {@code pattern}
+     * column among {@code targets}: stock reads such a word as any of its
+     * tokens under the clause's sigil, which one engine clause cannot say.
+     */
+    private boolean splitsAWord(Bool b, List<String> targets) {
+        boolean any = false;
+        for (String f : targets) {
+            any |= pattern(column(f));
+        }
+        if (!any) {
+            return false;
+        }
+        for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+            for (Node n : group) {
+                if (n instanceof Term t && !t.quoted() && InfinoPatternAnalyzer.tokens(plainTerms(t.text())).size() > 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -4733,7 +4800,10 @@ final class InfinoQueryTranslator {
         }
         if (c.fts()) {
             String query = a.quoted() ? phrase(a.text()) : plainTerms(a.text());
-            return query.isEmpty() ? NONE : textClause(c.name(), query, "and", false);
+            // A term a pattern field splits into several tokens is read under the
+            // query's default operator, as stock reads it.
+            String mode = !a.quoted() && pattern(c) ? atomMode : "and";
+            return query.isEmpty() ? NONE : textClause(c.name(), query, mode, false);
         }
         if (!a.quoted() && (a.text().indexOf('*') >= 0 || a.text().indexOf('?') >= 0)) {
             return like(c, wildcardToLike(a.text()));

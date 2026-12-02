@@ -458,6 +458,7 @@ public final class InfinoTables {
         if (!stamped && !edges) {
             Map<String, Object> table = new LinkedHashMap<>(mapping == null ? Map.of() : mapping.sourceAsMap());
             table.put(MAPPED_FIRST, true);
+            patternFields(table, md.getSettings());
             return json(table);
         }
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
@@ -493,7 +494,22 @@ public final class InfinoTables {
         if (!stamped) {
             table.put(MAPPED_FIRST, true);
         }
+        patternFields(table, md.getSettings());
         return json(table);
+    }
+
+    /**
+     * Name, at the root of a table mapping, the text fields the table indexes
+     * with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer});
+     * none, no key.
+     */
+    @SuppressWarnings("unchecked")
+    private static void patternFields(Map<String, Object> table, Settings settings) {
+        Object properties = table.get(PROPERTIES);
+        List<String> fields = InfinoPatternAnalyzer.fields(properties instanceof Map<?, ?> m ? (Map<String, Object>) m : null, settings);
+        if (!fields.isEmpty()) {
+            table.put(InfinoPatternAnalyzer.KEY, fields);
+        }
     }
 
     private static String json(Map<String, Object> map) {

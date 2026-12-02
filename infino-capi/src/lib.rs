@@ -128,6 +128,10 @@ const ENGINE_COLUMNS: &str = "_engine_columns";
 /// has no column for and the mapping would map is refused for a later try
 /// ([`not_mapped_yet`]) instead of the path being typed by the engine.
 const MAPPED_FIRST: &str = "_mapped_first";
+/// The key at a table mapping's root that lists the text fields the table
+/// indexes with the engine's `pattern` analyzer: those OpenSearch analyzes
+/// with its default pattern analyzer (the plugin's `InfinoPatternAnalyzer`).
+const PATTERN_FIELDS: &str = "_pattern_analyzer";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -647,10 +651,15 @@ impl Bridge {
 
     /// Record how the fields `mapped` declares keep their values for
     /// `name`, replacing the mapping's earlier ones.
-    fn keep_rules(&self, name: &str, mapped: &[MappedField]) {
+    fn keep_rules(&self, name: &str, mapped: &[MappedField], pattern: &HashSet<String>) {
         let kept: HashMap<String, Kept> = mapped
             .iter()
-            .filter_map(|f| f.kept().map(|k| (f.path.clone(), k)))
+            .filter_map(|f| {
+                if pattern.contains(&f.path) {
+                    return Some((f.path.clone(), Kept::Pattern(f.multi.clone())));
+                }
+                f.kept().map(|k| (f.path.clone(), k))
+            })
             .collect();
         if let Ok(mut all) = self.kept.write() {
             all.insert(name.to_string(), Arc::new(kept));
@@ -1128,6 +1137,13 @@ impl Bridge {
     /// Drop this once the hosted service takes the analyzer (#274); hosted
     /// tables made before then keep the default analyzer until reloaded.
     fn keyword_analyzer(&self) -> bool {
+        !self.hosted
+    }
+
+    /// Whether a text field may be indexed with the engine's `pattern`
+    /// analyzer ([`PATTERN_FIELDS`]). Not on the hosted service, which
+    /// refuses a table that declares it, so such a mapping is refused there.
+    fn pattern_analyzer(&self) -> bool {
         !self.hosted
     }
 
@@ -1782,6 +1798,11 @@ enum Kept {
     /// multi-fields index its values: a value one of them indexes is refused
     /// past [`MAX_TERM_BYTES`]. The field's own column keeps every value.
     MultiFields(Vec<TermView>),
+    /// A `text` field indexed with the `pattern` analyzer ([`PATTERN_FIELDS`]):
+    /// each run of word characters is one term, of any length, so a value
+    /// holding a run past [`MAX_TERM_BYTES`] is refused, as Lucene refuses
+    /// it; as is one its keyword multi-fields (`0`) index past it.
+    Pattern(Vec<TermView>),
     /// An `ip` or narrow integer value, which its column takes beyond what
     /// OpenSearch accepts.
     Valid(Valid),
@@ -2097,6 +2118,21 @@ fn no_timestamp(field: &str) -> String {
 
 /// The `properties` object of a mapping, whether the caller passed the
 /// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
+/// The fields a table mapping lists under [`PATTERN_FIELDS`].
+fn pattern_fields(mapping: &Value) -> HashSet<String> {
+    mapping
+        .get(PATTERN_FIELDS)
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
     let m = mapping.as_object()?;
     if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
@@ -2677,15 +2713,30 @@ fn declare_table(
         walk_properties(props, "", &mut engine);
     }
     let engine_columns: Vec<String> = engine.iter().map(|f| f.path.clone()).collect();
+    // The text fields the `pattern` analyzer indexes, by their columns.
+    let listed = pattern_fields(mapping);
+    let mut pattern: HashSet<String> = HashSet::new();
     for f in &mut mapped {
+        let in_pattern = f.fts && listed.contains(&f.path);
         if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
+        if in_pattern {
+            pattern.insert(f.path.clone());
+        }
     }
     mapped.extend(engine);
+    if !pattern.is_empty() && !bridge.pattern_analyzer() {
+        let mut fields: Vec<&str> = pattern.iter().map(String::as_str).collect();
+        fields.sort_unstable();
+        return Err(format!(
+            "the mapping of {name} indexes [{}] with the pattern analyzer, which hosted tables do not serve yet",
+            fields.join(", ")
+        ));
+    }
     let conn = &bridge.conn;
     if !check_only {
-        bridge.keep_rules(name, &mapped);
+        bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
         bridge.stamp_rule(name, mapping);
         bridge.index_rule(name, mapping);
@@ -2736,6 +2787,24 @@ fn declare_table(
                     *bm25 = *from_bm25;
                 }
                 exact
+            });
+            // The index a text field the `pattern` analyzer indexes gets when
+            // it is added now: the text index above, under that analyzer.
+            let pattern_index = text_index.as_ref().map(|index| {
+                let mut split = with_positions(ColumnIndex::fts(Analyzer::Pattern), true);
+                if let (
+                    ColumnIndex::Fts { stored, bm25, .. },
+                    ColumnIndex::Fts {
+                        stored: from_stored,
+                        bm25: from_bm25,
+                        ..
+                    },
+                ) = (&mut split, index)
+                {
+                    *stored = *from_stored;
+                    *bm25 = *from_bm25;
+                }
+                split
             });
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
@@ -2866,8 +2935,11 @@ fn declare_table(
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
                         .with_nullable(true);
+                    let split = pattern_index.as_ref().filter(|_| pattern.contains(&f.path));
                     if f.range {
                         patch.with_index(ColumnIndex::Range)
+                    } else if let Some(index) = split {
+                        patch.with_index(index.clone())
                     } else {
                         match (&text_index, &exact_index, f.fts, f.exact) {
                             (Some(index), _, true, _) => patch.with_index(index.clone()),
@@ -2929,7 +3001,12 @@ fn declare_table(
                 if f.fts {
                     // Positions let a quoted phrase match adjacent terms in
                     // order (match_phrase, quoted atoms of a query_string).
-                    spec = spec.fts(FtsField::new(f.path.clone()).positions(true));
+                    let field = FtsField::new(f.path.clone()).positions(true);
+                    spec = spec.fts(if pattern.contains(&f.path) {
+                        field.analyzer("pattern")
+                    } else {
+                        field
+                    });
                 } else if f.exact {
                     // One term per value where the connection can declare
                     // it (see `exact_index` above).
@@ -3777,9 +3854,10 @@ fn ignored_paths(paths: &str) -> Vec<&str> {
 /// length refuses the document as well; the field's own column keeps it.
 fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -> Result<(), String> {
     for (path, value) in flat.iter_mut() {
-        let (own, multi) = match kept.get(path) {
-            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice()),
-            Some(Kept::MultiFields(multi)) => (None, multi.as_slice()),
+        let (own, multi, pattern) = match kept.get(path) {
+            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice(), false),
+            Some(Kept::MultiFields(multi)) => (None, multi.as_slice(), false),
+            Some(Kept::Pattern(multi)) => (None, multi.as_slice(), true),
             _ => continue,
         };
         // Whether the field's own column keeps `v`; an error when the field
@@ -3798,6 +3876,11 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
                 _ => return Ok(true),
             };
             let mut keeps = true;
+            if pattern {
+                if let Some(run) = longest_pattern_run(text).filter(|run| run.len() > MAX_TERM_BYTES) {
+                    return Err(immense_term(path, &run.to_ascii_lowercase()));
+                }
+            }
             if let Some(own) = own {
                 if own.skips(text) {
                     keeps = false;
@@ -3849,6 +3932,15 @@ fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>)
         }
     }
     Ok(())
+}
+
+/// The longest run of the `pattern` analyzer's word characters
+/// (`[A-Za-z0-9_]`) in `text`, the longest term it indexes of it; `None`
+/// for none.
+fn longest_pattern_run(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .max_by_key(|run| run.len())
+        .filter(|run| !run.is_empty())
 }
 
 /// The reason Lucene gives, word for word, for a document whose `field`
