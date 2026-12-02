@@ -7642,14 +7642,10 @@ pub unsafe extern "C" fn infino_count_where(
         // columns' types, so a date compared with a string literal is a
         // comparison with a timestamp, which the table counts from its range
         // index rather than by reading every row.
-        let Ok(exprs) = predicates
+        let Some(exprs) = predicates
             .iter()
-            .map(|p| {
-                let expr = predicate_parser().parse_sql_expr(p, &schema)?;
-                expr.rewrite(&mut TypeCoercionRewriter::new(&schema))
-                    .map(|t| t.data)
-            })
-            .collect::<Result<Vec<_>, _>>()
+            .map(|p| predicate_expr(p, &schema))
+            .collect::<Option<Vec<_>>>()
         else {
             return count_where_by_sql(conn, name, &predicates);
         };
@@ -7719,6 +7715,61 @@ pub unsafe extern "C" fn infino_count_intervals(
     .unwrap_or(ptr::null_mut())
 }
 
+/// The rows `predicate` (SQL over table `name`'s columns) holds, counted no
+/// further than `cap`: the count when it is below `cap`, else a number from
+/// `cap` up. A predicate on one column is counted as [`infino_count_where`]
+/// counts it, which a range index or the table's statistics answer without
+/// reading a row. One over several columns is no interval of one index and
+/// no statistic, and the engine's count of it reads every row it holds: it
+/// is counted by a statement that stops reading at the cap.
+#[no_mangle]
+pub unsafe extern "C" fn infino_count_capped(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+    cap: i64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        // An attached table, a predicate that does not parse as an
+        // expression of the table's columns, or one with a subquery, takes
+        // the statement too, as `infino_count_where` counts them.
+        let one_column = (!conn.is_attached(name))
+            .then(|| conn.table(name).ok())
+            .flatten()
+            .and_then(|table| {
+                let schema = DFSchema::try_from(table.schema().as_ref().clone()).ok()?;
+                let expr = predicate_expr(predicate, &schema)?;
+                (!holds_subquery(&expr) && expr.column_refs().len() <= 1).then_some((table, expr))
+            });
+        if let Some((table, expr)) = one_column {
+            return match table.count_where(&[expr]) {
+                Ok(counts) => out_string(json!(counts[0]).to_string()),
+                Err(e) => err_json(&e.to_string()),
+            };
+        }
+        let table = name.replace('"', "\"\"");
+        let sql = format!(
+            "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM \"{table}\" WHERE {predicate} LIMIT {cap}) capped"
+        );
+        let batches = match conn.query_viewed(&sql) {
+            Ok(b) => b,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        match first_count(&batches) {
+            Some(count) => out_string(json!(count).to_string()),
+            None => err_json("count_capped: the count came back as no Int64"),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
 /// subquery anywhere in it.
 fn holds_subquery(expr: &Expr) -> bool {
@@ -7745,17 +7796,34 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
             Ok(b) => b,
             Err(e) => return err_json(&e.to_string()),
         };
-        let count = batches
-            .iter()
-            .find(|b| b.num_rows() > 0)
-            .and_then(|row| row.column(0).as_any().downcast_ref::<Int64Array>())
-            .map(|c| c.value(0));
-        match count {
+        match first_count(&batches) {
             Some(count) => counts.push(count),
             None => return err_json("count_where: a count came back as no Int64"),
         }
     }
     out_string(json!(counts).to_string())
+}
+
+/// The count a `SELECT COUNT(*) ...` statement returned: its first row's
+/// first column, an `Int64`.
+fn first_count(batches: &[RecordBatch]) -> Option<i64> {
+    batches
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .and_then(|row| row.column(0).as_any().downcast_ref::<Int64Array>())
+        .map(|c| c.value(0))
+}
+
+/// `predicate` (SQL over the table's columns) as a statement would read it:
+/// coerced to the columns' types, so a date compared with a string literal
+/// is a comparison with a timestamp, which the table counts from its range
+/// index rather than by reading every row. `None` when it does not parse
+/// as an expression of `schema`'s columns.
+fn predicate_expr(predicate: &str, schema: &DFSchema) -> Option<Expr> {
+    let expr = predicate_parser().parse_sql_expr(predicate, schema).ok()?;
+    expr.rewrite(&mut TypeCoercionRewriter::new(schema))
+        .map(|t| t.data)
+        .ok()
 }
 
 /// The context [`infino_count_where`] parses predicates with: one for the
@@ -9165,7 +9233,7 @@ mod tests {
         // Minutes from 10:00 to 10:04, a range a millisecond either side of
         // 10:01, and an empty one: each as count_where counts the interval.
         let minute = 60_000i64;
-        let start = 1_761_300_000_000i64;
+        let start = 1_792_836_000_000i64; // 2026-10-24T10:00:00Z
         let mut intervals: Vec<(i64, i64)> = (0..4)
             .map(|i| (start + i * minute, start + (i + 1) * minute))
             .collect();
@@ -9209,6 +9277,35 @@ mod tests {
             )
         });
         assert_eq!(out, "null");
+        close(h);
+    }
+
+    #[test]
+    fn count_capped_counts_one_column_exactly_and_stops_several_at_the_cap() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200,"level":"info"}"#),
+                ("b", r#"{"@timestamp":"2026-10-24T10:01:00Z","status":404,"level":"warn"}"#),
+                ("c", r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#),
+                ("d", r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#),
+            ],
+        );
+        let capped = |predicate: &str, cap: i64| -> u64 {
+            let out = take(unsafe {
+                infino_count_capped(h, c("logs").as_ptr(), c(predicate).as_ptr(), cap)
+            });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        // One column: the exact count, past the cap too.
+        assert_eq!(capped(r#""status" >= 400"#, 1), 3);
+        assert_eq!(capped(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#, 2), 3);
+        // Several columns: exact below the cap, the cap where more match.
+        let several = r#""status" >= 400 AND "level" = 'warn'"#;
+        assert_eq!(capped(several, 10), 3);
+        assert_eq!(capped(several, 2), 2);
+        assert_eq!(capped(r#""status" > 500 OR "level" = 'info'"#, 10), 2);
         close(h);
     }
 

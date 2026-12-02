@@ -2384,6 +2384,19 @@ public final class InfinoNative {
         }
     }
 
+    /**
+     * The rows {@code predicate} (SQL over the table's columns) holds,
+     * counted no further than {@code cap}: the count when it is below the
+     * cap, else a number from the cap up. The engine counts a predicate on
+     * one column as {@link #countWhere} does, from its range index or the
+     * table's statistics; one over several columns, which it would count by
+     * reading every row it holds, by a statement that stops at the cap.
+     */
+    public static long countCapped(String n, String predicate, long cap) {
+        init();
+        return Long.parseLong(takeOrThrow(lib.infino_count_capped(conn, n, predicate, cap)).trim());
+    }
+
     /** {@code values} as a JSON array of strings. */
     private static String jsonArray(List<String> values) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {

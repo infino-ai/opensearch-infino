@@ -194,6 +194,8 @@ public interface InfinoLib extends Library {
 
     Pointer infino_count_intervals(Pointer h, String name, String column, String intervalsJson);
 
+    Pointer infino_count_capped(Pointer h, String name, String predicate, long cap);
+
     Pointer infino_value_counts(Pointer h, String name, String column, int maxRows);
 
     Pointer infino_value_counts_top(Pointer h, String name, String column, int top);
