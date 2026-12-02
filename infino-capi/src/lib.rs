@@ -57,7 +57,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::DFSchema;
+use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
@@ -7664,6 +7664,61 @@ pub unsafe extern "C" fn infino_count_where(
     .unwrap_or(ptr::null_mut())
 }
 
+/// The rows each of `intervals` holds on the date column `column` of table
+/// `name`, in order: `intervals` a JSON array of `[from, until]` pairs of
+/// epoch milliseconds, each counted as [`infino_count_where`] counts
+/// `column >= from AND column < until`. A date histogram's buckets: each is
+/// built here as an expression of the column's own type, where parsing it
+/// from SQL, and the engine simplifying what was parsed, costs more than the
+/// engine's count of it from the range index. `null` when the column is not
+/// a timestamp in milliseconds, whose bounds the given ones are exactly, or
+/// the table is attached (counted by statements): the caller then counts
+/// the buckets as predicates.
+#[no_mangle]
+pub unsafe extern "C" fn infino_count_intervals(
+    h: *mut Bridge,
+    name: *const c_char,
+    column: *const c_char,
+    intervals: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(column), Some(intervals)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(column) },
+            unsafe { cstr(intervals) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let intervals: Vec<(i64, i64)> = match serde_json::from_str(intervals) {
+            Ok(i) => i,
+            Err(e) => return err_json(&format!("intervals: {e}")),
+        };
+        if conn.is_attached(name) {
+            return out_string(Value::Null.to_string());
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let zone = match table.schema().field_with_name(column).map(Field::data_type) {
+            Ok(DataType::Timestamp(TimeUnit::Millisecond, zone)) => zone.clone(),
+            _ => return out_string(Value::Null.to_string()),
+        };
+        let date = Expr::Column(ColumnRef::new_unqualified(column));
+        let at = |millis: i64| lit(ScalarValue::TimestampMillisecond(Some(millis), zone.clone()));
+        let predicates: Vec<Expr> = intervals
+            .iter()
+            .map(|&(from, until)| date.clone().gt_eq(at(from)).and(date.clone().lt(at(until))))
+            .collect();
+        match table.count_where(&predicates) {
+            Ok(counts) => out_string(json!(counts).to_string()),
+            Err(e) => err_json(&e.to_string()),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
 /// subquery anywhere in it.
 fn holds_subquery(expr: &Expr) -> bool {
@@ -9091,6 +9146,69 @@ mod tests {
         });
         let counts: Vec<u64> = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
         assert_eq!(counts, [1, 4]);
+        close(h);
+    }
+
+    #[test]
+    fn count_intervals_counts_each_interval_as_count_where_does() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200}"#),
+                ("b", r#"{"@timestamp":"2026-10-24T10:00:59.999Z","status":404}"#),
+                ("c", r#"{"@timestamp":"2026-10-24T10:01:00Z","status":500}"#),
+                ("d", r#"{"@timestamp":"2026-10-24T10:03:30Z","status":200}"#),
+                ("e", r#"{"message":"no date"}"#),
+            ],
+        );
+        // Minutes from 10:00 to 10:04, a range a millisecond either side of
+        // 10:01, and an empty one: each as count_where counts the interval.
+        let minute = 60_000i64;
+        let start = 1_761_300_000_000i64;
+        let mut intervals: Vec<(i64, i64)> = (0..4)
+            .map(|i| (start + i * minute, start + (i + 1) * minute))
+            .collect();
+        intervals.push((start + minute - 1, start + minute + 1));
+        intervals.push((start, start));
+        let predicates: Vec<String> = intervals
+            .iter()
+            .map(|(from, until)| {
+                format!(
+                    r#""@timestamp" >= arrow_cast(arrow_cast({from}, 'Int64'), 'Timestamp(Millisecond, Some("UTC"))') AND "@timestamp" < arrow_cast(arrow_cast({until}, 'Int64'), 'Timestamp(Millisecond, Some("UTC"))')"#
+                )
+            })
+            .collect();
+        let expected = take(unsafe {
+            infino_count_where(
+                h,
+                c("logs").as_ptr(),
+                c(&json!(predicates).to_string()).as_ptr(),
+            )
+        });
+        let expected: Vec<u64> =
+            serde_json::from_str(&expected).unwrap_or_else(|_| panic!("{expected}"));
+        let out = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("logs").as_ptr(),
+                c("@timestamp").as_ptr(),
+                c(&json!(intervals).to_string()).as_ptr(),
+            )
+        });
+        let counts: Vec<u64> = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+        assert_eq!(counts, expected);
+        assert_eq!(counts, [2, 1, 0, 1, 2, 0]);
+        // A column that is no millisecond date is left to the caller.
+        let out = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("logs").as_ptr(),
+                c("status").as_ptr(),
+                c(&json!(intervals).to_string()).as_ptr(),
+            )
+        });
+        assert_eq!(out, "null");
         close(h);
     }
 
