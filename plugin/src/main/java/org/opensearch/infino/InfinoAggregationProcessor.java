@@ -125,6 +125,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -3218,6 +3219,18 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * Whether a bucket of this level is the rows whose key equals the
+         * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
+         * {@link #docPredicate} for a field each document gives one value), so
+         * a list of keys may stand for a list of buckets: not a date bucket,
+         * which is a range of dates, nor a double or date key, which a list
+         * of keys would compare as another type.
+         */
+        boolean keyedByEquality(boolean perValue) {
+            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE && (perValue || !source.multi());
+        }
+
+        /**
          * The documents in this level's bucket keyed {@code key}: as
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
@@ -5979,20 +5992,56 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code ((k0 = a AND k1 = b) OR ...)} over the parent levels' buckets,
-     * for the tuples they kept: over rows that each hold one value of a
-     * field ({@code perValue}, {@link Grouped#rowPredicate}), else over the
-     * documents ({@link Grouped#docPredicate}).
+     * The rows in the parent levels' buckets, for the tuples they kept: over
+     * rows that each hold one value of a field ({@code perValue},
+     * {@link Grouped#rowPredicate}), else over the documents
+     * ({@link Grouped#docPredicate}). Where every level's bucket is its key
+     * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
+     * {@code k0 IN (a, ..) AND (k0, k1) IN ((a, b), ..)}, which holds no
+     * AND/OR connective however many buckets the levels keep: a deep nesting
+     * keeps many, and the engine refuses a statement past a fixed count of
+     * connectives. The first key's own list lets the engine skip the files
+     * that hold none of its values. A tuple with a missing key, or under a
+     * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
+     * OR beside the list.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
+        boolean listed = kept.size() > 1;
+        for (int j = 0; j < level && listed; j++) {
+            listed = chain.get(j).keyedByEquality(perValue);
+        }
         List<String> ors = new ArrayList<>();
+        Set<String> firsts = new LinkedHashSet<>();
+        Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
+            List<Object> keys = tuple.subList(0, level);
+            if (listed && !keys.contains(null)) {
+                List<String> literals = new ArrayList<>(level);
+                for (int j = 0; j < level; j++) {
+                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                }
+                firsts.add(literals.get(0));
+                rows.add("(" + String.join(", ", literals) + ")");
+                continue;
+            }
             List<String> ands = new ArrayList<>();
             for (int j = 0; j < level; j++) {
                 Grouped g = chain.get(j);
                 ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j)));
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
+        }
+        if (!rows.isEmpty()) {
+            String first = chain.get(0).keyExpr + " IN (" + String.join(", ", firsts) + ")";
+            if (level == 1) {
+                ors.add(0, first);
+            } else {
+                List<String> keyExprs = new ArrayList<>(level);
+                for (int j = 0; j < level; j++) {
+                    keyExprs.add(chain.get(j).keyExpr);
+                }
+                ors.add(0, "(" + first + " AND (" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + "))");
+            }
         }
         return "(" + String.join(" OR ", ors) + ")";
     }

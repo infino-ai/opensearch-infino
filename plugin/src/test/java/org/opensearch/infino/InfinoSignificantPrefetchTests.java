@@ -322,7 +322,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         Run r = run(parentOver("tag", 10, 3), new SearchSourceBuilder());
         String fg = significantForeground(r);
         assertTrue(fg, fg.contains("IS NOT NULL GROUP BY 1, 2"));
-        assertFalse(fg, fg.contains("= 'a'"));
+        assertFalse(fg, fg.contains("'a'"));
         assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b", "c")), shardBest(r));
     }
 
@@ -331,8 +331,9 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         List<Object[]> docs = threeParents();
         Run r = run(parentOver("tag", 2, 3), new SearchSourceBuilder());
         String fg = significantForeground(r);
-        assertTrue(fg, fg.contains("= 'a'") && fg.contains("= 'b'"));
-        assertFalse(fg, fg.contains("= 'c'"));
+        // The kept keys are one list, however many there are.
+        assertTrue(fg, fg.contains(" IN ('a', 'b')"));
+        assertFalse(fg, fg.contains("'c'"));
         assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
     }
 
@@ -350,7 +351,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             .subAggregation(AggregationBuilders.significantTerms("sig").field("tag").size(3).shardSize(3).minDocCount(1));
         Run r = run(parent, new SearchSourceBuilder());
         String fg = significantForeground(r);
-        assertTrue(fg, fg.contains("= 'a'") && fg.contains("= 'b'"));
+        assertTrue(fg, fg.contains(" IN ('a', 'b')"));
         assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
     }
 
