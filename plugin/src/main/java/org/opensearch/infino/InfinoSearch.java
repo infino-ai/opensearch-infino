@@ -1497,7 +1497,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, plan.cols(), ignoredFields);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, plan.cols(), ignoredFields, InfinoNative.copies(plan.table()));
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2694,7 +2694,27 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        Map<String, Object> flat = docValueFields.isEmpty() ? null : withoutIgnored(flat(src), ignored);
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of());
+    }
+
+    /**
+     * {@link #fillRequested}, the doc values of each field a {@code copy_to}
+     * fills ({@code copies}: each copying field's targets, by its path)
+     * holding the values copied to it after its own, as stock indexed them.
+     * The {@code fields} option reads the source, which holds none of them.
+     */
+    static void fillRequested(
+        SearchHit h,
+        String src,
+        InfinoMappingSource stored,
+        InfinoRangeFetch.Requested ranges,
+        List<FieldAndFormat> docValueFields,
+        List<FieldAndFormat> fetchFields,
+        Map<String, Column> cols,
+        List<String> ignored,
+        Map<String, List<String>> copies
+    ) {
+        Map<String, Object> flat = docValueFields.isEmpty() ? null : withCopies(withoutIgnored(flat(src), ignored), copies, ignored);
         if (flat != null) {
             fillFields(h, flat, docValueFields, cols, true);
         }
@@ -2711,6 +2731,45 @@ public final class InfinoSearch {
             fillFields(h, fetched, fetchFields, cols, false);
             ranges.fill(h, kept, ignored);
         }
+    }
+
+    /**
+     * {@code flat} with the values each field copies ({@code copies}) added
+     * to its targets, as the bridge adds them to the row: a copy is never
+     * copied on, and a target the mapper ignored keeps none. Each target's
+     * values are in the order its doc values keep them, as stock gives them:
+     * strings sorted with each once, numbers sorted. {@code flat} itself
+     * when nothing is copied.
+     */
+    private static Map<String, Object> withCopies(Map<String, Object> flat, Map<String, List<String>> copies, List<String> ignored) {
+        if (copies.isEmpty()) {
+            return flat;
+        }
+        Map<String, List<Object>> added = new LinkedHashMap<>();
+        for (Map.Entry<String, List<String>> e : copies.entrySet()) {
+            List<Object> values = flat.containsKey(e.getKey()) ? leaves(flat.get(e.getKey()), new ArrayList<>()) : List.of();
+            if (values.isEmpty()) {
+                continue;
+            }
+            for (String target : e.getValue()) {
+                if (!ignored.contains(target)) {
+                    added.computeIfAbsent(target, t -> leaves(flat.get(t), new ArrayList<>())).addAll(values);
+                }
+            }
+        }
+        added.forEach((target, values) -> flat.put(target, docValuesOrder(values)));
+        return flat;
+    }
+
+    /** {@code values} as doc values keep them: strings sorted, each once; numbers sorted; anything else as it is. */
+    private static List<Object> docValuesOrder(List<Object> values) {
+        if (values.stream().allMatch(v -> v instanceof String)) {
+            return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
+        }
+        if (values.stream().allMatch(v -> v instanceof Number)) {
+            return values.stream().sorted(Comparator.comparingDouble(v -> ((Number) v).doubleValue())).toList();
+        }
+        return values;
     }
 
     /** {@code flat} without the leaves at or under an ignored field's path. */

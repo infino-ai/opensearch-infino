@@ -696,6 +696,62 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A phrase on a text field some documents give several values (a list
+     * column beside its own) holds within one value, as stock keeps a gap of
+     * positions between two: the index finds the candidates, and a document
+     * with several values is kept only where one of them holds the words in
+     * order. A field no document gives several values reads as before.
+     */
+    public void testAPhraseOnAFieldOfSeveralValuesHoldsWithinOneValue() {
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), cols, TABLE, NOW);
+        assertNotNull(t.principal());
+        assertTrue(t.where(), t.where().contains("\"message[]\" IS NULL OR osid IN (SELECT list_rows.list_id FROM "));
+        assertTrue(t.where(), t.where().contains("regexp_like(list_rows.list_value, "));
+        String alone = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), columns(), TABLE, NOW).where();
+        assertFalse(alone, alone.contains("regexp_like"));
+        // One word is no phrase across values.
+        String one = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk"), cols, TABLE, NOW).where();
+        assertFalse(one, one.contains("regexp_like"));
+        // The same through a query string's quoted field term.
+        String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
+        assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
+        // A phrase among other clauses of one engine query, and a word the pattern cannot read as Lucene does: refused.
+        IllegalArgumentException mixed = expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"), cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches)
+        );
+        assertTrue(mixed.getMessage(), mixed.getMessage().contains("a phrase among other clauses on [message] is not served"));
+        IllegalArgumentException word = expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "café full"), cols, TABLE, NOW)
+        );
+        assertTrue(word.getMessage(), word.getMessage().contains("is not served for the word [café]"));
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testThePatternOfAPhraseWithinOneValue() {
+        // Java names the emoji property otherwise than the engine's regex does.
+        Pattern standard = Pattern.compile(
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(standard.matcher("the Brown  Fox!").find());
+        assertTrue(standard.matcher("brown fox").find());
+        assertTrue(standard.matcher("brown fox.10").find());
+        assertFalse(standard.matcher("brown foxes").find());
+        assertFalse(standard.matcher("brown fox.trot").find());
+        assertFalse(standard.matcher("brownfox").find());
+        assertFalse(standard.matcher("abrown fox").find());
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        assertTrue(pattern.matcher("www.Google.com").find());
+        assertTrue(pattern.matcher("google--com:443").find());
+        assertFalse(pattern.matcher("google.community").find());
+        assertFalse(pattern.matcher("xgoogle.com").find());
+    }
+
+    /**
      * A query_string atom on a keyword field reads the field's list column as
      * the query DSL does: a document that gave the field several values holds
      * them there, its own column null, so "has a value", a wildcard and a

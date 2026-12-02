@@ -35,6 +35,7 @@ import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.mapper.DocumentMapper;
 import org.opensearch.index.mapper.DocumentMapperForType;
+import org.opensearch.index.mapper.FieldMapper;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.Mapping;
 import org.opensearch.index.mapper.ObjectMapper;
@@ -438,7 +439,10 @@ final class InfinoDynamicMapping {
      * mapping: a value under a path no field or object maps, or an object no
      * object maps. A field's own value (an object or array it takes, a
      * geo point, a range) and an object that is not indexed are not looked
-     * into, and a null or an empty array adds nothing, as in stock. Nor does
+     * into, and a null or an empty array adds nothing, as in stock. A mapped
+     * field that copies its value ({@code copy_to}) to a field the mapping
+     * does not hold adds that field, as the shard's mapper adds it
+     * ({@link #copiesToNew}). Nor does
      * a new field where the mapping maps none ({@link #mapsNew}): under
      * {@code dynamic: false} it stays out of the mapping, so parsing the
      * document for it would only be repeated on every bulk that carries it.
@@ -471,7 +475,7 @@ final class InfinoDynamicMapping {
             }
             if (mappers.fieldType(path) != null) {
                 parser.skipChildren();
-                return false;
+                return copiesToNew(path);
             }
             if (token == XContentParser.Token.START_OBJECT) {
                 ObjectMapper object = mappers.getObjectMapper(path);
@@ -500,6 +504,25 @@ final class InfinoDynamicMapping {
                 return false;
             }
             return mapsNew(path);
+        }
+
+        /**
+         * Whether the mapped field at {@code path} copies its values to a
+         * field the mapping does not hold and would map ({@link #mapsNew}),
+         * or would refuse under {@code dynamic: strict}: either way only the
+         * mapper can say, so the document is parsed.
+         */
+        private boolean copiesToNew(String path) {
+            DocumentMapper mapper = mappers.documentMapper();
+            if (mapper == null || !(mapper.mappers().getMapper(path) instanceof FieldMapper field)) {
+                return false;
+            }
+            for (String target : field.copyTo().copyToFields()) {
+                if (mappers.fieldType(target) == null && mappers.getObjectMapper(target) == null && mapsNew(target)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**

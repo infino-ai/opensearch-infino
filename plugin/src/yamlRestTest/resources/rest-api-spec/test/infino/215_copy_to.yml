@@ -1,0 +1,918 @@
+# copy_to on a Lucene index, in proxy mode and in default mode. Each value a
+# field gives is copied into the fields its copy_to names, read there by the
+# target's own mapping (its type, analyzer and multi-fields), and never copied
+# on. Several sources fill one target, which a query, an aggregation and a
+# sort read as a field of several values; a phrase holds within one of them,
+# as stock keeps a gap of positions between two. The target is no part of the
+# document's source, so GET, the fields option and SQL hold none of it.
+# What the table cannot serve the way stock does is refused with a 400 that
+# names the field: a copy from or into a field it does not hold value by value,
+# and a phrase among other clauses on a field of several values.
+setup:
+  - do:
+      indices.create:
+        index: ct_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: text, copy_to: all }, b: { type: text, copy_to: all }, all: { type: text }, g1: { type: text, copy_to: allg }, g2: { type: text, copy_to: allg }, allg: { type: text, position_increment_gap: 0 }, k1: { type: keyword, copy_to: kall }, k2: { type: keyword, copy_to: kall }, s: { type: keyword, copy_to: [ kall, nall ] }, kall: { type: keyword }, nall: { type: long }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis" }, addr: { type: keyword, copy_to: ipall }, ipall: { type: ip }, x: { type: text, copy_to: chain }, chain: { type: text, copy_to: end }, end: { type: text }, c: { type: text, copy_to: obj.inner }, obj: { properties: { inner: { type: text } } }, t2: { type: keyword, copy_to: tm }, tm: { type: text, fields: { raw: { type: keyword } } }, k3: { type: keyword, copy_to: std }, std: { type: text }, host: { type: keyword, copy_to: hosts }, url: { type: keyword, copy_to: hosts }, hosts: { type: text, analyzer: pattern } } }
+  - do:
+      indices.create:
+        index: ct_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: text, copy_to: all }, b: { type: text, copy_to: all }, all: { type: text }, g1: { type: text, copy_to: allg }, g2: { type: text, copy_to: allg }, allg: { type: text, position_increment_gap: 0 }, k1: { type: keyword, copy_to: kall }, k2: { type: keyword, copy_to: kall }, s: { type: keyword, copy_to: [ kall, nall ] }, kall: { type: keyword }, nall: { type: long }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis" }, addr: { type: keyword, copy_to: ipall }, ipall: { type: ip }, x: { type: text, copy_to: chain }, chain: { type: text, copy_to: end }, end: { type: text }, c: { type: text, copy_to: obj.inner }, obj: { properties: { inner: { type: text } } }, t2: { type: keyword, copy_to: tm }, tm: { type: text, fields: { raw: { type: keyword } } }, k3: { type: keyword, copy_to: std }, std: { type: text }, host: { type: keyword, copy_to: hosts }, url: { type: keyword, copy_to: hosts }, hosts: { type: text, analyzer: pattern } } }
+  - do:
+      indices.create:
+        index: ct_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: text, copy_to: all }, b: { type: text, copy_to: all }, all: { type: text }, g1: { type: text, copy_to: allg }, g2: { type: text, copy_to: allg }, allg: { type: text, position_increment_gap: 0 }, k1: { type: keyword, copy_to: kall }, k2: { type: keyword, copy_to: kall }, s: { type: keyword, copy_to: [ kall, nall ] }, kall: { type: keyword }, nall: { type: long }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis" }, addr: { type: keyword, copy_to: ipall }, ipall: { type: ip }, x: { type: text, copy_to: chain }, chain: { type: text, copy_to: end }, end: { type: text }, c: { type: text, copy_to: obj.inner }, obj: { properties: { inner: { type: text } } }, t2: { type: keyword, copy_to: tm }, tm: { type: text, fields: { raw: { type: keyword } } }, k3: { type: keyword, copy_to: std }, std: { type: text }, host: { type: keyword, copy_to: hosts }, url: { type: keyword, copy_to: hosts }, hosts: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ct_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "a": "hello", "b": "world", "g1": "quick brown", "g2": "fox jumps", "k1": "x", "k2": "y", "s": "42", "day": "2024-05-06", "addr": "10.0.0.1", "x": "from_x", "c": "alpha beta", "t2": "Mixed Case", "k3": "Foo-Bar BAZ", "host": "www.Google.com", "url": "https://mail.example.com/a"}
+          - index: { _id: "2" }
+          - {"n": 2, "a": ["quick brown", "fox jumps"], "b": "brown fox", "k1": "y", "s": "7", "day": "2024-05-07", "addr": "::FFFF:10.0.0.2", "chain": "own chain", "host": "Example.org"}
+          - index: { _id: "3" }
+          - {"n": 3, "a": "quick brown", "b": "fox jumps", "k2": "z", "all": "own value"}
+          - index: { _id: "4" }
+          - {"n": 4, "k1": "x", "k2": "x"}
+          - index: { _id: "5" }
+          - {"n": 5}
+          - index: { _id: "6" }
+          - {"n": 6, "a": null, "k1": null}
+  - do:
+      bulk:
+        refresh: true
+        index: ct_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "a": "hello", "b": "world", "g1": "quick brown", "g2": "fox jumps", "k1": "x", "k2": "y", "s": "42", "day": "2024-05-06", "addr": "10.0.0.1", "x": "from_x", "c": "alpha beta", "t2": "Mixed Case", "k3": "Foo-Bar BAZ", "host": "www.Google.com", "url": "https://mail.example.com/a"}
+          - index: { _id: "2" }
+          - {"n": 2, "a": ["quick brown", "fox jumps"], "b": "brown fox", "k1": "y", "s": "7", "day": "2024-05-07", "addr": "::FFFF:10.0.0.2", "chain": "own chain", "host": "Example.org"}
+          - index: { _id: "3" }
+          - {"n": 3, "a": "quick brown", "b": "fox jumps", "k2": "z", "all": "own value"}
+          - index: { _id: "4" }
+          - {"n": 4, "k1": "x", "k2": "x"}
+          - index: { _id: "5" }
+          - {"n": 5}
+          - index: { _id: "6" }
+          - {"n": 6, "a": null, "k1": null}
+  - do:
+      bulk:
+        refresh: true
+        index: ct_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "a": "hello", "b": "world", "g1": "quick brown", "g2": "fox jumps", "k1": "x", "k2": "y", "s": "42", "day": "2024-05-06", "addr": "10.0.0.1", "x": "from_x", "c": "alpha beta", "t2": "Mixed Case", "k3": "Foo-Bar BAZ", "host": "www.Google.com", "url": "https://mail.example.com/a"}
+          - index: { _id: "2" }
+          - {"n": 2, "a": ["quick brown", "fox jumps"], "b": "brown fox", "k1": "y", "s": "7", "day": "2024-05-07", "addr": "::FFFF:10.0.0.2", "chain": "own chain", "host": "Example.org"}
+          - index: { _id: "3" }
+          - {"n": 3, "a": "quick brown", "b": "fox jumps", "k2": "z", "all": "own value"}
+          - index: { _id: "4" }
+          - {"n": 4, "k1": "x", "k2": "x"}
+          - index: { _id: "5" }
+          - {"n": 5}
+          - index: { _id: "6" }
+          - {"n": 6, "a": null, "k1": null}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: ct_luc,ct_prx,ct_def
+        ignore_unavailable: true
+
+---
+"match on a target finds each source's values":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "world"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "world"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "world"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"match on a target, all words, from two sources":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": {"query": "hello world", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": {"query": "hello world", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": {"query": "hello world", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"match on a target finds its own value beside the copies":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "own"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "own"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "own"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+
+---
+"match on a target finds a value of an array source":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "jumps"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "jumps"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "jumps"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"exists on a target holds the documents a copy reached":
+  - do: { search: { index: ct_luc, body: {"query": {"exists": {"field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do: { search: { index: ct_prx, body: {"query": {"exists": {"field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do: { search: { index: ct_def, body: {"query": {"exists": {"field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+
+---
+"match_phrase on a target holds within one value":
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase on a target within one value, in each document":
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "quick brown"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "quick brown"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"all": "quick brown"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"query_string phrase on a target holds within one value":
+  - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "\"brown fox\"", "default_field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"query_string": {"query": "\"brown fox\"", "default_field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"query_string": {"query": "\"brown fox\"", "default_field": "all"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"query_string field phrase on a target holds within one value":
+  - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "all:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"query_string": {"query": "all:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"query_string": {"query": "all:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase runs across values with position_increment_gap 0":
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"allg": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"allg": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"allg": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"term on a keyword target":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"kall": "x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"kall": "x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"kall": "x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+
+---
+"terms on a keyword target":
+  - do: { search: { index: ct_luc, body: {"query": {"terms": {"kall": ["z", "7"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_prx, body: {"query": {"terms": {"kall": ["z", "7"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - do: { search: { index: ct_def, body: {"query": {"terms": {"kall": ["z", "7"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"term on a long target parses the copied string":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"nall": 42}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"nall": 42}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"nall": 42}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"range on a long target":
+  - do: { search: { index: ct_luc, body: {"query": {"range": {"nall": {"gte": 7, "lte": 7}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"range": {"nall": {"gte": 7, "lte": 7}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"range": {"nall": {"gte": 7, "lte": 7}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"range on a date target parses the copied string by its format":
+  - do: { search: { index: ct_luc, body: {"query": {"range": {"dall": {"gte": "2024-05-06", "lte": "2024-05-06"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"range": {"dall": {"gte": "2024-05-06", "lte": "2024-05-06"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"range": {"dall": {"gte": "2024-05-06", "lte": "2024-05-06"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"term on an ip target finds a block":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"ipall": "10.0.0.0/8"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"ipall": "10.0.0.0/8"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"ipall": "10.0.0.0/8"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"term on an ip target finds another spelling":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"ipall": "10.0.0.2"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"ipall": "10.0.0.2"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"ipall": "10.0.0.2"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"a copy fills its target":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"chain": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"chain": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"chain": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"a copy is not copied on":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"end": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"end": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"end": "from_x"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+
+---
+"a target's own value is copied on":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"end": {"query": "own chain", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"end": {"query": "own chain", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"end": {"query": "own chain", "operator": "and"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"a copy into an object's sub-field":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"obj.inner": "alpha"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"obj.inner": "alpha"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"obj.inner": "alpha"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"a target's keyword multi-field holds the copied value":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"tm.raw": "Mixed Case"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"tm.raw": "Mixed Case"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"tm.raw": "Mixed Case"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"a text target analyzes the copied value with its own analyzer":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"std": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"std": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"std": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"the keyword source keeps its own exact value":
+  - do: { search: { index: ct_luc, body: {"query": {"term": {"k3": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_prx, body: {"query": {"term": {"k3": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_def, body: {"query": {"term": {"k3": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+
+---
+"a pattern-analyzer target splits the copied host":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"hosts": "google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"hosts": "google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"hosts": "google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"a pattern-analyzer target holds every source's values":
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"hosts": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"hosts": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"hosts": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"match_phrase on a pattern-analyzer target within one value":
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"hosts": "google com"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"hosts": "google com"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"hosts": "google com"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"match_phrase on a pattern-analyzer target never spans two values":
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"hosts": "com https"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"hosts": "com https"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"hosts": "com https"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+
+---
+"terms aggregation on a keyword target counts each document once per value":
+  - do: { search: { index: ct_luc, body: {"size": 0, "aggs": {"k": {"terms": {"field": "kall"}}}} } }
+  - length: { aggregations.k.buckets: 5 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - match: { aggregations.k.buckets.0.doc_count: 2 }
+  - match: { aggregations.k.buckets.1.key: y }
+  - match: { aggregations.k.buckets.1.doc_count: 2 }
+  - match: { aggregations.k.buckets.2.key: "42" }
+  - match: { aggregations.k.buckets.3.key: "7" }
+  - match: { aggregations.k.buckets.4.key: z }
+  - do: { search: { index: ct_prx, body: {"size": 0, "aggs": {"k": {"terms": {"field": "kall"}}}} } }
+  - length: { aggregations.k.buckets: 5 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - match: { aggregations.k.buckets.0.doc_count: 2 }
+  - match: { aggregations.k.buckets.1.key: y }
+  - match: { aggregations.k.buckets.1.doc_count: 2 }
+  - match: { aggregations.k.buckets.2.key: "42" }
+  - match: { aggregations.k.buckets.3.key: "7" }
+  - match: { aggregations.k.buckets.4.key: z }
+  - do: { search: { index: ct_def, body: {"size": 0, "aggs": {"k": {"terms": {"field": "kall"}}}} } }
+  - length: { aggregations.k.buckets: 5 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - match: { aggregations.k.buckets.0.doc_count: 2 }
+  - match: { aggregations.k.buckets.1.key: y }
+  - match: { aggregations.k.buckets.1.doc_count: 2 }
+  - match: { aggregations.k.buckets.2.key: "42" }
+  - match: { aggregations.k.buckets.3.key: "7" }
+  - match: { aggregations.k.buckets.4.key: z }
+
+---
+"terms aggregation on a long target":
+  - do: { search: { index: ct_luc, body: {"size": 0, "aggs": {"k": {"terms": {"field": "nall"}}}} } }
+  - length: { aggregations.k.buckets: 2 }
+  - match: { aggregations.k.buckets.0.key: 7 }
+  - match: { aggregations.k.buckets.1.key: 42 }
+  - do: { search: { index: ct_prx, body: {"size": 0, "aggs": {"k": {"terms": {"field": "nall"}}}} } }
+  - length: { aggregations.k.buckets: 2 }
+  - match: { aggregations.k.buckets.0.key: 7 }
+  - match: { aggregations.k.buckets.1.key: 42 }
+  - do: { search: { index: ct_def, body: {"size": 0, "aggs": {"k": {"terms": {"field": "nall"}}}} } }
+  - length: { aggregations.k.buckets: 2 }
+  - match: { aggregations.k.buckets.0.key: 7 }
+  - match: { aggregations.k.buckets.1.key: 42 }
+
+---
+"value_count on a keyword target":
+  - do: { search: { index: ct_luc, body: {"size": 0, "aggs": {"k": {"value_count": {"field": "kall"}}}} } }
+  - match: { aggregations.k.value: 7 }
+  - do: { search: { index: ct_prx, body: {"size": 0, "aggs": {"k": {"value_count": {"field": "kall"}}}} } }
+  - match: { aggregations.k.value: 7 }
+  - do: { search: { index: ct_def, body: {"size": 0, "aggs": {"k": {"value_count": {"field": "kall"}}}} } }
+  - match: { aggregations.k.value: 7 }
+
+---
+"sort on a keyword target reads its least value ascending":
+  - do: { search: { index: ct_luc, body: {"sort": [{"kall": "asc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+  - do: { search: { index: ct_prx, body: {"sort": [{"kall": "asc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+  - do: { search: { index: ct_def, body: {"sort": [{"kall": "asc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+
+---
+"sort on a keyword target reads its greatest value descending":
+  - do: { search: { index: ct_luc, body: {"sort": [{"kall": "desc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+  - do: { search: { index: ct_prx, body: {"sort": [{"kall": "desc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+  - do: { search: { index: ct_def, body: {"sort": [{"kall": "desc"}, {"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - match: { hits.hits.5._id: "6" }
+
+---
+"the target is no part of the source, GET or the fields option":
+  - do: { get: { index: ct_luc, id: "1" } }
+  - match: { _source.a: hello }
+  - is_false: _source.all
+  - is_false: _source.kall
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["kall", "all"]} } }
+  - match: { hits.hits.0._source.b: world }
+  - is_false: hits.hits.0._source.all
+  - is_false: hits.hits.0.fields
+  - do: { get: { index: ct_prx, id: "1" } }
+  - match: { _source.a: hello }
+  - is_false: _source.all
+  - is_false: _source.kall
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["kall", "all"]} } }
+  - match: { hits.hits.0._source.b: world }
+  - is_false: hits.hits.0._source.all
+  - is_false: hits.hits.0.fields
+  - do: { get: { index: ct_def, id: "1" } }
+  - match: { _source.a: hello }
+  - is_false: _source.all
+  - is_false: _source.kall
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["kall", "all"]} } }
+  - match: { hits.hits.0._source.b: world }
+  - is_false: hits.hits.0._source.all
+  - is_false: hits.hits.0.fields
+
+---
+"docvalue_fields on a target gives the copied values":
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+
+---
+"an update fills the target again from the new source":
+  - do: { update: { index: ct_luc, id: "1", refresh: true, body: { doc: { a: new1 } } } }
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "hello"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "world"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { update: { index: ct_luc, id: "1", refresh: true, body: { doc: { all: direct } } } }
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "direct"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { get: { index: ct_luc, id: "1" } }
+  - match: { _source.all: direct }
+  - match: { _source.a: new1 }
+  - do: { update: { index: ct_prx, id: "1", refresh: true, body: { doc: { a: new1 } } } }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "hello"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "world"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { update: { index: ct_prx, id: "1", refresh: true, body: { doc: { all: direct } } } }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "direct"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_prx, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { get: { index: ct_prx, id: "1" } }
+  - match: { _source.all: direct }
+  - match: { _source.a: new1 }
+  - do: { update: { index: ct_def, id: "1", refresh: true, body: { doc: { a: new1 } } } }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "hello"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "world"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { update: { index: ct_def, id: "1", refresh: true, body: { doc: { all: direct } } } }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "direct"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { search: { index: ct_def, body: {"query": {"match": {"all": "new1"}}, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - do: { get: { index: ct_def, id: "1" } }
+  - match: { _source.all: direct }
+  - match: { _source.a: new1 }
+
+---
+"a copy into a field the mapping does not hold follows dynamic":
+  - do:
+      indices.create:
+        index: ctd_true_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "true", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_true_luc
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_true_luc, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.get_mapping: { index: ctd_true_luc } }
+  - match: { ctd_true_luc.mappings.properties.newf.type: text }
+  - do: { search: { index: ctd_true_luc, body: {"query": {"term": {"newf.keyword": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      indices.delete: { index: ctd_true_luc }
+  - do:
+      indices.create:
+        index: ctd_false_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "false", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_false_luc
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_false_luc, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.delete: { index: ctd_false_luc }
+  - do:
+      indices.create:
+        index: ctd_strict_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "strict", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_strict_luc
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: true }
+  - match: { items.0.index.status: 400 }
+  - match: { items.0.index.error.type: strict_dynamic_mapping_exception }
+  - do:
+      indices.delete: { index: ctd_strict_luc }
+  - do:
+      indices.create:
+        index: ctd_true_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "true", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_true_prx
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_true_prx, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.get_mapping: { index: ctd_true_prx } }
+  - match: { ctd_true_prx.mappings.properties.newf.type: text }
+  - do: { search: { index: ctd_true_prx, body: {"query": {"term": {"newf.keyword": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      indices.delete: { index: ctd_true_prx }
+  - do:
+      indices.create:
+        index: ctd_false_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "false", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_false_prx
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_false_prx, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.delete: { index: ctd_false_prx }
+  - do:
+      indices.create:
+        index: ctd_strict_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "strict", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_strict_prx
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: true }
+  - match: { items.0.index.status: 400 }
+  - match: { items.0.index.error.type: strict_dynamic_mapping_exception }
+  - do:
+      indices.delete: { index: ctd_strict_prx }
+  - do:
+      indices.create:
+        index: ctd_true_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "true", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_true_def
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_true_def, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.get_mapping: { index: ctd_true_def } }
+  - match: { ctd_true_def.mappings.properties.newf.type: text }
+  - do: { search: { index: ctd_true_def, body: {"query": {"term": {"newf.keyword": "v1"}}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      indices.delete: { index: ctd_true_def }
+  - do:
+      indices.create:
+        index: ctd_false_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "false", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_false_def
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: false }
+  - do: { search: { index: ctd_false_def, body: {"query": {"match": {"newf": "v1"}}} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.delete: { index: ctd_false_def }
+  - do:
+      indices.create:
+        index: ctd_strict_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: "strict", properties: { a: { type: keyword, copy_to: newf } } }
+  - do:
+      bulk:
+        refresh: true
+        index: ctd_strict_def
+        body:
+          - index: { _id: "1" }
+          - {"a": "v1"}
+  - match: { errors: true }
+  - match: { items.0.index.status: 400 }
+  - match: { items.0.index.error.type: strict_dynamic_mapping_exception }
+  - do:
+      indices.delete: { index: ctd_strict_def }
+
+---
+"a copy from or into a field the table does not hold value by value is refused":
+  - do:
+      indices.create:
+        index: ctr_geo_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword, copy_to: gg }, gg: { type: geo_point } } }
+  - do:
+      indices.delete: { index: ctr_geo_luc }
+  - do:
+      indices.create:
+        index: ctr_range_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { r: { type: integer_range, copy_to: k }, k: { type: keyword } } }
+  - do:
+      indices.delete: { index: ctr_range_luc }
+  - do:
+      indices.put_mapping:
+        index: ct_luc
+        body: { properties: { gp: { type: geo_point } } }
+  - do:
+      indices.put_mapping:
+        index: ct_luc
+        body: { properties: { k3: { type: keyword, copy_to: [ std, gp ] } } }
+  - do:
+      catch: /copy_to of field \[g\] to \[gg\] is not served. \[gg\] is a field of type \[geo_point\]/
+      indices.create:
+        index: ctr_geo_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword, copy_to: gg }, gg: { type: geo_point } } }
+  - do:
+      catch: /copy_to of field \[r\] to \[k\] is not served. \[r\] is a field of type \[integer_range\]/
+      indices.create:
+        index: ctr_range_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { r: { type: integer_range, copy_to: k }, k: { type: keyword } } }
+  - do:
+      indices.put_mapping:
+        index: ct_prx
+        body: { properties: { gp: { type: geo_point } } }
+  - do:
+      catch: /copy_to of field \[k3\] to \[std, gp\] is not served/
+      indices.put_mapping:
+        index: ct_prx
+        body: { properties: { k3: { type: keyword, copy_to: [ std, gp ] } } }
+  - do:
+      catch: /copy_to of field \[g\] to \[gg\] is not served. \[gg\] is a field of type \[geo_point\]/
+      indices.create:
+        index: ctr_geo_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword, copy_to: gg }, gg: { type: geo_point } } }
+  - do:
+      catch: /copy_to of field \[r\] to \[k\] is not served. \[r\] is a field of type \[integer_range\]/
+      indices.create:
+        index: ctr_range_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { r: { type: integer_range, copy_to: k }, k: { type: keyword } } }
+  - do:
+      indices.put_mapping:
+        index: ct_def
+        body: { properties: { gp: { type: geo_point } } }
+  - do:
+      catch: /copy_to of field \[k3\] to \[std, gp\] is not served/
+      indices.put_mapping:
+        index: ct_def
+        body: { properties: { k3: { type: keyword, copy_to: [ std, gp ] } } }
+
+---
+"a phrase the table cannot hold within one value is refused":
+  - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: /a phrase among other clauses on \[all\] is not served/
+      search: { index: ct_prx, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
+  - do:
+      catch: /a phrase on \[all\] is not served for the word \[café\]/
+      search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} }
+  - do:
+      catch: /a phrase among other clauses on \[all\] is not served/
+      search: { index: ct_def, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
+  - do:
+      catch: /a phrase on \[all\] is not served for the word \[café\]/
+      search: { index: ct_def, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} }
+
+---
+"SQL reads no target of a copy":
+  - do:
+      infino.sql:
+        body: { query: "SELECT * FROM ct_prx WHERE n = 1" }
+  - length: { rows: 1 }
+  - match: { rows.0.a: hello }
+  - is_false: rows.0.all
+  - is_false: rows.0.kall
+  - do:
+      catch: bad_request
+      infino.sql:
+        body: { query: "SELECT kall FROM ct_prx" }
+  - do:
+      infino.sql:
+        body: { query: "SELECT * FROM ct_def WHERE n = 1" }
+  - length: { rows: 1 }
+  - match: { rows.0.a: hello }
+  - is_false: rows.0.all
+  - is_false: rows.0.kall
+  - do:
+      catch: bad_request
+      infino.sql:
+        body: { query: "SELECT kall FROM ct_def" }
