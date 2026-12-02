@@ -4999,16 +4999,33 @@ public class InfinoAggregationProcessor {
      * stock's bucket counter, as stock's reduce raises it: for every bucket
      * of the level at once, so the groups are counted in the engine first,
      * one count and no rows.
+     *
+     * <p>The groups are read first with no condition on their keys, and
+     * those missing one dropped here: a condition on a grouped statement's
+     * keys is moved under its GROUP BY, where each row's key is computed a
+     * second time, and a date key costs more than the grouping itself (a
+     * minute histogram over 19M rows read in 87 ms rather than 57). Only
+     * when that read reaches the limit are the groups read again without
+     * the ones missing a key, which then may be what the limit cut.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
+        String order = " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1);
+        List<Map<String, Object>> every = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order);
+        if (every.size() <= maxBuckets) {
+            List<Map<String, Object>> keyed = new ArrayList<>(every.size());
+            for (Map<String, Object> row : every) {
+                if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
+                    keyed.add(row);
+                }
+            }
+            return keyed;
+        }
         List<String> present = new ArrayList<>();
         for (String alias : aliases) {
             present.add(alias + " IS NOT NULL");
         }
         String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
-            "SELECT * " + buckets + " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1)
-        );
+        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * " + buckets + order);
         if (rows.size() > maxBuckets) {
             long groups = asLong(InfinoNative.sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
