@@ -7702,7 +7702,12 @@ pub unsafe extern "C" fn infino_count_intervals(
             _ => return out_string(Value::Null.to_string()),
         };
         let date = Expr::Column(ColumnRef::new_unqualified(column));
-        let at = |millis: i64| lit(ScalarValue::TimestampMillisecond(Some(millis), zone.clone()));
+        let at = |millis: i64| {
+            lit(ScalarValue::TimestampMillisecond(
+                Some(millis),
+                zone.clone(),
+            ))
+        };
         let predicates: Vec<Expr> = intervals
             .iter()
             .map(|&(from, until)| date.clone().gt_eq(at(from)).and(date.clone().lt(at(until))))
@@ -9224,7 +9229,10 @@ mod tests {
             h,
             &[
                 ("a", r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200}"#),
-                ("b", r#"{"@timestamp":"2026-10-24T10:00:59.999Z","status":404}"#),
+                (
+                    "b",
+                    r#"{"@timestamp":"2026-10-24T10:00:59.999Z","status":404}"#,
+                ),
                 ("c", r#"{"@timestamp":"2026-10-24T10:01:00Z","status":500}"#),
                 ("d", r#"{"@timestamp":"2026-10-24T10:03:30Z","status":200}"#),
                 ("e", r#"{"message":"no date"}"#),
@@ -9286,10 +9294,22 @@ mod tests {
         index(
             h,
             &[
-                ("a", r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200,"level":"info"}"#),
-                ("b", r#"{"@timestamp":"2026-10-24T10:01:00Z","status":404,"level":"warn"}"#),
-                ("c", r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#),
-                ("d", r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#),
+                (
+                    "a",
+                    r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200,"level":"info"}"#,
+                ),
+                (
+                    "b",
+                    r#"{"@timestamp":"2026-10-24T10:01:00Z","status":404,"level":"warn"}"#,
+                ),
+                (
+                    "c",
+                    r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#,
+                ),
+                (
+                    "d",
+                    r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#,
+                ),
             ],
         );
         let capped = |predicate: &str, cap: i64| -> u64 {

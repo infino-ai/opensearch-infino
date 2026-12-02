@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -153,11 +154,15 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
      * A histogram reads its groups only up to one past search.max_buckets;
      * past it, it fails with stock's own error, which stock's reduce raises
      * for all of the level's buckets at once: they are counted in the engine,
-     * with no rows read. A group missing its key is no bucket and is left out.
+     * with no rows read. A group missing its key is no bucket and is left out:
+     * dropped from the groups read, which carry no condition on their keys,
+     * and only past the limit read again without it.
      */
     public void testAHistogramPastMaxBucketsFailsWithStocksErrorWithoutReadingMore() {
         List<String> statements = new ArrayList<>();
         AtomicInteger groups = new AtomicInteger();
+        // A group with no key, returned after the keyed ones (nulls sort last) by a read without the condition.
+        AtomicBoolean keyless = new AtomicBoolean();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
             case "infino_sql" -> {
@@ -169,8 +174,12 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 // The engine applies the LIMIT: at most that many groups come back.
                 int limit = Integer.parseInt(statement.substring(statement.lastIndexOf(' ') + 1));
                 StringBuilder rows = new StringBuilder("[");
-                for (int i = 0; i < Math.min(limit, groups.get()); i++) {
+                int keyed = Math.min(limit, groups.get());
+                for (int i = 0; i < keyed; i++) {
                     rows.append(i == 0 ? "" : ",").append("{\"k0\":").append(i).append(",\"doc_count\":1}");
+                }
+                if (keyless.get() && keyed < limit && statement.contains("IS NOT NULL") == false) {
+                    rows.append(keyed == 0 ? "" : ",").append("{\"k0\":null,\"doc_count\":7}");
                 }
                 yield string(rows.append("]").toString());
             }
@@ -179,7 +188,24 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
         try {
             groups.set(3);
             assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
-            assertEquals(List.of("SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4"), statements);
+            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
+            // Under the limit, a group missing its key is dropped from the one read.
+            groups.set(2);
+            keyless.set(true);
+            statements.clear();
+            List<Map<String, Object>> rows = InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3);
+            assertEquals(2, rows.size());
+            assertTrue(rows.stream().allMatch(row -> row.get("k0") != null));
+            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
+            // Reaching the limit with it, the groups are read again without it.
+            groups.set(3);
+            statements.clear();
+            assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
+            assertEquals(
+                List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4", "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4"),
+                statements
+            );
+            keyless.set(false);
             groups.set(50_000_000);
             statements.clear();
             MultiBucketConsumerService.TooManyBucketsException e = expectThrows(
@@ -192,7 +218,14 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 e.getMessage()
             );
             assertEquals(3, e.getMaxBuckets());
-            assertEquals(List.of("SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4", "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL"), statements);
+            assertEquals(
+                List.of(
+                    "SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4",
+                    "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4",
+                    "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL"
+                ),
+                statements
+            );
         } finally {
             InfinoNative.useLib(null);
         }
