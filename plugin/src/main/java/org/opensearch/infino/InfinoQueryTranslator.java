@@ -1744,7 +1744,7 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof TermsQueryBuilder ts) {
             List<Object> values = termsOf(ts);
-            Column tc = column(ts.fieldName());
+            Column tc = patternField(ts.fieldName()) ? column(ts.fieldName()) : null;
             if (pattern(tc)) {
                 // Each value is one term of the field, as in Lucene: those that are one of its tokens, under OR.
                 List<String> tokens = new ArrayList<>();
@@ -2921,6 +2921,11 @@ final class InfinoQueryTranslator {
         return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
     }
 
+    /** Whether field {@code field} is listed as indexed with the engine's {@code pattern} analyzer, read without resolving its column (which refuses some fields). */
+    private boolean patternField(String field) {
+        return field != null && InfinoNative.patternFields(table).contains(field);
+    }
+
     /** Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}). */
     private boolean pattern(Column c) {
         return c != null && c.fts() && InfinoNative.patternFields(table).contains(c.name());
@@ -2932,7 +2937,7 @@ final class InfinoQueryTranslator {
      * built with.
      */
     private void refuseOwnAnalyzer(String field, String analyzer) {
-        if (analyzer == null || PATTERN_ANALYZER.equals(analyzer) || !pattern(column(field))) {
+        if (analyzer == null || PATTERN_ANALYZER.equals(analyzer) || !patternField(field) || !pattern(column(field))) {
             return;
         }
         throw new IllegalArgumentException(
@@ -4634,7 +4639,7 @@ final class InfinoQueryTranslator {
     private boolean splitsAWord(Bool b, List<String> targets) {
         boolean any = false;
         for (String f : targets) {
-            any |= pattern(column(f));
+            any |= patternField(f) && pattern(column(f));
         }
         if (!any) {
             return false;
