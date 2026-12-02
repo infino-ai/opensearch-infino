@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -65,7 +64,7 @@ record InfinoAccess(
     QueryBuilder aliasFilter
 ) {
 
-    private static final Logger log = LogManager.getLogger(InfinoAccess.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoAccess.class);
 
     /** No restriction: the request sees the index whole. */
     static final InfinoAccess NONE = new InfinoAccess(null, null, null, null);
@@ -247,6 +246,7 @@ record InfinoAccess(
             }
             boolean reserved = name.equals(InfinoQueryTranslator.OSID)
                 || name.equals(InfinoQueryTranslator.SEQ)
+                || name.equals(InfinoQueryTranslator.VER)
                 || name.equals(InfinoQueryTranslator.IGNORED);
             String field = InfinoQueryTranslator.fieldOf(name);
             if (!reserved && restrictsFields() && !fieldVisible.test(field)) {

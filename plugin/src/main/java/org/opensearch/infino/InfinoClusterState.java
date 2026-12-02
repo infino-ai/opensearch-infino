@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.common.settings.IndexScopedSettings;
@@ -90,7 +89,7 @@ import java.util.TreeMap;
  */
 final class InfinoClusterState {
 
-    private static final Logger log = LogManager.getLogger(InfinoClusterState.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoClusterState.class);
 
     /**
      * What the id of a cluster-state row in the registry begins with: an

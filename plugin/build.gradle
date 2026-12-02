@@ -147,9 +147,11 @@ test {
 // a task of their own, on a cluster of the archive with the k-NN plugin, and
 // every other suite keeps the integration-test distribution without it. The
 // knn cluster keeps its own catalog, so neither cluster sees the other's tables.
+// The skeleton rebuild of an index with a vector field runs there too: the
+// k-NN plugin writes the source of each of its writes anew.
 def knnTask = 'knnYamlRestTest'
 def knnSuite = 'infino/100_knn'
-def knnTests = 'org.opensearch.infino.InfinoStockKnnIT'
+def knnTests = 'org.opensearch.infino.Infino*KnnIT'
 def knnData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-knn"
 
 // Default mode with a replica needs a second node: a copy recovers from the
@@ -177,6 +179,15 @@ def yamlSuiteRunner = 'org.opensearch.infino.InfinoClientYamlTestSuiteIT'
 def multiNodeTask = 'multiNodeTest'
 def multiNodeTests = 'org.opensearch.infino.InfinoMultiNodeWriteIT'
 def multiNodeData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-multinode"
+// Every node must see the cluster's storage. The storage test runs on the
+// multi-node cluster above (one catalog both nodes share) and again on a
+// two-node cluster whose nodes each keep a catalog of their own, where a
+// copy on the node that sees the other catalog must stay unassigned. That
+// node cannot read the security plugin's index either, so that cluster
+// runs without the security plugin.
+def unsharedTask = 'unsharedStorageTest'
+def storageTests = 'org.opensearch.infino.InfinoUnsharedStorageIT'
+def unsharedData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-unshared"
 
 // The test cluster runs the security plugin, enabled, with the demo node
 // certificates on the transport layer and plain HTTP with basic
@@ -350,6 +361,17 @@ testClusters.matching { it.name == multiNodeTask }.all {
     systemProperty 'infino.data', System.getProperty('infino.data', multiNodeData)
 }
 
+testClusters.maybeCreate(unsharedTask)
+testClusters.matching { it.name == unsharedTask }.all {
+    numberOfNodes = 2
+    plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
+    setting 'plugins.security.disabled', 'true'
+    nodes.each { node ->
+        node.systemProperty 'infino.uri', "file://${unsharedData}/${node.name}"
+        node.systemProperty 'infino.data', "${unsharedData}/${node.name}"
+    }
+}
+
 // The stock suites' clusters, one per mode, each over its own catalog. The
 // lucene one is the same cluster without the plugin: a test failing there
 // fails for the cluster (the security plugin, the single node), not for Infino.
@@ -397,12 +419,17 @@ testClusters.matching { it.name == multiNodeTask }.all {
 tasks.named('yamlRestTest').configure {
     // Only the plugin's own suites: the stock ones copied beside them run in the core tasks.
     systemProperty 'tests.rest.suite', 'infino'
+    // The test node's log, for a test that checks what the node did not write to a table.
+    // tests.config names the one file beyond its own the test security manager lets a
+    // test read, and no test of this suite reads a config file of its own.
+    systemProperty 'tests.config', "${layout.buildDirectory.get().asFile.absolutePath}/testclusters/yamlRestTest-0/logs/yamlRestTest.log"
     systemProperty 'tests.rest.denylist', "${knnSuite}/*"
     filter {
         excludeTestsMatching coreTests
         excludeTestsMatching knnTests
         excludeTestsMatching replicaTests
         excludeTestsMatching multiNodeTests
+        excludeTestsMatching storageTests
     }
     def catalog = System.getProperty('infino.uri', defaultUri)
     def fixture = System.getProperty('infino.fixture', defaultFixture)
@@ -465,11 +492,27 @@ def multiNodeTest = tasks.register(multiNodeTask, RestIntegTestTask) {
     group = 'verification'
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
+    systemProperty 'tests.infino.storage.shared', 'true'
     filter {
         includeTestsMatching multiNodeTests
+        includeTestsMatching storageTests
     }
     doFirst {
         delete multiNodeData
+    }
+}
+
+def unsharedStorageTest = tasks.register(unsharedTask, RestIntegTestTask) {
+    description = 'Runs the storage test on a two-node cluster whose nodes each keep their own catalog.'
+    group = 'verification'
+    testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
+    classpath = sourceSets.yamlRestTest.runtimeClasspath
+    systemProperty 'tests.infino.storage.shared', 'false'
+    filter {
+        includeTestsMatching storageTests
+    }
+    doFirst {
+        delete unsharedData
     }
 }
 tasks.named('check').configure {
@@ -477,4 +520,5 @@ tasks.named('check').configure {
     dependsOn engineReplicaTest
     dependsOn engineReplicaStaleReadTest
     dependsOn multiNodeTest
+    dependsOn unsharedStorageTest
 }

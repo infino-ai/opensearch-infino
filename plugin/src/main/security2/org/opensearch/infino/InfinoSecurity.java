@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.SpecialPermission;
@@ -56,7 +55,7 @@ import static org.opensearch.infino.InfinoSecurityCalls.restrictedUser;
  * content registry, as the shard would parse them.
  */
 final class InfinoSecurity {
-    private static final Logger log = LogManager.getLogger(InfinoSecurity.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoSecurity.class);
     /** The headers the security plugin sets when a rule applies to the request, each a serialized map by index pattern. */
     private static final String DLS_HEADER = "_opendistro_security_dls_query";
     private static final String FLS_HEADER = "_opendistro_security_fls_fields";
