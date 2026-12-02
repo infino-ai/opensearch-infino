@@ -1,0 +1,788 @@
+# A histogram or date_histogram ordered by _count, or by _key descending,
+# answers with stock's buckets in stock's order on a stock index, in proxy
+# mode and in default mode: buckets of equal count by key ascending, the
+# empty buckets min_doc_count 0 and extended_bounds add sorted with the rest.
+# An order by a sub-aggregation is refused rather than ignored.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: hco_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      indices.create:
+        index: hco_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      indices.create:
+        index: hco_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      indices.create:
+        index: hco_def2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      indices.create:
+        index: hco_luc2
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      indices.create:
+        index: hco_px2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { port: { type: long }, t: { type: date } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: hco_luc, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_luc, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_luc, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_luc, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+          - index: { _index: hco_px, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_px, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_px, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_px, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+          - index: { _index: hco_def, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_def, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_def, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_def, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+          - index: { _index: hco_def2, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_def2, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_def2, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_def2, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+          - index: { _index: hco_luc2, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_luc2, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_luc2, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_luc2, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+          - index: { _index: hco_px2, _id: "1" }
+          - { port: 80, t: "2020-01-01T00:00:00Z" }
+          - index: { _index: hco_px2, _id: "2" }
+          - { port: 2000, t: "2020-01-02T00:00:00Z" }
+          - index: { _index: hco_px2, _id: "3" }
+          - { port: 2001, t: "2020-01-02T05:00:00Z" }
+          - index: { _index: hco_px2, _id: "4" }
+          - { port: 5000, t: "2020-01-05T00:00:00Z" }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: hco_luc,hco_px,hco_def,hco_def2,hco_luc2,hco_px2
+        ignore_unavailable: true
+
+---
+"A histogram ordered by count, as stock orders it":
+  # Most documents first; buckets of one count by key ascending.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  # The empty buckets between the keys are sorted with the rest.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  # A tie broken by key descending when the request says so.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: [ { _count: desc }, { _key: desc } ] } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 3072.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 2048.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: [ { _count: desc }, { _key: desc } ] } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 3072.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 2048.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: [ { _count: desc }, { _key: desc } ] } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 3072.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 2048.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  # extended_bounds add empty buckets past the keys, sorted with the rest.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 8000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key: 5120.0 }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key: 6144.0 }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key: 7168.0 }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 8000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key: 5120.0 }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key: 6144.0 }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key: 7168.0 }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 8000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 2048.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key: 3072.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key: 5120.0 }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key: 6144.0 }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key: 7168.0 }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+
+---
+"A histogram ordered by key descending":
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key: 1024.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 0.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key: 1024.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 0.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key: 1024.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 0.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+
+---
+"A histogram ordered by count over no hits, over several indices and with sub-aggregations":
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 0 }
+  # No document, but extended_bounds: every bucket empty, by key.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 3000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 3000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, query: { term: { port: 1 } }, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 0, extended_bounds: { min: 0, max: 3000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 2048.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  # Two indices at once (each with another index of its own mode): twice each count.
+  - do:
+      search:
+        index: hco_luc,hco_luc2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px,hco_px2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_luc,hco_luc2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
+  - do:
+      search:
+        index: hco_px,hco_px2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key: 2048.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key: 3072.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key: 4096.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key: 1024.0 }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
+  # Each bucket keeps its own sub-aggregations, an exact cardinality among them.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } }, aggs: { u: { cardinality: { field: port } }, m: { max: { field: port } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.u.value: 2 }
+  - match: { aggregations.h.buckets.0.m.value: 2001.0 }
+  - match: { aggregations.h.buckets.2.u.value: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 5000.0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } }, aggs: { u: { cardinality: { field: port } }, m: { max: { field: port } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.u.value: 2 }
+  - match: { aggregations.h.buckets.0.m.value: 2001.0 }
+  - match: { aggregations.h.buckets.2.u.value: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 5000.0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { _count: desc } }, aggs: { u: { cardinality: { field: port } }, m: { max: { field: port } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.u.value: 2 }
+  - match: { aggregations.h.buckets.0.m.value: 2001.0 }
+  - match: { aggregations.h.buckets.2.u.value: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 5000.0 }
+
+---
+"A date_histogram ordered by count or by key descending, as stock orders it":
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _key: desc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+
+---
+"An order by a sub-aggregation is refused, not ignored":
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
