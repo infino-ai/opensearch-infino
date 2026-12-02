@@ -4,23 +4,24 @@
 
 package org.opensearch.infino;
 
-import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.opensearch.common.network.InetAddresses;
+import org.opensearch.common.network.NetworkAddress;
 import org.opensearch.infino.InfinoAggregationProcessor.Unsupported;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.AggregationExecutionException;
 import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 
-import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import static org.opensearch.infino.InfinoQueryTranslator.literal;
@@ -68,24 +69,6 @@ final class InfinoIncludeExclude {
      * twice, so this keeps well inside it.
      */
     static final int MAX_GROUP_DEPTH = 100;
-
-    /** The most addresses an ip include or exclude may list: each address is a pattern of every way it may be written. */
-    static final int MAX_IP_VALUES = 64;
-
-    /** The groups of 16 bits an IPv6 address has. */
-    private static final int IPV6_GROUPS = 8;
-
-    /** The hex digits a group of an IPv6 address is written with, at most. */
-    private static final int MAX_GROUP_DIGITS = 4;
-
-    /** The first group of the last two, which an IPv6 address may write as an IPv4 address's four octets. */
-    private static final int IPV4_TAIL_GROUP = 6;
-
-    /** The group holding {@code ffff} in an IPv4-mapped IPv6 address ({@code ::ffff:a.b.c.d}). */
-    private static final int MAPPED_MARKER_GROUP = 5;
-
-    /** A group of all ones: an IPv4-mapped address's marker group. */
-    private static final int ALL_ONES_GROUP = 0xffff;
 
     /** The largest Unicode code point. */
     private static final int MAX_CODE_POINT = Character.MAX_CODE_POINT;
@@ -277,15 +260,14 @@ final class InfinoIncludeExclude {
             texts.add(String.valueOf(v));
         }
         if (type == KeyType.IP) {
-            if (texts.size() > MAX_IP_VALUES) {
-                throw new Unsupported("aggregation [" + agg + "] lists " + texts.size() + " addresses to include or exclude; at most " + MAX_IP_VALUES + " are served");
-            }
-            List<String> forms = new ArrayList<>();
+            // The column keeps each address in the one spelling stock prints it in
+            // (InfinoIp#canonical), so an address is that spelling, as a term on the field reads it.
+            Set<String> spellings = new LinkedHashSet<>();
             for (String text : texts) {
-                forms.add(ipForms(InetAddresses.forString(text)));
+                spellings.add(literal(NetworkAddress.format(InetAddresses.forString(text))));
             }
-            String pattern = literal("^(?:" + String.join("|", forms) + ")$");
-            return key -> "regexp_like(" + key + ", " + pattern + ")";
+            String list = String.join(", ", spellings);
+            return key -> key + " IN (" + list + ")";
         }
         List<String> lits = new ArrayList<>(texts.size());
         for (String text : texts) {
@@ -326,85 +308,6 @@ final class InfinoIncludeExclude {
             throw new Unsupported("aggregation [" + agg + "] has the include/exclude value [" + d + "], which is not served");
         }
         return Double.toString(d);
-    }
-
-    // ---- an ip address, every way it may be written ----
-
-    /**
-     * A pattern matching every text an ip column may hold for {@code address}:
-     * the column keeps each address as written, which the bridge accepts only
-     * as Rust's address parser reads it, while stock compares the addresses.
-     * An IPv4 address is four decimal octets with no leading zeros, and is the
-     * same address as its IPv4-mapped IPv6 form ({@code ::ffff:a.b.c.d}). An
-     * IPv6 address is eight groups of one to four hex digits in either case,
-     * leading zeros allowed, any one run of zero groups written as
-     * {@code ::}, and its last two groups written as an IPv4 address or not.
-     */
-    static String ipForms(InetAddress address) {
-        byte[] bytes = InetAddressPoint.encode(address);
-        int[] groups = new int[IPV6_GROUPS];
-        for (int i = 0; i < IPV6_GROUPS; i++) {
-            groups[i] = (bytes[2 * i] & 0xff) << 8 | bytes[2 * i + 1] & 0xff;
-        }
-        List<String> forms = new ArrayList<>();
-        boolean mapped = groups[MAPPED_MARKER_GROUP] == ALL_ONES_GROUP;
-        for (int i = 0; i < MAPPED_MARKER_GROUP && mapped; i++) {
-            mapped = groups[i] == 0;
-        }
-        String dotted = dotted(bytes);
-        if (mapped) {
-            forms.add(dotted);
-        }
-        // No group left out: eight hex groups, or six and the IPv4 tail.
-        forms.add(hexGroups(groups, 0, IPV6_GROUPS));
-        forms.add(hexGroups(groups, 0, IPV4_TAIL_GROUP) + ":" + dotted);
-        // A run of zero groups from `start`, `length` long, written `::`.
-        for (int start = 0; start < IPV6_GROUPS; start++) {
-            for (int end = start + 1; end <= IPV6_GROUPS && groups[end - 1] == 0; end++) {
-                String head = hexGroups(groups, 0, start);
-                forms.add(head + "::" + hexGroups(groups, end, IPV6_GROUPS));
-                if (end <= IPV4_TAIL_GROUP) {
-                    String tail = hexGroups(groups, end, IPV4_TAIL_GROUP);
-                    forms.add(head + "::" + (tail.isEmpty() ? "" : tail + ":") + dotted);
-                }
-            }
-        }
-        return String.join("|", forms);
-    }
-
-    /** Groups {@code from} (inclusive) to {@code to} (exclusive), each as its hex digits may be written, joined by colons. */
-    private static String hexGroups(int[] groups, int from, int to) {
-        List<String> out = new ArrayList<>();
-        for (int i = from; i < to; i++) {
-            out.add(hexGroup(groups[i]));
-        }
-        return String.join(":", out);
-    }
-
-    /** One group: its hex digits in either case after any leading zeros, at most four digits in all. */
-    private static String hexGroup(int group) {
-        if (group == 0) {
-            return "0{1," + MAX_GROUP_DIGITS + "}";
-        }
-        String hex = Integer.toHexString(group);
-        StringBuilder out = new StringBuilder();
-        if (hex.length() < MAX_GROUP_DIGITS) {
-            out.append("0{0,").append(MAX_GROUP_DIGITS - hex.length()).append('}');
-        }
-        for (char ch : hex.toCharArray()) {
-            if (Character.isLetter(ch)) {
-                out.append('[').append(ch).append(Character.toUpperCase(ch)).append(']');
-            } else {
-                out.append(ch);
-            }
-        }
-        return out.toString();
-    }
-
-    /** The last four bytes as an IPv4 address's octets, the dots escaped. */
-    private static String dotted(byte[] bytes) {
-        int at = bytes.length - Integer.BYTES;
-        return (bytes[at] & 0xff) + "\\." + (bytes[at + 1] & 0xff) + "\\." + (bytes[at + 2] & 0xff) + "\\." + (bytes[at + 3] & 0xff);
     }
 
     // ---- a Lucene regular expression in the engine's dialect ----
