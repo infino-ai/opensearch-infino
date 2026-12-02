@@ -45,10 +45,13 @@ import org.opensearch.search.rescore.RescorerBuilder;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * The checks a shard makes of a search as written, made for the indices the
@@ -490,10 +493,50 @@ final class InfinoSearchChecks {
         return null;
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * Each mapping's {@code properties}, parsed once: a search reads them for
+     * its checks, its token counts and its aggregations, and parsing a large
+     * mapping's source again for each costs a selective search about as much
+     * as the engine call that answers it. Keyed by the mapping, so a changed
+     * mapping is read afresh, and weakly, so a mapping the cluster state no
+     * longer holds is let go (as {@link InfinoMappingSource} keeps its reads).
+     */
+    private static final Map<MappingMetadata, Map<String, Object>> PROPERTIES = Collections.synchronizedMap(new WeakHashMap<>());
+
+    /**
+     * The {@code properties} of {@code mapping}, read only: every caller
+     * shares one copy, so none may change it.
+     */
     static Map<String, Object> properties(MappingMetadata mapping) {
-        Object properties = mapping == null ? null : mapping.sourceAsMap().get("properties");
-        return properties instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+        if (mapping == null) {
+            return Map.of();
+        }
+        Map<String, Object> kept = PROPERTIES.get(mapping);
+        if (kept == null) {
+            kept = readOnly(mapping.sourceAsMap().get("properties"));
+            PROPERTIES.put(mapping, kept);
+        }
+        return kept;
+    }
+
+    /** {@code node}, a mapping's parsed {@code properties}, as a map no caller can change, at any depth. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> readOnly(Object node) {
+        return node instanceof Map<?, ?> m ? (Map<String, Object>) readOnlyValue(m) : Map.of();
+    }
+
+    private static Object readOnlyValue(Object node) {
+        if (node instanceof Map<?, ?> m) {
+            Map<Object, Object> copy = new LinkedHashMap<>();
+            m.forEach((k, v) -> copy.put(k, readOnlyValue(v)));
+            return Collections.unmodifiableMap(copy);
+        }
+        if (node instanceof List<?> l) {
+            List<Object> copy = new ArrayList<>(l.size());
+            l.forEach(v -> copy.add(readOnlyValue(v)));
+            return Collections.unmodifiableList(copy);
+        }
+        return node;
     }
 
     /**
