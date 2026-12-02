@@ -26,7 +26,8 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  * expression instead of a per-document interpreter.
  *
  * <p>Read: literals; {@code doc['f'].value}, {@code .size()}, {@code .empty},
- * {@code .length}; {@code params.x} and {@code params['x']} as literals;
+ * {@code .length}, the key a string literal or a string parameter
+ * ({@code doc[params.f]}); {@code params.x} and {@code params['x']} as literals;
  * {@code _value} (the field of a value script) and {@code _source.f};
  * arithmetic, comparison, equality (with {@code null}), logical and ternary
  * operators; casts; {@code Math.*}, {@code Integer.parseInt} and the other
@@ -852,12 +853,45 @@ final class InfinoScriptTranslator {
         throw refuse("indexes [" + describe(ix.target()) + "], which is not read");
     }
 
+    /**
+     * A key read where Painless takes a string: a string literal, or a
+     * parameter the script's {@code params} give as a string
+     * ({@code params.f}, {@code params['f']}, {@code params.get('f')}), which
+     * Painless reads as that string when the script runs, so
+     * {@code doc[params.f]} reads the field the request names.
+     */
     private String constantString(Expr e, Scope scope) {
         if (e instanceof Str s) {
             return s.value();
         }
+        String param = paramName(e, scope);
+        if (param != null && params.get(param) instanceof String s) {
+            return s;
+        }
         Sql v = emit(e, scope);
         throw refuse("uses [" + v.expr() + "] as a key where a string literal is read");
+    }
+
+    /** The name {@code e} reads from the script's {@code params}, written {@code params.f}, {@code params['f']} or {@code params.get('f')}; null for anything else. */
+    private static String paramName(Expr e, Scope scope) {
+        if (scope.var("params") != null) {
+            return null;
+        }
+        if (e instanceof Access a && a.target() instanceof Ident id && id.name().equals("params")) {
+            return a.name();
+        }
+        if (e instanceof Index ix && ix.target() instanceof Ident id && id.name().equals("params") && ix.index() instanceof Str key) {
+            return key.value();
+        }
+        if (e instanceof Call c
+            && c.target() instanceof Ident id
+            && id.name().equals("params")
+            && c.name().equals("get")
+            && c.args().size() == 1
+            && c.args().get(0) instanceof Str key) {
+            return key.value();
+        }
+        return null;
     }
 
     /** {@code doc['f']} itself, or one of its properties when {@code property} is given. */

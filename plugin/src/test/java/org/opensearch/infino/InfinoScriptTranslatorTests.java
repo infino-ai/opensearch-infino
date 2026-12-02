@@ -11,6 +11,7 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.List;
 import java.util.Map;
 
 /** Painless scripts become column expressions; what cannot be read is refused with the script named. */
@@ -60,6 +61,25 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals("(((\"price\" * 2) > 1.5) AND (\"name\" = 'a''b'))", s.expr());
         assertEquals("NULL", sql("params.missing").expr());
         assertEquals("'x'", sql("params['who']", Map.of("who", "x")).expr());
+    }
+
+    public void testDocKeyFromAStringParameter() {
+        // The field a script reads may be named in params, as Painless reads the key when it runs.
+        Map<String, Object> params = Map.of("f", "qty", "absent", "nope", "n", 3);
+        assertEquals(sql("doc['qty'].size() > 0").expr(), sql("doc[params.f].size() > 0", params).expr());
+        assertEquals(sql("doc['qty'].value").expr(), sql("doc[params['f']].value", params).expr());
+        assertEquals(sql("doc['qty'].value").expr(), sql("doc[params.get('f')].value", params).expr());
+        assertEquals("TRUE", sql("doc.containsKey(params.f)", params).expr());
+        assertEquals("FALSE", sql("doc.containsKey(params.absent)", params).expr());
+        assertEquals(
+            sql("doc.containsKey('qty') && doc['qty'].size() > 0 ? 1 : 0").expr(),
+            sql("doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params).expr()
+        );
+        // A parameter that is not a string, or is not given, names no field: refused.
+        for (String code : List.of("doc[params.n].value", "doc[params.missing].value")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> sql(code, params));
+            assertTrue(e.getMessage(), e.getMessage().contains("as a key where a string literal is read"));
+        }
     }
 
     public void testStringsConcatenateWithPlus() {

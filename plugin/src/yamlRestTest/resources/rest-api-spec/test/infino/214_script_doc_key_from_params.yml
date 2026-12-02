@@ -1,0 +1,186 @@
+# A Painless script that reads doc[params.f], the field named by a string
+# parameter, answers as the same script with the name written as a literal,
+# on a stock index, in proxy mode and in default mode. An application sorts
+# terms buckets missing a metric's field last with a max of
+# doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: pk_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: pk_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: pk_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: pk_def2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: pk_luc2
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: pk_px2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { bytes: { type: long }, g: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: pk_luc, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_luc, _id: "2" }
+          - { g: b }
+          - index: { _index: pk_px, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_px, _id: "2" }
+          - { g: b }
+          - index: { _index: pk_def, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_def, _id: "2" }
+          - { g: b }
+          - index: { _index: pk_def2, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_def2, _id: "2" }
+          - { g: b }
+          - index: { _index: pk_luc2, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_luc2, _id: "2" }
+          - { g: b }
+          - index: { _index: pk_px2, _id: "1" }
+          - { g: a, bytes: 10 }
+          - index: { _index: pk_px2, _id: "2" }
+          - { g: b }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: pk_luc,pk_px,pk_def,pk_def2,pk_luc2,pk_px2
+        ignore_unavailable: true
+
+---
+"A field named by a string parameter reads as the field in both modes":
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+
+  # Bracket form, a field no index maps: containsKey is false, so every bucket reads 0.
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params['f']) && doc[params['f']].size() > 0 ? 1 : 0", params: { f: nope } } } } } } } }
+  - match: { aggregations.t.buckets.0.has.value: 0.0 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params['f']) && doc[params['f']].size() > 0 ? 1 : 0", params: { f: nope } } } } } } } }
+  - match: { aggregations.t.buckets.0.has.value: 0.0 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc.containsKey(params['f']) && doc[params['f']].size() > 0 ? 1 : 0", params: { f: nope } } } } } } } }
+  - match: { aggregations.t.buckets.0.has.value: 0.0 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+
+---
+"A field named by a parameter over no hits and over several indices":
+  # No document matches: the max has no value, as stock's.
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.has.value: null }
+  - do:
+      search:
+        index: pk_px
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.has.value: null }
+  - do:
+      search:
+        index: pk_def
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { has: { max: { script: { source: "doc.containsKey(params.f) && doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.has.value: null }
+
+  # Two indices at once (each with another index of its own mode): each bucket holds a document of each.
+  - do:
+      search:
+        index: pk_luc,pk_luc2
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_px,pk_px2
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
+  - do:
+      search:
+        index: pk_def,pk_def2
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { has: { max: { script: { source: "doc[params.f].size() > 0 ? 1 : 0", params: { f: bytes } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.has.value: 1.0 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.has.value: 0.0 }
