@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.indices.stats.CommonStats;
@@ -37,7 +36,7 @@ import java.util.function.Supplier;
  */
 public class InfinoStatsActionFilter implements ActionFilter {
 
-    private static final Logger log = LogManager.getLogger(InfinoStatsActionFilter.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoStatsActionFilter.class);
     /** The shard an Infino-backed index's documents are reported under: its table holds them all. */
     private static final int TABLE_SHARD = 0;
     /** Deleted documents reported: a deleted row no longer counts in the table. */

@@ -8,7 +8,6 @@ import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.FloatPoint;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
@@ -69,7 +68,7 @@ import java.util.regex.Pattern;
  * schema may have moved (a mapping applied, a batch appended, a drop).
  */
 public final class InfinoNative {
-    private static final Logger log = LogManager.getLogger(InfinoNative.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoNative.class);
     // Path to the native bridge, set with -Dinfino.lib=/abs/path (see scripts/run.sh);
     // the bare name only resolves if it is on java.library.path.
     private static final String LIB = System.getProperty("infino.lib", "libinfino_capi.so");
@@ -548,11 +547,18 @@ public final class InfinoNative {
                     // Strings go to the engine as UTF-8 whatever the node's locale: JNA's
                     // default is the platform encoding, which under LANG=C turns every
                     // non-ASCII character of a statement into '?'.
-                    loaded = Native.load(LIB, InfinoLib.class, Map.of(Library.OPTION_STRING_ENCODING, StandardCharsets.UTF_8.name()));
+                    Map<String, Object> options = Map.of(Library.OPTION_STRING_ENCODING, StandardCharsets.UTF_8.name());
+                    loaded = Native.load(LIB, InfinoLib.class, options);
                     if (READ_STALENESS_MS > 0) {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
                     }
+                    // The bridge's own lines lead with the caller's request id, as the plugin's do.
+                    loaded = InfinoBridgeRequest.tagging(
+                        loaded,
+                        Native.load(LIB, InfinoBridgeRequest.TagLib.class, options),
+                        InfinoRequestId::current
+                    );
                     lib = loaded;
                 }
             }

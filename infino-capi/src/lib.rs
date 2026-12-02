@@ -259,6 +259,30 @@ thread_local! {
     /// Why the last `infino_prepare_batch` (or `_meta`) on this thread
     /// returned null, as the error JSON `infino_prepare_error` hands back.
     static PREPARE_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The tag of the request this thread's calls serve, as the plugin sent it
+    /// ([`infino_set_request_id`]): what every line [`note!`] writes leads with.
+    static REQUEST_TAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The most characters of a request tag kept: the plugin's tag is two ids
+/// of at most 128 characters, with their header names.
+const REQUEST_TAG_MAX_CHARS: usize = 320;
+
+/// `line`, led by this thread's request tag when it has one.
+fn tagged(line: std::fmt::Arguments<'_>) -> String {
+    REQUEST_TAG.with(|tag| match tag.borrow().as_deref() {
+        Some(tag) => format!("{tag} {line}"),
+        None => line.to_string(),
+    })
+}
+
+/// `eprintln!`, the line led by the tag of the request this thread serves
+/// ([`infino_set_request_id`]), so a caller's request id finds the bridge's
+/// lines as it finds the plugin's.
+macro_rules! note {
+    ($($arg:tt)*) => {
+        eprintln!("{}", tagged(format_args!($($arg)*)))
+    };
 }
 
 /// Arrow type of a mapped `date`: epoch milliseconds in UTC, which is what
@@ -1331,6 +1355,23 @@ pub extern "C" fn infino_set_read_staleness_ms(ms: u64) {
     READ_STALENESS_MS.store(ms, Ordering::SeqCst);
 }
 
+/// Lead the lines this thread writes from here on with `tag`, the caller's
+/// request ids as the plugin writes them (`[X-Request-Id=…] [X-Opaque-Id=…]`);
+/// null or empty clears it. The plugin sends it before a call whenever the
+/// request the calling thread serves has changed. The plugin has already
+/// cleaned the ids; anything that is not printable ASCII still becomes `_`
+/// here, so no tag can start a line of its own.
+#[no_mangle]
+pub unsafe extern "C" fn infino_set_request_id(tag: *const c_char) {
+    let tag = unsafe { cstr(tag) }.filter(|t| !t.is_empty()).map(|t| {
+        t.chars()
+            .take(REQUEST_TAG_MAX_CHARS)
+            .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+            .collect::<String>()
+    });
+    REQUEST_TAG.with(|current| *current.borrow_mut() = tag);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn infino_open(uri: *const c_char) -> *mut Bridge {
     unsafe { infino_open_with(uri, ptr::null(), ptr::null()) }
@@ -1355,7 +1396,7 @@ pub unsafe extern "C" fn infino_open_with(
                 Box::into_raw(Box::new(bridge))
             }
             Err(e) => {
-                eprintln!("[capi] connect: {e}");
+                note!("[capi] connect: {e}");
                 OPEN_ERROR
                     .with(|slot| *slot.borrow_mut() = Some(engine_error_value(&e).to_string()));
                 ptr::null_mut()
@@ -5124,7 +5165,7 @@ fn rewrite_rows(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    eprintln!(
+    note!(
         "[capi] replace: {} ids held no row or several; their rows are deleted and the documents appended",
         ids.len()
     );
@@ -5863,7 +5904,7 @@ impl<'a> Recheck<'a> {
     /// `why` says.
     fn noted_whole(&self, n: usize, why: &str) {
         if let Some((_, name)) = self.conn {
-            eprintln!(
+            note!(
                 "[capi] append: {name} was refused for a column's type and {why}; {n} documents are reported for a later try, not split"
             );
         }
@@ -5909,7 +5950,7 @@ impl<'a> Recheck<'a> {
             })
             .collect();
         if let (true, Some((_, name))) = (retried > 0, self.conn) {
-            eprintln!(
+            note!(
                 "[capi] append: {name} refused {retried} documents typed by a schema document that lags the table; they are reported for a later try"
             );
         }
@@ -6255,7 +6296,7 @@ pub unsafe extern "C" fn infino_prepare_batch(
         } {
             Ok(p) => Box::into_raw(Box::new(p)),
             Err(why) => {
-                eprintln!("[capi] prepare: {why}");
+                note!("[capi] prepare: {why}");
                 PREPARE_ERROR.with(|slot| *slot.borrow_mut() = Some(why.to_string()));
                 ptr::null_mut()
             }
@@ -6325,7 +6366,7 @@ pub unsafe extern "C" fn infino_prepare_batch_meta(
         } {
             Ok(p) => Box::into_raw(Box::new(p)),
             Err(why) => {
-                eprintln!("[capi] prepare: {why}");
+                note!("[capi] prepare: {why}");
                 PREPARE_ERROR.with(|slot| *slot.borrow_mut() = Some(why.to_string()));
                 ptr::null_mut()
             }
@@ -6533,7 +6574,7 @@ pub unsafe extern "C" fn infino_delete_osids(
             return -1;
         };
         if let Err(refused) = conn.refuse_write(name) {
-            eprintln!("[capi] delete_osids: {refused}");
+            note!("[capi] delete_osids: {refused}");
             return DELETE_FAILED;
         }
         if osids.is_null() || count <= 0 {
@@ -6548,7 +6589,7 @@ pub unsafe extern "C" fn infino_delete_osids(
             Ok(t) => t,
             Err(InfinoError::NotFound(_)) => return 0,
             Err(e) => {
-                eprintln!("[capi] delete_osids: {}", short_reason(&e));
+                note!("[capi] delete_osids: {}", short_reason(&e));
                 return delete_code(&e);
             }
         };
@@ -6562,7 +6603,7 @@ pub unsafe extern "C" fn infino_delete_osids(
                 waiting(|| table.delete(pred.clone()))
             };
             if let Err(e) = deleted {
-                eprintln!("[capi] delete_osids: {}", short_reason(&e));
+                note!("[capi] delete_osids: {}", short_reason(&e));
                 return delete_code(&e);
             }
         }
@@ -6993,7 +7034,7 @@ pub unsafe extern "C" fn infino_get_latest(
         match get_row_latest(conn, name, osid) {
             Ok(row) => out_string(row.map_or_else(String::new, |row| row.source)),
             Err(e) => {
-                eprintln!("[capi] get_latest: {e}");
+                note!("[capi] get_latest: {e}");
                 ptr::null_mut()
             }
         }
@@ -7169,7 +7210,7 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
             return -1;
         };
         if let Err(refused) = conn.refuse_write(name) {
-            eprintln!("[capi] drop_table: {refused}");
+            note!("[capi] drop_table: {refused}");
             return -2;
         }
         conn.forget(name);
@@ -7178,7 +7219,7 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
             Ok(_) => 0,
             Err(InfinoError::NotFound(_)) => 0,
             Err(e) => {
-                eprintln!("[capi] drop_table: {e}");
+                note!("[capi] drop_table: {e}");
                 -2
             }
         };
@@ -7223,7 +7264,7 @@ unsafe fn optimize_with(h: *mut Bridge, name: *const c_char, options: &OptimizeO
         match table.optimize(options) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("[capi] optimize {name}: {e}");
+                note!("[capi] optimize {name}: {e}");
                 -2
             }
         }
@@ -8235,6 +8276,31 @@ mod tests {
 
     fn c(s: &str) -> CString {
         CString::new(s).unwrap()
+    }
+
+    #[test]
+    fn a_request_tag_leads_its_own_threads_lines_alone() {
+        let tag = c("[X-Request-Id=abc] [X-Opaque-Id=job-7]");
+        unsafe { infino_set_request_id(tag.as_ptr()) };
+        assert_eq!(tagged(format_args!("[capi] prepare: {}", 1)), "[X-Request-Id=abc] [X-Opaque-Id=job-7] [capi] prepare: 1");
+        // Another thread serves another request: it sees none of this one's tag.
+        let other = thread::spawn(|| tagged(format_args!("[capi] drop_table"))).join().unwrap();
+        assert_eq!(other, "[capi] drop_table");
+        // A tag cannot start a line of its own.
+        let forged = c("[X-Request-Id=a\nb]\u{7f}");
+        unsafe { infino_set_request_id(forged.as_ptr()) };
+        assert_eq!(tagged(format_args!("x")), "[X-Request-Id=a_b]_ x");
+        // A long tag is cut, not refused.
+        let long = c(&"y".repeat(REQUEST_TAG_MAX_CHARS + 50));
+        unsafe { infino_set_request_id(long.as_ptr()) };
+        assert_eq!(tagged(format_args!("x")).len(), REQUEST_TAG_MAX_CHARS + " x".len());
+        // Null and empty both clear it.
+        unsafe { infino_set_request_id(ptr::null()) };
+        assert_eq!(tagged(format_args!("x")), "x");
+        unsafe { infino_set_request_id(tag.as_ptr()) };
+        let empty = c("");
+        unsafe { infino_set_request_id(empty.as_ptr()) };
+        assert_eq!(tagged(format_args!("x")), "x");
     }
 
     fn take(p: *mut c_char) -> String {

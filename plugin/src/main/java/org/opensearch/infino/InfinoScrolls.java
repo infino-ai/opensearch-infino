@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.OpenSearchSecurityException;
@@ -40,7 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * drops expired ones, and a node holds at most {@link #MAX_OPEN} at once.
  */
 final class InfinoScrolls {
-    private static final Logger log = LogManager.getLogger(InfinoScrolls.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoScrolls.class);
     /** Scroll ids the node issues start with this, so another node's or OpenSearch's own are left alone. */
     static final String ID_PREFIX = "infino_";
     /** Scrolls a node holds at once: OpenSearch's own default for open scroll contexts. */
