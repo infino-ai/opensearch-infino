@@ -11,6 +11,7 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.List;
 import java.util.Map;
 
 /** Painless scripts become column expressions; what cannot be read is refused with the script named. */
@@ -60,6 +61,44 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals("(((\"price\" * 2) > 1.5) AND (\"name\" = 'a''b'))", s.expr());
         assertEquals("NULL", sql("params.missing").expr());
         assertEquals("'x'", sql("params['who']", Map.of("who", "x")).expr());
+    }
+
+    private static Sql values(String code) {
+        return InfinoScriptTranslator.translateValues(new Script(ScriptType.INLINE, "painless", code, Map.of()), COLS, null, NOW);
+    }
+
+    public void testAListOfValuesIsAnArray() {
+        Sql pair = values("if (doc['qty'].size() == 0) { return []; } return [doc['name'].value + '_' + doc['qty'].value];");
+        assertEquals(SqlType.LIST, pair.type());
+        assertEquals(SqlType.STRING, pair.element());
+        String noQty = sql("doc['qty'].size() == 0").expr();
+        String pairText = sql("doc['name'].value + '_' + doc['qty'].value").expr();
+        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(" + pairText + ") END", pair.expr());
+        Sql two = values("doc['qty'].size() == 0 ? [doc['name'].value] : [doc['name'].value, 'x']");
+        assertEquals(SqlType.LIST, two.type());
+        assertEquals("CASE WHEN " + noQty + " THEN make_array(\"name\") ELSE make_array(\"name\", 'x') END", two.expr());
+        Sql none = values("return [];");
+        assertEquals("make_array()", none.expr());
+        assertEquals(SqlType.UNKNOWN, none.element());
+        assertEquals(SqlType.FLOAT, values("[doc['qty'].value, doc['price'].value]").element());
+        // One value is read as before.
+        assertEquals(sql("doc['qty'].value").expr(), values("doc['qty'].value").expr());
+    }
+
+    public void testAListIsReadOnlyAsWhatAScriptReturns() {
+        // Where one value is read, a list is refused.
+        IllegalArgumentException one = expectThrows(IllegalArgumentException.class, () -> sql("return [doc['name'].value];"));
+        assertTrue(one.getMessage(), one.getMessage().contains("returns a list where one value is read"));
+        for (String code : List.of(
+            "[doc['qty'].value] == null",
+            "def l = [1]; return l;",
+            "doc['qty'].size() == 0 ? [] : doc['name'].value",
+            "if (doc['qty'].size() == 0) { return []; } return doc['name'].value;",
+            "[doc['name'].value, doc['qty'].value]",
+            "String f() { return [1]; } return [f()];"
+        )) {
+            expectThrows(IllegalArgumentException.class, () -> values(code));
+        }
     }
 
     public void testStringsConcatenateWithPlus() {

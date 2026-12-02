@@ -112,6 +112,7 @@ import org.opensearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -132,6 +133,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -240,6 +242,8 @@ public class InfinoAggregationProcessor {
     static final String SHARD_COLUMN = "_infino_shard";
     /** The column of {@link #unionOf} holding the name of the index a row's table backs: its {@code _index}. */
     private static final String INDEX_COLUMN = "_infino_index";
+    /** What a terms script's values are named when read one per row ({@link Source#ofList}), before a name of the script's own. */
+    private static final String SCRIPT_VALUES = "_infino_script_values_";
     /** The alias of {@link #unionOf}'s relation. */
     private static final String UNION_ALIAS = "_infino_shards";
     /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
@@ -1165,11 +1169,16 @@ public class InfinoAggregationProcessor {
                 continue;
             }
             InfinoRangeField.Samples samples = s.values().samples();
-            relation = samples != null
+            if (samples != null) {
                 // A range field has no column of its own: its values are read beside the row's columns.
-                ? samples.relation(relation, s.expr(), VALUE_LAYER + done.size())
-                : "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
-                    + done.size() + ")";
+                relation = samples.relation(relation, s.expr(), VALUE_LAYER + done.size());
+            } else if (s.values().derived()) {
+                // A script's values have no column to stand in for: they are read beside the row's columns.
+                relation = "(SELECT *, unnest(" + s.values().list() + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER + done.size() + ")";
+            } else {
+                relation = "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " "
+                    + VALUE_LAYER + done.size() + ")";
+            }
             done.add(s.expr());
         }
         return relation;
@@ -1389,8 +1398,15 @@ public class InfinoAggregationProcessor {
             if (b.script() != null) {
                 // A script reads values themselves, so it sees no masked column, the value script's included.
                 Column valueColumn = c != null && c.masked() ? null : c;
+                String label = "script [" + b.script().getIdOrCode() + "]";
+                if (b instanceof TermsAggregationBuilder) {
+                    // A terms script may return a list of values, each a key of its own.
+                    Sql sql = InfinoScriptTranslator.translateValues(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
+                    Source source = sql.type() == SqlType.LIST ? Source.ofList(sql, label, cols, table) : new Source(sql.expr(), sql.type(), label, null);
+                    return withMissing(b, source, now);
+                }
                 Sql sql = InfinoScriptTranslator.translate(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
-                return withMissing(b, new Source(sql.expr(), sql.type(), "script [" + b.script().getIdOrCode() + "]", null), now);
+                return withMissing(b, new Source(sql.expr(), sql.type(), label, null), now);
             }
             if (c == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
@@ -1511,6 +1527,26 @@ public class InfinoAggregationProcessor {
             );
         }
 
+        /**
+         * A script's values, {@code list} a list expression over each row
+         * (a {@link SqlType#LIST}): read as a field some document gives
+         * several values, under a name of its own ({@link Values#derived}).
+         * Its values are strings, as stock keys a script's values; a list of
+         * anything else is refused. A script that only ever returns no value
+         * reads as strings.
+         */
+        static Source ofList(Sql list, String label, Map<String, Column> cols, String table) {
+            String name = SCRIPT_VALUES + UUID.nameUUIDFromBytes(list.expr().getBytes(StandardCharsets.UTF_8));
+            String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
+            SqlType type = list.element() == SqlType.UNKNOWN ? SqlType.STRING : list.element();
+            if (type != SqlType.STRING) {
+                // Stock keys a script's values as their text; a number or date would key here as itself.
+                throw new Unsupported(label + " returns a list of " + type.name().toLowerCase(Locale.ROOT) + " values; a list of strings is served");
+            }
+            Values values = new Values(name, list.expr(), true, valuesTable, null, true);
+            return new Source(quoteIdent(name), type, label, null, null, null, values, null);
+        }
+
         /** Whether some document gives the field several values. */
         boolean multi() {
             return values != null;
@@ -1617,18 +1653,19 @@ public class InfinoAggregationProcessor {
      * mapping does not name, which the engine made a list), and the
      * {@code table} a subquery over the list reads (null over several
      * tables read as one, {@link #unionOf}, whose rows are read in place of
-     * it). A metric reads such a
+     * it). {@code derived} says the values are no column of the table but an
+     * expression's ({@code list}, a script's), read under {@code field}. A metric reads such a
      * field from each document's own figures over its values, which
      * {@link #perDocument} joins in under {@link #figure}.
      */
-    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples) {
+    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples, boolean derived) {
         Values(String field, String list, boolean listOnly, String table) {
-            this(field, list, listOnly, table, null);
+            this(field, list, listOnly, table, null, false);
         }
 
         /** A range field's values as a histogram reads them ({@link InfinoRangeField#samples}): no list of its own. */
         static Values ofRanges(InfinoRangeField.Samples samples) {
-            return new Values(samples.range().field, null, false, samples.range().table, samples);
+            return new Values(samples.range().field, null, false, samples.range().table, samples, false);
         }
 
         /** A document's figure over its values, as the column {@link #perDocument} names it. */
