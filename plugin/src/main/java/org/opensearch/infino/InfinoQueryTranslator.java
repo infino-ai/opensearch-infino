@@ -1744,6 +1744,17 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof TermsQueryBuilder ts) {
             List<Object> values = termsOf(ts);
+            Column tc = column(ts.fieldName());
+            if (pattern(tc)) {
+                // Each value is one term of the field, as in Lucene: those that are one of its tokens, under OR.
+                List<String> tokens = new ArrayList<>();
+                for (Object v : values) {
+                    if (v != null && InfinoPatternAnalyzer.token(String.valueOf(v))) {
+                        tokens.add(String.valueOf(v));
+                    }
+                }
+                return tokens.isEmpty() ? NONE : textClause(tc.name(), String.join(" ", tokens), "or", false);
+            }
             InfinoRangeField ranges = rangeField(ts.fieldName());
             return ranges != null ? rangesHolding(ranges, values) : inList(ts.fieldName(), values);
         }
@@ -1756,6 +1767,9 @@ final class InfinoQueryTranslator {
         if (qb instanceof PrefixQueryBuilder p) {
             // On a text column a prefix is a term's prefix; on an exact column the value's.
             Column c = column(p.fieldName());
+            if (pattern(c)) {
+                return patternTerm(c, p.value(), false, p.caseInsensitive());
+            }
             if (c != null && c.fts()) {
                 return termPattern(c, wildcardToRegex(p.value()), true);
             }
@@ -1766,6 +1780,9 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof WildcardQueryBuilder w) {
             Column c = column(w.fieldName());
+            if (pattern(c)) {
+                return patternTerm(c, w.value(), true, w.caseInsensitive());
+            }
             if (c != null && c.fts()) {
                 return termPattern(c, wildcardToRegex(w.value(), true), w.value().endsWith("*") && !w.value().endsWith("\\*"));
             }
@@ -4727,6 +4744,42 @@ final class InfinoQueryTranslator {
      */
     private static String termPattern(Column c, String regex, boolean openEnd) {
         return termPattern(quoteIdent(c.name()), regex, openEnd);
+    }
+
+    /** A character class of the pattern analyzer's word characters, and of the others, which part its tokens. */
+    private static final String PATTERN_WORD = "[A-Za-z0-9_]";
+    private static final String PATTERN_GAP = "[^A-Za-z0-9_]";
+
+    /**
+     * A prefix ({@code wildcard} false) or a wildcard on a column indexed with
+     * the {@code pattern} analyzer: a match within one of its tokens, each a
+     * lowercase run of {@code [a-z0-9_]}. A character outside that run, or an
+     * upper-case letter unless {@code caseInsensitive}, is in no token, so
+     * nothing matches, as stock matches nothing against the lowercase terms.
+     */
+    private static String patternTerm(Column c, String value, boolean wildcard, boolean caseInsensitive) {
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (wildcard && ch == '\\' && i + 1 < value.length()) {
+                ch = value.charAt(++i);
+            } else if (wildcard && ch == '*') {
+                body.append(PATTERN_WORD).append('*');
+                continue;
+            } else if (wildcard && ch == '?') {
+                body.append(PATTERN_WORD);
+                continue;
+            }
+            if (!InfinoPatternAnalyzer.word(ch) || (!caseInsensitive && ch >= 'A' && ch <= 'Z')) {
+                return NONE;
+            }
+            body.append(Character.toLowerCase(ch));
+        }
+        if (!wildcard) {
+            body.append(PATTERN_WORD).append('*');
+        }
+        String bounded = "(^|" + PATTERN_GAP + ")" + body + "($|" + PATTERN_GAP + ")";
+        return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
     }
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
