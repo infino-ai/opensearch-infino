@@ -87,9 +87,15 @@ public class InfinoMultiMatchScoreReadTests extends OpenSearchTestCase {
 
     public void testServedBesideAnotherScoringClauseInEitherOrder() {
         MultiMatchQueryBuilder other = QueryBuilders.multiMatchQuery("red", "title", "body");
+        MultiMatchQueryBuilder tie = QueryBuilders.multiMatchQuery("disk", "title", "body").tieBreaker(0.3f);
         for (QueryBuilder q : new QueryBuilder[] {
             QueryBuilders.boolQuery().must(cross()).must(other),
-            QueryBuilders.boolQuery().must(other).must(cross()) }) {
+            QueryBuilders.boolQuery().must(other).must(cross()),
+            // A must clause of constant score is another scoring clause.
+            QueryBuilders.boolQuery().must(cross()).must(QueryBuilders.termQuery("n", 2)),
+            QueryBuilders.boolQuery().must(QueryBuilders.termQuery("n", 2)).must(cross()),
+            QueryBuilders.boolQuery().must(tie).must(QueryBuilders.matchAllQuery()),
+            QueryBuilders.boolQuery().must(QueryBuilders.matchAllQuery()).must(tie) }) {
             InfinoSearch.Plan plan = plan(source(q));
             assertTrue(q.toString(), plan.query().scoring().unrankable());
             assertNull(q.toString(), plan.query().scoring().refused());

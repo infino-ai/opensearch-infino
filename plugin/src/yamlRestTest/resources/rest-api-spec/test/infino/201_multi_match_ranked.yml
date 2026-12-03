@@ -635,6 +635,52 @@
         body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "fan noise", "fields": ["title", "body"]}}, {"multi_match": {"query": "disk error", "fields": ["title", "body"], "type": "cross_fields"}}]}}}
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "d2" }
+  # A must clause of constant score (a term, a match_all) scores beside it
+  # too, in either order: served unranked, matching as stock.
+  - do:
+      search:
+        index: mm_luc
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title", "body"], "type": "cross_fields"}}, {"term": {"n": 2}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d2" }
+  - do:
+      search:
+        index: mm_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title", "body"], "type": "cross_fields"}}, {"term": {"n": 2}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d2" }
+  - do:
+      search:
+        index: mm_default
+        body: {"size": 10, "query": {"bool": {"must": [{"term": {"n": 2}}, {"multi_match": {"query": "disk error", "fields": ["title", "body"], "type": "cross_fields"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d2" }
+  - do:
+      search:
+        index: mm_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"term": {"n": 2}}, {"multi_match": {"query": "disk error", "fields": ["title", "body"], "type": "cross_fields"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d2" }
+  - do:
+      search:
+        index: mm_luc
+        body: {"size": 10, "query": {"bool": {"must": [{"match_all": {}}, {"multi_match": {"query": "disk error", "fields": ["title", "body"], "tie_breaker": 0.3}}]}}}
+  - match: { hits.total.value: 5 }
+  - do:
+      search:
+        index: mm_default
+        body: {"size": 10, "query": {"bool": {"must": [{"match_all": {}}, {"multi_match": {"query": "disk error", "fields": ["title", "body"], "tie_breaker": 0.3}}]}}}
+  - match: { hits.total.value: 5 }
+  - do:
+      search:
+        index: mm_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title", "body"], "tie_breaker": 0.3}}, {"match_all": {}}]}}}
+  - match: { hits.total.value: 5 }
+  - do:
+      search:
+        index: mm_default
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title", "body"], "tie_breaker": 0.3}}, {"match_all": {}}]}}}
+  - match: { hits.total.value: 5 }
   # In should, the multi_match is served as any multi_match over several
   # fields is there: it matches as stock, and is left unranked.
   - do:

@@ -1142,7 +1142,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.boolQuery().must(cross).must(other),
             QueryBuilders.boolQuery().must(other).must(cross),
             QueryBuilders.boolQuery().must(cross).must(QueryBuilders.multiMatchQuery("blue", "title", "message").type(MultiMatchQueryBuilder.Type.CROSS_FIELDS)),
-            QueryBuilders.boolQuery().must(cross).should(QueryBuilders.matchQuery("message", "blue"))
+            QueryBuilders.boolQuery().must(cross).should(QueryBuilders.matchQuery("message", "blue")),
+            // A must clause of constant score scores beside it too.
+            QueryBuilders.boolQuery().must(cross).must(QueryBuilders.termQuery("level", "error")),
+            QueryBuilders.boolQuery().must(QueryBuilders.termQuery("level", "error")).must(cross),
+            QueryBuilders.boolQuery().must(QueryBuilders.matchAllQuery()).must(QueryBuilders.multiMatchQuery("red", "title", "message").tieBreaker(0.3f)),
+            QueryBuilders.boolQuery().must(QueryBuilders.multiMatchQuery("red", "title", "message").tieBreaker(0.3f)).must(QueryBuilders.matchAllQuery())
         )) {
             Translation t = InfinoQueryTranslator.translate(q, cols, TABLE, NOW);
             assertTrue(q.toString(), t.scoring().unrankable());

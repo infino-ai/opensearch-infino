@@ -804,8 +804,15 @@ final class InfinoQueryTranslator {
         if (!unscorable.isEmpty()) {
             // Such a multi_match is refused only when it alone would rank the
             // hits; beside another scoring clause the hits are unranked, as
-            // they are beside any clause the table cannot score.
-            if (unscorable.size() == 1 && across == null && valueRanking == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
+            // they are beside any clause the table cannot score. So is a must
+            // clause that adds a constant score (a term, a match_all).
+            if (unscorable.size() == 1
+                && across == null
+                && valueRanking == null
+                && !unscored[0]
+                && texts.isEmpty()
+                && bonuses.isEmpty()
+                && offset[0] == 0) {
                 refused = unscorable.get(0);
             }
             unscored[0] = true;
