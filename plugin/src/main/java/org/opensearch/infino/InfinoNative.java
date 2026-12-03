@@ -2352,6 +2352,51 @@ public final class InfinoNative {
         }
     }
 
+    /**
+     * The rows each interval of the date column {@code column} holds, in
+     * order: {@code from[i]} (inclusive) to {@code until[i]} (exclusive), in
+     * epoch milliseconds, each counted as {@link #countWhere} counts
+     * {@code column >= from AND column < until}. A date histogram's buckets,
+     * counted from the column's range index with no predicate written out
+     * and parsed, which costs more than the count. Null when the engine
+     * leaves them to {@link #countWhere}: the column is not a date in
+     * milliseconds, or the table is attached.
+     */
+    public static long[] countIntervals(String n, String column, long[] from, long[] until) {
+        init();
+        StringBuilder intervals = new StringBuilder("[");
+        for (int i = 0; i < from.length; i++) {
+            intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
+        }
+        String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
+        if ("null".equals(out)) {
+            return null;
+        }
+        try (XContentParser parser = parser(out)) {
+            List<Object> list = parser.list();
+            long[] counts = new long[list.size()];
+            for (int i = 0; i < counts.length; i++) {
+                counts[i] = ((Number) list.get(i)).longValue();
+            }
+            return counts;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * The rows {@code predicate} (SQL over the table's columns) holds,
+     * counted no further than {@code cap}: the count when it is below the
+     * cap, else a number from the cap up. The engine counts a predicate on
+     * one column as {@link #countWhere} does, from its range index or the
+     * table's statistics; one over several columns, which it would count by
+     * reading every row it holds, by a statement that stops at the cap.
+     */
+    public static long countCapped(String n, String predicate, long cap) {
+        init();
+        return Long.parseLong(takeOrThrow(lib.infino_count_capped(conn, n, predicate, cap)).trim());
+    }
+
     /** {@code values} as a JSON array of strings. */
     private static String jsonArray(List<String> values) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {

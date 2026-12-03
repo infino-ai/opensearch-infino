@@ -7,27 +7,42 @@ package org.opensearch.infino;
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
 
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.index.Index;
 import org.opensearch.infino.InfinoAggregationProcessor.Grouped;
 import org.opensearch.infino.InfinoAggregationProcessor.Leaves;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
+import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.composite.CompositeValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.composite.HistogramValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
+import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.HistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.InternalHistogram;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -40,6 +55,8 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
     private static final String TS_MILLIS = "arrow_cast(arrow_cast(date_trunc('millisecond', \"ts\"), 'Timestamp(Millisecond, Some(\"UTC\"))'), 'Int64')";
     private static final double MINUTE = 60_000;
     private static final long T0 = 1_600_000_000_000L;
+    /** The whole minute {@link #T0} falls in. */
+    private static final long WHOLE_MINUTE = T0 - T0 % 60_000;
 
     private static Map<String, Column> columns() {
         Map<String, Column> cols = new HashMap<>();
@@ -153,11 +170,15 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
      * A histogram reads its groups only up to one past search.max_buckets;
      * past it, it fails with stock's own error, which stock's reduce raises
      * for all of the level's buckets at once: they are counted in the engine,
-     * with no rows read. A group missing its key is no bucket and is left out.
+     * with no rows read. A group missing its key is no bucket and is left out:
+     * dropped from the groups read, which carry no condition on their keys,
+     * and only past the limit read again without it.
      */
     public void testAHistogramPastMaxBucketsFailsWithStocksErrorWithoutReadingMore() {
         List<String> statements = new ArrayList<>();
         AtomicInteger groups = new AtomicInteger();
+        // A group with no key, returned after the keyed ones (nulls sort last) by a read without the condition.
+        AtomicBoolean keyless = new AtomicBoolean();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
             case "infino_sql" -> {
@@ -169,8 +190,12 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 // The engine applies the LIMIT: at most that many groups come back.
                 int limit = Integer.parseInt(statement.substring(statement.lastIndexOf(' ') + 1));
                 StringBuilder rows = new StringBuilder("[");
-                for (int i = 0; i < Math.min(limit, groups.get()); i++) {
+                int keyed = Math.min(limit, groups.get());
+                for (int i = 0; i < keyed; i++) {
                     rows.append(i == 0 ? "" : ",").append("{\"k0\":").append(i).append(",\"doc_count\":1}");
+                }
+                if (keyless.get() && keyed < limit && statement.contains("IS NOT NULL") == false) {
+                    rows.append(keyed == 0 ? "" : ",").append("{\"k0\":null,\"doc_count\":7}");
                 }
                 yield string(rows.append("]").toString());
             }
@@ -179,7 +204,24 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
         try {
             groups.set(3);
             assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
-            assertEquals(List.of("SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4"), statements);
+            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
+            // Under the limit, a group missing its key is dropped from the one read.
+            groups.set(2);
+            keyless.set(true);
+            statements.clear();
+            List<Map<String, Object>> rows = InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3);
+            assertEquals(2, rows.size());
+            assertTrue(rows.stream().allMatch(row -> row.get("k0") != null));
+            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
+            // Reaching the limit with it, the groups are read again without it.
+            groups.set(3);
+            statements.clear();
+            assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
+            assertEquals(
+                List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4", "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4"),
+                statements
+            );
+            keyless.set(false);
             groups.set(50_000_000);
             statements.clear();
             MultiBucketConsumerService.TooManyBucketsException e = expectThrows(
@@ -192,7 +234,14 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 e.getMessage()
             );
             assertEquals(3, e.getMaxBuckets());
-            assertEquals(List.of("SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4", "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL"), statements);
+            assertEquals(
+                List.of(
+                    "SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4",
+                    "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4",
+                    "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL"
+                ),
+                statements
+            );
         } finally {
             InfinoNative.useLib(null);
         }
@@ -227,5 +276,106 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
             () -> InfinoAggregationProcessor.Composite.of(c, columns(), "t", Leaves.NONE, null, 0L)
         );
         assertTrue(e.getMessage(), e.getMessage().contains("needs a numeric value, [ts] is date"));
+    }
+
+    /**
+     * A date histogram counted bucket by bucket goes to the hosted service as
+     * one statement, one AND per bucket, which the service refuses past
+     * {@link InfinoNative#MAX_CONNECTIVES}: there, a histogram of more
+     * buckets is grouped even when dense enough to count, and one of exactly
+     * that many is still counted. Over the node's own storage the same dense
+     * histogram is counted. The bridge is the real one; the stub refuses
+     * what the service refuses, and answers the one count of the whole span
+     * as a table dense enough to count every bucket would.
+     */
+    public void testADenseHistogramPastTheConnectiveLimitIsGroupedOnTheHostedService() {
+        String table = "dense_histogram_hosted";
+        int limit = InfinoNative.MAX_CONNECTIVES;
+        // The intervals of each call that counted more than one, in order.
+        List<Integer> counted = Collections.synchronizedList(new ArrayList<>());
+        Set<Pointer> ours = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+        InfinoNative.useLib(null);
+        InfinoLib real = InfinoNative.lib();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            if (m.getName().equals("infino_count_intervals")) {
+                int intervals = ((String) a[3]).split("\\],\\[", -1).length;
+                Pointer answer = null;
+                if (intervals == 1) {
+                    answer = string("[" + (1L << 40) + "]");
+                } else {
+                    counted.add(intervals);
+                    if (InfinoNative.hosted() && intervals > limit) {
+                        answer = string("{\"error\":\"query has more than " + limit + " AND/OR connectives\"}");
+                    }
+                }
+                if (answer != null) {
+                    ours.add(answer);
+                    return answer;
+                }
+            }
+            if (m.getName().equals("infino_free_string") && ours.remove((Pointer) a[0])) {
+                return null;
+            }
+            try {
+                return m.invoke(real, a);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }));
+        InfinoNative.readWindow(TimeValue.ZERO);
+        // A date histogram's result is built through the wire format, which needs the registry.
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        try {
+            // Over the node's own storage, one past the limit is counted.
+            minutes(table, 0, limit + 1);
+            List<String> node = minuteHistogram(table);
+            assertEquals(limit + 1, node.size());
+            assertEquals(List.of(limit + 1), counted);
+
+            InfinoNative.configure(new InfinoNative.Target("memory://", null, true, "a fake of the hosted service"));
+            // On the hosted service, exactly the limit is still counted.
+            minutes(table, 0, limit);
+            counted.clear();
+            assertEquals(node.subList(0, limit), minuteHistogram(table));
+            assertEquals(List.of(limit), counted);
+            // One past it is grouped, with the same buckets.
+            minutes(table, limit, limit + 1);
+            counted.clear();
+            assertEquals(node, minuteHistogram(table));
+            assertEquals(List.of(), counted);
+        } finally {
+            InfinoNative.dropTable(table);
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+        }
+    }
+
+    /** One document a minute, at minutes {@code from} to {@code until} (exclusive) past a whole minute; a new table at 0. */
+    private static void minutes(String table, int from, int until) {
+        if (from == 0) {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"ts\":{\"type\":\"date\"}}}");
+        }
+        String[] ids = new String[until - from];
+        String[] sources = new String[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = Integer.toString(from + i);
+            sources[i] = "{\"ts\":" + (WHOLE_MINUTE + (from + i) * (long) MINUTE) + "}";
+        }
+        assertEquals(ids.length, InfinoNative.indexBatch(table, ids, sources, ids.length).ok());
+    }
+
+    /** A one-minute date histogram over every document of {@code table}: each bucket's key and count. */
+    private static List<String> minuteHistogram(String table) {
+        DateHistogramAggregationBuilder agg = AggregationBuilders.dateHistogram("h").field("ts").fixedInterval(DateHistogramInterval.MINUTE);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+        InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+        InfinoAggregationProcessor.Counted answer = new InfinoAggregationProcessor(new Index(table, "_na_")).evaluate(List.of(agg), plan, null);
+        List<String> buckets = new ArrayList<>();
+        for (Histogram.Bucket b : ((Histogram) answer.aggregations().get("h")).getBuckets()) {
+            buckets.add(b.getKeyAsString() + "=" + b.getDocCount());
+        }
+        return buckets;
     }
 }

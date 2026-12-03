@@ -2924,7 +2924,9 @@ public final class InfinoSearch {
      * a LIMIT, so the scan stops at the cap instead of matching every row: from
      * the token index itself when it is filters and one OR of plain-words text
      * clauses ({@link InfinoQueryTranslator#textCountStatement}). Any other
-     * keeps the engine's count, which a range answers from its index.
+     * keeps the engine's count, which a range answers from its index; under
+     * a cap, a condition over several columns is counted only up to the cap
+     * ({@link InfinoNative#countCapped}).
      */
     static long count(String table, Translation q, long cap) {
         if (cap != Long.MAX_VALUE && q.principal() == null && InfinoQueryTranslator.readsTextIndex(q.where())) {
@@ -2942,8 +2944,9 @@ public final class InfinoSearch {
             return InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode());
         }
         if (q.principal() == null) {
-            // A condition on the table's columns: the engine counts a range from its range index, with no statement.
-            return InfinoNative.countWhere(table, List.of(q.where()))[0];
+            // A condition on the table's columns: the engine counts a range from its range index, with no
+            // statement; under a cap, a condition over several columns stops reading rows at the cap.
+            return cap == Long.MAX_VALUE ? InfinoNative.countWhere(table, List.of(q.where()))[0] : InfinoNative.countCapped(table, q.where(), cap);
         }
         List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + q.where());
         if (rows.isEmpty()) {

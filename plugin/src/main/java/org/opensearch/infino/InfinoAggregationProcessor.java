@@ -133,6 +133,7 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -4668,20 +4669,20 @@ public class InfinoAggregationProcessor {
         }
         Rounding.Prepared rounding = s.rounding().prepareForUnknown();
         List<Long> starts = new ArrayList<>();
-        List<String> predicates = new ArrayList<>();
+        List<Long> los = new ArrayList<>();
+        List<Long> his = new ArrayList<>();
         long start = rounding.round(span.fromMillis());
         while (start < span.untilMillis()) {
             long next = rounding.nextRoundingValue(start);
             if (next <= start || starts.size() == MAX_COUNTED_DATE_BUCKETS) {
                 return null;
             }
-            long lo = Math.max(start, span.fromMillis());
-            long hi = Math.min(next, span.untilMillis());
-            predicates.add(column + " >= " + timestampLiteral(lo) + " AND " + column + " < " + timestampLiteral(hi));
+            los.add(Math.max(start, span.fromMillis()));
+            his.add(Math.min(next, span.untilMillis()));
             starts.add(start);
             start = next;
         }
-        long[] counts = InfinoNative.countWhere(table, predicates);
+        long[] counts = countIntervals(span.column(), los, his, i -> column + " >= " + timestampLiteral(los.get(i)) + " AND " + column + " < " + timestampLiteral(his.get(i)));
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             if (counts[i] > 0) {
@@ -4694,8 +4695,23 @@ public class InfinoAggregationProcessor {
         return rows.size() > c.size ? rows.subList(0, c.size) : rows;
     }
 
-    /** Most buckets {@link #rangeCountedHistogram} counts in one call; past it the grouped statement reads them. */
+    /**
+     * Buckets {@link #rangeCountedHistogram} counts in one call whatever
+     * rows they hold; past it, only buckets dense enough to be worth
+     * counting ({@link #MIN_ROWS_PER_COUNTED_BUCKET}).
+     */
     static final int MAX_RANGE_COUNTED_BUCKETS = 1024;
+
+    /** Most buckets {@link #rangeCountedHistogram} counts in one call; past it the grouped statement reads them. */
+    static final int MAX_DENSE_COUNTED_BUCKETS = 65_536;
+
+    /**
+     * Rows a bucket past {@link #MAX_RANGE_COUNTED_BUCKETS} holds on average
+     * for the histogram to be counted rather than grouped: the engine counts
+     * a bucket in about the time the grouped statement reads a thousand rows,
+     * so a histogram of many nearly empty buckets is cheaper to group.
+     */
+    static final long MIN_ROWS_PER_COUNTED_BUCKET = 1024;
 
     /**
      * A date histogram's buckets as one interval of the date column each,
@@ -4710,7 +4726,8 @@ public class InfinoAggregationProcessor {
      * least value to its greatest. Rows only for the buckets that hold a
      * row, keyed as the grouped statement keys them. Null when the
      * histogram is not of that shape, the table holds no value, or it spans
-     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets.
+     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets, or on the hosted
+     * service more than {@link InfinoNative#MAX_CONNECTIVES}.
      */
     private List<Map<String, Object>> rangeCountedHistogram(Grouped level, String from, String where) {
         if (level.date == null
@@ -4751,25 +4768,44 @@ public class InfinoAggregationProcessor {
         }
         Rounding.Prepared rounding = level.date.rounding().prepareForUnknown();
         List<Long> starts = new ArrayList<>();
-        List<String> predicates = new ArrayList<>();
+        List<Long> ends = new ArrayList<>();
         long start = rounding.round(lo);
         while (start < until) {
             long next = rounding.nextRoundingValue(start);
-            if (next <= start || starts.size() == MAX_RANGE_COUNTED_BUCKETS) {
+            if (next <= start || starts.size() == MAX_DENSE_COUNTED_BUCKETS) {
                 return null;
             }
-            String bucket = column + " >= " + timestampLiteral(start) + " AND " + column + " < " + timestampLiteral(next);
-            predicates.add(unfiltered ? bucket : "(" + where + ") AND " + bucket);
             starts.add(start);
+            ends.add(next);
             start = next;
         }
         if (starts.isEmpty()) {
             return List.of();
         }
+        // The hosted service takes the counts as one statement, one AND per
+        // bucket, and refuses one past its limit of connectives.
+        if (InfinoNative.hosted() && starts.size() > InfinoNative.MAX_CONNECTIVES) {
+            return null;
+        }
+        if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
+            return null;
+        }
+        // Each bucket as the request's rows in it: filtered by the one range
+        // on the column, a bucket is the part of its interval inside the
+        // range, its rows exactly those the range and the bucket keep both.
+        List<Long> los = new ArrayList<>(starts.size());
+        List<Long> his = new ArrayList<>(starts.size());
+        for (int i = 0; i < starts.size(); i++) {
+            los.add(Math.max(starts.get(i), lo));
+            his.add(Math.min(ends.get(i), until));
+        }
         // One engine call with no statement planned: the engine counts every
         // bucket, an interval of the column, in one pass over each superfile's
         // range index.
-        long[] counts = InfinoNative.countWhere(table, predicates);
+        long[] counts = countIntervals(level.source.column(), los, his, i -> {
+            String bucket = column + " >= " + timestampLiteral(starts.get(i)) + " AND " + column + " < " + timestampLiteral(ends.get(i));
+            return unfiltered ? bucket : "(" + where + ") AND " + bucket;
+        });
         if (counts.length != starts.size()) {
             throw new IllegalStateException("[infino] count_where gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
         }
@@ -4781,6 +4817,40 @@ public class InfinoAggregationProcessor {
             }
         }
         return rows;
+    }
+
+    /**
+     * Whether {@code buckets} buckets over {@code [from, until)} of the date
+     * column hold {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average,
+     * counted in one interval; false when the engine does not count
+     * intervals of the column.
+     */
+    private boolean denseEnough(String dateColumn, long from, long until, int buckets) {
+        long[] rows = InfinoNative.countIntervals(table, dateColumn, new long[] { from }, new long[] { until });
+        return rows != null && rows[0] / buckets >= MIN_ROWS_PER_COUNTED_BUCKET;
+    }
+
+    /**
+     * The rows of each bucket {@code [los[i], his[i])} of the date column, in
+     * order, counted as intervals ({@link InfinoNative#countIntervals}); when
+     * the engine leaves them to predicates, as {@code predicate.apply(i)}
+     * each, written out only then.
+     */
+    private long[] countIntervals(String dateColumn, List<Long> los, List<Long> his, IntFunction<String> predicate) {
+        long[] counts = InfinoNative.countIntervals(
+            table,
+            dateColumn,
+            los.stream().mapToLong(Long::longValue).toArray(),
+            his.stream().mapToLong(Long::longValue).toArray()
+        );
+        if (counts != null) {
+            return counts;
+        }
+        List<String> predicates = new ArrayList<>(los.size());
+        for (int i = 0; i < los.size(); i++) {
+            predicates.add(predicate.apply(i));
+        }
+        return InfinoNative.countWhere(table, predicates);
     }
 
     /**
@@ -4875,7 +4945,9 @@ public class InfinoAggregationProcessor {
             String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true);
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
-            String inner = levelInner(chain, i, from, where, restriction, level.terms);
+            // A histogram's metrics are read only over rows in a bucket: a script
+            // stock never runs on a row missing the key may fail on it.
+            String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
             List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
@@ -4935,16 +5007,36 @@ public class InfinoAggregationProcessor {
      * stock's bucket counter, as stock's reduce raises it: for every bucket
      * of the level at once, so the groups are counted in the engine first,
      * one count and no rows.
+     *
+     * <p>The groups are read first with no condition on their keys, and
+     * those missing one dropped here: a condition on a grouped statement's
+     * keys is moved under its GROUP BY, where each row's key is computed a
+     * second time, and a date key costs more than the grouping itself (a
+     * minute histogram over 19M rows read in 87 ms rather than 57). Only
+     * when that read reaches the limit are the groups read again without
+     * the ones missing a key, which then may be what the limit cut. A level
+     * with metrics leaves out the rows missing its key in {@code inner}
+     * itself, by a check on the value ({@link #presence}), so its metrics
+     * never run on a row stock puts in no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
+        String order = " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1);
+        List<Map<String, Object>> every = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order);
+        if (every.size() <= maxBuckets) {
+            List<Map<String, Object>> keyed = new ArrayList<>(every.size());
+            for (Map<String, Object> row : every) {
+                if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
+                    keyed.add(row);
+                }
+            }
+            return keyed;
+        }
         List<String> present = new ArrayList<>();
         for (String alias : aliases) {
             present.add(alias + " IS NOT NULL");
         }
         String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
-            "SELECT * " + buckets + " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1)
-        );
+        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * " + buckets + order);
         if (rows.size() > maxBuckets) {
             long groups = asLong(InfinoNative.sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(

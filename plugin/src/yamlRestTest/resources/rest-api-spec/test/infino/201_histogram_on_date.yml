@@ -136,6 +136,47 @@ teardown:
   - match: { aggregations.h.buckets.2.key_as_string: "2020-09-13T15:26:00.000Z" }
 
 ---
+"A bucket's metric script runs only on the documents in a bucket":
+  # A document without the date is in no bucket, so its p of 0 is never divided by.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: hd_luc, _id: "6" }
+          - { "p": 0 }
+          - index: { _index: hd_prx, _id: "6" }
+          - { "p": 0 }
+          - index: { _index: hd_def, _id: "6" }
+          - { "p": 0 }
+  - do:
+      search: { index: hd_luc, body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1m, min_doc_count: 1 }, aggs: { s: { sum: { script: "10 / doc['p'].value" } } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 1.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.s.value: 3.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.s.value: 10.0 }
+  - do:
+      search: { index: hd_prx, body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1m, min_doc_count: 1 }, aggs: { s: { sum: { script: "10 / doc['p'].value" } } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 1.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.s.value: 3.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.s.value: 10.0 }
+  - do:
+      search: { index: hd_def, body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1m, min_doc_count: 1 }, aggs: { s: { sum: { script: "10 / doc['p'].value" } } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 1.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.s.value: 3.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.s.value: 10.0 }
+
+---
 "Extended bounds fill empty buckets on a date histogram":
   - do:
       search: { index: hd_luc, body: { size: 0, aggs: { h: { histogram: { field: t, interval: 3600000, extended_bounds: { min: 1599992800000, max: 1600018000000 } } } } } }
