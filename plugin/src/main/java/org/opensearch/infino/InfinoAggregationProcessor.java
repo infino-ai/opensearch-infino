@@ -4726,7 +4726,8 @@ public class InfinoAggregationProcessor {
      * least value to its greatest. Rows only for the buckets that hold a
      * row, keyed as the grouped statement keys them. Null when the
      * histogram is not of that shape, the table holds no value, or it spans
-     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets.
+     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets, or on the hosted
+     * service more than {@link InfinoNative#MAX_CONNECTIVES}.
      */
     private List<Map<String, Object>> rangeCountedHistogram(Grouped level, String from, String where) {
         if (level.date == null
@@ -4780,6 +4781,11 @@ public class InfinoAggregationProcessor {
         }
         if (starts.isEmpty()) {
             return List.of();
+        }
+        // The hosted service takes the counts as one statement, one AND per
+        // bucket, and refuses one past its limit of connectives.
+        if (InfinoNative.hosted() && starts.size() > InfinoNative.MAX_CONNECTIVES) {
+            return null;
         }
         if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
             return null;
