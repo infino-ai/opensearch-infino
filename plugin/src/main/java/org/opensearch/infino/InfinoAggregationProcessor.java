@@ -4939,7 +4939,9 @@ public class InfinoAggregationProcessor {
             String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true);
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
-            String inner = levelInner(chain, i, from, where, restriction, level.terms);
+            // A histogram's metrics are read only over rows in a bucket: a script
+            // stock never runs on a row missing the key may fail on it.
+            String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
             List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
@@ -5006,7 +5008,10 @@ public class InfinoAggregationProcessor {
      * second time, and a date key costs more than the grouping itself (a
      * minute histogram over 19M rows read in 87 ms rather than 57). Only
      * when that read reaches the limit are the groups read again without
-     * the ones missing a key, which then may be what the limit cut.
+     * the ones missing a key, which then may be what the limit cut. A level
+     * with metrics leaves out the rows missing its key in {@code inner}
+     * itself, by a check on the value ({@link #presence}), so its metrics
+     * never run on a row stock puts in no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
         String order = " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1);
