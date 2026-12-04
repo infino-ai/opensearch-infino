@@ -537,5 +537,11 @@ public final class InfinoTables {
     /** The table is gone; a later index under the same name declares afresh. */
     public void forget(String table) {
         declared.remove(table);
+        declaring.remove(table);
+    }
+
+    /** Whether anything is kept for {@code table}; for tests. */
+    boolean keepsAnythingFor(String table) {
+        return declared.containsKey(table) || declaring.containsKey(table);
     }
 }

@@ -87,6 +87,21 @@ public class InfinoWriterTests extends OpenSearchTestCase {
      * thread (a transport worker) waited for the append, without a timeout, so
      * an append that never returned left the node reading no requests at all.
      */
+    /** A dropped table's batch goes once nothing is staged or running for it; one whose append still runs stays. */
+    public void testADroppedTableKeepsNoBatch() {
+        AtomicInteger appendsStarted = new AtomicInteger();
+        InfinoWriter writer = new InfinoWriter(() -> task -> appendsStarted.incrementAndGet(), 0, Long.MAX_VALUE);
+        writer.readingLatestAs("idle", "a1");
+        assertTrue(writer.keeps("idle"));
+        writer.forget("idle");
+        assertFalse(writer.keeps("idle"));
+
+        writer.submit("busy", emptyBulk(ActionListener.wrap(r -> fail("the stalled append answered"), e -> fail(e.toString()))));
+        assertEquals(1, appendsStarted.get());
+        writer.forget("busy");
+        assertTrue("an append still running keeps its batch", writer.keeps("busy"));
+    }
+
     public void testABulkPastTheBoundWhileAnAppendRunsIsRefusedWith429() throws Exception {
         // Appends are handed to an executor that never runs them: the first
         // bulk's append stays running for the rest of the test, as a stalled

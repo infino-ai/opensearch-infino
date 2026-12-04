@@ -1157,6 +1157,37 @@ public final class InfinoWriter {
      * commit again, as a copy that starts writing does.
      */
     void stopReadingLatest(String table) {
+        stopReadingLatestOf(table);
+    }
+
+    /**
+     * Forget {@code table}, which was dropped: its batch goes once no write
+     * is staged or running for it, so a node that creates and drops indices
+     * all day does not keep one for every table it wrote. A table made again
+     * under the name reads its highest sequence number afresh.
+     */
+    void forget(String table) {
+        stopReadingLatestOf(table);
+        Batch batch = batches.get(table);
+        if (batch == null) {
+            return;
+        }
+        batch.lock.lock();
+        try {
+            if (batch.running == 0 && batch.staged.isEmpty()) {
+                batches.remove(table, batch);
+            }
+        } finally {
+            batch.lock.unlock();
+        }
+    }
+
+    /** Whether a batch is kept for {@code table}; for tests. */
+    boolean keeps(String table) {
+        return batches.containsKey(table);
+    }
+
+    private void stopReadingLatestOf(String table) {
         Batch batch = batches.get(table);
         if (batch == null) {
             return;

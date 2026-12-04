@@ -1518,10 +1518,23 @@ public final class InfinoNative {
         try {
             return lib.infino_drop(conn, name);
         } finally {
-            InfinoRequestCache.changed(name);
+            InfinoRequestCache.dropped(name);
             WRITTEN.remove(name); // nothing of it is left to see
             InfinoReadWindow.dropped(name);
+            // Nothing of the table is kept past its drop: a node that creates and drops
+            // indices all day would otherwise keep every mapping it ever declared.
+            MAPPINGS.remove(name);
+            COLUMNS.remove(name);
+            InfinoWriter writer = InfinoServices.writer();
+            if (writer != null) {
+                writer.forget(name);
+            }
         }
+    }
+
+    /** Whether a mapping is kept for {@code table} ({@link #keepMapping}); for tests. */
+    static boolean keepsMapping(String table) {
+        return MAPPINGS.containsKey(table);
     }
 
     /**
