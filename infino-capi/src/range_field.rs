@@ -33,12 +33,20 @@ const DOUBLE_LIMIT: f64 = f64::MAX;
 /// a number.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RangeKind {
-    Long { coerce: bool },
-    Integer { coerce: bool },
+    Long {
+        coerce: bool,
+    },
+    Integer {
+        coerce: bool,
+    },
     /// Its values kept as floats, as OpenSearch keeps them: each bound is
     /// rounded to a float and held exactly in the column's double.
-    Float { coerce: bool },
-    Double { coerce: bool },
+    Float {
+        coerce: bool,
+    },
+    Double {
+        coerce: bool,
+    },
     /// A `date_range`, its bounds read by the formats its mapping declares.
     Date(Vec<DateFormat>),
 }
@@ -122,14 +130,21 @@ impl RangeKind {
     fn parse(&self, field: &str, v: &Value) -> Result<Bound, String> {
         match self {
             Self::Long { coerce } => whole(v, i64::MIN, i64::MAX, *coerce, "Long").map(Bound::Int),
-            Self::Integer { coerce } => {
-                whole(v, i64::from(i32::MIN), i64::from(i32::MAX), *coerce, "Integer").map(Bound::Int)
-            }
+            Self::Integer { coerce } => whole(
+                v,
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                *coerce,
+                "Integer",
+            )
+            .map(Bound::Int),
             Self::Float { coerce } => {
                 let f = float(v, *coerce, "Float")? as f32;
                 finite(f64::from(f), "float").map(Bound::Float)
             }
-            Self::Double { coerce } => finite(float(v, *coerce, "Double")?, "double").map(Bound::Float),
+            Self::Double { coerce } => {
+                finite(float(v, *coerce, "Double")?, "double").map(Bound::Float)
+            }
             Self::Date(formats) => {
                 let millis = conform_date(v.clone(), formats)?;
                 millis
@@ -233,9 +248,14 @@ fn whole(v: &Value, lo: i64, hi: i64, coerce: bool, java: &str) -> Result<i64, S
         if v.is_string() {
             return Err(format!("{java} value passed as String"));
         }
-        if let Some(f) = v.as_f64().filter(|_| v.as_i64().is_none() && v.as_u64().is_none()) {
+        if let Some(f) = v
+            .as_f64()
+            .filter(|_| v.as_i64().is_none() && v.as_u64().is_none())
+        {
             if f.fract() != 0.0 {
-                return Err(format!("{f} cannot be converted to {java} without data loss"));
+                return Err(format!(
+                    "{f} cannot be converted to {java} without data loss"
+                ));
             }
         }
     }
@@ -303,7 +323,11 @@ pub(crate) fn from_mapper(v: Option<&Value>) -> Option<Vec<(Value, Value)>> {
     if ends.is_empty() || ends.len() % 2 != 0 || !ends.iter().all(Value::is_number) {
         return None;
     }
-    Some(ends.chunks(2).map(|pair| (pair[0].clone(), pair[1].clone())).collect())
+    Some(
+        ends.chunks(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect(),
+    )
 }
 
 fn collect(
@@ -422,7 +446,12 @@ mod tests {
             long(json!({"gte": "7", "lte": 9.8})).unwrap(),
             [(json!(7), json!(9))]
         );
-        assert!(ranges("r", &kind("integer_range"), &json!({"gte": 3_000_000_000_i64})).is_err());
+        assert!(ranges(
+            "r",
+            &kind("integer_range"),
+            &json!({"gte": 3_000_000_000_i64})
+        )
+        .is_err());
         assert!(long(json!({"gte": "x"})).is_err());
     }
 
@@ -435,15 +464,28 @@ mod tests {
         let def = def.as_object().unwrap();
         let int = RangeKind::of("integer_range", def).unwrap();
         let e = ranges("r", &int, &json!({"gte": 9.8})).unwrap_err();
-        assert!(e.ends_with("9.8 cannot be converted to Integer without data loss"), "{e}");
+        assert!(
+            e.ends_with("9.8 cannot be converted to Integer without data loss"),
+            "{e}"
+        );
         let e = ranges("r", &int, &json!({"gte": "7"})).unwrap_err();
         assert!(e.ends_with("Integer value passed as String"), "{e}");
-        assert_eq!(ranges("r", &int, &json!({"lte": 2.0})).unwrap(), [(json!(i32::MIN), json!(2))]);
+        assert_eq!(
+            ranges("r", &int, &json!({"lte": 2.0})).unwrap(),
+            [(json!(i32::MIN), json!(2))]
+        );
         let long = RangeKind::of("long_range", def).unwrap();
-        assert!(ranges("r", &long, &json!({"lt": 1.5})).unwrap_err().ends_with("1.5 cannot be converted to Long without data loss"));
+        assert!(ranges("r", &long, &json!({"lt": 1.5}))
+            .unwrap_err()
+            .ends_with("1.5 cannot be converted to Long without data loss"));
         let double = RangeKind::of("double_range", def).unwrap();
-        assert!(ranges("r", &double, &json!({"gte": "1.5"})).unwrap_err().ends_with("Double value passed as String"));
-        assert_eq!(ranges("r", &double, &json!({"gte": 1.5, "lte": 2})).unwrap(), [(json!(1.5), json!(2.0))]);
+        assert!(ranges("r", &double, &json!({"gte": "1.5"}))
+            .unwrap_err()
+            .ends_with("Double value passed as String"));
+        assert_eq!(
+            ranges("r", &double, &json!({"gte": 1.5, "lte": 2})).unwrap(),
+            [(json!(1.5), json!(2.0))]
+        );
     }
 
     /// A `float_range` keeps floats, as OpenSearch does: a bound is rounded
@@ -453,12 +495,23 @@ mod tests {
     fn a_float_range_keeps_floats() {
         let f = kind("float_range");
         let r = ranges("r", &f, &json!({"gt": 1, "lte": 0.1e1})).unwrap_err();
-        assert!(r.ends_with("min value (1.0000001192092896) is greater than max value (1.0)"), "{r}");
+        assert!(
+            r.ends_with("min value (1.0000001192092896) is greater than max value (1.0)"),
+            "{r}"
+        );
         let r = ranges("r", &f, &json!({"gt": 1, "lt": 2})).unwrap();
-        assert_eq!(r, [(json!(f64::from(1.0_f32.next_up())), json!(f64::from(2.0_f32.next_down())))]);
+        assert_eq!(
+            r,
+            [(
+                json!(f64::from(1.0_f32.next_up())),
+                json!(f64::from(2.0_f32.next_down()))
+            )]
+        );
         let r = ranges("r", &f, &json!({"gte": 0.1, "lte": 0.1})).unwrap();
         assert_eq!(r, [(json!(f64::from(0.1_f32)), json!(f64::from(0.1_f32)))]);
-        assert!(ranges("r", &f, &json!({"gte": 1e39})).unwrap_err().contains("[float] supports only finite values"));
+        assert!(ranges("r", &f, &json!({"gte": 1e39}))
+            .unwrap_err()
+            .contains("[float] supports only finite values"));
     }
 
     #[test]
