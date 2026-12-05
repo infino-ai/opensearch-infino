@@ -2,7 +2,8 @@
 # each value once per document, and a document whose list is empty in no
 # bucket, on a stock index, in proxy mode and in default mode, as an
 # application's address and address-and-port graphs read it. A list of
-# numbers is refused: stock keys a script's values as their text. So is a
+# numbers is refused: stock keys a script's values as their text. So is one
+# of strings on one path and of dates on another, and so is a
 # list from a value script beside a field, which stock keys as the list's text,
 # and so are top hits under a level nested under a script returning a list.
 
@@ -507,6 +508,44 @@ teardown:
       search:
         index: sl_def
         body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [doc['port'].value]" } } } } }
+
+---
+"A script returning a list of strings on one path and of dates on another is refused in either order":
+  # Stock keys both as text: x for the document without a port, the date's text for the other three.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" }, order: { _key: desc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - do:
+      catch: /returns a list of string and date values/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" } } } } }
+  - do:
+      catch: /returns a list of string and date values/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" } } } } }
+  - do:
+      catch: /returns a list of date and string values/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() != 0 ? [new Date(0)] : ['x']" } } } } }
+  - do:
+      catch: /returns a list of date and string values/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() != 0 ? [new Date(0)] : ['x']" } } } } }
+  # A list of dates beside an empty one is refused as a list of dates, as before.
+  - do:
+      catch: /returns a list of date values; a list of strings is served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [new Date(0)]" } } } } }
 
 ---
 "A value script beside a field returning a list is refused, not keyed per entry":

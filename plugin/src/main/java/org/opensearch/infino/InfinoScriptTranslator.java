@@ -792,9 +792,24 @@ final class InfinoScriptTranslator {
             if (a.type() != b.type()) {
                 throw refuse("returns a list on one path and one value on another");
             }
-            return new Sql(expr, SqlType.LIST, common(a.element(), b.element()));
+            return new Sql(expr, SqlType.LIST, listElement(a.element(), b.element()));
         }
         return new Sql(expr, common(a.type(), b.type()));
+    }
+
+    /**
+     * The type of a list's entries where entries of types {@code a} and
+     * {@code b} meet, in one list or in the lists on two paths of a branch:
+     * two kinds of number take a float, and any other two known types are
+     * refused, as one list type is read for both: a list of strings on one
+     * path would be read as dates where the other path returns dates.
+     */
+    private SqlType listElement(SqlType a, SqlType b) {
+        boolean mixed = a != b && a != SqlType.UNKNOWN && b != SqlType.UNKNOWN;
+        if (mixed && !(a.isNumeric() && b.isNumeric())) {
+            throw refuse("returns a list of " + a.name().toLowerCase(Locale.ROOT) + " and " + b.name().toLowerCase(Locale.ROOT) + " values");
+        }
+        return common(a, b);
     }
 
     /** The type two values of types {@code a} and {@code b} take together: the known one, a float for two kinds of number. */
@@ -818,11 +833,7 @@ final class InfinoScriptTranslator {
             SqlType element = SqlType.UNKNOWN;
             for (Expr item : l.items()) {
                 Sql v = emit(item, scope);
-                boolean mixed = v.type() != element && v.type() != SqlType.UNKNOWN && element != SqlType.UNKNOWN;
-                if (mixed && !(v.type().isNumeric() && element.isNumeric())) {
-                    throw refuse("returns a list of " + element.name().toLowerCase(Locale.ROOT) + " and " + v.type().name().toLowerCase(Locale.ROOT) + " values");
-                }
-                element = common(element, v.type());
+                element = listElement(element, v.type());
                 values.add(v);
             }
             List<String> items = new ArrayList<>();

@@ -138,6 +138,23 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         )) {
             expectThrows(IllegalArgumentException.class, () -> values(code));
         }
+        // A list of strings on one path and of dates on the other is refused in either order:
+        // one list type is read for both, so the strings would be read as dates.
+        for (String code : List.of(
+            "doc['qty'].value == 1 ? ['x'] : [new Date(0)]",
+            "doc['qty'].value == 1 ? [new Date(0)] : ['x']",
+            "if (doc['qty'].value == 1) { return ['x']; } return [new Date(0)];",
+            "if (doc['qty'].value == 1) { return [new Date(0)]; } return ['x'];"
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> values(code));
+            assertTrue(e.getMessage(), e.getMessage().matches("(?s).*returns a list of (string and date|date and string) values.*"));
+        }
+        // Lists alike on both paths, an empty one, a null entry or two kinds of number, are combined.
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? ['x'] : [doc['name'].value]").element());
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? [] : ['x']").element());
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? [null] : ['x']").element());
+        assertEquals(SqlType.DATE, values("doc['qty'].value == 1 ? [] : [new Date(0)]").element());
+        assertEquals(SqlType.FLOAT, values("doc['qty'].value == 1 ? [doc['qty'].value] : [doc['price'].value]").element());
     }
 
     public void testStringsConcatenateWithPlus() {
