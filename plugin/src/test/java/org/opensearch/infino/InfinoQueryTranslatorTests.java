@@ -1981,17 +1981,22 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // Where a row has the value, the keyword fields stay and the run is their one value.
         String kept = translate(QueryBuilders.queryStringQuery("message: monkey jackal bear")).where();
         assertTrue(kept, kept.contains("\"level\" = 'jackal bear'") && kept.contains("text_match(\"message\", 'monkey', 'and')"));
-        // In filter context nothing scores: the fields stay and nothing is read.
+        // In filter context nothing scores, and the read is made all the same: with the keyword
+        // fields in, the text clause is a test of every row and not a read of the text index.
         reads.clear();
-        String filter = InfinoQueryTranslator.translate(
+        Translation filter = InfinoQueryTranslator.translate(
             QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("message: monkey jackal bear")),
             columns(),
             TABLE,
             NOW,
             none
-        ).where();
-        assertTrue(filter, filter.contains("\"level\" = 'jackal bear'"));
-        assertEquals(0, reads.size());
+        );
+        assertEquals("token_match('os_logs_0', 'message', 'monkey jackal bear', 'or')", filter.from());
+        assertFalse(filter.where(), filter.where().contains("\"level\""));
+        assertEquals(1, reads.size());
+        // Where a row has the value, the fields stay there too.
+        String keptInFilter = translate(QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("message: monkey jackal bear"))).where();
+        assertTrue(keptInFilter, keptInFilter.contains("\"level\" = 'jackal bear'"));
         // Named fields: the same, and a value a field cannot read is still refused unless the query is lenient.
         assertEquals(
             "token_match('os_logs_0', 'message', 'monkey jackal bear', 'or')",
@@ -2091,6 +2096,59 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * patterns alone score every match the same either way, so are not read;
      * a filter or must clause around the query narrows the read.
      */
+    public void testAMultiMatchThatDoesNotScoreLeavesOutFieldsNoRowMatches() {
+        List<String> reads = new java.util.ArrayList<>();
+        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
+            reads.add(sql);
+            return List.of();
+        };
+        // A dashboard's search bar: the words in a filter beside the time range, over every field.
+        org.opensearch.index.query.QueryBuilder searchBar = QueryBuilders.boolQuery()
+            .filter(QueryBuilders.multiMatchQuery("disk").type(MultiMatchQueryBuilder.Type.BEST_FIELDS).lenient(true))
+            .filter(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24T00:00:00Z").lte("2026-10-24T12:00:00Z"));
+        Translation alone = InfinoQueryTranslator.translate(searchBar, columns(), TABLE, NOW, none);
+        // One read, of the value columns alone, among the rows the range keeps.
+        assertEquals(List.of(
+            "SELECT 1 AS infino_hit FROM \"os_logs_0\" WHERE (\"level\" = 'disk' OR \"host.name\" = 'disk') "
+                + "AND (\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T12:00:00.999Z') LIMIT 1"
+        ), reads);
+        // No row has the word there: the text column is read through its index, and no row is tested on the others.
+        assertEquals("token_match('os_logs_0', 'message', 'disk', 'or')", alone.from());
+        assertFalse(alone.where(), alone.where().contains("\"level\"") || alone.where().contains("\"host.name\""));
+        // A row has it: the fields stay, as before.
+        String kept = translate(searchBar).where();
+        assertTrue(kept, kept.contains("(\"level\" = 'disk' OR \"host.name\" = 'disk' OR text_match(\"message\", 'disk', 'or'))"));
+        // A must_not keeps every field and reads no row: a row written after the read would be returned.
+        reads.clear();
+        for (org.opensearch.index.query.QueryBuilder under : List.of(
+            QueryBuilders.multiMatchQuery("disk").lenient(true),
+            QueryBuilders.queryStringQuery("disk"),
+            QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true))
+        )) {
+            String not = InfinoQueryTranslator.translate(QueryBuilders.boolQuery().mustNot(under), columns(), TABLE, NOW, none).where();
+            assertEquals(List.of(), reads);
+            assertTrue(not, not.contains("\"level\" = 'disk'"));
+        }
+        // A number word asks the number column too.
+        reads.clear();
+        InfinoQueryTranslator.translate(QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("500").lenient(true)), columns(), TABLE, NOW, none);
+        assertEquals(1, reads.size());
+        assertTrue(reads.get(0), reads.get(0).contains("\"status\" = 500") && reads.get(0).contains("\"level\" = '500'"));
+        // Where it scores the hits it reads no row: the value columns are a bonus on the text column's ranking.
+        reads.clear();
+        InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery("disk"), columns(), TABLE, NOW, none);
+        InfinoQueryTranslator.translate(QueryBuilders.boolQuery().must(QueryBuilders.multiMatchQuery("disk")), columns(), TABLE, NOW, none);
+        assertEquals(List.of(), reads);
+        // Named text fields alone have no value column to ask about.
+        InfinoQueryTranslator.translate(QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk", "message")), columns(), TABLE, NOW, none);
+        assertEquals(List.of(), reads);
+        // A value a named field cannot read is refused as before, unless the query is lenient.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoQueryTranslator.translate(QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk", "message", "status")), columns(), TABLE, NOW, none)
+        );
+    }
+
     public void testTheKeywordReadIsMadeWhereItMatters() {
         List<String> reads = new java.util.ArrayList<>();
         java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
