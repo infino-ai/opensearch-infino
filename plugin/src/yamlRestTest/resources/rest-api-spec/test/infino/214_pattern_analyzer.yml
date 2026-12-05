@@ -1804,7 +1804,12 @@ teardown:
   # `foo.bar OR missing` under OR is should(should(foo, bar), missing): each hit
   # scores the BM25 of the tokens it holds, so 2 (foo and bar) ranks over 0
   # (the rarer missing) over 1 (foo alone). Under AND the word needs both
-  # its tokens, so 1 is no hit.
+  # its tokens, so 1 is no hit, and it is should(must(foo, bar), missing),
+  # which scores the word's tokens only where both match: no ranked read of
+  # the table scores that, so a request read by its score is refused, and
+  # one sorted by a field is served. So is `+foo.bar missing` under OR, whose
+  # optional word adds its BM25 beside the required one's. A prohibited word
+  # under AND scores nothing, and the required word alone ranks the hits.
   - do:
       indices.create:
         index: pa_sc_luc
@@ -1895,6 +1900,20 @@ teardown:
   - match: { hits.hits.2._id: "1" }
   - gt: { hits.hits.2._score: 0.264666 }
   - lt: { hits.hits.2._score: 0.266666 }
+  - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - gt: { hits.hits.0._score: 0.969620 }
+  - lt: { hits.hits.0._score: 0.971620 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.460453 }
+  - lt: { hits.hits.1._score: 0.462453 }
+  - do:
+      catch: /query_string \[foo.bar OR missing\] read by its score is not served. its word \[foo.bar\] is several tokens on a pattern field/
+      search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "_source": false} }
+  - do:
+      catch: /query_string \[foo.bar OR missing\] read by its score is not served. its word \[foo.bar\] is several tokens on a pattern field/
+      search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "_source": false} }
   - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
   - match: { hits.total.value: 2 }
   - match: { hits.hits.0._id: "0" }
@@ -1907,6 +1926,43 @@ teardown:
   - match: { hits.total.value: 2 }
   - match: { hits.hits.0._id: "0" }
   - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "+foo.bar missing", "default_field": "p"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - gt: { hits.hits.0._score: 0.969620 }
+  - lt: { hits.hits.0._score: 0.971620 }
+  - match: { hits.hits.1._id: "1" }
+  - gt: { hits.hits.1._score: 0.264666 }
+  - lt: { hits.hits.1._score: 0.266666 }
+  - do:
+      catch: /query_string \[\+foo.bar missing\] read by its score is not served/
+      search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "+foo.bar missing", "default_field": "p"}}, "size": 20, "_source": false} }
+  - do: { search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "+foo.bar missing", "default_field": "p"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      catch: /query_string \[\+foo.bar missing\] read by its score is not served/
+      search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "+foo.bar missing", "default_field": "p"}}, "size": 20, "_source": false} }
+  - do: { search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "+foo.bar missing", "default_field": "p"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "missing -foo.bar", "default_field": "p", "default_operator": "AND"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - gt: { hits.hits.0._score: 0.460453 }
+  - lt: { hits.hits.0._score: 0.462453 }
+  - do: { search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "missing -foo.bar", "default_field": "p", "default_operator": "AND"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - gt: { hits.hits.0._score: 0.460453 }
+  - lt: { hits.hits.0._score: 0.462453 }
+  - do: { search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "missing -foo.bar", "default_field": "p", "default_operator": "AND"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - gt: { hits.hits.0._score: 0.460453 }
+  - lt: { hits.hits.0._score: 0.462453 }
   - do:
       indices.delete:
         index: pa_sc_luc,pa_sc_prx,pa_sc_def

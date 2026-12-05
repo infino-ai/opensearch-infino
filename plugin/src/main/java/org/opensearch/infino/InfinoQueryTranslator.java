@@ -603,6 +603,12 @@ final class InfinoQueryTranslator {
     /** A required query string's ranking across its columns ({@link #across(QueryStringQueryBuilder)}), found while scoring. */
     private Across across;
     /**
+     * Why the query cannot be read by its score: a query string's clause list
+     * that a split word kept from being one ranked engine query
+     * ({@link #noteSplitScoring}), found while translating. Null otherwise.
+     */
+    private String splitScored;
+    /**
      * The refusals of the required multi_match clauses that would rank the
      * hits but whose score the table cannot give ({@link #unscorable}), found
      * while scoring.
@@ -800,6 +806,10 @@ final class InfinoQueryTranslator {
         }
         unscorable.clear();
         required(root, offset, bonuses, texts, summed, unscored, stray);
+        if (splitScored != null) {
+            // Its clauses are read one by one: no ranked read here scores the hits as stock sums them.
+            return new Scoring(null, offset[0], List.of(), false, true, false, null, false, splitScored);
+        }
         String refused = null;
         if (!unscorable.isEmpty()) {
             // Such a multi_match is refused only when it alone would rank the
@@ -4645,6 +4655,7 @@ final class InfinoQueryTranslator {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
         }
+        noteSplitScoring(b, targets, positive, query, op);
         List<String> and = new ArrayList<>();
         for (Node m : b.must()) {
             String p = node(m, targets, positive, query, op);
@@ -4758,6 +4769,7 @@ final class InfinoQueryTranslator {
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
+            noteSplitScoring(b, targets, positive, query, op);
             // Optional clauses alone that are each one plain word on the same
             // text column (`message:a b c` over a single text column) are that
             // column matching any of the words: one text clause, which can be
@@ -4910,7 +4922,7 @@ final class InfinoQueryTranslator {
      * index ({@link InfinoLuceneQuery.Term#run}).
      */
     private boolean composable(Bool b, List<String> targets, Operator op) {
-        if (splitsAWord(b, targets, op)) {
+        if (splitWord(b, targets, op) != null) {
             // The engine reads that word's tokens under its sigil, not under the default operator.
             return false;
         }
@@ -4936,14 +4948,15 @@ final class InfinoQueryTranslator {
      * all its tokens, a prohibited one excludes any, and an optional one scores
      * any. So a required word composes under AND, and an optional or a
      * prohibited one under OR, ranked by every token's BM25 as stock sums them.
+     * The first such word, or null when there is none.
      */
-    private boolean splitsAWord(Bool b, List<String> targets, Operator op) {
+    private String splitWord(Bool b, List<String> targets, Operator op) {
         boolean any = false;
         for (String f : targets) {
             any |= patternField(f) && pattern(column(f));
         }
         if (!any) {
-            return false;
+            return null;
         }
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
             if ((group == b.must()) == (op == Operator.AND)) {
@@ -4951,11 +4964,34 @@ final class InfinoQueryTranslator {
             }
             for (Node n : group) {
                 if (n instanceof Term t && !t.quoted() && InfinoPatternAnalyzer.tokens(plainTerms(t.text())).size() > 1) {
-                    return true;
+                    return t.text();
                 }
             }
         }
-        return false;
+        return null;
+    }
+
+    /**
+     * Notes, in {@link #splitScored}, a scoring clause list {@code b} that a
+     * split word ({@link #splitWord}) kept from being one engine query, when
+     * its clauses no longer score as stock sums them: read one by one, only a
+     * required clause ranks the hits, alone, so an optional clause's BM25
+     * (and under OR a second required one's) is lost. Under AND the required
+     * clauses join one ranked clause, which scores them all.
+     */
+    private void noteSplitScoring(Bool b, List<String> targets, boolean positive, String query, Operator op) {
+        if (!positive || filtering > 0 || splitScored != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
+            return;
+        }
+        String word = !valueTargets(targets, query) && engineQuery(b) != null ? splitWord(b, targets, op) : null;
+        if (word != null) {
+            splitScored = "[infino] query_string ["
+                + query
+                + "] read by its score is not served: its word ["
+                + word
+                + "] is several tokens on a pattern field, so the table matches its clauses one by one and cannot score them as stock sums them;"
+                + " a request sorted by a field is served";
+        }
     }
 
     /**
