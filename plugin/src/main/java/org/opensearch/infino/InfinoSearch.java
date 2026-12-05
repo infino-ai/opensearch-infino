@@ -1505,9 +1505,9 @@ public final class InfinoSearch {
                 h.setPrimaryTerm(InfinoDocumentVersion.PRIMARY_TERM);
             }
             if (i >= unsourcedRows && (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty())) {
-                String src = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
+                String raw = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
                 // The source as the user may see it: hidden fields gone, masked values hashed.
-                src = plan.access().read(id.toString(), src);
+                String src = plan.access().read(id.toString(), raw);
                 if (src != null && !src.isEmpty()) {
                     // A disabled source is refused on the hits a response carries,
                     // not here: the page holds every row up to the window's end.
@@ -1517,7 +1517,19 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, plan.cols(), ignoredFields, InfinoNative.copies(plan.table()));
+                    fillRequested(
+                        h,
+                        src,
+                        stored,
+                        ranges,
+                        docValueFields,
+                        fetchFields,
+                        plan.cols(),
+                        ignoredFields,
+                        InfinoNative.copies(plan.table()),
+                        raw,
+                        plan.access()
+                    );
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2714,7 +2726,7 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of());
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), src, InfinoAccess.NONE);
     }
 
     /**
@@ -2722,6 +2734,11 @@ public final class InfinoSearch {
      * fills ({@code copies}: each copying field's targets, by its path)
      * holding the values copied to it after its own, as stock indexed them.
      * The {@code fields} option reads the source, which holds none of them.
+     * {@code src} is the source as {@code access} shows it, {@code raw} as it
+     * was sent: a copied value is read from {@code raw} and shown by the
+     * target's own rules, as stock's field security and masking read the
+     * target's doc values by the target's name, whatever the copying field's
+     * rules are.
      */
     static void fillRequested(
         SearchHit h,
@@ -2732,9 +2749,19 @@ public final class InfinoSearch {
         List<FieldAndFormat> fetchFields,
         Map<String, Column> cols,
         List<String> ignored,
-        Map<String, List<String>> copies
+        Map<String, List<String>> copies,
+        String raw,
+        InfinoAccess access
     ) {
-        Map<String, Object> flat = docValueFields.isEmpty() ? null : withCopies(withoutIgnored(flat(src), ignored), copies, ignored);
+        Map<String, Object> flat = null;
+        if (!docValueFields.isEmpty()) {
+            flat = withoutIgnored(flat(src), ignored);
+            if (!copies.isEmpty()) {
+                // The source the access shows is the one sent when no field rule applies.
+                Map<String, Object> sent = access.restrictsFields() || access.masks() ? withoutIgnored(flat(raw), ignored) : flat;
+                flat = withCopies(flat, sent, copies, ignored, access);
+            }
+        }
         if (flat != null) {
             fillFields(h, flat, docValueFields, cols, true);
         }
@@ -2756,28 +2783,46 @@ public final class InfinoSearch {
     /**
      * {@code flat} with the values each field copies ({@code copies}) added
      * to its targets, as the bridge adds them to the row: a copy is never
-     * copied on, and a target the mapper ignored keeps none. Each target's
-     * values are in the order its doc values keep them, as stock gives them:
-     * strings sorted with each once, numbers sorted. {@code flat} itself
-     * when nothing is copied.
+     * copied on, and a target the mapper ignored keeps none. A target's
+     * values, its own and the copied ones, are read from {@code sent}, the
+     * source as it was sent, put in the order its doc values keep them, as
+     * stock gives them (strings sorted with each once, numbers sorted), and
+     * then shown as {@code access} shows the target: none on a target hidden
+     * from the user, each value's hash on a masked one.
      */
-    private static Map<String, Object> withCopies(Map<String, Object> flat, Map<String, List<String>> copies, List<String> ignored) {
-        if (copies.isEmpty()) {
-            return flat;
-        }
+    private static Map<String, Object> withCopies(
+        Map<String, Object> flat,
+        Map<String, Object> sent,
+        Map<String, List<String>> copies,
+        List<String> ignored,
+        InfinoAccess access
+    ) {
         Map<String, List<Object>> added = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> e : copies.entrySet()) {
-            List<Object> values = flat.containsKey(e.getKey()) ? leaves(flat.get(e.getKey()), new ArrayList<>()) : List.of();
+            List<Object> values = sent.containsKey(e.getKey()) ? leaves(sent.get(e.getKey()), new ArrayList<>()) : List.of();
             if (values.isEmpty()) {
                 continue;
             }
             for (String target : e.getValue()) {
                 if (!ignored.contains(target)) {
-                    added.computeIfAbsent(target, t -> leaves(flat.get(t), new ArrayList<>())).addAll(values);
+                    added.computeIfAbsent(target, t -> leaves(sent.get(t), new ArrayList<>())).addAll(values);
                 }
             }
         }
-        added.forEach((target, values) -> flat.put(target, docValuesOrder(values)));
+        added.forEach((target, values) -> {
+            List<Object> shown = new ArrayList<>(values.size());
+            for (Object v : docValuesOrder(values)) {
+                Object s = access.value(target, v);
+                if (s != null) {
+                    shown.add(s);
+                }
+            }
+            if (shown.isEmpty()) {
+                flat.remove(target);
+            } else {
+                flat.put(target, shown);
+            }
+        });
         return flat;
     }
 

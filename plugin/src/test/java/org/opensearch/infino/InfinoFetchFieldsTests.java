@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /** What a search over a table asks by fields, docvalue_fields and stored_fields, and what each hit shows of it. */
 public class InfinoFetchFieldsTests extends OpenSearchTestCase {
@@ -203,6 +204,47 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         );
         // Stock skips a field by its own name in _ignored, so an alias to it still shows its value.
         assertEquals(Set.of("la"), h.getDocumentFields().keySet());
+    }
+
+    /** The doc values a hit shows of {@code a} and of {@code target}, which {@code a} copies into, under {@code access}. */
+    private static SearchHit copied(String raw, InfinoAccess access) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            access.read("d", raw),
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(field("a"), field("target")),
+            List.of(),
+            Map.of(),
+            List.of(),
+            Map.of("a", List.of("target")),
+            raw,
+            access
+        );
+        return h;
+    }
+
+    public void testACopiedValueShowsByTheTargetsOwnFieldRules() {
+        String raw = "{\"a\":\"x\",\"target\":\"y\"}";
+        // Without rules the target holds its own value and the copied one.
+        assertEquals(List.of("x", "y"), copied(raw, InfinoAccess.NONE).field("target").getValues());
+        // Only a allowed: the target is hidden, its copied values with it.
+        SearchHit onlyA = copied(raw, new InfinoAccess(null, f -> f.equals("a"), null));
+        assertEquals(List.of("x"), onlyA.field("a").getValues());
+        assertNull(onlyA.field("target"));
+        // Only the target masked: a copied value leaves as the target's hash.
+        UnaryOperator<String> hash = s -> "h(" + s + ")";
+        SearchHit maskedTarget = copied(raw, new InfinoAccess(null, null, f -> f.equals("target") ? hash : null));
+        assertEquals(List.of("x"), maskedTarget.field("a").getValues());
+        assertEquals(List.of("h(x)", "h(y)"), maskedTarget.field("target").getValues());
+        // a hidden or masked, the target not: stock reads the target's doc values by its own name.
+        SearchHit hiddenA = copied(raw, new InfinoAccess(null, f -> f.equals("target"), null));
+        assertNull(hiddenA.field("a"));
+        assertEquals(List.of("x", "y"), hiddenA.field("target").getValues());
+        SearchHit maskedA = copied(raw, new InfinoAccess(null, null, f -> f.equals("a") ? hash : null));
+        assertEquals(List.of("h(x)"), maskedA.field("a").getValues());
+        assertEquals(List.of("x", "y"), maskedA.field("target").getValues());
     }
 
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {
