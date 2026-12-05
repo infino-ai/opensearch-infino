@@ -1579,9 +1579,20 @@ public class InfinoAggregationProcessor {
         /**
          * Where any value of this source passes {@code test}, a predicate over
          * an expression of its type: the column's own value, or, for a document
-         * that gives the field several, any of them.
+         * that gives the field several, any of them. For a source no script's
+         * values make ({@link #anyValue(Function, String, String)} reads those).
          */
         String anyValue(Function<String, String> test) {
+            return anyValue(test, null, null);
+        }
+
+        /**
+         * {@link #anyValue(Function)} over the documents of {@code from} that
+         * {@code where} keeps, the documents the request reads: a script's
+         * values are evaluated on those alone, as stock runs the script on the
+         * documents the query matches.
+         */
+        String anyValue(Function<String, String> test, String from, String where) {
             if (values == null) {
                 return test.apply(expr);
             }
@@ -1592,8 +1603,11 @@ public class InfinoAggregationProcessor {
                 );
             }
             if (values.derived()) {
+                if (from == null) {
+                    throw new IllegalStateException("the values of " + label + " are read over the request's documents, which were not given");
+                }
                 // A script's values are an expression of the row's own columns, not a list column of the table.
-                return InfinoQueryTranslator.anyDerivedValue(values.table(), values.list(), test);
+                return InfinoQueryTranslator.anyDerivedValue(from, where, values.list(), test);
             }
             return InfinoQueryTranslator.anyValue(values.table(), values.listOnly() ? null : expr, values.list(), test);
         }
@@ -3299,9 +3313,10 @@ public class InfinoAggregationProcessor {
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
          * some give several; for the aggregations nested under the bucket,
-         * which read the documents themselves.
+         * which read the documents themselves: those of {@code from} that
+         * {@code where} keeps, over which a script's values are read.
          */
-        String docPredicate(Object key) {
+        String docPredicate(Object key, String from, String where) {
             if (!source.multi()) {
                 return rowPredicate(key);
             }
@@ -3323,17 +3338,17 @@ public class InfinoAggregationProcessor {
             }
             if (date != null) {
                 long start = asLong(key);
-                return source.anyValue(value -> dateBucket(start, value));
+                return source.anyValue(value -> dateBucket(start, value), from, where);
             }
             if (hist != null) {
                 double low = asDouble(key, 0.0);
                 return source.anyValue(value -> {
                     String number = histNumber(source, value);
                     return "(" + number + " >= " + low + " AND " + number + " < " + (low + hist.interval()) + ")";
-                });
+                }, from, where);
             }
             String literal = keyLiteral(keyKind, key);
-            return source.anyValue(value -> value + " = " + literal);
+            return source.anyValue(value -> value + " = " + literal, from, where);
         }
 
         /** A date bucket from {@code start} to the rounding's next value, over the date {@code at}. */
@@ -4949,7 +4964,7 @@ public class InfinoAggregationProcessor {
                 aliases.add("k" + j);
             }
             // Over a value per row, a parent's bucket is the row's value in it.
-            String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true);
+            String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
             String inner = levelInner(chain, i, from, where, restriction, level.terms);
@@ -4982,7 +4997,7 @@ public class InfinoAggregationProcessor {
             hitsByLevel.add(levelHits(chain, i, kept, from, where));
             // The histograms of the level's HDR metrics, for its own buckets when
             // they are few enough to name, else under the parents' it was read under.
-            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES ? " AND " + tupleRestriction(chain, kept, i + 1, true) : restriction;
+            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES ? " AND " + tupleRestriction(chain, kept, i + 1, true, null, null) : restriction;
             readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + histogramsOf, levelMultiKeys(chain, i));
             if (rows.isEmpty()) {
                 break;
@@ -5074,7 +5089,7 @@ public class InfinoAggregationProcessor {
             if (!(leaf instanceof Significant s) || !s.metrics.isEmpty()) {
                 continue;
             }
-            String restriction = keptBuckets(chain, kept, leafRows);
+            String restriction = keptBuckets(chain, kept, leafRows, from, where);
             if (fencedForeground(s, chain, kept, leafRows, from, where, restriction)) {
                 continue;
             }
@@ -5095,7 +5110,7 @@ public class InfinoAggregationProcessor {
                     // differently is not taken for an empty bucket.
                     continue;
                 }
-                String bucketWhere = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false);
+                String bucketWhere = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false, from, where);
                 byWhere.put(bucketWhere, fg);
                 buckets.add(new ForegroundBucket(fg, asLong(leafRows.get(t).get("doc_count"))));
             }
@@ -5121,14 +5136,15 @@ public class InfinoAggregationProcessor {
      * terms level that kept every group it has ({@link #keptEveryGroup}),
      * the rows with its key. A document is then in a kept bucket exactly
      * when it has a key, and the engine checks one null rather than the key
-     * against every bucket's.
+     * against every bucket's. The documents are those of {@code from} that
+     * {@code where} keeps.
      */
-    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows) {
+    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows, String from, String where) {
         if (chain.size() == 1 && keptEveryGroup(chain.get(0), leafRows)) {
             Grouped level = chain.get(0);
             return presence(level.keyExpr, level.source);
         }
-        return tupleRestriction(chain, kept, chain.size(), false);
+        return tupleRestriction(chain, kept, chain.size(), false, from, where);
     }
 
     /**
@@ -5420,7 +5436,7 @@ public class InfinoAggregationProcessor {
             if (b.size != asLong(leafRows.get(t).get("doc_count"))) {
                 return false;
             }
-            b.where = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false);
+            b.where = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false, from, where);
             read.add(b);
         }
         Map<String, List<Map<String, Object>>> byWhere = new HashMap<>();
@@ -5486,7 +5502,7 @@ public class InfinoAggregationProcessor {
         for (FencedBucket b : unproven) {
             tuples.add(b.tuple);
         }
-        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, tupleRestriction(chain, tuples, chain.size(), false));
+        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, tupleRestriction(chain, tuples, chain.size(), false, from, where));
         List<ForegroundBucket> buckets = new ArrayList<>();
         Map<String, Long> sums = new HashMap<>();
         for (FencedBucket b : unproven) {
@@ -6030,7 +6046,7 @@ public class InfinoAggregationProcessor {
             keyCols.add(chain.get(j).keyExpr + " AS k" + j);
             aliases.add("k" + j);
         }
-        String restriction = tupleRestriction(chain, kept, i + 1, true);
+        String restriction = tupleRestriction(chain, kept, i + 1, true, null, null);
         for (int h = 0; h < level.hits.size(); h++) {
             TopHits th = level.hits.get(h);
             List<String> cols = new ArrayList<>(aliases);
@@ -6059,15 +6075,16 @@ public class InfinoAggregationProcessor {
      * {@code ((k0 = a AND k1 = b) OR ...)} over the parent levels' buckets,
      * for the tuples they kept: over rows that each hold one value of a
      * field ({@code perValue}, {@link Grouped#rowPredicate}), else over the
-     * documents ({@link Grouped#docPredicate}).
+     * documents ({@link Grouped#docPredicate}) of {@code from} that
+     * {@code where} keeps (null over rows).
      */
-    private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
+    private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue, String from, String where) {
         List<String> ors = new ArrayList<>();
         for (List<Object> tuple : kept) {
             List<String> ands = new ArrayList<>();
             for (int j = 0; j < level; j++) {
                 Grouped g = chain.get(j);
-                ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j)));
+                ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j), from, where));
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
         }
@@ -6111,7 +6128,7 @@ public class InfinoAggregationProcessor {
                 ? List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, docCount, leafChild, from, where))
                 : leafChild == null
                     ? List.of()
-                    : evalChildren(leafChild, from, "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false), docCount);
+                    : evalChildren(leafChild, from, "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, where), docCount);
             return level.subs(row, topHits, nested);
         }, parentTotal);
     }

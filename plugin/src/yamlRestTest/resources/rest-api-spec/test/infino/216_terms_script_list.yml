@@ -626,3 +626,71 @@ teardown:
   - length: { aggregations.t.buckets: 2 }
   - match: { aggregations.t.buckets.0.f.h.hits.hits.0._id: "3" }
   - match: { aggregations.t.buckets.1.f.h.hits.hits.0._id: "3" }
+
+---
+"A nested aggregation under a script returning a list runs the script on the query's documents only":
+  # Stock runs the script on the documents the query matches: the one with n 0, which the query leaves out, divides by zero in no bucket.
+  - do:
+      indices.create:
+        index: sz_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: sz_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: sz_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sz_luc, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_luc, _id: "2" }
+          - { g: b, n: 0 }
+          - index: { _index: sz_px, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_px, _id: "2" }
+          - { g: b, n: 0 }
+          - index: { _index: sz_def, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_def, _id: "2" }
+          - { g: b, n: 0 }
+  - do:
+      search:
+        index: sz_luc
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: sz_px
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: sz_def
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }
