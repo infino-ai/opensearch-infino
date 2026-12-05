@@ -26,7 +26,8 @@ import java.util.Map;
  * {@code \W+}, no flags, {@code lowercase} true, no stopwords), or a
  * {@code custom} one whose tokenizer is the built-in {@code pattern}
  * tokenizer or one declared with its defaults ({@code group} -1), whose only
- * filter is {@code lowercase} and that has no char filter. A field is served
+ * filter is a plain {@code lowercase} one (no {@code language}) and that has
+ * no char filter. A field is served
  * with it when its index, search and quoted-search analyzers all are.
  *
  * <p>Any other pattern analyzer or tokenizer (another pattern, flags,
@@ -50,6 +51,7 @@ final class InfinoPatternAnalyzer {
     private static final String NO_STOPWORDS = "_none_";
     private static final String ANALYZERS = "index.analysis.analyzer.";
     private static final String TOKENIZERS = "index.analysis.tokenizer.";
+    private static final String FILTERS = "index.analysis.filter.";
     private static final String DEFAULT = "default";
     private static final String DEFAULT_SEARCH = "default_search";
     private static final String DEFAULT_SEARCH_QUOTED = "default_search_quoted";
@@ -340,8 +342,8 @@ final class InfinoPatternAnalyzer {
                 return Kind.refused("a pattern analyzer with [char_filter: " + chars + "]");
             }
             List<String> filters = a.getAsList("filter");
-            if (!(filters.size() == 1 && LOWERCASE.equals(filters.get(0)))) {
-                return Kind.refused("a pattern analyzer with [filter: " + filters + "], where only [lowercase] is served");
+            if (!(filters.size() == 1 && lowercaseFilter(filters.get(0), settings))) {
+                return Kind.refused("a pattern analyzer with [filter: " + filters + "], where only a [lowercase] filter with no [language] is served");
             }
             return SERVED_PATTERN;
         }
@@ -369,6 +371,21 @@ final class InfinoPatternAnalyzer {
             why = "tokenizer [" + name + "] with [group: " + t.get("group") + "]";
         }
         return why == null ? "" : why;
+    }
+
+    /**
+     * Whether the token filter named {@code name} is the plain lowercase
+     * filter: the built-in {@code lowercase} one, or one the index declares
+     * with type {@code lowercase} and no {@code language}. A filter the index
+     * declares under the name {@code lowercase} is that declaration, not the
+     * built-in one.
+     */
+    private static boolean lowercaseFilter(String name, Settings settings) {
+        Settings f = settings.getByPrefix(FILTERS + name + ".");
+        if (f.isEmpty()) {
+            return LOWERCASE.equals(name);
+        }
+        return LOWERCASE.equals(f.get("type")) && f.get("language") == null;
     }
 
     /** Why a pattern analyzer's or tokenizer's pattern and flags are refused; null when they are the defaults. */

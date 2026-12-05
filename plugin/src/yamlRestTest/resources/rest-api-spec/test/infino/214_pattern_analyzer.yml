@@ -1183,6 +1183,70 @@ teardown:
   - do: { indices.delete: { index: pa_ds_default } }
 
 ---
+"A filter the index declares is what the analyzer's filter name resolves to, so a lowercase filter that is not plain lowercase is refused":
+  # Stock runs the index's own `lowercase` filter, here an uppercase one, in
+  # place of the built-in: `Example.com` indexes `EXAMPLE` and `COM`.
+  - do:
+      indices.create:
+        index: pa_lc_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, analysis: { filter: { lowercase: { type: uppercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - do:
+      index: { index: pa_lc_luc, id: "0", refresh: true, body: { f: "Example.com" } }
+  - do:
+      search: { index: pa_lc_luc, body: { query: { term: { f: example } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search: { index: pa_lc_luc, body: { query: { term: { f: EXAMPLE } } } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.delete: { index: pa_lc_luc } }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_lc_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, analysis: { filter: { lowercase: { type: uppercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lowercase\\].*only.a.\\[lowercase\\].filter.with.no.\\[language\\].*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_lc_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { filter: { lowercase: { type: uppercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lowercase\\].*only.a.\\[lowercase\\].filter.with.no.\\[language\\].*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_lc_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { filter: { lower: { type: lowercase, language: turkish } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lower] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lower\\].*/" }
+  # A plain lowercase filter, declared under its own name or another, is the
+  # built-in one: the field is served.
+  - do:
+      indices.create:
+        index: pa_lc_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { filter: { lowercase: { type: lowercase }, lower: { type: lowercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] }, b: { type: custom, tokenizer: pattern, filter: [lower] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a }, g: { type: text, analyzer: b } } }
+  - do:
+      index: { index: pa_lc_default, id: "0", refresh: true, body: { f: "Example.com", g: "Example.com" } }
+  - do:
+      search: { index: pa_lc_default, body: { query: { term: { f: example } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_lc_default, body: { query: { term: { g: example } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_lc_default, body: { query: { match_phrase: { g: example.com } } } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.delete: { index: pa_lc_default } }
+
+---
 "On a pattern field, match_phrase_prefix and a match with an analyzer of its own are refused":
   - do:
       catch: bad_request
