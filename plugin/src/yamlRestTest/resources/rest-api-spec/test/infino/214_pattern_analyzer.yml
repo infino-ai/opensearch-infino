@@ -848,6 +848,78 @@ teardown:
   - do: { search: { index: pa_def, body: {"query": {"wildcard": {"p": "www*com"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
   - match: { hits.total.value: 0 }
 ---
+"A wildcard of only * or an empty prefix needs a token; an empty wildcard matches none":
+  # A punctuation-only value and an empty one index no terms, so no term query reaches them.
+  - do:
+      bulk:
+        refresh: true
+        index: pa_luc
+        body:
+          - index: { _id: "10" }
+          - {"n": 10, "p": "...", "b": "...", "w": "...", "pk": "...", "s": "..."}
+          - index: { _id: "11" }
+          - {"n": 11, "p": "", "b": "", "w": "", "pk": "", "s": ""}
+  - do:
+      bulk:
+        refresh: true
+        index: pa_prx
+        body:
+          - index: { _id: "10" }
+          - {"n": 10, "p": "...", "b": "...", "w": "...", "pk": "...", "s": "..."}
+          - index: { _id: "11" }
+          - {"n": 11, "p": "", "b": "", "w": "", "pk": "", "s": ""}
+  - do:
+      bulk:
+        refresh: true
+        index: pa_def
+        body:
+          - index: { _id: "10" }
+          - {"n": 10, "p": "...", "b": "...", "w": "...", "pk": "...", "s": "..."}
+          - index: { _id: "11" }
+          - {"n": 11, "p": "", "b": "", "w": "", "pk": "", "s": ""}
+  - do: { search: { index: pa_luc, body: {"query": {"wildcard": {"p": "*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_prx, body: {"query": {"wildcard": {"p": "*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_def, body: {"query": {"wildcard": {"p": "*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_luc, body: {"query": {"wildcard": {"w": "**"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_prx, body: {"query": {"wildcard": {"w": "**"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_def, body: {"query": {"wildcard": {"w": "**"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_luc, body: {"query": {"prefix": {"b": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_prx, body: {"query": {"prefix": {"b": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_def, body: {"query": {"prefix": {"b": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 10 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.9._id: "9" }
+  - do: { search: { index: pa_luc, body: {"query": {"wildcard": {"p": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_prx, body: {"query": {"wildcard": {"p": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_def, body: {"query": {"wildcard": {"p": ""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+---
 "regexp p go+gle":
   - do: { search: { index: pa_luc, body: {"query": {"regexp": {"p": "go+gle"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
   - match: { hits.total.value: 3 }

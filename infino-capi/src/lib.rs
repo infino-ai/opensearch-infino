@@ -1366,7 +1366,13 @@ pub unsafe extern "C" fn infino_set_request_id(tag: *const c_char) {
     let tag = unsafe { cstr(tag) }.filter(|t| !t.is_empty()).map(|t| {
         t.chars()
             .take(REQUEST_TAG_MAX_CHARS)
-            .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_graphic() || c == ' ' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect::<String>()
     });
     REQUEST_TAG.with(|current| *current.borrow_mut() = tag);
@@ -1723,7 +1729,10 @@ impl KeywordIndexing {
         let indexed = def.get("index").and_then(Value::as_bool) != Some(false);
         let doc_values = def.get("doc_values").and_then(Value::as_bool) != Some(false);
         Self {
-            ignore_above: def.get("ignore_above").and_then(Value::as_u64).map(|n| n as usize),
+            ignore_above: def
+                .get("ignore_above")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
             terms: match (indexed, doc_values) {
                 (true, _) => Some(Terms::Postings),
                 (false, true) => Some(Terms::DocValues),
@@ -1735,7 +1744,8 @@ impl KeywordIndexing {
 
     /// Whether `text` is past `ignore_above`, so not indexed.
     fn skips(&self, text: &str) -> bool {
-        self.ignore_above.is_some_and(|n| more_utf16_units_than(text, n))
+        self.ignore_above
+            .is_some_and(|n| more_utf16_units_than(text, n))
     }
 
     /// Lucene's refusal when the term `text` gives `field` is longer than
@@ -1745,7 +1755,11 @@ impl KeywordIndexing {
     /// whatever its case, and is not lowercased to tell.
     fn refusal(&self, field: &str, text: &str) -> Option<String> {
         let terms = self.terms?;
-        let fits = if self.lowercase { MAX_TERM_BYTES / 2 } else { MAX_TERM_BYTES };
+        let fits = if self.lowercase {
+            MAX_TERM_BYTES / 2
+        } else {
+            MAX_TERM_BYTES
+        };
         if text.len() <= fits {
             return None;
         }
@@ -1899,7 +1913,10 @@ impl Valid {
 fn canonical_ip(text: &str) -> Option<String> {
     match text.parse::<IpAddr>().ok()? {
         IpAddr::V4(v4) => Some(v4.to_string()),
-        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map_or_else(|| v6.to_string(), |v4| v4.to_string())),
+        IpAddr::V6(v6) => Some(
+            v6.to_ipv4_mapped()
+                .map_or_else(|| v6.to_string(), |v4| v4.to_string()),
+        ),
     }
 }
 
@@ -2936,7 +2953,11 @@ fn declare_table(
                         Some(Attached {
                             columns: Arc::new(attached::columns_of(&schema)),
                             text: Arc::new(
-                                mapped.iter().filter(|f| f.fts).map(|f| f.path.clone()).collect(),
+                                mapped
+                                    .iter()
+                                    .filter(|f| f.fts)
+                                    .map(|f| f.path.clone())
+                                    .collect(),
                             ),
                         }),
                     );
@@ -3893,7 +3914,10 @@ fn ignored_paths(paths: &str) -> Vec<&str> {
 /// field's keyword multi-fields ([`TermView`]) index its values too, each up
 /// to its own `ignore_above`, so a value one of them takes past a term's
 /// length refuses the document as well; the field's own column keeps it.
-fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -> Result<(), String> {
+fn keyword_values(
+    flat: &mut Map<String, Value>,
+    kept: &HashMap<String, Kept>,
+) -> Result<(), String> {
     for (path, value) in flat.iter_mut() {
         let (own, multi, pattern) = match kept.get(path) {
             Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice(), false),
@@ -3912,13 +3936,17 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
                 // than one term, so only the field's own `ignore_above` can
                 // leave it out, and it is spelled out only to check that.
                 Value::Number(_) | Value::Bool(_) => {
-                    return Ok(!own.is_some_and(|own| own.ignore_above.is_some() && own.skips(&v.to_string())));
+                    return Ok(!own.is_some_and(|own| {
+                        own.ignore_above.is_some() && own.skips(&v.to_string())
+                    }));
                 }
                 _ => return Ok(true),
             };
             let mut keeps = true;
             if pattern {
-                if let Some(run) = longest_pattern_run(text).filter(|run| run.len() > MAX_TERM_BYTES) {
+                if let Some(run) =
+                    longest_pattern_run(text).filter(|run| run.len() > MAX_TERM_BYTES)
+                {
                     return Err(immense_term(path, &run.to_ascii_lowercase()));
                 }
             }
@@ -3941,7 +3969,9 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
         match value {
             // Only a keyword field's own values are left out; a field of
             // another type keeps its values as they are.
-            Value::Array(items) if own.is_none() => each_value(items, &mut |v| indexed(v).map(|_| ()))?,
+            Value::Array(items) if own.is_none() => {
+                each_value(items, &mut |v| indexed(v).map(|_| ()))?
+            }
             Value::Array(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 array_values(std::mem::take(items), &mut values);
@@ -3964,7 +3994,10 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
 /// Call `f` on each value of a multi-valued field, in order, reading
 /// through an array inside the array as [`array_values`] does, without
 /// taking the values out.
-fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>) -> Result<(), String> {
+fn each_value(
+    items: &[Value],
+    f: &mut impl FnMut(&Value) -> Result<(), String>,
+) -> Result<(), String> {
     for item in items {
         match item {
             Value::Array(inner) => each_value(inner, f)?,
@@ -3991,7 +4024,9 @@ fn longest_pattern_run(text: &str) -> Option<&str> {
 fn too_long_for_one_term(field: &str, term: &str, terms: Terms) -> String {
     match terms {
         Terms::Postings => immense_term(field, term),
-        Terms::DocValues => format!("{DOC_VALUES_TOO_LARGE}{field}\" is too large, must be <= {MAX_TERM_BYTES}"),
+        Terms::DocValues => {
+            format!("{DOC_VALUES_TOO_LARGE}{field}\" is too large, must be <= {MAX_TERM_BYTES}")
+        }
     }
 }
 
@@ -4110,7 +4145,10 @@ fn conform_doc(
             // The mapper's ranges, when the caller sent them, stand in for the
             // bridge's own reading: a date in a format of the field's own, or
             // date math, is read as OpenSearch reads it.
-            let ends = match mapped.as_ref().and_then(|m| range_field::from_mapper(m.get(path.as_str()))) {
+            let ends = match mapped
+                .as_ref()
+                .and_then(|m| range_field::from_mapper(m.get(path.as_str())))
+            {
                 Some(ends) => ends,
                 None => range_field::ranges(path, kind, &value)?,
             };
@@ -4143,9 +4181,8 @@ fn conform_doc(
             if !ignored.iter().any(|field| is_at_or_under(path, field)) {
                 return true;
             }
-            let keeps_some = value.is_array()
-                && ignored.contains(&path.as_str())
-                && columns.has(path);
+            let keeps_some =
+                value.is_array() && ignored.contains(&path.as_str()) && columns.has(path);
             if keeps_some {
                 partial.insert(path.clone());
             }
@@ -4262,7 +4299,10 @@ fn conform_doc(
             // commit ([`live_column_above`]): say so now, before the write is
             // acknowledged. A null there gives the engine nothing to write,
             // and it skips the path.
-            if let Some(column) = (!value.is_null()).then(|| live_column_above(path, columns)).flatten() {
+            if let Some(column) = (!value.is_null())
+                .then(|| live_column_above(path, columns))
+                .flatten()
+            {
                 return Err(format!(
                     "field [{path}]: the table holds [{column}] as a column of its own, and no field can be added beneath it"
                 ));
@@ -4337,8 +4377,7 @@ fn conform_doc(
                         && matches!(
                             dt,
                             DataType::LargeUtf8 | DataType::Utf8 | DataType::Utf8View
-                        )
-                    {
+                        ) {
                         Value::String(
                             conformed
                                 .iter()
@@ -4743,7 +4782,10 @@ fn append_typed(
     values: &[Value],
 ) -> Result<(), InfinoError> {
     match typed_by {
-        Some(doc) => table.append(&rows_to_batch(values, doc).map_err(InfinoError::Schema)?, None),
+        Some(doc) => table.append(
+            &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
+            None,
+        ),
         None => table.append_rows(values, None),
     }
 }
@@ -5246,8 +5288,15 @@ pub unsafe extern "C" fn infino_index_batch(
         for i in 0..n {
             let osid = unsafe { cstr(os_p[i]) }.unwrap_or("");
             let source = unsafe { cstr(sr_p[i]) }.unwrap_or("{}");
-            let mut flat = match conform_doc(source, &columns, &kept, &engine, stamp.as_deref(), &[], &indexed)
-            {
+            let mut flat = match conform_doc(
+                source,
+                &columns,
+                &kept,
+                &engine,
+                stamp.as_deref(),
+                &[],
+                &indexed,
+            ) {
                 Ok(flat) => flat,
                 Err(why) => {
                     failed.push(json!({ "i": i, "reason": why, "permanent": true }));
@@ -5255,7 +5304,10 @@ pub unsafe extern "C" fn infino_index_batch(
                 }
             };
             flat.insert(OSID.into(), Value::String(osid.to_string()));
-            flat.insert(SOURCE.into(), Value::String(mapped_values(source).0.to_string()));
+            flat.insert(
+                SOURCE.into(),
+                Value::String(mapped_values(source).0.to_string()),
+            );
             rows.push((i, flat));
         }
 
@@ -5283,7 +5335,8 @@ pub unsafe extern "C" fn infino_index_batch(
             .collect();
         // A write the service ended reports what it did not write
         // ([`untried`]); only a failure of no document fails the call.
-        let unanswered = match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed) {
+        let unanswered = match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed)
+        {
             Err(e) if !ends_the_write(&e) => return engine_err_json(&e),
             Err(e) => matches!(e, InfinoError::Unavailable(_)),
             Ok(()) => false,
@@ -5465,12 +5518,10 @@ unsafe fn prepare(
     // A table whose ignored column holds something else (a document's own
     // field of that name, written before the column was reserved) keeps no
     // ignored fields, rather than refusing every row that has some.
-    let keeps_ignored = schema
-        .field_with_name(IGNORED)
-        .map_or(true, |f| {
-            matches!(f.data_type(), DataType::List(item)
+    let keeps_ignored = schema.field_with_name(IGNORED).map_or(true, |f| {
+        matches!(f.data_type(), DataType::List(item)
                 if matches!(item.data_type(), DataType::Utf8 | DataType::LargeUtf8))
-        });
+    });
 
     let columns = Columns::of(&schema);
 
@@ -5512,9 +5563,21 @@ unsafe fn prepare(
                 seq,
                 op,
             } = row;
-            conform_doc(src, &columns, &kept, &engine, stamp.as_deref(), ignored, &indexed).map(|mut flat| {
+            conform_doc(
+                src,
+                &columns,
+                &kept,
+                &engine,
+                stamp.as_deref(),
+                ignored,
+                &indexed,
+            )
+            .map(|mut flat| {
                 flat.insert(OSID.into(), Value::String((*id).to_string()));
-                flat.insert(SOURCE.into(), Value::String(mapped_values(src).0.to_string()));
+                flat.insert(
+                    SOURCE.into(),
+                    Value::String(mapped_values(src).0.to_string()),
+                );
                 if keeps_ignored && !ignored.is_empty() {
                     flat.insert(IGNORED.into(), json!(ignored));
                 }
@@ -5888,7 +5951,9 @@ impl<'a> Recheck<'a> {
                 if conformed.is_some_and(|s| s.field_with_name(column).is_err())
                     && now.user_schema().field_with_name(column).is_ok() =>
             {
-                format!("the table's handle did not know column `{column}` when the batch was prepared")
+                format!(
+                    "the table's handle did not know column `{column}` when the batch was prepared"
+                )
             }
             Ok(_) => return None,
         };
@@ -6036,7 +6101,13 @@ fn append_prepared(
         // yet, which a later try writes once it does. The plugin reads that
         // refusal by its reason ([`NOT_MAPPED_YET`]).
         for (i, why) in &p.failed {
-            failed.push(NotTaken::new(b, *i, why.clone(), !is_not_mapped_yet(why), None));
+            failed.push(NotTaken::new(
+                b,
+                *i,
+                why.clone(),
+                !is_not_mapped_yet(why),
+                None,
+            ));
         }
         if let Some(seqs) = seqs.get(b) {
             let versions = versions.get(b).map_or(&[][..], Vec::as_slice);
@@ -6115,7 +6186,10 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(waiting(|| table.append(&fresh, None)), &mut mismatch),
+                                noting_mismatch(
+                                    waiting(|| table.append(&fresh, None)),
+                                    &mut mismatch,
+                                ),
                                 &mut stop,
                             )
                         });
@@ -7607,7 +7681,9 @@ pub unsafe extern "C" fn infino_sorted(
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(conn), Some(name), Some(column)) =
-            (bridge_ref(h), unsafe { cstr(name) }, unsafe { cstr(column) })
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(column)
+            })
         else {
             return ptr::null_mut();
         };
@@ -7626,7 +7702,11 @@ pub unsafe extern "C" fn infino_sorted(
             Err(e) => return err_json(&e.to_string()),
         };
         let with = [OSID, ROW_ID, column, SOURCE];
-        let projection = if with_source != 0 { &with[..] } else { &with[..3] };
+        let projection = if with_source != 0 {
+            &with[..]
+        } else {
+            &with[..3]
+        };
         match table.sorted_search(column, descending != 0, k.max(0) as usize, Some(projection)) {
             // The engine fixes every row's `score` at zero; a sorted hit has none.
             Ok(b) => out_string(batches_to_json(&without_column(&b, "score"))),
@@ -8257,7 +8337,8 @@ mod tests {
     const SHORT_WAIT: Duration = Duration::from_millis(300);
     /// Where the plugin's side of the bridge lives, from this crate's root:
     /// it keeps its own copy of the reasons it reads refusals by.
-    const PLUGIN_NATIVE_SOURCE: &str = "../plugin/src/main/java/org/opensearch/infino/InfinoNative.java";
+    const PLUGIN_NATIVE_SOURCE: &str =
+        "../plugin/src/main/java/org/opensearch/infino/InfinoNative.java";
 
     /// How many catalogs [`open_logs`] has made in this process: part of
     /// each one's directory name, since tests running at once can read the
@@ -8282,9 +8363,14 @@ mod tests {
     fn a_request_tag_leads_its_own_threads_lines_alone() {
         let tag = c("[X-Request-Id=abc] [X-Opaque-Id=job-7]");
         unsafe { infino_set_request_id(tag.as_ptr()) };
-        assert_eq!(tagged(format_args!("[capi] prepare: {}", 1)), "[X-Request-Id=abc] [X-Opaque-Id=job-7] [capi] prepare: 1");
+        assert_eq!(
+            tagged(format_args!("[capi] prepare: {}", 1)),
+            "[X-Request-Id=abc] [X-Opaque-Id=job-7] [capi] prepare: 1"
+        );
         // Another thread serves another request: it sees none of this one's tag.
-        let other = thread::spawn(|| tagged(format_args!("[capi] drop_table"))).join().unwrap();
+        let other = thread::spawn(|| tagged(format_args!("[capi] drop_table")))
+            .join()
+            .unwrap();
         assert_eq!(other, "[capi] drop_table");
         // A tag cannot start a line of its own.
         let forged = c("[X-Request-Id=a\nb]\u{7f}");
@@ -8293,7 +8379,10 @@ mod tests {
         // A long tag is cut, not refused.
         let long = c(&"y".repeat(REQUEST_TAG_MAX_CHARS + 50));
         unsafe { infino_set_request_id(long.as_ptr()) };
-        assert_eq!(tagged(format_args!("x")).len(), REQUEST_TAG_MAX_CHARS + " x".len());
+        assert_eq!(
+            tagged(format_args!("x")).len(),
+            REQUEST_TAG_MAX_CHARS + " x".len()
+        );
         // Null and empty both clear it.
         unsafe { infino_set_request_id(ptr::null()) };
         assert_eq!(tagged(format_args!("x")), "x");
@@ -8332,7 +8421,11 @@ mod tests {
         let mut locked = Vec::new();
         for table in std::fs::read_dir(&dir).unwrap() {
             let table = table.unwrap().path();
-            if table.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("logs-")) {
+            if table
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("logs-"))
+            {
                 std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0)).unwrap();
                 locked.push(table);
             }
@@ -8386,7 +8479,12 @@ mod tests {
     #[test]
     fn a_hosted_tables_schema_is_kept_until_a_declaration_changes_it() {
         let h = open_logs();
-        let names = |s: &TableSchema| s.fields().iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let names = |s: &TableSchema| {
+            s.fields()
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
         // Storage answers the same document a hosted service would; the flag
         // is what makes the bridge keep it.
         unsafe { (*h).hosted = true };
@@ -9403,11 +9501,14 @@ mod tests {
             .conn
             .open_table("plain")
             .unwrap()
-            .append_rows(&[
-                json!({"title": "India national team", "status": "in progress", "hits": 9}),
-                json!({"title": "India", "status": "progress in review", "hits": 5}),
-                json!({"title": "Pope Leo XIV", "status": "done", "hits": 3}),
-            ], None)
+            .append_rows(
+                &[
+                    json!({"title": "India national team", "status": "in progress", "hits": 9}),
+                    json!({"title": "India", "status": "progress in review", "hits": 5}),
+                    json!({"title": "Pope Leo XIV", "status": "done", "hits": 3}),
+                ],
+                None,
+            )
             .unwrap();
     }
 
@@ -9427,7 +9528,13 @@ mod tests {
         // An append of documents, as a shard's engine sends one.
         let (id, src) = (c("a"), c(r#"{"title":"x","hits":1,"tags":["t"]}"#));
         let out = take(unsafe {
-            infino_index_batch(h, c("plain").as_ptr(), [id.as_ptr()].as_ptr(), [src.as_ptr()].as_ptr(), 1)
+            infino_index_batch(
+                h,
+                c("plain").as_ptr(),
+                [id.as_ptr()].as_ptr(),
+                [src.as_ptr()].as_ptr(),
+                1,
+            )
         });
         assert!(out.contains(refused), "{out}");
 
@@ -9475,7 +9582,9 @@ mod tests {
             .map(|r| c(r["osid"].as_str().unwrap()))
             .collect();
         let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
-        let rc = unsafe { infino_delete_osids(h, c("plain").as_ptr(), idp.as_ptr(), idp.len() as c_int) };
+        let rc = unsafe {
+            infino_delete_osids(h, c("plain").as_ptr(), idp.as_ptr(), idp.len() as c_int)
+        };
         assert_eq!(rc, -2);
 
         // Neither compacted nor dropped.
@@ -9506,13 +9615,26 @@ mod tests {
         // Each statement is one `narrow::text_subqueries` changes, so what
         // ran is the narrowed one.
         for (condition, kept) in [
-            (format!("{lookup} AND \"hits\" > 4"), vec!["India national team", "India"]),
-            (format!("{lookup} AND \"hits\" > 6"), vec!["India national team"]),
-            (format!("NOT ({lookup}) AND \"hits\" < 6"), vec!["Pope Leo XIV"]),
-            (format!("({lookup} OR \"hits\" < 4) AND \"hits\" < 6"), vec!["India", "Pope Leo XIV"]),
+            (
+                format!("{lookup} AND \"hits\" > 4"),
+                vec!["India national team", "India"],
+            ),
+            (
+                format!("{lookup} AND \"hits\" > 6"),
+                vec!["India national team"],
+            ),
+            (
+                format!("NOT ({lookup}) AND \"hits\" < 6"),
+                vec!["Pope Leo XIV"],
+            ),
+            (
+                format!("({lookup} OR \"hits\" < 4) AND \"hits\" < 6"),
+                vec!["India", "Pope Leo XIV"],
+            ),
         ] {
-            let statement =
-                format!("SELECT \"title\" AS title FROM \"plain\" WHERE {condition} ORDER BY \"hits\" DESC");
+            let statement = format!(
+                "SELECT \"title\" AS title FROM \"plain\" WHERE {condition} ORDER BY \"hits\" DESC"
+            );
             assert!(narrow::text_subqueries(&statement).is_some(), "{statement}");
             assert_eq!(titles(&statement), kept, "{statement}");
         }
@@ -9538,7 +9660,11 @@ mod tests {
         assert!(listed.iter().any(|name| name == OSID), "{listed:?}");
         let view = format!(
             "SELECT {} FROM \"plain\"",
-            listed.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", ")
+            listed
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         let views = json!({
             "relations": {"pages": view},
@@ -9550,7 +9676,8 @@ mod tests {
         })
         .to_string();
         let read = |statement: &str| -> Value {
-            let out = take(unsafe { infino_sql_read(h, c(statement).as_ptr(), c(&views).as_ptr()) });
+            let out =
+                take(unsafe { infino_sql_read(h, c(statement).as_ptr(), c(&views).as_ptr()) });
             serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
         };
 
@@ -9559,7 +9686,10 @@ mod tests {
         let rows = all["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{all}");
         assert_eq!(rows[0]["title"], "India national team", "{all}");
-        assert!(attached::is_row_id(rows[0]["osid"].as_str().unwrap()), "{all}");
+        assert!(
+            attached::is_row_id(rows[0]["osid"].as_str().unwrap()),
+            "{all}"
+        );
         let source: Value = serde_json::from_str(rows[0]["source"].as_str().unwrap()).unwrap();
         assert_eq!(source["hits"], 9, "{all}");
 
@@ -9576,7 +9706,8 @@ mod tests {
         assert!(attach_plain(h, PLAIN_MAPPING).contains("\"added\":0"));
         let fts = |h: *mut Bridge, column: &str| -> bool {
             let listed: Value =
-                serde_json::from_str(&take(unsafe { infino_columns(h, c("plain").as_ptr()) })).unwrap();
+                serde_json::from_str(&take(unsafe { infino_columns(h, c("plain").as_ptr()) }))
+                    .unwrap();
             listed
                 .as_array()
                 .unwrap()
@@ -9591,7 +9722,10 @@ mod tests {
         // compared whole, so "in progress" is not also "progress in review".
         assert!(fts(h, "title"));
         assert!(!fts(h, "status"));
-        let exact = sql(h, r#"SELECT osid FROM "plain" WHERE "status" = 'in progress'"#);
+        let exact = sql(
+            h,
+            r#"SELECT osid FROM "plain" WHERE "status" = 'in progress'"#,
+        );
         assert_eq!(exact.as_array().unwrap().len(), 1, "{exact}");
 
         // Mapped the other way round, each is read the other way.
@@ -9612,7 +9746,11 @@ mod tests {
         ]));
         bridge
             .conn
-            .create_table("rated", schema, IndexSpec::new().fts(FtsField::new("title".to_string())))
+            .create_table(
+                "rated",
+                schema,
+                IndexSpec::new().fts(FtsField::new("title".to_string())),
+            )
             .unwrap();
         let out = take(unsafe { infino_attach_table(h, c("rated").as_ptr(), c("{}").as_ptr()) });
         assert!(out.contains("holds a column [score]"), "{out}");
@@ -9626,7 +9764,8 @@ mod tests {
         let bridge = bridge_ref(h).unwrap();
         plain_table(bridge);
         let check = |table: &str, mapping: &str| -> Value {
-            let out = take(unsafe { infino_attach_check(h, c(table).as_ptr(), c(mapping).as_ptr()) });
+            let out =
+                take(unsafe { infino_attach_check(h, c(table).as_ptr(), c(mapping).as_ptr()) });
             serde_json::from_str(&out).unwrap()
         };
         // A table that is there and holds what the mapping names.
@@ -9637,13 +9776,31 @@ mod tests {
         assert!(bridge.refuse_write("plain").is_ok());
         // A table that is not there.
         let missing = check("nowhere", "{}");
-        assert!(missing["refused"].as_str().unwrap().contains("does not exist"), "{missing}");
+        assert!(
+            missing["refused"]
+                .as_str()
+                .unwrap()
+                .contains("does not exist"),
+            "{missing}"
+        );
         // A field the table has no column for.
         let unknown = check("plain", r#"{"properties":{"absent":{"type":"keyword"}}}"#);
-        assert!(unknown["refused"].as_str().unwrap().contains("no column for"), "{unknown}");
+        assert!(
+            unknown["refused"]
+                .as_str()
+                .unwrap()
+                .contains("no column for"),
+            "{unknown}"
+        );
         // A table the plugin wrote.
         let own = check("logs", "{}");
-        assert!(own["refused"].as_str().unwrap().contains("holds a column [osid]"), "{own}");
+        assert!(
+            own["refused"]
+                .as_str()
+                .unwrap()
+                .contains("holds a column [osid]"),
+            "{own}"
+        );
         close(h);
     }
 
@@ -9656,7 +9813,11 @@ mod tests {
         let h = open_logs();
         plain_table(bridge_ref(h).unwrap());
         let groups = sql(h, &grouped_count("plain", "status", Some(1)));
-        assert_eq!(groups.as_array().unwrap().len(), 2, "one past the two a caller of 1 carries");
+        assert_eq!(
+            groups.as_array().unwrap().len(),
+            2,
+            "one past the two a caller of 1 carries"
+        );
         close(h);
     }
 
@@ -9840,7 +10001,8 @@ mod tests {
         assert_eq!(get_many(h, &[]), json!({}));
         // A read that fails is an error, never an absent id.
         let id = c("a");
-        let failed = take(unsafe { infino_get_many(h, c("no_such_table").as_ptr(), &id.as_ptr(), 1) });
+        let failed =
+            take(unsafe { infino_get_many(h, c("no_such_table").as_ptr(), &id.as_ptr(), 1) });
         assert!(failed.starts_with("{\"error\""), "{failed}");
         close(h);
     }
@@ -10062,7 +10224,10 @@ mod tests {
             &[
                 ("a", r#"{"level":"x","t_a":"wool coat"}"#),
                 ("b", r#"{"level":"y","x":{"h1":{"k2":["silk","wool"]}}}"#),
-                ("c", r#"{"level":"z","none":null,"empty":[],"nulls":[null],"loc":"1,2","quiet":{"q":1}}"#),
+                (
+                    "c",
+                    r#"{"level":"z","none":null,"empty":[],"nulls":[null],"loc":"1,2","quiet":{"q":1}}"#,
+                ),
             ],
         );
         let out = append_replacing(h, p, &[]);
@@ -10071,7 +10236,10 @@ mod tests {
         assert_eq!(failed.len(), 2, "{out}");
         for (f, path) in failed.iter().zip(["t_a", "x.h1.k2"]) {
             let reason = f["reason"].as_str().unwrap();
-            assert!(is_not_mapped_yet(reason) && reason.contains(&format!("[{path}]")), "{f}");
+            assert!(
+                is_not_mapped_yet(reason) && reason.contains(&format!("[{path}]")),
+                "{f}"
+            );
             assert_eq!(f["permanent"], false, "{f}");
             assert_eq!(f["status"], Value::Null, "{f}");
             assert_eq!(f["stale_schema"], false, "{f}");
@@ -10131,7 +10299,17 @@ mod tests {
         for new in ["n", "n.m", "o.b", "o.a2", "strict.s"] {
             assert!(rule.maps_new(new), "{new}");
         }
-        for old in ["o", "o.a", "o.a.b", "off.x", "templated.x", "flat.k.j", "loc", "loc.lat", "gone.x"] {
+        for old in [
+            "o",
+            "o.a",
+            "o.a.b",
+            "off.x",
+            "templated.x",
+            "flat.k.j",
+            "loc",
+            "loc.lat",
+            "gone.x",
+        ] {
             assert!(!rule.maps_new(old), "{old}");
         }
         assert!(!Indexed::of(&json!({"properties": {}})).mapped_first);
@@ -10147,10 +10325,14 @@ mod tests {
     /// again would reach the client as a refusal it does not retry.
     #[test]
     fn the_plugin_finds_a_not_mapped_yet_refusal_by_the_same_start() {
-        let java = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
-            .expect("the plugin's InfinoNative.java");
+        let java =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
+                .expect("the plugin's InfinoNative.java");
         let declared = format!("static final String NOT_MAPPED_YET = \"{NOT_MAPPED_YET}\";");
-        assert!(java.contains(&declared), "InfinoNative.java does not declare: {declared}");
+        assert!(
+            java.contains(&declared),
+            "InfinoNative.java does not declare: {declared}"
+        );
         assert!(is_not_mapped_yet(&not_mapped_yet("a.b")));
     }
 
@@ -10384,7 +10566,15 @@ mod tests {
             Field::new("m", DataType::Int64, true),
         ]);
         let row = |doc: &str, ignored: &[&str]| {
-            conform_doc(doc, &Columns::of(&schema), &HashMap::new(), &[], None, ignored, &Indexed::default())
+            conform_doc(
+                doc,
+                &Columns::of(&schema),
+                &HashMap::new(),
+                &[],
+                None,
+                ignored,
+                &Indexed::default(),
+            )
         };
         let flat = row(r#"{"n":[1,"x",3],"m":"y"}"#, &["n", "m"]).unwrap();
         assert_eq!(flat.get("n[]"), Some(&json!([1, 3])), "{flat:?}");
@@ -10422,13 +10612,37 @@ mod tests {
         assert_eq!(canonical_ip("garbage"), None);
         let schema = Schema::new(vec![
             Field::new("ip", DataType::LargeUtf8, true),
-            Field::new("ip[]", DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))), true),
+            Field::new(
+                "ip[]",
+                DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))),
+                true,
+            ),
         ]);
-        let kept: HashMap<String, Kept> = [("ip".to_string(), Kept::Valid(Valid::Ip))].into_iter().collect();
-        let row = |doc: &str| conform_doc(doc, &Columns::of(&schema), &kept, &[], None, &[], &Indexed::default()).unwrap();
-        assert_eq!(row(r#"{"ip":"2001:DB8:0:0:0:0:0:2"}"#).get("ip"), Some(&json!("2001:db8::2")));
+        let kept: HashMap<String, Kept> = [("ip".to_string(), Kept::Valid(Valid::Ip))]
+            .into_iter()
+            .collect();
+        let row = |doc: &str| {
+            conform_doc(
+                doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                &[],
+                &Indexed::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            row(r#"{"ip":"2001:DB8:0:0:0:0:0:2"}"#).get("ip"),
+            Some(&json!("2001:db8::2"))
+        );
         let flat = row(r#"{"ip":["::ffff:10.0.0.7","2001:0db8::0002"]}"#);
-        assert_eq!(flat.get("ip[]"), Some(&json!(["10.0.0.7", "2001:db8::2"])), "{flat:?}");
+        assert_eq!(
+            flat.get("ip[]"),
+            Some(&json!(["10.0.0.7", "2001:db8::2"])),
+            "{flat:?}"
+        );
     }
 
     #[test]
@@ -10436,7 +10650,11 @@ mod tests {
         let schema = Schema::new(vec![
             Field::new("ip", DataType::LargeUtf8, true),
             Field::new("b", DataType::Int64, true),
-            Field::new("ip[]", DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))), true),
+            Field::new(
+                "ip[]",
+                DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))),
+                true,
+            ),
         ]);
         let kept: HashMap<String, Kept> = [
             ("ip".to_string(), Kept::Valid(Valid::Ip)),
@@ -10444,9 +10662,23 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let row = |doc: &str, ignored: &[&str]| conform_doc(doc, &Columns::of(&schema), &kept, &[], None, ignored, &Indexed::default());
+        let row = |doc: &str, ignored: &[&str]| {
+            conform_doc(
+                doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                ignored,
+                &Indexed::default(),
+            )
+        };
         let flat = row(r#"{"ip":["10.0.0.1","garbage","::1"]}"#, &["ip"]).unwrap();
-        assert_eq!(flat.get("ip[]"), Some(&json!(["10.0.0.1", "::1"])), "{flat:?}");
+        assert_eq!(
+            flat.get("ip[]"),
+            Some(&json!(["10.0.0.1", "::1"])),
+            "{flat:?}"
+        );
         let flat = row(r#"{"b":[1,300,-128]}"#, &["b"]).unwrap();
         assert_eq!(flat.get("b[]"), Some(&json!([1, -128])), "{flat:?}");
         let flat = row(r#"{"b":[300,-129]}"#, &["b"]).unwrap();
@@ -10473,7 +10705,11 @@ mod tests {
             Field::new("short", DataType::LargeUtf8, true),
             Field::new("long", DataType::LargeUtf8, true),
             Field::new("stored", DataType::LargeUtf8, true),
-            Field::new("short[]", DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))), true),
+            Field::new(
+                "short[]",
+                DataType::List(Arc::new(Field::new(LIST_ITEM, DataType::LargeUtf8, true))),
+                true,
+            ),
         ]);
         let kept: HashMap<String, Kept> = [
             ("short".to_string(), keyword(Some(5), Some(Terms::Postings))),
@@ -10482,7 +10718,17 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let row = |doc: String| conform_doc(&doc, &Columns::of(&schema), &kept, &[], None, &[], &Indexed::default());
+        let row = |doc: String| {
+            conform_doc(
+                &doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                &[],
+                &Indexed::default(),
+            )
+        };
         let flat = row(r#"{"short":"abcdefgh"}"#.to_string()).unwrap();
         assert_eq!(flat.get("short"), Some(&Value::Null), "{flat:?}");
         let flat = row(r#"{"short":"abc"}"#.to_string()).unwrap();
@@ -10498,7 +10744,10 @@ mod tests {
         assert!(row(format!(r#"{{"long":"{at}"}}"#)).is_ok());
         let past = format!("{at}x");
         let why = row(format!(r#"{{"long":"{past}"}}"#)).unwrap_err();
-        assert!(why.contains("bytes can be at most 32766 in length; got 32767"), "{why}");
+        assert!(
+            why.contains("bytes can be at most 32766 in length; got 32767"),
+            "{why}"
+        );
         // A keyword that is neither indexed nor has doc values builds no term, so any length is kept.
         let flat = row(format!(r#"{{"stored":"{past}"}}"#)).unwrap();
         assert_eq!(flat.get("stored"), Some(&json!(past)), "{flat:?}");
@@ -10585,12 +10834,18 @@ mod tests {
         assert_eq!(flat.get("t"), Some(&json!(at)), "{flat:?}");
         for refused in [json!(past), json!(["short", past])] {
             let why = row(json!({ "t": refused })).unwrap_err();
-            assert!(why.starts_with(&format!("{IMMENSE_TERM}t.keyword\"")), "{why}");
+            assert!(
+                why.starts_with(&format!("{IMMENSE_TERM}t.keyword\"")),
+                "{why}"
+            );
             assert!(why.ends_with("got 32767"), "{why}");
         }
         // A multi-field with doc values but no index refuses it in Lucene's words for doc values.
         let why = row(json!({ "dv": past })).unwrap_err();
-        assert_eq!(why, "DocValuesField \"dv.raw\" is too large, must be <= 32766");
+        assert_eq!(
+            why,
+            "DocValuesField \"dv.raw\" is too large, must be <= 32766"
+        );
         // Past the multi-field's ignore_above, or with no terms, the value is kept whole.
         for field in ["dyn", "off", "plain"] {
             let flat = row(json!({ field: past })).unwrap();
@@ -10660,7 +10915,10 @@ mod tests {
 
         let past = "x".repeat(MAX_TERM_BYTES + 1);
         let why = keyword_row(mapping, json!({ "a": { "t": past } })).unwrap_err();
-        assert!(why.starts_with(&format!("{IMMENSE_TERM}a.t.keyword\"")), "{why}");
+        assert!(
+            why.starts_with(&format!("{IMMENSE_TERM}a.t.keyword\"")),
+            "{why}"
+        );
     }
 
     /// A value is past `ignore_above` when it is more than that many UTF-16
@@ -10719,14 +10977,21 @@ mod tests {
         assert!(grows.len() <= MAX_TERM_BYTES);
         for (field, named) in [("n", "n"), ("t", "t.keyword")] {
             let why = keyword_row(mapping, json!({ field: grows })).unwrap_err();
-            assert!(why.starts_with(&format!("{IMMENSE_TERM}{named}\"")), "{why}");
+            assert!(
+                why.starts_with(&format!("{IMMENSE_TERM}{named}\"")),
+                "{why}"
+            );
             assert!(why.contains("'[-30, -79, -91, -30, -79, -91,"), "{why}");
             assert!(why.ends_with("got 36000"), "{why}");
         }
         let shrinks = "\u{212A}".repeat(11_000);
         assert!(shrinks.len() > MAX_TERM_BYTES);
         let flat = keyword_row(mapping, json!({ "n": shrinks })).unwrap();
-        assert_eq!(flat.get("n"), Some(&json!(shrinks)), "the column keeps the value as written");
+        assert_eq!(
+            flat.get("n"),
+            Some(&json!(shrinks)),
+            "the column keeps the value as written"
+        );
         assert_eq!(lowercase("İK"), "ik");
         // Another normalizer is not applied: the value as written is the term.
         assert!(keyword_row(mapping, json!({ "custom": grows })).is_ok());
@@ -10762,10 +11027,16 @@ mod tests {
         assert_eq!(check(h, &stored), "");
         let why = check(h, &indexed);
         assert!(why.contains("immense term in field=\"indexed\""), "{why}");
-        assert!(why.contains("bytes can be at most 32766 in length; got 32767"), "{why}");
+        assert!(
+            why.contains("bytes can be at most 32766 in length; got 32767"),
+            "{why}"
+        );
         // Lucene refuses a value too long for doc values in words of its own.
         let why = check(h, &doc_values_only);
-        assert_eq!(why, "DocValuesField \"doc_values_only\" is too large, must be <= 32766");
+        assert_eq!(
+            why,
+            "DocValuesField \"doc_values_only\" is too large, must be <= 32766"
+        );
 
         let out = index(
             h,
@@ -11159,8 +11430,16 @@ mod tests {
                 let mut rows: Vec<Map<String, Value>> = docs
                     .iter()
                     .map(|(id, src)| {
-                        let mut flat =
-                            conform_doc(src, &Columns::of(&schema), &conn.kept("bench"), &[], None, &[], &Indexed::default()).unwrap();
+                        let mut flat = conform_doc(
+                            src,
+                            &Columns::of(&schema),
+                            &conn.kept("bench"),
+                            &[],
+                            None,
+                            &[],
+                            &Indexed::default(),
+                        )
+                        .unwrap();
                         flat.insert(OSID.into(), Value::String(id.clone()));
                         flat.insert(SOURCE.into(), Value::String(src.clone()));
                         flat
@@ -11713,7 +11992,10 @@ mod tests {
         let h = open_logs();
         let value = |i: usize| format!("{i:03}{}", "v".repeat(SHORT_VALUE_BYTES - 3));
         let doc = |n: usize| json!({ "level": (0..n).map(value).collect::<Vec<_>>() }).to_string();
-        let joined = (0..MANY_VALUES).map(value).collect::<Vec<_>>().join(MULTI_VALUE_SEPARATOR);
+        let joined = (0..MANY_VALUES)
+            .map(value)
+            .collect::<Vec<_>>()
+            .join(MULTI_VALUE_SEPARATOR);
         assert!(joined.len() > MAX_TERM_BYTES, "premise: {}", joined.len());
         assert_eq!(check(h, &doc(MANY_VALUES)), "");
         // The direct append (proxy mode's) and the prepared one (default mode's).
@@ -12010,10 +12292,17 @@ mod tests {
         let out = index(h, &[("v0", r#"{"level":"info","status":1}"#)]);
         assert_eq!(out["ok"], 1, "{out}");
         let first = prepared(h, &[("v1", r#"{"level":"info","status":2}"#)]);
-        let second = prepared(h, &[("v2", r#"{"level":"info","status":3,"osver":"mine"}"#)]);
+        let second = prepared(
+            h,
+            &[("v2", r#"{"level":"info","status":3,"osver":"mine"}"#)],
+        );
         let out = append_with_versions(h, &[first, second], &[], &[7, 8], &[1, 4]);
         assert_eq!(out["ok"], 2, "{out}");
-        assert!(get_doc(h, "v0").get("version").is_none(), "{}", get_doc(h, "v0"));
+        assert!(
+            get_doc(h, "v0").get("version").is_none(),
+            "{}",
+            get_doc(h, "v0")
+        );
         assert_eq!(get_doc(h, "v1")["version"], 1, "{}", get_doc(h, "v1"));
         assert_eq!(get_doc(h, "v2")["version"], 4, "{}", get_doc(h, "v2"));
         // The document's own `osver` field stays out of the column, which keeps the version.
@@ -12023,7 +12312,11 @@ mod tests {
         let out = append_with_versions(h, &[replacing], &["v1"], &[9], &[2]);
         assert_eq!(out["ok"], 1, "{out}");
         let doc = get_doc(h, "v1");
-        assert_eq!((doc["seq"].clone(), doc["version"].clone()), (json!(9), json!(2)), "{doc}");
+        assert_eq!(
+            (doc["seq"].clone(), doc["version"].clone()),
+            (json!(9), json!(2)),
+            "{doc}"
+        );
         // A count of versions that does not match the documents writes nothing.
         let miscounted = prepared(h, &[("v3", r#"{"level":"info","status":5}"#)]);
         let out = append_with_versions(h, &[miscounted], &[], &[10], &[3, 4]);
@@ -13131,7 +13424,10 @@ mod tests {
         let out = append_replacing(h, prepared(h, &[("a", &doc)]), &[]);
         assert_all_for_a_later_try(&out, 1);
         let reason = out["failed"][0]["reason"].as_str().unwrap_or_default();
-        assert!(reason.contains("handle did not know column `ratios`"), "{reason}");
+        assert!(
+            reason.contains("handle did not know column `ratios`"),
+            "{reason}"
+        );
         let out = append_replacing(h, prepared(h, &[("a", &doc)]), &[]);
         assert_eq!(out["ok"], 1, "{out}");
         assert_eq!(state.lock().unwrap().landed, ["a"]);
@@ -13900,7 +14196,11 @@ mod tests {
         let failure = check_instance_metadata(&base, SHORT_WAIT).unwrap_err();
         assert!(failure.reason.contains("no AWS credentials"), "{failure:?}");
         assert!(!failure.permanent, "the service can come back: {failure:?}");
-        assert!(started.elapsed() < SHORT_WAIT * 3, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < SHORT_WAIT * 3,
+            "{:?}",
+            started.elapsed()
+        );
 
         let answering = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", answering.local_addr().unwrap());
@@ -14214,7 +14514,17 @@ mod tests {
 
         let schema = Schema::new(vec![Field::new("message", DataType::LargeUtf8, true)]);
         let kept = HashMap::new();
-        let check = |doc: &str| conform_doc(doc, &Columns::of(&schema), &kept, &[], Some("@timestamp"), &[], &Indexed::default());
+        let check = |doc: &str| {
+            conform_doc(
+                doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                Some("@timestamp"),
+                &[],
+                &Indexed::default(),
+            )
+        };
         assert!(check(r#"{"@timestamp": "2023-01-01T00:00:01Z"}"#).is_ok());
         assert!(check(r#"{"@timestamp": ["2023-01-01T00:00:01Z", null]}"#).is_ok());
         for doc in [
@@ -14224,7 +14534,16 @@ mod tests {
         ] {
             assert_eq!(check(doc), Err(no_timestamp("@timestamp")), "{doc}");
         }
-        assert!(conform_doc(r#"{"message": "m"}"#, &Columns::of(&schema), &kept, &[], None, &[], &Indexed::default()).is_ok());
+        assert!(conform_doc(
+            r#"{"message": "m"}"#,
+            &Columns::of(&schema),
+            &kept,
+            &[],
+            None,
+            &[],
+            &Indexed::default()
+        )
+        .is_ok());
     }
 
     /// A write the hosted service could not take is not split into halves:
@@ -14466,7 +14785,18 @@ mod tests {
 
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
+            infino_append_prepared(
+                h,
+                name.as_ptr(),
+                &p,
+                1,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+            )
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");
@@ -14558,7 +14888,12 @@ mod tests {
 
     /// `failed` reports exactly the documents `expected` names, each not
     /// taken, not permanent, under `status` and a reason that holds `says`.
-    fn assert_not_written(failed: &[Value], expected: std::ops::Range<u64>, status: u16, says: &str) {
+    fn assert_not_written(
+        failed: &[Value],
+        expected: std::ops::Range<u64>,
+        status: u16,
+        says: &str,
+    ) {
         let mut seen: Vec<u64> = failed.iter().filter_map(|f| f["i"].as_u64()).collect();
         seen.sort_unstable();
         assert_eq!(seen, expected.collect::<Vec<_>>(), "{failed:?}");
@@ -14573,7 +14908,12 @@ mod tests {
     /// `failed` reports exactly the documents `expected` names under status
     /// 429 and the service's reason.
     fn assert_rate_limited(failed: &[Value], expected: std::ops::Range<u64>) {
-        assert_not_written(failed, expected, STATUS_TOO_MANY_REQUESTS, "server returned 429");
+        assert_not_written(
+            failed,
+            expected,
+            STATUS_TOO_MANY_REQUESTS,
+            "server returned 429",
+        );
     }
 
     /// `failed` reports exactly the documents `expected` names under status
@@ -14595,7 +14935,10 @@ mod tests {
         let overloaded = InfinoError::Backend("append: server returned 529: overloaded".into());
         assert!(rate_limited(&overloaded));
         assert!(ends_the_write(&overloaded));
-        assert_eq!(engine_error_value(&overloaded)["status"], STATUS_TOO_MANY_REQUESTS);
+        assert_eq!(
+            engine_error_value(&overloaded)["status"],
+            STATUS_TOO_MANY_REQUESTS
+        );
         assert_eq!(untried_status(&overloaded), Some(STATUS_TOO_MANY_REQUESTS));
         let unavailable = InfinoError::Unavailable("append: server returned 503: x".into());
         assert!(!rate_limited(&unavailable));
@@ -14665,9 +15008,13 @@ mod tests {
         let out = write_checked(&rows, &mut failed, &|_| {
             calls.set(calls.get() + 1);
             match calls.get() {
-                1 => Err(InfinoError::Backend("append: server returned 400: failing".into())),
+                1 => Err(InfinoError::Backend(
+                    "append: server returned 400: failing".into(),
+                )),
                 2 => Ok(()),
-                _ => Err(InfinoError::Unavailable("append: transport error: timed out".into())),
+                _ => Err(InfinoError::Unavailable(
+                    "append: transport error: timed out".into(),
+                )),
             }
         });
         assert!(matches!(&out, Err(InfinoError::Unavailable(_))), "{out:?}");
@@ -14735,7 +15082,18 @@ mod tests {
         let append = |h: *mut Bridge| -> Value {
             let p = prepare_logs(h, &ids);
             let out = take(unsafe {
-                infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
+                infino_append_prepared(
+                    h,
+                    name.as_ptr(),
+                    &p,
+                    1,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                )
             });
             serde_json::from_str(&out).unwrap()
         };
@@ -14780,11 +15138,26 @@ mod tests {
     fn an_append_unanswered_partway_answers_503_only_for_what_it_did_not_write() {
         let name = c("logs");
         let ids = ["a", "b", "c", "d"];
-        let (h, appends) =
-            appends_answered(&[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, SERVICE_UNAVAILABLE]);
+        let (h, appends) = appends_answered(&[
+            STATUS_BAD_REQUEST,
+            STATUS_BAD_REQUEST,
+            200,
+            SERVICE_UNAVAILABLE,
+        ]);
         let p = prepare_logs(h, &ids);
         let out = take(unsafe {
-            infino_append_prepared(h, name.as_ptr(), &p, 1, ptr::null(), 0, ptr::null(), 0, ptr::null(), 0)
+            infino_append_prepared(
+                h,
+                name.as_ptr(),
+                &p,
+                1,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+            )
         });
         let out: Value = serde_json::from_str(&out).unwrap();
         assert!(out.get("error").is_none(), "{out}");
@@ -14875,15 +15248,26 @@ mod tests {
     #[test]
     fn an_unavailable_service_is_marked_whatever_its_status() {
         for (e, status) in [
-            (InfinoError::Unavailable("append: server returned 504: gateway timeout".into()), 504),
-            (InfinoError::Unavailable("append: server returned 502: bad gateway".into()), 502),
-            (InfinoError::Unavailable("append: transport error: timeout".into()), 503),
+            (
+                InfinoError::Unavailable("append: server returned 504: gateway timeout".into()),
+                504,
+            ),
+            (
+                InfinoError::Unavailable("append: server returned 502: bad gateway".into()),
+                502,
+            ),
+            (
+                InfinoError::Unavailable("append: transport error: timeout".into()),
+                503,
+            ),
         ] {
             let v = engine_error_value(&e);
             assert_eq!(v["unavailable"], true, "{v}");
             assert_eq!(v["status"], status, "{v}");
         }
-        let v = engine_error_value(&InfinoError::Backend("append: server returned 500: boom".into()));
+        let v = engine_error_value(&InfinoError::Backend(
+            "append: server returned 500: boom".into(),
+        ));
         assert!(v.get("unavailable").is_none(), "{v}");
         assert_eq!(v["status"], 500, "{v}");
     }
@@ -14926,7 +15310,17 @@ mod tests {
             ),
         ]);
         let source = r#"{"status": 200.7, "t": "25/Nov/2026:09:30:00 +0100", "t3": "1795595400", "gone": null}"#;
-        let check = |doc: &str| conform_doc(doc, &Columns::of(&schema), &kept, &[], None, &[], &Indexed::default());
+        let check = |doc: &str| {
+            conform_doc(
+                doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                &[],
+                &Indexed::default(),
+            )
+        };
         let refused = check(source).unwrap_err();
         assert!(
             refused.contains("fractional") || refused.contains("failed to parse date"),
@@ -14969,13 +15363,31 @@ mod tests {
             "t".to_string(),
             Kept::Date(DateFormat::parse_all("dd/MMM/yyyy:HH:mm:ss Z")),
         )]);
-        let row = |doc: String, ignored: &[&str]| conform_doc(&doc, &Columns::of(&schema), &kept, &[], None, ignored, &Indexed::default());
+        let row = |doc: String, ignored: &[&str]| {
+            conform_doc(
+                &doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                ignored,
+                &Indexed::default(),
+            )
+        };
 
         let source = r#"{"n": [1, 2.5, "x"], "t": ["25/Nov/2026:09:30:00 +0100", "never"]}"#;
         let values = r#"{"n": [1, 2], "t": [1795595400000]}"#;
         let flat = row(format!("{source}{MAPPED_VALUES}{values}"), &["n", "t"]).unwrap();
-        assert_eq!(flat.get(&format!("n{LIST_SUFFIX}")), Some(&json!([1, 2])), "{flat:?}");
-        assert_eq!(flat.get("t"), Some(&json!(1_795_595_400_000i64)), "{flat:?}");
+        assert_eq!(
+            flat.get(&format!("n{LIST_SUFFIX}")),
+            Some(&json!([1, 2])),
+            "{flat:?}"
+        );
+        assert_eq!(
+            flat.get("t"),
+            Some(&json!(1_795_595_400_000i64)),
+            "{flat:?}"
+        );
         // Without the mapper's values, only what the column reads by itself is kept.
         let flat = row(source.to_string(), &["n", "t"]).unwrap();
         assert_eq!(flat.get("n"), Some(&json!(1)), "{flat:?}");
@@ -15010,7 +15422,10 @@ mod tests {
             "body": {"type": "object", "enabled": false, "properties": {"a": {"type": "long"}}},
             "n": {"type": "long"}
         }}));
-        assert_eq!(fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["n"]);
+        assert_eq!(
+            fields.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["n"]
+        );
 
         // As OpenSearch hands a mapping over: wrapped, its flags as strings.
         let loose = Indexed::of(&json!({"_doc": {"dynamic": "false", "properties": {
@@ -15031,11 +15446,15 @@ mod tests {
         // `enabled: false` at the root: the whole document is source only.
         let root = Indexed::of(&json!({"mappings": {"enabled": false}}));
         assert!(!root.indexes("anything") && !root.indexes("a.b"));
-        assert!(mapped_fields(&json!({"enabled": false, "properties": {"n": {"type": "long"}}})).is_empty());
+        assert!(
+            mapped_fields(&json!({"enabled": false, "properties": {"n": {"type": "long"}}}))
+                .is_empty()
+        );
 
         // A mapping that leaves nothing out looks at no row; a strict one
         // refuses a new field before it is written, so it reads as indexed.
-        let plain = Indexed::of(&json!({"dynamic": "strict", "properties": {"n": {"type": "long"}}}));
+        let plain =
+            Indexed::of(&json!({"dynamic": "strict", "properties": {"n": {"type": "long"}}}));
         assert!(!plain.acts);
         assert!(!Indexed::default().acts && Indexed::default().indexes("x.y"));
         // The template-aware settings: a field no template maps is left out
@@ -15050,7 +15469,8 @@ mod tests {
         assert!(templated.indexes("strict.new"));
         assert_eq!(mapping_flag(Some(&json!("runtime"))), None);
         // A property spelled with a dot matches as one name.
-        let dotted = Indexed::of(&json!({"dynamic": false, "properties": {"a.b": {"type": "long"}}}));
+        let dotted =
+            Indexed::of(&json!({"dynamic": false, "properties": {"a.b": {"type": "long"}}}));
         assert!(dotted.indexes("a.b") && !dotted.indexes("a.c"));
     }
 
@@ -15068,7 +15488,10 @@ mod tests {
         // Written before the rule: a document typed `body.a` as a number.
         let out = ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#);
         assert!(out.contains("\"created\":true"), "{out}");
-        assert_eq!(index(h, &[("old", r#"{"tag":"o","body":{"a":1}}"#)])["ok"], 1);
+        assert_eq!(
+            index(h, &[("old", r#"{"tag":"o","body":{"a":1}}"#)])["ok"],
+            1
+        );
         let schema = || bridge.conn.open_table("logs").unwrap().schema();
         assert!(schema().field_with_name("body.a").is_ok());
 
@@ -15077,9 +15500,15 @@ mod tests {
         let out = ensure(h, mapping);
         assert!(out.contains("\"created\":false"), "{out}");
         let docs = [
-            ("d0", r#"{"tag":"a","body":{"a":"now a string"},"data":{"x":1}}"#),
+            (
+                "d0",
+                r#"{"tag":"a","body":{"a":"now a string"},"data":{"x":1}}"#,
+            ),
             ("d1", r#"{"tag":"b","body":"text","data":"text"}"#),
-            ("d2", r#"{"tag":"c","body":[1,"x",{"a":"y"}],"data":[[1,2],[3]]}"#),
+            (
+                "d2",
+                r#"{"tag":"c","body":[1,"x",{"a":"y"}],"data":[[1,2],[3]]}"#,
+            ),
             ("d3", r#"{"tag":"d","body":7,"data":{"x":{"y":[true]}}}"#),
         ];
         for (id, doc) in docs {
@@ -15089,7 +15518,10 @@ mod tests {
         }
         let schema = schema();
         for column in ["body", "data", "data.x", "body.a[]", "data[]"] {
-            assert!(schema.field_with_name(column).is_err(), "{column}: {schema:?}");
+            assert!(
+                schema.field_with_name(column).is_err(),
+                "{column}: {schema:?}"
+            );
         }
         for (id, doc) in docs {
             assert_eq!(get(h, id), doc, "{id}");
@@ -15134,7 +15566,10 @@ mod tests {
     fn a_put_mapping_gives_a_left_out_field_its_column() {
         let h = open_storage();
         let bridge = bridge_ref(h).unwrap();
-        let out = ensure(h, r#"{"dynamic":false,"properties":{"tag":{"type":"keyword"}}}"#);
+        let out = ensure(
+            h,
+            r#"{"dynamic":false,"properties":{"tag":{"type":"keyword"}}}"#,
+        );
         assert!(out.contains("\"created\":true"), "{out}");
         let before = r#"{"tag":"a","note":"left out"}"#;
         assert_eq!(index(h, &[("n1", before)])["ok"], 1);
@@ -15147,7 +15582,10 @@ mod tests {
         );
         assert!(out.contains("\"created\":false"), "{out}");
         assert!(schema().field_with_name("note").is_ok());
-        assert_eq!(index(h, &[("n2", r#"{"tag":"b","note":"mapped"}"#)])["ok"], 1);
+        assert_eq!(
+            index(h, &[("n2", r#"{"tag":"b","note":"mapped"}"#)])["ok"],
+            1
+        );
         let rows = sql(h, "SELECT osid, note FROM logs ORDER BY osid");
         assert!(rows[0]["note"].is_null(), "{rows}");
         assert_eq!(rows[1]["note"], "mapped", "{rows}");
@@ -15168,8 +15606,14 @@ mod tests {
         );
         assert!(out.contains("\"created\":true"), "{out}");
         let docs = [
-            ("a", r#"{"items":[{"name":"x","extra":1},{"name":"y","extra":"s"}]}"#),
-            ("b", r#"{"items":[{"name":"z","extra":{"deep":[1]}},{"extra":[[1],[2]]}]}"#),
+            (
+                "a",
+                r#"{"items":[{"name":"x","extra":1},{"name":"y","extra":"s"}]}"#,
+            ),
+            (
+                "b",
+                r#"{"items":[{"name":"z","extra":{"deep":[1]}},{"extra":[[1],[2]]}]}"#,
+            ),
             ("c", r#"{"items":{"name":"w","extra":[{"k":true}]}}"#),
         ];
         for (id, doc) in docs {
@@ -15178,7 +15622,10 @@ mod tests {
         }
         let schema = bridge.conn.open_table("logs").unwrap().schema();
         assert!(
-            schema.fields().iter().all(|f| !f.name().starts_with("items.extra")),
+            schema
+                .fields()
+                .iter()
+                .all(|f| !f.name().starts_with("items.extra")),
             "{schema:?}"
         );
         for (id, doc) in docs {
@@ -15201,8 +15648,14 @@ mod tests {
         let bridge = bridge_ref(h).unwrap();
         let out = ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#);
         assert!(out.contains("\"created\":true"), "{out}");
-        assert_eq!(index(h, &[("old", r#"{"tag":"o","data":"text"}"#)])["ok"], 1);
-        let out = ensure(h, r#"{"dynamic":false,"properties":{"tag":{"type":"keyword"}}}"#);
+        assert_eq!(
+            index(h, &[("old", r#"{"tag":"o","data":"text"}"#)])["ok"],
+            1
+        );
+        let out = ensure(
+            h,
+            r#"{"dynamic":false,"properties":{"tag":{"type":"keyword"}}}"#,
+        );
         assert!(out.contains("\"created\":false"), "{out}");
         let doc = r#"{"tag":"n","data":{"x":1}}"#;
         assert_eq!(check(h, doc), "");
@@ -15235,8 +15688,14 @@ mod tests {
         assert!(out.contains("\"created\":true"), "{out}");
         let docs = [
             ("a", r#"{"tag":"a","loc":[1.5,2.5],"area":"POINT (1 2)"}"#),
-            ("b", r#"{"tag":"b","loc":{"lat":1,"lon":2},"area":{"type":"point","coordinates":[1,2]}}"#),
-            ("c", r#"{"tag":"c","loc":"40,-70","area":{"type":"linestring","coordinates":[[1,2],[3,4]]}}"#),
+            (
+                "b",
+                r#"{"tag":"b","loc":{"lat":1,"lon":2},"area":{"type":"point","coordinates":[1,2]}}"#,
+            ),
+            (
+                "c",
+                r#"{"tag":"c","loc":"40,-70","area":{"type":"linestring","coordinates":[[1,2],[3,4]]}}"#,
+            ),
             ("d", r#"{"tag":"d","loc":[[1,2],{"lat":3,"lon":4}]}"#),
             ("e", r#"{"tag":"e","loc":null,"area":[]}"#),
             ("f", r#"{"tag":"f","loc":[null],"area":[null]}"#),
@@ -15252,9 +15711,21 @@ mod tests {
         let schema = bridge.conn.open_table("logs").unwrap().schema();
         for column in ["loc", "area"] {
             let f = schema.field_with_name(column).unwrap();
-            assert!(matches!(f.data_type(), DataType::LargeUtf8 | DataType::Utf8 | DataType::Utf8View), "{f:?}");
+            assert!(
+                matches!(
+                    f.data_type(),
+                    DataType::LargeUtf8 | DataType::Utf8 | DataType::Utf8View
+                ),
+                "{f:?}"
+            );
         }
-        assert!(schema.fields().iter().all(|f| !f.name().starts_with("loc.")), "{schema:?}");
+        assert!(
+            schema
+                .fields()
+                .iter()
+                .all(|f| !f.name().starts_with("loc.")),
+            "{schema:?}"
+        );
         let rows = sql(h, "SELECT osid, loc, area FROM logs ORDER BY osid");
         assert_eq!(rows[0]["loc"], "[1.5,2.5]", "{rows}");
         assert_eq!(rows[1]["loc"], r#"{"lat":1,"lon":2}"#, "{rows}");
@@ -15280,8 +15751,13 @@ mod tests {
 
         // Written before: `loc` typed as a list of numbers by an earlier document.
         let h = open_storage();
-        assert!(ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#).contains("\"created\":true"));
-        assert_eq!(index(h, &[("old", r#"{"tag":"o","loc":[1.5,2.5]}"#)])["ok"], 1);
+        assert!(
+            ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#).contains("\"created\":true")
+        );
+        assert_eq!(
+            index(h, &[("old", r#"{"tag":"o","loc":[1.5,2.5]}"#)])["ok"],
+            1
+        );
         assert!(ensure(h, mapping).contains("\"created\":false"));
         let doc = r#"{"tag":"n","loc":{"lat":1,"lon":2}}"#;
         assert_eq!(check(h, doc), "");
@@ -15302,18 +15778,50 @@ mod tests {
         let mapping = r#"{"properties":{"r":{"type":"long_range"},"d":{"type":"date_range"},"ip":{"type":"ip_range"},"o":{"properties":{"r":{"type":"integer_range"}}}}}"#;
         assert!(ensure(h, mapping).contains("\"created\":true"));
         let docs = [
-            ("a", r#"{"r":{"gte":1,"lt":5},"d":{"gte":"2016-01-01","lt":"2016-01-02"},"ip":"10.0.0.0/8"}"#),
-            ("b", r#"{"r":[{"gt":7},{"lte":-3}],"ip":{"gte":"10.0.0.1"}}"#),
-            ("c", r#"{"r":null,"o":[{"r":{"gte":2,"lte":3}},{"r":{"gte":9,"lte":9}}]}"#),
+            (
+                "a",
+                r#"{"r":{"gte":1,"lt":5},"d":{"gte":"2016-01-01","lt":"2016-01-02"},"ip":"10.0.0.0/8"}"#,
+            ),
+            (
+                "b",
+                r#"{"r":[{"gt":7},{"lte":-3}],"ip":{"gte":"10.0.0.1"}}"#,
+            ),
+            (
+                "c",
+                r#"{"r":null,"o":[{"r":{"gte":2,"lte":3}},{"r":{"gte":9,"lte":9}}]}"#,
+            ),
         ];
         assert_eq!(index(h, &docs)["ok"], 3);
         assert_eq!(get(h, "a"), docs[0].1);
-        let names: Vec<String> = columns(h).as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
-        assert!(!names.iter().any(|n| n == "ip" || n.starts_with("ip.")), "{names:?}");
-        assert!(!names.iter().any(|n| n == "r" || n == "r.gte" || n == "r.gt"), "{names:?}");
-        let rows = sql(h, r#"SELECT osid, "r.from", "r.to" FROM logs ORDER BY osid"#);
-        assert_eq!((&rows[0]["r.from"], &rows[0]["r.to"]), (&json!(1), &json!(4)), "{rows}");
-        assert!(rows[1]["r.from"].is_null() && rows[2]["r.from"].is_null(), "{rows}");
+        let names: Vec<String> = columns(h)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "ip" || n.starts_with("ip.")),
+            "{names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "r" || n == "r.gte" || n == "r.gt"),
+            "{names:?}"
+        );
+        let rows = sql(
+            h,
+            r#"SELECT osid, "r.from", "r.to" FROM logs ORDER BY osid"#,
+        );
+        assert_eq!(
+            (&rows[0]["r.from"], &rows[0]["r.to"]),
+            (&json!(1), &json!(4)),
+            "{rows}"
+        );
+        assert!(
+            rows[1]["r.from"].is_null() && rows[2]["r.from"].is_null(),
+            "{rows}"
+        );
         let dates = sql(
             h,
             r#"SELECT osid FROM logs WHERE "d.from" = arrow_cast(1451606400000, 'Timestamp(Millisecond, Some("UTC"))') AND "d.to" = arrow_cast(1451692799999, 'Timestamp(Millisecond, Some("UTC"))')"#,
@@ -15324,21 +15832,34 @@ mod tests {
             h,
             r#"SELECT osid, unnest("r.from[]") AS l, unnest("r.to[]") AS u FROM logs WHERE "r.from[]" IS NOT NULL ORDER BY l"#,
         );
-        assert_eq!(pairs, json!([{"osid": "b", "l": i64::MIN, "u": -3}, {"osid": "b", "l": 8, "u": i64::MAX}]));
+        assert_eq!(
+            pairs,
+            json!([{"osid": "b", "l": i64::MIN, "u": -3}, {"osid": "b", "l": 8, "u": i64::MAX}])
+        );
         let nested = sql(
             h,
             r#"SELECT osid, unnest("o.r.from[]") AS l, unnest("o.r.to[]") AS u FROM logs WHERE "o.r.from[]" IS NOT NULL ORDER BY l"#,
         );
-        assert_eq!(nested, json!([{"osid": "c", "l": 2, "u": 3}, {"osid": "c", "l": 9, "u": 9}]));
+        assert_eq!(
+            nested,
+            json!([{"osid": "c", "l": 2, "u": 3}, {"osid": "c", "l": 9, "u": 9}])
+        );
         // A value from each step between a range's ends, as a histogram reads one.
         let steps = sql(
             h,
             r#"SELECT unnest(generate_series(0, CAST(CEIL((CAST("r.to" AS DOUBLE) - CAST("r.from" AS DOUBLE)) / 2.0) AS BIGINT))) AS i FROM logs WHERE "r.from" IS NOT NULL"#,
         );
         assert_eq!(steps, json!([{"i": 0}, {"i": 1}, {"i": 2}]));
-        assert!(check(h, r#"{"r":{"gt":5,"lt":6}}"#).ends_with("min value (6) is greater than max value (5)"));
-        assert_eq!(check(h, r#"{"r":{"from":1}}"#), "error parsing field [r], with unknown parameter [from]");
-        assert_eq!(check(h, r#"{"r":5}"#), "error parsing field [r], expected an object but got r");
+        assert!(check(h, r#"{"r":{"gt":5,"lt":6}}"#)
+            .ends_with("min value (6) is greater than max value (5)"));
+        assert_eq!(
+            check(h, r#"{"r":{"from":1}}"#),
+            "error parsing field [r], with unknown parameter [from]"
+        );
+        assert_eq!(
+            check(h, r#"{"r":5}"#),
+            "error parsing field [r], expected an object but got r"
+        );
         assert!(check(h, r#"{"d":{"gte":"not a date"}}"#).contains("failed to parse date field"));
         assert_eq!(check(h, r#"{"ip":"bad"}"#), "");
         close(h);
@@ -15350,10 +15871,21 @@ mod tests {
     #[test]
     fn a_range_field_keeps_the_ranges_the_mapper_read() {
         let h = open_storage();
-        assert!(ensure(h, r#"{"properties":{"d":{"type":"date_range","format":"yyyy-MM-dd"}}}"#).contains("\"created\":true"));
+        assert!(ensure(
+            h,
+            r#"{"properties":{"d":{"type":"date_range","format":"yyyy-MM-dd"}}}"#
+        )
+        .contains("\"created\":true"));
         let doc = r#"{"d":[{"gte":"2016-01-01","lt":"2016-01-03"},{"gte":"2016-02-01||+1d"}]}"#;
-        assert!(check(h, doc).contains("failed to parse date field"), "{}", check(h, doc));
-        let framed = format!("{doc}\u{1e}{}", r#"{"d":[1451606400000,1451779199999,1454371200000,9223372036854775807]}"#);
+        assert!(
+            check(h, doc).contains("failed to parse date field"),
+            "{}",
+            check(h, doc)
+        );
+        let framed = format!(
+            "{doc}\u{1e}{}",
+            r#"{"d":[1451606400000,1451779199999,1454371200000,9223372036854775807]}"#
+        );
         assert_eq!(check(h, &framed), "");
         assert_eq!(index(h, &[("a", &framed)])["ok"], 1);
         assert_eq!(get(h, "a"), doc);
@@ -15361,7 +15893,10 @@ mod tests {
             h,
             r#"SELECT arrow_cast(l, 'Int64') AS l, arrow_cast(u, 'Int64') AS u FROM (SELECT unnest("d.from[]") AS l, unnest("d.to[]") AS u FROM logs) ORDER BY l"#,
         );
-        assert_eq!(rows, json!([{"l": 1451606400000_i64, "u": 1451779199999_i64}, {"l": 1454371200000_i64, "u": i64::MAX}]));
+        assert_eq!(
+            rows,
+            json!([{"l": 1451606400000_i64, "u": 1451779199999_i64}, {"l": 1454371200000_i64, "u": i64::MAX}])
+        );
         close(h);
     }
 
@@ -15406,7 +15941,11 @@ mod tests {
             } else {
                 r#"{"dynamic":false,"properties":{"k":{"type":"keyword"},"o":{"properties":{"r":{"type":"long_range"}}}}}"#
             };
-            assert!(ensure(h, mapping).contains("\"added\":0"), "{doc}: {}", ensure(h, mapping));
+            assert!(
+                ensure(h, mapping).contains("\"added\":0"),
+                "{doc}: {}",
+                ensure(h, mapping)
+            );
             assert!(range_columns(h, path).is_empty(), "{doc}: {}", columns(h));
             let later = r#"{"k":"c","r":{"gte":5},"o":{"r":{"gte":5}}}"#;
             assert_eq!(index(h, &[("c", later)])["ok"], 1);
@@ -15426,19 +15965,40 @@ mod tests {
     #[test]
     fn a_range_field_added_to_a_table_that_holds_rows_gains_its_columns() {
         let h = open_storage();
-        assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
+        assert!(
+            ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true")
+        );
         assert_eq!(index(h, &[("a", r#"{"k":"r"}"#)])["ok"], 1);
         let mapping = r#"{"properties":{"k":{"type":"keyword"},"r":{"type":"long_range"}}}"#;
-        assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
+        assert!(
+            ensure(h, mapping).contains("\"added\":2"),
+            "{}",
+            ensure(h, mapping)
+        );
         assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
-        assert_eq!(index(h, &[("b", r#"{"k":"b","r":{"gte":2,"lte":3}}"#)])["ok"], 1);
-        let rows = sql(h, r#"SELECT osid, "r.from" AS f, "r.to" AS t FROM logs ORDER BY osid"#);
-        assert_eq!(rows, json!([{"osid": "a", "f": null, "t": null}, {"osid": "b", "f": 2, "t": 3}]));
+        assert_eq!(
+            index(h, &[("b", r#"{"k":"b","r":{"gte":2,"lte":3}}"#)])["ok"],
+            1
+        );
+        let rows = sql(
+            h,
+            r#"SELECT osid, "r.from" AS f, "r.to" AS t FROM logs ORDER BY osid"#,
+        );
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "f": null, "t": null}, {"osid": "b", "f": 2, "t": 3}])
+        );
         close(h);
         // Declared before any row is written, the field gets its two columns.
         let h = open_storage();
-        assert!(ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true"));
-        assert!(ensure(h, mapping).contains("\"added\":2"), "{}", ensure(h, mapping));
+        assert!(
+            ensure(h, r#"{"properties":{"k":{"type":"keyword"}}}"#).contains("\"created\":true")
+        );
+        assert!(
+            ensure(h, mapping).contains("\"added\":2"),
+            "{}",
+            ensure(h, mapping)
+        );
         assert_eq!(range_columns(h, "r"), ["r.from", "r.to"]);
         close(h);
     }
@@ -15456,14 +16016,29 @@ mod tests {
         let waiting = r#"{"tag":"a","note":{"x":1}}"#;
         assert_eq!(check(h, waiting), "");
         // The flip lands before the commit.
-        assert!(ensure(h, r#"{"dynamic":true,"properties":{"tag":{"type":"keyword"}}}"#).contains("\"created\":false"));
+        assert!(ensure(
+            h,
+            r#"{"dynamic":true,"properties":{"tag":{"type":"keyword"}}}"#
+        )
+        .contains("\"created\":false"));
         assert_eq!(index(h, &[("a", waiting)])["ok"], 1);
         let schema = || bridge.conn.open_table("logs").unwrap().schema();
-        assert!(schema().fields().iter().all(|f| !f.name().starts_with("note")), "{:?}", schema());
+        assert!(
+            schema()
+                .fields()
+                .iter()
+                .all(|f| !f.name().starts_with("note")),
+            "{:?}",
+            schema()
+        );
         // Once the mapping maps the field, a later document fills its column.
-        let mapped = r#"{"dynamic":true,"properties":{"tag":{"type":"keyword"},"note":{"type":"keyword"}}}"#;
+        let mapped =
+            r#"{"dynamic":true,"properties":{"tag":{"type":"keyword"},"note":{"type":"keyword"}}}"#;
         assert!(ensure(h, mapped).contains("\"created\":false"));
-        assert_eq!(index(h, &[("b", r#"{"tag":"b","note":"mapped"}"#)])["ok"], 1);
+        assert_eq!(
+            index(h, &[("b", r#"{"tag":"b","note":"mapped"}"#)])["ok"],
+            1
+        );
         let rows = sql(h, "SELECT osid, note FROM logs ORDER BY osid");
         assert!(rows[0]["note"].is_null(), "{rows}");
         assert_eq!(rows[1]["note"], "mapped", "{rows}");

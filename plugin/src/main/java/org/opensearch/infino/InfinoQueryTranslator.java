@@ -5036,9 +5036,13 @@ final class InfinoQueryTranslator {
      * lowercase run of {@code [a-z0-9_]}. A character outside that run, or an
      * upper-case letter unless {@code caseInsensitive}, is in no token, so
      * nothing matches, as stock matches nothing against the lowercase terms.
+     * A token is never empty: a pattern of only {@code *}, or an empty
+     * prefix, matches a value holding at least one token, and an empty
+     * wildcard matches none, as no value indexes the empty term.
      */
     private static String patternTerm(Column c, String value, boolean wildcard, boolean caseInsensitive) {
         StringBuilder body = new StringBuilder();
+        boolean consumes = false;
         for (int i = 0; i < value.length(); i++) {
             char ch = value.charAt(i);
             if (wildcard && ch == '\\' && i + 1 < value.length()) {
@@ -5048,14 +5052,22 @@ final class InfinoQueryTranslator {
                 continue;
             } else if (wildcard && ch == '?') {
                 body.append(PATTERN_WORD);
+                consumes = true;
                 continue;
             }
             if (!InfinoPatternAnalyzer.word(ch) || (!caseInsensitive && ch >= 'A' && ch <= 'Z')) {
                 return NONE;
             }
             body.append(Character.toLowerCase(ch));
+            consumes = true;
         }
-        if (!wildcard) {
+        if (!consumes) {
+            if (wildcard && value.isEmpty()) {
+                return NONE;
+            }
+            body.setLength(0);
+            body.append(PATTERN_WORD).append('+');
+        } else if (!wildcard) {
             body.append(PATTERN_WORD).append('*');
         }
         String bounded = "(^|" + PATTERN_GAP + ")" + body + "($|" + PATTERN_GAP + ")";
