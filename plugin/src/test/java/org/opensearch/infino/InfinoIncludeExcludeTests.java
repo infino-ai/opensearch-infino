@@ -377,15 +377,16 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
     public void testManyAddressesAreOneList() {
         // An application lists a hundred addresses or more; stock sets no limit.
         List<String> addresses = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
         for (int i = 0; i < 1000; i++) {
             addresses.add("10.0." + (i / 256) + "." + (i % 256));
+            // 10.0.a.b is the IPv4-mapped address ::ffff:0a00:aabb, every one in the list in order.
+            keys.add(String.format(Locale.ROOT, "00000000000000000000ffff0a00%02x%02x", i / 256, i % 256));
         }
-        String list = "(" + InfinoIp.key("k") + ") IN ('" + InfinoIp.keyOf("10.0.0.0") + "', '" + InfinoIp.keyOf("10.0.0.1") + "', ";
         String include = test(Map.of("include", addresses), KeyType.IP).apply("k");
-        assertTrue(include, include.startsWith("(" + list));
-        assertFalse(include, include.contains(" OR "));
+        assertEquals("(" + keyIn(keys.toArray(String[]::new)) + ")", include);
         String exclude = test(Map.of("exclude", addresses), KeyType.IP).apply("k");
-        assertTrue(exclude, exclude.startsWith("(NOT " + list));
+        assertEquals("(NOT " + keyIn(keys.toArray(String[]::new)) + ")", exclude);
     }
 
     // ---- the key test ----
