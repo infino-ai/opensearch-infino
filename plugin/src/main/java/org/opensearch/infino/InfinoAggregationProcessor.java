@@ -2479,6 +2479,18 @@ public class InfinoAggregationProcessor {
             if (source.multi() && !leaves.hits().isEmpty()) {
                 throw new Unsupported("top hits under aggregation [" + b.getName() + "], which buckets " + source.label() + ", a field documents give several values, are not served");
             }
+            // A nested level's top hits are partitioned by this level's key too,
+            // over the documents themselves, where a script's values have no column.
+            if (source.multi() && source.values().derived()) {
+                for (BucketSpec c = child; c instanceof Grouped g; c = g.child) {
+                    if (!g.hits.isEmpty()) {
+                        throw new Unsupported(
+                            "top hits under aggregation [" + g.name() + "], nested under [" + b.getName() + "], which buckets each value " + source.label()
+                                + " returns, are not served"
+                        );
+                    }
+                }
+            }
         }
 
         /**

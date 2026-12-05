@@ -3,7 +3,8 @@
 # bucket, on a stock index, in proxy mode and in default mode, as an
 # application's address and address-and-port graphs read it. A list of
 # numbers is refused: stock keys a script's values as their text. So is a
-# list from a value script beside a field, which stock keys as the list's text.
+# list from a value script beside a field, which stock keys as the list's text,
+# and so are top hits under a level nested under a script returning a list.
 
 ---
 setup:
@@ -545,3 +546,44 @@ teardown:
   - length: { aggregations.t.buckets: 2 }
   - match: { aggregations.t.buckets.0.key: a_x }
   - match: { aggregations.t.buckets.1.key: b_x }
+
+---
+"Top hits nested under a script returning a list are refused, not read from the documents":
+  # Stock buckets each value, then g under it, with the documents' hits.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { u: { terms: { field: g, order: { _key: asc } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc, missing: _last } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.u.buckets.0.h.hits.hits.0._id: "1" }
+  - match: { aggregations.t.buckets.1.u.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.u.buckets.1.h.hits.hits.0._id: "3" }
+  - do:
+      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+  - do:
+      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+  # Top hits under a filter of each value read the bucket's documents, and are served.
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.f.h.hits.hits.0._id: "3" }
+  - match: { aggregations.t.buckets.1.f.h.hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.f.h.hits.hits.0._id: "3" }
+  - match: { aggregations.t.buckets.1.f.h.hits.hits.0._id: "3" }
