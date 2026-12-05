@@ -15,6 +15,7 @@ import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.metrics.InternalTopHits;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.StoredFieldsContext;
@@ -317,6 +318,40 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         SearchHit docValues = copiedAndFetched(List.of(field("target")), List.of(field("a")));
         assertEquals(List.of("x"), docValues.field("a").getValues());
         assertEquals(List.of("x"), docValues.field("target").getValues());
+    }
+
+    /** The one hit a {@code top_hits} shows of a row holding {@code raw}, under {@code access}, with {@code a} copying into {@code target}. */
+    private static SearchHit topHit(String raw, InfinoAccess access) {
+        TopHitsAggregationBuilder b = AggregationBuilders.topHits("top").docValueField("a").docValueField("target");
+        InternalTopHits top = (InternalTopHits) InfinoSearch.topHits(
+            b,
+            0,
+            1,
+            List.of(),
+            null,
+            List.of(field("a"), field("target")),
+            List.of(),
+            Map.of(),
+            access,
+            Map.of("a", List.of("target")),
+            List.of(Map.of(InfinoQueryTranslator.OSID, "d", InfinoQueryTranslator.SOURCE, raw)),
+            1,
+            null
+        );
+        return top.getHits().getAt(0);
+    }
+
+    public void testATopHitShowsTheCopiedDocValuesAsAHitDoes() {
+        // A source holding a alone: the target's doc values hold the copy, as on a page's hit.
+        SearchHit h = topHit("{\"a\":\"x\"}", InfinoAccess.NONE);
+        assertEquals(List.of("x"), h.field("a").getValues());
+        assertEquals(List.of("x"), h.field("target").getValues());
+        // The target's own value beside the copy, and the target's own rules over both.
+        assertEquals(List.of("x", "y"), topHit("{\"a\":\"x\",\"target\":\"y\"}", InfinoAccess.NONE).field("target").getValues());
+        assertNull(topHit("{\"a\":\"x\",\"target\":\"y\"}", new InfinoAccess(null, f -> f.equals("a"), null)).field("target"));
+        SearchHit hiddenA = topHit("{\"a\":\"x\"}", new InfinoAccess(null, f -> f.equals("target"), null));
+        assertNull(hiddenA.field("a"));
+        assertEquals(List.of("x"), hiddenA.field("target").getValues());
     }
 
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {

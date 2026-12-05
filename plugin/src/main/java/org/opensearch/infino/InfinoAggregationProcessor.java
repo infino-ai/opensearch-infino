@@ -2140,6 +2140,8 @@ public class InfinoAggregationProcessor {
         final List<FieldAndFormat> fetchFields;
         final Map<String, Column> cols;
         final InfinoAccess access;
+        /** Each field's {@code copy_to} targets, by its path: the doc values a hit shows of a target hold the copies. */
+        final Map<String, List<String>> copies;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -2148,7 +2150,8 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> docValueFields,
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
-            InfinoAccess access
+            InfinoAccess access,
+            Map<String, List<String>> copies
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -2159,6 +2162,7 @@ public class InfinoAggregationProcessor {
             this.fetchFields = fetchFields;
             this.cols = cols;
             this.access = access;
+            this.copies = copies;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -2186,7 +2190,8 @@ public class InfinoAggregationProcessor {
                 InfinoSearch.requestedFields(b.docValueFields(), null),
                 InfinoSearch.requestedFields(null, b.fetchFields()),
                 cols,
-                access
+                access,
+                InfinoNative.copies(table)
             );
         }
 
@@ -2226,6 +2231,7 @@ public class InfinoAggregationProcessor {
                 fetchFields,
                 cols,
                 access,
+                copies,
                 rows,
                 bucketCount,
                 index

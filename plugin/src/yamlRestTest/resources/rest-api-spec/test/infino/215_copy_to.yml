@@ -576,6 +576,18 @@ teardown:
   - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
 
 ---
+"docvalue_fields on a target in a top_hits hit gives the copied values":
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "size": 0, "aggs": {"top": {"top_hits": {"size": 1, "_source": false, "docvalue_fields": ["kall", "nall"]}}}} } }
+  - match: { aggregations.top.hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - match: { aggregations.top.hits.hits.0.fields.nall: [ 42 ] }
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "size": 0, "aggs": {"top": {"top_hits": {"size": 1, "_source": false, "docvalue_fields": ["kall", "nall"]}}}} } }
+  - match: { aggregations.top.hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - match: { aggregations.top.hits.hits.0.fields.nall: [ 42 ] }
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "size": 0, "aggs": {"top": {"top_hits": {"size": 1, "_source": false, "docvalue_fields": ["kall", "nall"]}}}} } }
+  - match: { aggregations.top.hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - match: { aggregations.top.hits.hits.0.fields.nall: [ 42 ] }
+
+---
 "the fields option holds no target beside docvalue_fields on its source":
   - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["4"]}}, "fields": ["kall"], "docvalue_fields": ["k1"]} } }
   - match: { hits.hits.0.fields.k1: [ "x" ] }

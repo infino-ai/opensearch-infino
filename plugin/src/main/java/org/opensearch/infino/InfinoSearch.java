@@ -2607,6 +2607,7 @@ public final class InfinoSearch {
         List<FieldAndFormat> fetchFields,
         Map<String, Column> cols,
         InfinoAccess access,
+        Map<String, List<String>> copies,
         List<Map<String, Object>> rows,
         long bucketCount,
         Index index
@@ -2637,7 +2638,8 @@ public final class InfinoSearch {
             }
             h.score(score);
             if (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty()) {
-                String src = access.read(id.toString(), String.valueOf(row.get(InfinoQueryTranslator.SOURCE)));
+                String raw = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
+                String src = access.read(id.toString(), raw);
                 if (!src.isEmpty()) {
                     // Stock's top_hits fetches each of its from + size hits on the shard.
                     stored.refuse(index == null ? null : index.getName(), fetchSource, fetchFields);
@@ -2647,7 +2649,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, raw, access);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
