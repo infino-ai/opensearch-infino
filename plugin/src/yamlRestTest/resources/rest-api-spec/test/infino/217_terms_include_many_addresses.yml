@@ -123,7 +123,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: ipmany_luc,ipmany_px,ipmany_def,ipmany_def2,ipmany_luc2,ipmany_px2
+        index: ipmany_luc,ipmany_px,ipmany_def,ipmany_def2,ipmany_luc2,ipmany_px2,ipmiss_luc,ipmiss_px,ipmiss_def
         ignore_unavailable: true
 
 ---
@@ -266,3 +266,123 @@ teardown:
   - match: { aggregations.t.buckets.0.doc_count: 4 }
   - match: { aggregations.t.buckets.1.key: 10.0.0.1 }
   - match: { aggregations.t.buckets.1.doc_count: 2 }
+
+---
+"A missing address in another spelling is tested as the address":
+  - do:
+      indices.create:
+        index: ipmiss_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: ipmiss_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: ipmiss_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: ipmiss_luc, _id: "1" }
+          - { ip: "10.0.0.1", g: a }
+          - index: { _index: ipmiss_luc, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: ipmiss_luc, _id: "3" }
+          - { g: a }
+          - index: { _index: ipmiss_px, _id: "1" }
+          - { ip: "10.0.0.1", g: a }
+          - index: { _index: ipmiss_px, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: ipmiss_px, _id: "3" }
+          - { g: a }
+          - index: { _index: ipmiss_def, _id: "1" }
+          - { ip: "10.0.0.1", g: a }
+          - index: { _index: ipmiss_def, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: ipmiss_def, _id: "3" }
+          - { g: a }
+
+  # The document with no address takes the missing one, written in full and in
+  # upper case, which the include's compressed spelling keeps.
+  - do:
+      search:
+        index: ipmiss_luc
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "2001:DB8:0:0:0:0:0:1", include: ["2001:db8::1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "2001:db8::1" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: ipmiss_px
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "2001:DB8:0:0:0:0:0:1", include: ["2001:db8::1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "2001:db8::1" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: ipmiss_def
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "2001:DB8:0:0:0:0:0:1", include: ["2001:db8::1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "2001:db8::1" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+
+  # An IPv4-mapped missing address is the IPv4 address the exclude drops, with
+  # the document written with it.
+  - do:
+      search:
+        index: ipmiss_luc
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", exclude: ["10.0.0.1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: ipmiss_px
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", exclude: ["10.0.0.1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: ipmiss_def
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", exclude: ["10.0.0.1"] } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+
+  # With no exclude, the mapped missing address joins the bucket of 10.0.0.1.
+  - do:
+      search:
+        index: ipmiss_luc
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", include: ["10.0.0.1", "10.0.0.2"] } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - do:
+      search:
+        index: ipmiss_px
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", include: ["10.0.0.1", "10.0.0.2"] } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - do:
+      search:
+        index: ipmiss_def
+        body: { size: 0, aggs: { t: { terms: { field: ip, missing: "::ffff:10.0.0.1", include: ["10.0.0.1", "10.0.0.2"] } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
