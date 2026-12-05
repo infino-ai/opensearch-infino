@@ -5997,11 +5997,12 @@ public class InfinoAggregationProcessor {
      * {@link Grouped#rowPredicate}), else over the documents
      * ({@link Grouped#docPredicate}). Where every level's bucket is its key
      * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
-     * {@code k0 IN (a, ..) AND (k0, k1) IN ((a, b), ..)}, which holds no
-     * AND/OR connective however many buckets the levels keep: a deep nesting
-     * keeps many, and the engine refuses a statement past a fixed count of
-     * connectives. The first key's own list lets the engine skip the files
-     * that hold none of its values. A tuple with a missing key, or under a
+     * {@code k0 IN (a, ..) AND k1 IN (b, ..) AND (k0, k1) IN ((a, b), ..)},
+     * whose connectives grow with the depth, not with how many buckets the
+     * levels keep: a deep nesting keeps many, and the engine refuses a
+     * statement past a fixed count of connectives. Each key's own list lets
+     * the engine skip the files that hold none of that key's values, which it
+     * cannot read off the row-value list. A tuple with a missing key, or under a
      * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
      * OR beside the list.
      */
@@ -6011,16 +6012,20 @@ public class InfinoAggregationProcessor {
             listed = chain.get(j).keyedByEquality(perValue);
         }
         List<String> ors = new ArrayList<>();
-        Set<String> firsts = new LinkedHashSet<>();
+        List<Set<String>> perKey = new ArrayList<>(level);
+        for (int j = 0; j < level; j++) {
+            perKey.add(new LinkedHashSet<>());
+        }
         Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
             List<Object> keys = tuple.subList(0, level);
             if (listed && !keys.contains(null)) {
                 List<String> literals = new ArrayList<>(level);
                 for (int j = 0; j < level; j++) {
-                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                    String literal = Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j));
+                    literals.add(literal);
+                    perKey.get(j).add(literal);
                 }
-                firsts.add(literals.get(0));
                 rows.add("(" + String.join(", ", literals) + ")");
                 continue;
             }
@@ -6032,15 +6037,17 @@ public class InfinoAggregationProcessor {
             ors.add("(" + String.join(" AND ", ands) + ")");
         }
         if (!rows.isEmpty()) {
-            String first = chain.get(0).keyExpr + " IN (" + String.join(", ", firsts) + ")";
+            List<String> lists = new ArrayList<>(level + 1);
+            List<String> keyExprs = new ArrayList<>(level);
+            for (int j = 0; j < level; j++) {
+                keyExprs.add(chain.get(j).keyExpr);
+                lists.add(chain.get(j).keyExpr + " IN (" + String.join(", ", perKey.get(j)) + ")");
+            }
             if (level == 1) {
-                ors.add(0, first);
+                ors.add(0, lists.get(0));
             } else {
-                List<String> keyExprs = new ArrayList<>(level);
-                for (int j = 0; j < level; j++) {
-                    keyExprs.add(chain.get(j).keyExpr);
-                }
-                ors.add(0, "(" + first + " AND (" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + "))");
+                lists.add("(" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + ")");
+                ors.add(0, "(" + String.join(" AND ", lists) + ")");
             }
         }
         return "(" + String.join(" OR ", ors) + ")";

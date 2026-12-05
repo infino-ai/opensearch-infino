@@ -355,6 +355,72 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
     }
 
+    /**
+     * Two terms levels keep (a, x) and (b, y); the third level is read under
+     * those pairs. Each parent key gets its own list beside the pairs, so the
+     * engine can skip a file holding only (a, zz) and (b, zz): tag zz is in
+     * no kept pair, though a and b are.
+     */
+    public void testEveryParentKeyIsListedBesideTheKeptPairs() {
+        List<String> kept = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            kept.add("{\"p\":\"a\",\"tag\":\"x\",\"code\":" + i + "}");
+            kept.add("{\"p\":\"b\",\"tag\":\"y\",\"code\":" + (10 + i) + "}");
+        }
+        indexSources(0, kept);
+        indexSources(kept.size(), List.of("{\"p\":\"a\",\"tag\":\"zz\",\"code\":100}", "{\"p\":\"b\",\"tag\":\"zz\",\"code\":101}"));
+        AggregationBuilder agg = AggregationBuilders.terms("p")
+            .field("p")
+            .size(2)
+            .shardSize(2)
+            .subAggregation(
+                AggregationBuilders.terms("tag")
+                    .field("tag")
+                    .size(1)
+                    .shardSize(1)
+                    .subAggregation(AggregationBuilders.terms("code").field("code").size(10).shardSize(10))
+            );
+        Run r = run(agg, new SearchSourceBuilder());
+        String leaf = null;
+        for (String s : r.statements()) {
+            if (s.contains(") IN ((")) {
+                leaf = s;
+            }
+        }
+        assertNotNull(r.statements().toString(), leaf);
+        assertTrue(leaf, leaf.contains("\"p\" IN ('a', 'b')"));
+        assertTrue(leaf, leaf.contains("\"tag\" IN ('x', 'y')"));
+        assertTrue(leaf, leaf.contains("(\"p\", \"tag\") IN (('a', 'x'), ('b', 'y'))"));
+        assertFalse(leaf, leaf.contains("'zz'"));
+        Map<String, Map<String, TreeSet<Long>>> got = new java.util.TreeMap<>();
+        for (StringTerms.Bucket pb : ((StringTerms) r.result()).getBuckets()) {
+            Map<String, TreeSet<Long>> byTag = new java.util.TreeMap<>();
+            for (StringTerms.Bucket tb : ((StringTerms) pb.getAggregations().get("tag")).getBuckets()) {
+                TreeSet<Long> codes = new TreeSet<>();
+                for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) tb
+                    .getAggregations()
+                    .get("code")).getBuckets()) {
+                    codes.add(cb.getKeyAsNumber().longValue());
+                }
+                byTag.put(tb.getKeyAsString(), codes);
+            }
+            got.put(pb.getKeyAsString(), byTag);
+        }
+        assertEquals(
+            Map.of("a", Map.of("x", new TreeSet<>(List.of(0L, 1L, 2L, 3L, 4L))), "b", Map.of("y", new TreeSet<>(List.of(10L, 11L, 12L, 13L, 14L)))),
+            got
+        );
+    }
+
+    /** Index these sources in one batch, their ids counting from {@code first}. */
+    private static void indexSources(int first, List<String> sources) {
+        String[] ids = new String[sources.size()];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = Integer.toString(first + i);
+        }
+        assertEquals(sources.size(), InfinoNative.indexBatch(TABLE, ids, sources.toArray(new String[0]), ids.length).ok());
+    }
+
     /** A query every document matches, which is not the whole table to the planner. */
     private static SearchSourceBuilder everyDocument() {
         return new SearchSourceBuilder().query(
