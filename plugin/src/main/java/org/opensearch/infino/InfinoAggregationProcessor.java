@@ -1573,6 +1573,10 @@ public class InfinoAggregationProcessor {
                     "a bucket over " + label + ", which documents give several values, read per document over several indices read as one is not served"
                 );
             }
+            if (values.derived()) {
+                // A script's values are an expression of the row's own columns, not a list column of the table.
+                return InfinoQueryTranslator.anyDerivedValue(values.table(), values.list(), test);
+            }
             return InfinoQueryTranslator.anyValue(values.table(), values.listOnly() ? null : expr, values.list(), test);
         }
 

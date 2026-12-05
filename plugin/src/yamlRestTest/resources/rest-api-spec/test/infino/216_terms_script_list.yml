@@ -262,6 +262,69 @@ teardown:
   - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
 
 ---
+"A filter under a script returning a list reads each bucket's documents":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+
+---
 "A script returning a list over no hits and over several indices":
   - do:
       search:

@@ -1771,15 +1771,26 @@ final class InfinoQueryTranslator {
      */
     static String anyValue(String table, String own, String list, Function<String, String> test) {
         String mine = own == null ? null : test.apply(own);
-        String each = test.apply(LIST_ROWS + "." + LIST_VALUE);
-        if (each == null || (own != null && mine == null)) {
+        String any = anyDerivedValue(table, LIST_SOURCE + "." + list, test);
+        if (any == null || (own != null && mine == null)) {
             return null;
         }
-        String read = LIST_SOURCE + "." + list;
-        String any = OSID + ID_SUBQUERY + LIST_ROWS + "." + LIST_ID + " FROM (SELECT " + LIST_SOURCE + "." + OSID + " AS " + LIST_ID + ", unnest(" + read
-            + ") AS " + LIST_VALUE + " FROM " + quoteIdent(table) + " " + LIST_SOURCE + " WHERE " + read + " IS NOT NULL) " + LIST_ROWS + " WHERE " + each
-            + ")";
         return own == null ? any : "((" + list + " IS NULL AND " + mine + ") OR " + any + ")";
+    }
+
+    /**
+     * {@link #anyValue(String, String, String, Function)} over {@code read},
+     * a list over the rows of {@code table} read as {@code list_source}: a
+     * list column there, or an expression of a row's own columns (a script's
+     * values), which the subquery reads from the same row.
+     */
+    static String anyDerivedValue(String table, String read, Function<String, String> test) {
+        String each = test.apply(LIST_ROWS + "." + LIST_VALUE);
+        if (each == null) {
+            return null;
+        }
+        return OSID + ID_SUBQUERY + LIST_ROWS + "." + LIST_ID + " FROM (SELECT " + LIST_SOURCE + "." + OSID + " AS " + LIST_ID + ", unnest(" + read + ") AS "
+            + LIST_VALUE + " FROM " + quoteIdent(table) + " " + LIST_SOURCE + " WHERE " + read + " IS NOT NULL) " + LIST_ROWS + " WHERE " + each + ")";
     }
 
     /**
