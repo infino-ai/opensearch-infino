@@ -23,6 +23,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
@@ -275,10 +277,6 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
     // ---- ip addresses ----
 
-    private static Pattern ipPattern(String address) {
-        return Pattern.compile("^(?:" + InfinoIncludeExclude.ipForms(InetAddresses.forString(address)) + ")$");
-    }
-
     /** One random way of writing {@code address} that Rust's address parser reads. */
     private static String randomForm(InetAddress address) {
         byte[] bytes = InetAddressPoint.encode(address);
@@ -316,7 +314,12 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         return String.join(":", parts.subList(0, run[0])) + "::" + String.join(":", parts.subList(run[1], parts.size()));
     }
 
-    public void testIpFormsMatchEveryWritingOfTheAddress() {
+    /** The test of an ip key against the addresses whose keys are {@code keys}. */
+    private static String keyIn(String... keys) {
+        return "(" + InfinoIp.key("k") + ") IN ('" + String.join("', '", keys) + "')";
+    }
+
+    public void testAnyWritingOfAnAddressIsItsKey() {
         List<String> addresses = List.of(
             "0.0.0.0",
             "127.0.0.1",
@@ -332,27 +335,58 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         );
         for (String address : addresses) {
             InetAddress a = InetAddresses.forString(address);
-            Pattern p = ipPattern(address);
-            for (int i = 0; i < 200; i++) {
+            for (int i = 0; i < 50; i++) {
                 String form = randomForm(a);
                 assertEquals(form + " is " + address, a, InetAddresses.forString(form));
-                assertTrue(form + " should match " + address + " via " + p, p.matcher(form).matches());
-            }
-            for (String other : addresses) {
-                InetAddress b = InetAddresses.forString(other);
-                if (b.equals(a)) {
-                    continue;
-                }
-                for (int i = 0; i < 50; i++) {
-                    String form = randomForm(b);
-                    assertFalse(form + " should not match " + address, p.matcher(form).matches());
-                }
+                assertEquals(form, "(" + keyIn(InfinoIp.keyOf(address)) + ")", test(Map.of("include", List.of(form)), KeyType.IP).apply("k"));
             }
         }
-        // The two writings of an IPv4 address an application meets most.
-        assertTrue(ipPattern("0.0.0.0").matcher("::ffff:0.0.0.0").matches());
-        assertTrue(ipPattern("::FFFF:0:0").matcher("0.0.0.0").matches());
-        assertFalse(ipPattern("0.0.0.0").matcher("::").matches());
+        // Two writings of one address are one value.
+        assertEquals(
+            "(" + keyIn("00000000000000000000ffff00000000") + ")",
+            test(Map.of("include", List.of("0.0.0.0", "::FFFF:0:0")), KeyType.IP).apply("k")
+        );
+    }
+
+    /**
+     * Rows written before the column kept one spelling hold the address as
+     * their document wrote it: an include or exclude in any spelling still
+     * keeps or drops them, as stock does, read through the engine.
+     */
+    public void testEverySpellingARowHoldsIsItsAddress() {
+        List<String> held = List.of(
+            "2001:db8::1",
+            "2001:DB8:0:0:0:0:0:1",
+            "2001:0db8:0000:0000:0000:0000:0000:0001",
+            "2001:db8::0:0.0.0.1",
+            "10.0.0.1",
+            "::ffff:10.0.0.1",
+            "::FFFF:a00:1"
+        );
+        List<String> others = List.of("10.0.0.2", "2001:db8::2", "::ffff:10.0.0.2", "2001:DB8:0:0:0:0:0:2");
+        String values = Stream.concat(held.stream(), others.stream()).map(v -> "('" + v + "')").collect(Collectors.joining(", "));
+        for (boolean include : List.of(true, false)) {
+            String where = test(Map.of(include ? "include" : "exclude", List.of("2001:DB8::1", "::ffff:10.0.0.1")), KeyType.IP).apply("column1");
+            List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT column1 AS v FROM (VALUES " + values + ") WHERE " + where);
+            List<String> got = rows.stream().map(r -> r.get("v").toString()).sorted().toList();
+            List<String> want = (include ? held : others).stream().sorted().toList();
+            assertEquals(include ? "include" : "exclude", want, got);
+        }
+    }
+
+    public void testManyAddressesAreOneList() {
+        // An application lists a hundred addresses or more; stock sets no limit.
+        List<String> addresses = new ArrayList<>();
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            addresses.add("10.0." + (i / 256) + "." + (i % 256));
+            // 10.0.a.b is the IPv4-mapped address ::ffff:0a00:aabb, every one in the list in order.
+            keys.add(String.format(Locale.ROOT, "00000000000000000000ffff0a00%02x%02x", i / 256, i % 256));
+        }
+        String include = test(Map.of("include", addresses), KeyType.IP).apply("k");
+        assertEquals("(" + keyIn(keys.toArray(String[]::new)) + ")", include);
+        String exclude = test(Map.of("exclude", addresses), KeyType.IP).apply("k");
+        assertEquals("(NOT " + keyIn(keys.toArray(String[]::new)) + ")", exclude);
     }
 
     // ---- the key test ----
@@ -375,7 +409,7 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertFalse(filter(Map.of("include", List.of()), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
         assertTrue(filter(Map.of("include", List.of("a")), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
         assertFalse(filter(Map.of("exclude", List.of("a")), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
-        assertTrue(test(Map.of("exclude", List.of("0.0.0.0")), KeyType.IP).apply("k").startsWith("(NOT regexp_like(k, '^(?:"));
+        assertEquals("(NOT " + keyIn("00000000000000000000ffff00000000") + ")", test(Map.of("exclude", List.of("::ffff:0.0.0.0")), KeyType.IP).apply("k"));
         String both = test(Map.of("include", "a.*", "exclude", "ab"), KeyType.KEYWORD).apply("k");
         assertEquals("(regexp_like(k, '^(?:a(?:(?s:.))*)$') AND NOT regexp_like(k, '^(?:ab)$'))", both);
     }
