@@ -576,6 +576,18 @@ teardown:
   - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
 
 ---
+"the fields option holds no target beside docvalue_fields on its source":
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["4"]}}, "fields": ["kall"], "docvalue_fields": ["k1"]} } }
+  - match: { hits.hits.0.fields.k1: [ "x" ] }
+  - is_false: hits.hits.0.fields.kall
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["4"]}}, "fields": ["kall"], "docvalue_fields": ["k1"]} } }
+  - match: { hits.hits.0.fields.k1: [ "x" ] }
+  - is_false: hits.hits.0.fields.kall
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["4"]}}, "fields": ["kall"], "docvalue_fields": ["k1"]} } }
+  - match: { hits.hits.0.fields.k1: [ "x" ] }
+  - is_false: hits.hits.0.fields.kall
+
+---
 "an update fills the target again from the new source":
   - do: { update: { index: ct_luc, id: "1", refresh: true, body: { doc: { a: new1 } } } }
   - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "hello"}}, "_source": false} } }

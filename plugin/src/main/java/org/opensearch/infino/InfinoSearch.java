@@ -2756,14 +2756,14 @@ public final class InfinoSearch {
         Map<String, Object> flat = null;
         if (!docValueFields.isEmpty()) {
             flat = withoutIgnored(flat(src), ignored);
+            Map<String, Object> docValues = flat;
             if (!copies.isEmpty()) {
                 // The source the access shows is the one sent when no field rule applies.
                 Map<String, Object> sent = access.restrictsFields() || access.masks() ? withoutIgnored(flat(raw), ignored) : flat;
-                flat = withCopies(flat, sent, copies, ignored, access);
+                // A copy of its own: the fields option below reads the source, which holds no copied value.
+                docValues = withCopies(new LinkedHashMap<>(flat), sent, copies, ignored, access);
             }
-        }
-        if (flat != null) {
-            fillFields(h, flat, docValueFields, cols, true);
+            fillFields(h, docValues, docValueFields, cols, true);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
             if (ranges.isEmpty()) {

@@ -247,6 +247,37 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of("x", "y"), maskedA.field("target").getValues());
     }
 
+    /** The fields a hit shows of a source holding {@code a} alone, which copies into {@code target}. */
+    private static SearchHit copiedAndFetched(List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields) {
+        String raw = "{\"a\":\"x\"}";
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            docValueFields,
+            fetchFields,
+            Map.of(),
+            List.of(),
+            Map.of("a", List.of("target")),
+            raw,
+            InfinoAccess.NONE
+        );
+        return h;
+    }
+
+    public void testTheFieldsOptionReadsNoCopiedValueBesideDocValues() {
+        // The fields option reads the source, which holds no copy, whatever docvalue_fields asks for.
+        SearchHit fetched = copiedAndFetched(List.of(field("a")), List.of(field("target")));
+        assertEquals(List.of("x"), fetched.field("a").getValues());
+        assertNull(fetched.field("target"));
+        // The target's doc values hold the copy.
+        SearchHit docValues = copiedAndFetched(List.of(field("target")), List.of(field("a")));
+        assertEquals(List.of("x"), docValues.field("a").getValues());
+        assertEquals(List.of("x"), docValues.field("target").getValues());
+    }
+
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {
         StoredFieldsContext none = StoredFieldsContext.fromList(List.of(StoredFieldsContext._NONE_));
         IllegalArgumentException source = expectThrows(
