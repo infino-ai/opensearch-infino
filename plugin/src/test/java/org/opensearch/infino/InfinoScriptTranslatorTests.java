@@ -4,13 +4,18 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.infino.InfinoAggregationProcessor.Source;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Painless scripts become column expressions; what cannot be read is refused with the script named. */
@@ -60,6 +65,96 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals("(((\"price\" * 2) > 1.5) AND (\"name\" = 'a''b'))", s.expr());
         assertEquals("NULL", sql("params.missing").expr());
         assertEquals("'x'", sql("params['who']", Map.of("who", "x")).expr());
+    }
+
+    private static Sql values(String code) {
+        return InfinoScriptTranslator.translateValues(new Script(ScriptType.INLINE, "painless", code, Map.of()), COLS, null, NOW);
+    }
+
+    public void testAListOfValuesIsAnArray() {
+        Sql pair = values("if (doc['qty'].size() == 0) { return []; } return [doc['name'].value + '_' + doc['qty'].value];");
+        assertEquals(SqlType.LIST, pair.type());
+        assertEquals(SqlType.STRING, pair.element());
+        String noQty = sql("doc['qty'].size() == 0").expr();
+        String pairText = sql("doc['name'].value + '_' + doc['qty'].value").expr();
+        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(COALESCE(" + pairText + ", '')) END", pair.expr());
+        Sql two = values("doc['qty'].size() == 0 ? [doc['name'].value] : [doc['name'].value, 'x']");
+        assertEquals(SqlType.LIST, two.type());
+        assertEquals(
+            "CASE WHEN " + noQty + " THEN make_array(COALESCE(\"name\", '')) ELSE make_array(COALESCE(\"name\", ''), 'x') END",
+            two.expr()
+        );
+        Sql none = values("return [];");
+        assertEquals("make_array()", none.expr());
+        assertEquals(SqlType.UNKNOWN, none.element());
+        assertEquals(SqlType.FLOAT, values("[doc['qty'].value, doc['price'].value]").element());
+        // A null entry of a list of strings is the empty string, as stock keys it; a string literal is as written.
+        Sql withNull = values("['x', null]");
+        assertEquals("make_array('x', '')", withNull.expr());
+        assertEquals(SqlType.STRING, withNull.element());
+        assertEquals("make_array('')", values("[params.missing]").expr());
+        assertEquals(SqlType.STRING, values("[null]").element());
+        // So is a null expression of no known type, a CASE between two nulls.
+        Sql nulls = values("def d = doc['qty'].size() == 0 ? null : null; return [d, 'x'];");
+        assertEquals("make_array(COALESCE(CASE WHEN " + noQty + " THEN NULL ELSE NULL END, ''), 'x')", nulls.expr());
+        assertEquals(SqlType.STRING, nulls.element());
+        // A list of numbers keeps its nulls; it is refused where it is read.
+        assertEquals("make_array(\"qty\", NULL)", values("[doc['qty'].value, null]").expr());
+        // One value is read as before.
+        assertEquals(sql("doc['qty'].value").expr(), values("doc['qty'].value").expr());
+    }
+
+    /**
+     * A terms script's list takes a name no column of the table has: read
+     * beside the row's columns, a field already named as the next one would
+     * make the relation's column ambiguous, so that name is passed over. A
+     * name no column has is taken as it comes.
+     */
+    public void testAListOfValuesIsNamedApartFromTheColumns() {
+        TermsAggregationBuilder terms = AggregationBuilders.terms("t").script(new Script("['x']"));
+        String prefix = "\"_infino_script_values_";
+        Source first = InfinoAggregationProcessor.Spec.sourceOf(terms, COLS, "os_logs_0", NOW);
+        assertTrue(first.expr(), first.expr().startsWith(prefix));
+        long n = Long.parseLong(first.expr().substring(prefix.length(), first.expr().length() - 1));
+        assertEquals(prefix + (n + 1) + "\"", InfinoAggregationProcessor.Spec.sourceOf(terms, COLS, "os_logs_0", NOW).expr());
+        Map<String, Column> cols = new LinkedHashMap<>(COLS);
+        cols.put("_infino_script_values_" + (n + 2), new Column("_infino_script_values_" + (n + 2), "str", false, false));
+        cols.put("renamed", new Column("_infino_script_values_" + (n + 3), "str", false, false));
+        Source apart = InfinoAggregationProcessor.Spec.sourceOf(terms, cols, "os_logs_0", NOW);
+        assertEquals(prefix + (n + 4) + "\"", apart.expr());
+    }
+
+    public void testAListIsReadOnlyAsWhatAScriptReturns() {
+        // Where one value is read, a list is refused.
+        IllegalArgumentException one = expectThrows(IllegalArgumentException.class, () -> sql("return [doc['name'].value];"));
+        assertTrue(one.getMessage(), one.getMessage().contains("returns a list where one value is read"));
+        for (String code : List.of(
+            "[doc['qty'].value] == null",
+            "def l = [1]; return l;",
+            "doc['qty'].size() == 0 ? [] : doc['name'].value",
+            "if (doc['qty'].size() == 0) { return []; } return doc['name'].value;",
+            "[doc['name'].value, doc['qty'].value]",
+            "String f() { return [1]; } return [f()];"
+        )) {
+            expectThrows(IllegalArgumentException.class, () -> values(code));
+        }
+        // A list of strings on one path and of dates on the other is refused in either order:
+        // one list type is read for both, so the strings would be read as dates.
+        for (String code : List.of(
+            "doc['qty'].value == 1 ? ['x'] : [new Date(0)]",
+            "doc['qty'].value == 1 ? [new Date(0)] : ['x']",
+            "if (doc['qty'].value == 1) { return ['x']; } return [new Date(0)];",
+            "if (doc['qty'].value == 1) { return [new Date(0)]; } return ['x'];"
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> values(code));
+            assertTrue(e.getMessage(), e.getMessage().matches("(?s).*returns a list of (string and date|date and string) values.*"));
+        }
+        // Lists alike on both paths, an empty one, a null entry or two kinds of number, are combined.
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? ['x'] : [doc['name'].value]").element());
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? [] : ['x']").element());
+        assertEquals(SqlType.STRING, values("doc['qty'].value == 1 ? [null] : ['x']").element());
+        assertEquals(SqlType.DATE, values("doc['qty'].value == 1 ? [] : [new Date(0)]").element());
+        assertEquals(SqlType.FLOAT, values("doc['qty'].value == 1 ? [doc['qty'].value] : [doc['price'].value]").element());
     }
 
     public void testStringsConcatenateWithPlus() {

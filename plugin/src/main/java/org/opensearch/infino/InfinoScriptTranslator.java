@@ -58,6 +58,8 @@ final class InfinoScriptTranslator {
         STRING,
         BOOL,
         DATE,
+        /** A list of values, each of the type {@link Sql#element} names: what a terms script may return. */
+        LIST,
         UNKNOWN;
 
         boolean isNumeric() {
@@ -65,8 +67,12 @@ final class InfinoScriptTranslator {
         }
     }
 
-    /** One SQL expression and its type. */
-    record Sql(String expr, SqlType type) {
+    /** One SQL expression and its type; for a {@link SqlType#LIST}, {@code element} is its values' type. */
+    record Sql(String expr, SqlType type, SqlType element) {
+        Sql(String expr, SqlType type) {
+            this(expr, type, null);
+        }
+
         static Sql of(Column c) {
             return new Sql(quoteIdent(c.name()), typeOf(c));
         }
@@ -124,6 +130,20 @@ final class InfinoScriptTranslator {
      * otherwise. Throws {@link Unsupported} naming what cannot be read.
      */
     static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
+        Sql out = translateValues(script, cols, valueColumn, nowMillis);
+        if (out.type() == SqlType.LIST) {
+            throw new Unsupported("[" + script.getIdOrCode() + "] returns a list where one value is read");
+        }
+        return out;
+    }
+
+    /**
+     * As {@link #translate}, for a script whose value may be a list of values,
+     * as a terms aggregation's script may return: {@code [a, b]}, or
+     * {@code []} for none. Such a script is a {@link SqlType#LIST} expression,
+     * {@code make_array(a, b)}, its values typed {@link Sql#element}.
+     */
+    static Sql translateValues(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
         if (script.getType() != ScriptType.INLINE) {
             throw new Unsupported("[" + script.getIdOrCode() + "] is a stored script; only inline scripts are served");
         }
@@ -147,7 +167,7 @@ final class InfinoScriptTranslator {
 
     // ---- syntax tree ----
 
-    private sealed interface Expr permits Num, Str, Bool, Null, Ident, Access, Index, Call, Unary, Binary, Ternary, Cast, New, Lambda {}
+    private sealed interface Expr permits Num, Str, Bool, Null, Ident, Access, Index, Call, Unary, Binary, Ternary, Cast, New, Lambda, ListOf {}
 
     private record Num(String text, boolean integral) implements Expr {}
 
@@ -180,6 +200,9 @@ final class InfinoScriptTranslator {
 
     /** {@code () -> expr} or {@code () -> { statements }}. */
     private record Lambda(List<Stmt> body) implements Expr {}
+
+    /** {@code [a, b]}: a list literal, read only as what a script returns. */
+    private record ListOf(List<Expr> items) implements Expr {}
 
     private sealed interface Stmt permits VarDecl, Return, If, ExprStmt, FuncDef {}
 
@@ -676,6 +699,17 @@ final class InfinoScriptTranslator {
                         expect(")");
                         return e;
                     }
+                    if (at("[")) {
+                        pos++;
+                        List<Expr> items = new ArrayList<>();
+                        if (!accept("]")) {
+                            do {
+                                items.add(expression());
+                            } while (accept(","));
+                            expect("]");
+                        }
+                        return new ListOf(items);
+                    }
                     throw t.refuse("reads [" + tk.text() + "] where a value should be");
                 }
                 default -> throw t.refuse("ends where a value should be");
@@ -732,10 +766,10 @@ final class InfinoScriptTranslator {
             } else if (s instanceof FuncDef f) {
                 scope.funcs.put(f.name(), f);
             } else if (s instanceof Return r) {
-                return emit(r.value(), scope);
+                return emitValue(r.value(), scope);
             } else if (s instanceof ExprStmt e) {
                 if (i == statements.size() - 1) {
-                    return emit(e.value(), scope);
+                    return emitValue(e.value(), scope);
                 }
                 throw refuse("has an expression statement whose value is dropped: that is not read");
             } else if (s instanceof If cond) {
@@ -752,12 +786,87 @@ final class InfinoScriptTranslator {
         return fallThrough;
     }
 
-    private static Sql caseWhen(Sql condition, Sql a, Sql b) {
-        SqlType type = a.type() == SqlType.UNKNOWN ? b.type() : a.type();
-        if (a.type().isNumeric() && b.type().isNumeric() && a.type() != b.type()) {
-            type = SqlType.FLOAT;
+    private Sql caseWhen(Sql condition, Sql a, Sql b) {
+        String expr = "CASE WHEN " + condition.expr() + " THEN " + a.expr() + " ELSE " + b.expr() + " END";
+        if (a.type() == SqlType.LIST || b.type() == SqlType.LIST) {
+            if (a.type() != b.type()) {
+                throw refuse("returns a list on one path and one value on another");
+            }
+            return new Sql(expr, SqlType.LIST, listElement(a.element(), b.element()));
         }
-        return new Sql("CASE WHEN " + condition.expr() + " THEN " + a.expr() + " ELSE " + b.expr() + " END", type);
+        return new Sql(expr, common(a.type(), b.type()));
+    }
+
+    /**
+     * The type of a list's entries where entries of types {@code a} and
+     * {@code b} meet, in one list or in the lists on two paths of a branch:
+     * two kinds of number take a float, and any other two known types are
+     * refused, as one list type is read for both: a list of strings on one
+     * path would be read as dates where the other path returns dates.
+     */
+    private SqlType listElement(SqlType a, SqlType b) {
+        boolean mixed = a != b && a != SqlType.UNKNOWN && b != SqlType.UNKNOWN;
+        if (mixed && !(a.isNumeric() && b.isNumeric())) {
+            throw refuse("returns a list of " + a.name().toLowerCase(Locale.ROOT) + " and " + b.name().toLowerCase(Locale.ROOT) + " values");
+        }
+        return common(a, b);
+    }
+
+    /** The type two values of types {@code a} and {@code b} take together: the known one, a float for two kinds of number. */
+    private static SqlType common(SqlType a, SqlType b) {
+        if (a.isNumeric() && b.isNumeric() && a != b) {
+            return SqlType.FLOAT;
+        }
+        return a == SqlType.UNKNOWN ? b : a;
+    }
+
+    /**
+     * What a script returns, a list literal included: {@code [a, b]} is the
+     * list of the values, as {@code make_array}, and {@code []} is no value;
+     * a list is read only here, so it never reaches an operator. In a list
+     * of strings a null entry is the empty string, as stock keys it: its
+     * terms script's values copy each entry's text, a null one's as empty.
+     */
+    private Sql emitValue(Expr e, Scope scope) {
+        if (e instanceof ListOf l) {
+            List<Sql> values = new ArrayList<>();
+            SqlType element = SqlType.UNKNOWN;
+            for (Expr item : l.items()) {
+                Sql v = emit(item, scope);
+                element = listElement(element, v.type());
+                values.add(v);
+            }
+            List<String> items = new ArrayList<>();
+            boolean strings = element == SqlType.STRING || element == SqlType.UNKNOWN;
+            for (int i = 0; i < values.size(); i++) {
+                Sql v = values.get(i);
+                if (l.items().get(i) instanceof Str) {
+                    items.add(v.expr());
+                } else if (strings && v.type() == SqlType.STRING) {
+                    items.add("COALESCE(" + v.expr() + ", '')");
+                } else if (strings && v.type() == SqlType.UNKNOWN) {
+                    // A value of no known type: a null literal, a missing parameter or
+                    // field, or an expression of them, such as a CASE between two nulls.
+                    items.add(v.expr().equals("NULL") ? "''" : "COALESCE(" + v.expr() + ", '')");
+                    element = SqlType.STRING;
+                } else {
+                    items.add(v.expr());
+                }
+            }
+            return new Sql("make_array(" + String.join(", ", items) + ")", SqlType.LIST, element);
+        }
+        if (e instanceof Ternary t) {
+            return caseWhen(bool(emit(t.condition(), scope)), emitValue(t.ifTrue(), scope), emitValue(t.ifFalse(), scope));
+        }
+        return emit(e, scope);
+    }
+
+    /** {@code v}, which an operator or a call reads as one value: a list is refused there. */
+    private Sql single(Sql v) {
+        if (v.type() == SqlType.LIST) {
+            throw refuse("reads a list where one value should be");
+        }
+        return v;
     }
 
     private Sql emit(Expr e, Scope scope) {
@@ -809,7 +918,10 @@ final class InfinoScriptTranslator {
             if (v == null) {
                 throw refuse("has a lambda that yields nothing");
             }
-            return v;
+            return single(v);
+        }
+        if (e instanceof ListOf) {
+            throw refuse("reads a list where one value should be");
         }
         throw refuse("has a form the reader does not know");
     }
@@ -1119,7 +1231,7 @@ final class InfinoScriptTranslator {
             if (out == null) {
                 throw refuse("calls " + name + ", which returns nothing");
             }
-            return out;
+            return single(out);
         }
         return switch (name) {
             case "abs", "sqrt", "log", "log10", "log1p", "pow", "min", "max", "round", "floor", "ceil", "exp" -> math(name, args, scope);
