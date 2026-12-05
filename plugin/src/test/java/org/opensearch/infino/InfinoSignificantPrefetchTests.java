@@ -412,6 +412,80 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * A parent level keyed by a computed expression, here the stand-in for a
+     * missing p: the engine's planner takes only columns and literals in a
+     * row value, so the kept pairs stay one equality chain per pair, and the
+     * buckets are those of the documents.
+     */
+    public void testAComputedParentKeyKeepsItsPairsOutOfTheRowValueList() {
+        indexSources(0, List.of("{\"p\":\"a\",\"tag\":\"x\",\"code\":1}", "{\"p\":\"b\",\"tag\":\"y\",\"code\":2}", "{\"tag\":\"z\",\"code\":4}"));
+        AggregationBuilder agg = AggregationBuilders.terms("p")
+            .field("p")
+            .missing("missing")
+            .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(AggregationBuilders.terms("code").field("code")));
+        Run r = run(agg, new SearchSourceBuilder());
+        for (String s : r.statements()) {
+            assertFalse(s, s.contains(") IN (("));
+        }
+        assertEquals(Map.of("a", Map.of("x", List.of(1L)), "b", Map.of("y", List.of(2L)), "missing", Map.of("z", List.of(4L))), threeLevels(r));
+    }
+
+    /**
+     * A negative parent key is no literal to the engine's planner but a
+     * negation, so a pair it leads stays an equality chain; a pair led by a
+     * key that is a literal stays in the row-value list.
+     */
+    public void testANegativeLeadingKeyKeepsItsPairOutOfTheRowValueList() {
+        indexSources(0, List.of("{\"p\":\"a\",\"tag\":\"x\",\"code\":-3}", "{\"p\":\"b\",\"tag\":\"y\",\"code\":2}", "{\"p\":\"c\",\"tag\":\"z\",\"code\":5}"));
+        AggregationBuilder agg = AggregationBuilders.terms("code")
+            .field("code")
+            .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(AggregationBuilders.terms("p").field("p")));
+        Run r = run(agg, new SearchSourceBuilder());
+        String leaf = null;
+        for (String s : r.statements()) {
+            if (s.contains(") IN ((")) {
+                leaf = s;
+            }
+        }
+        assertNotNull(r.statements().toString(), leaf);
+        assertTrue(leaf, leaf.contains("(\"code\", \"tag\") IN ((2, 'y'), (5, 'z'))"));
+        assertFalse(leaf, leaf.contains("(-3, 'x')"));
+        Map<String, Map<String, List<Object>>> got = new java.util.TreeMap<>();
+        for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) r.result())
+            .getBuckets()) {
+            Map<String, List<Object>> byTag = new java.util.TreeMap<>();
+            for (StringTerms.Bucket tb : ((StringTerms) cb.getAggregations().get("tag")).getBuckets()) {
+                List<Object> ps = new ArrayList<>();
+                for (StringTerms.Bucket pb : ((StringTerms) tb.getAggregations().get("p")).getBuckets()) {
+                    ps.add(pb.getKeyAsString());
+                }
+                byTag.put(tb.getKeyAsString(), ps);
+            }
+            got.put(cb.getKeyAsString(), byTag);
+        }
+        assertEquals(Map.of("-3", Map.of("x", List.of("a")), "2", Map.of("y", List.of("b")), "5", Map.of("z", List.of("c"))), got);
+    }
+
+    /** The p, tag and code buckets of a terms p, tag, code nesting, by key. */
+    private static Map<String, Map<String, List<Long>>> threeLevels(Run r) {
+        Map<String, Map<String, List<Long>>> got = new java.util.TreeMap<>();
+        for (StringTerms.Bucket pb : ((StringTerms) r.result()).getBuckets()) {
+            Map<String, List<Long>> byTag = new java.util.TreeMap<>();
+            for (StringTerms.Bucket tb : ((StringTerms) pb.getAggregations().get("tag")).getBuckets()) {
+                List<Long> codes = new ArrayList<>();
+                for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) tb
+                    .getAggregations()
+                    .get("code")).getBuckets()) {
+                    codes.add(cb.getKeyAsNumber().longValue());
+                }
+                byTag.put(tb.getKeyAsString(), codes);
+            }
+            got.put(pb.getKeyAsString(), byTag);
+        }
+        return got;
+    }
+
     /** Index these sources in one batch, their ids counting from {@code first}. */
     private static void indexSources(int first, List<String> sources) {
         String[] ids = new String[sources.size()];

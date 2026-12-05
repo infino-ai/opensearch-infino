@@ -3231,6 +3231,17 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * Whether this level's key may stand in a row value, {@code (k0, k1) IN (..)}:
+         * the engine's planner takes only columns and literals there, so not a
+         * computed key such as a {@code missing} stand-in, a script or a
+         * filtered include.
+         */
+        boolean keyIsColumn() {
+            int n = keyExpr.length();
+            return n >= 2 && keyExpr.charAt(0) == '"' && keyExpr.charAt(n - 1) == '"' && keyExpr.substring(1, n - 1).replace("\"\"", "").indexOf('"') < 0;
+        }
+
+        /**
          * The documents in this level's bucket keyed {@code key}: as
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
@@ -6004,12 +6015,14 @@ public class InfinoAggregationProcessor {
      * the engine skip the files that hold none of that key's values, which it
      * cannot read off the row-value list. A tuple with a missing key, or under a
      * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
-     * OR beside the list.
+     * OR beside the list. The engine's planner takes only columns and literals
+     * in a row value, so past one level a computed key keeps every tuple out
+     * of the list, and a negative key, a negation to the planner, keeps its own.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
         boolean listed = kept.size() > 1;
         for (int j = 0; j < level && listed; j++) {
-            listed = chain.get(j).keyedByEquality(perValue);
+            listed = chain.get(j).keyedByEquality(perValue) && (level == 1 || chain.get(j).keyIsColumn());
         }
         List<String> ors = new ArrayList<>();
         List<Set<String>> perKey = new ArrayList<>(level);
@@ -6019,12 +6032,19 @@ public class InfinoAggregationProcessor {
         Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
             List<Object> keys = tuple.subList(0, level);
+            List<String> literals = null;
             if (listed && !keys.contains(null)) {
-                List<String> literals = new ArrayList<>(level);
+                literals = new ArrayList<>(level);
                 for (int j = 0; j < level; j++) {
-                    String literal = Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j));
-                    literals.add(literal);
-                    perKey.get(j).add(literal);
+                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                }
+                if (level > 1 && literals.stream().anyMatch(l -> l.startsWith("-"))) {
+                    literals = null;
+                }
+            }
+            if (literals != null) {
+                for (int j = 0; j < level; j++) {
+                    perKey.get(j).add(literals.get(j));
                 }
                 rows.add("(" + String.join(", ", literals) + ")");
                 continue;
