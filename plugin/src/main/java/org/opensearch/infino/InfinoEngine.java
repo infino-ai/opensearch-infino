@@ -14,6 +14,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.ThreadInterruptedException;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Randomness;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
@@ -2277,7 +2278,7 @@ public class InfinoEngine extends InternalEngine {
      * this copy's. Writes arrive meanwhile, so it reads the history through
      * what this copy has processed; those after it are its own, in the
      * batch. A history that cannot be written fails the engine, as it fails
-     * a promotion; one a close stops does not.
+     * a promotion; one a close or an interrupt stops does not.
      */
     private void fillAfterHandOff() {
         assert Thread.holdsLock(commitLock);
@@ -2290,8 +2291,8 @@ public class InfinoEngine extends InternalEngine {
             fillTable(getProcessedLocalCheckpoint());
             filled = true;
             log.info("[infino] {} holds the history of {} after its move here; updates merge here", table, shardId);
-        } catch (AlreadyClosedException e) {
-            throw e; // a close stopped the fill; the translog and the table's lease keep what the table lacks
+        } catch (AlreadyClosedException | ThreadInterruptedException e) {
+            throw e; // a close or an interrupt stopped the fill; the translog and the table's lease keep what the table lacks
         } catch (IOException | RuntimeException e) {
             failEngine("writing the history of " + shardId + " into " + table + " after its move failed", e);
             throw new IllegalStateException("[infino] writing the history of " + shardId + " into " + table + " after its move failed", e);
@@ -2321,7 +2322,8 @@ public class InfinoEngine extends InternalEngine {
      * batch; the fill then waits, while as many writes wait as new writes may
      * ({@link #backlogged}), and commits again (see {@link #commitHeldBack}),
      * so it never reads more of the history into memory than that. A
-     * closing engine stops it: its history keeps what the table lacks.
+     * closing engine or an interrupt stops it: its history keeps what the
+     * table lacks.
      */
     private void commitPartOfFill() {
         boolean committed = commitHeldBack(() -> {
@@ -2333,6 +2335,11 @@ public class InfinoEngine extends InternalEngine {
                 return false;
             }
         }, this::backlogged, rateLimit, () -> closing || isClosed.get(), System::nanoTime, LockSupport::parkNanos);
+        if (!committed && Thread.currentThread().isInterrupted()) {
+            throw new ThreadInterruptedException(
+                new InterruptedException("[infino] " + shardId + " interrupted while writing its history into " + table + "; the history keeps the rest")
+            );
+        }
         if (!committed) {
             throw new AlreadyClosedException("[infino] " + shardId + " closed while writing its history into " + table + "; the history keeps the rest");
         }
@@ -2347,8 +2354,10 @@ public class InfinoEngine extends InternalEngine {
      * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
      * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, so a service that keeps failing is
      * not called in a loop. It parks at most {@link #FILL_CLOSE_CHECK_NANOS}
-     * at a time to look at {@code stopped}; false when that stopped it. No
-     * write is dropped: the writes wait in the batch until a commit takes them.
+     * at a time to look at {@code stopped}; false when that stopped it, or
+     * when the thread is interrupted, whose flag it leaves set (a park returns
+     * at once while the flag is set, so waiting on would spin). No write is
+     * dropped: the writes wait in the batch until a commit takes them.
      */
     static boolean commitHeldBack(
         BooleanSupplier commit,
@@ -2368,12 +2377,12 @@ public class InfinoEngine extends InternalEngine {
             }
             long until = now + wait;
             for (long left = wait; left > 0; left = until - clock.getAsLong()) {
-                if (stopped.getAsBoolean()) {
+                if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                     return false;
                 }
                 park.accept(Math.min(left, FILL_CLOSE_CHECK_NANOS));
             }
-            if (stopped.getAsBoolean()) {
+            if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) {
                 return false;
             }
         }

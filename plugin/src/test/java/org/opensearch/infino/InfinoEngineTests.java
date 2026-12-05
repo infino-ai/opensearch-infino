@@ -30,10 +30,12 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
@@ -635,6 +637,64 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         AtomicLong parked = new AtomicLong();
         assertTrue(InfinoEngine.commitHeldBack(() -> false, () -> false, limit, () -> false, clock::get, parked::addAndGet));
         assertEquals(0, parked.get());
+    }
+
+    /**
+     * A fill waiting out its backoff on a real thread, with the real clock
+     * and park, stops when the thread is interrupted, before it waits or
+     * while it waits, and leaves the interrupt flag set: a park returns at
+     * once while the flag is set, so waiting on would spin through the
+     * backoff. A fill nobody interrupts keeps waiting, a park at a time.
+     */
+    public void testAnInterruptedHistoryFillStopsWaitingAndKeepsTheInterrupt() throws Exception {
+        for (String when : new String[] { "before", "while", "never" }) {
+            AtomicBoolean stopped = new AtomicBoolean();
+            AtomicLong parks = new AtomicLong();
+            AtomicReference<Boolean> committed = new AtomicReference<>();
+            AtomicBoolean interruptedAfter = new AtomicBoolean();
+            CountDownLatch parked = new CountDownLatch(1);
+            Thread fill = new Thread(() -> {
+                if (when.equals("before")) {
+                    Thread.currentThread().interrupt();
+                }
+                committed.set(
+                    InfinoEngine.commitHeldBack(
+                        () -> false, // every commit fails: the fill backs off for a second, then two, ...
+                        () -> true,
+                        new InfinoEngine.RateLimit(pause -> pause),
+                        stopped::get,
+                        System::nanoTime,
+                        nanos -> {
+                            parks.incrementAndGet();
+                            parked.countDown();
+                            LockSupport.parkNanos(nanos);
+                        }
+                    )
+                );
+                interruptedAfter.set(Thread.currentThread().isInterrupted());
+            }, "infino-fill-test");
+            fill.start();
+            try {
+                if (when.equals("while")) {
+                    assertTrue(parked.await(10, TimeUnit.SECONDS));
+                    fill.interrupt();
+                }
+                fill.join(500);
+                if (when.equals("never")) {
+                    assertTrue("a fill nobody interrupts keeps waiting", fill.isAlive());
+                    assertTrue("it parks, at most every " + InfinoEngine.FILL_CLOSE_CHECK_NANOS + " ns: " + parks.get(), parks.get() <= 20);
+                } else {
+                    assertFalse("an interrupted fill (" + when + " its wait) stops", fill.isAlive());
+                    assertEquals(Boolean.FALSE, committed.get());
+                    assertTrue("the interrupt stays set", interruptedAfter.get());
+                    assertTrue("no spin: " + parks.get() + " parks", parks.get() <= (when.equals("before") ? 0 : 2));
+                }
+            } finally {
+                stopped.set(true);
+                fill.join(TimeUnit.SECONDS.toMillis(10));
+            }
+            assertFalse(fill.isAlive());
+        }
     }
 
     /**
