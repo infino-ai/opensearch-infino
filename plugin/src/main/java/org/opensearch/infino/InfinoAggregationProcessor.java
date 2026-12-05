@@ -112,7 +112,6 @@ import org.opensearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -133,7 +132,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -242,8 +241,14 @@ public class InfinoAggregationProcessor {
     static final String SHARD_COLUMN = "_infino_shard";
     /** The column of {@link #unionOf} holding the name of the index a row's table backs: its {@code _index}. */
     private static final String INDEX_COLUMN = "_infino_index";
-    /** What a terms script's values are named when read one per row ({@link Source#ofList}), before a name of the script's own. */
+    /** What a terms script's values are named when read one per row ({@link Source#ofList}), before a number of their own. */
     private static final String SCRIPT_VALUES = "_infino_script_values_";
+    /**
+     * The number the next {@link Source#ofList} names its values by: each
+     * level its own, so a level under another on the same script reads every
+     * value of the document again rather than its parent's one.
+     */
+    private static final AtomicLong SCRIPT_VALUES_NAMES = new AtomicLong();
     /** The alias of {@link #unionOf}'s relation. */
     private static final String UNION_ALIAS = "_infino_shards";
     /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
@@ -1530,13 +1535,14 @@ public class InfinoAggregationProcessor {
         /**
          * A script's values, {@code list} a list expression over each row
          * (a {@link SqlType#LIST}): read as a field some document gives
-         * several values, under a name of its own ({@link Values#derived}).
+         * several values, under a name of its own ({@link Values#derived}),
+         * which no other level shares, even on the same script.
          * Its values are strings, as stock keys a script's values; a list of
          * anything else is refused. A script that only ever returns no value
          * reads as strings.
          */
         static Source ofList(Sql list, String label, Map<String, Column> cols, String table) {
-            String name = SCRIPT_VALUES + UUID.nameUUIDFromBytes(list.expr().getBytes(StandardCharsets.UTF_8));
+            String name = SCRIPT_VALUES + SCRIPT_VALUES_NAMES.incrementAndGet();
             String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
             SqlType type = list.element() == SqlType.UNKNOWN ? SqlType.STRING : list.element();
             if (type != SqlType.STRING) {

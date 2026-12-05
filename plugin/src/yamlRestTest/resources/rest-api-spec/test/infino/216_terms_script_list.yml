@@ -211,6 +211,55 @@ teardown:
   - match: { aggregations.g.buckets.0.t.buckets.0.key: 10.0.0.1_80 }
   - match: { aggregations.g.buckets.1.key: b }
   - length: { aggregations.g.buckets.1.t.buckets: 2 }
+  # Under a parent level on the same script: each level reads every value of the document.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
 
 ---
 "A script returning a list over no hits and over several indices":
