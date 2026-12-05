@@ -1077,17 +1077,151 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
                 .clauses()
         );
 
-        // Left unranked: a keyword field beside the text ones, a pattern, options that change the words read,
+        // Left unranked: a keyword field beside the text ones, options that change the words read,
         // and a sum of fields that must each hold every word.
         for (MultiMatchQueryBuilder unranked : List.of(
             QueryBuilders.multiMatchQuery("disk error", "title", "message", "level"),
-            QueryBuilders.multiMatchQuery("disk error", "title", "mess*"),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").minimumShouldMatch("2"),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.PHRASE).slop(1),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.MOST_FIELDS).operator(Operator.AND)
         )) {
             assertNull(unranked.toString(), InfinoQueryTranslator.translate(unranked, cols, TABLE, NOW).scoring().across());
         }
+    }
+
+    /**
+     * A field pattern ranks the text columns it matches, as stock expands
+     * it, at the pattern's boost; a column two named fields reach weighs the
+     * product of their boosts, as stock's.
+     */
+    public void testMultiMatchPatternRanksTheColumnsItMatches() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery("disk error").field("ti*", 3f).field("mess*"), cols, TABLE, NOW);
+        InfinoQueryTranslator.Across across = t.scoring().across();
+        assertNotNull(across);
+        assertEquals(1, across.clauses().size());
+        assertEquals(
+            java.util.Set.of(new InfinoQueryTranslator.TextClause("title", "disk error", "or"), new InfinoQueryTranslator.TextClause("message", "disk error", "or")),
+            java.util.Set.copyOf(across.clauses().get(0))
+        );
+        assertEquals(Map.of("title", 3f), across.weights());
+        assertNull(across.ranks());
+
+        Translation twice = InfinoQueryTranslator.translate(
+            QueryBuilders.multiMatchQuery("disk error").field("title", 2f).field("ti*", 3f).field("message"),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertEquals(Map.of("title", 6f), twice.scoring().across().weights());
+    }
+
+    /**
+     * A field weighing 0 adds 0 to stock's dis_max: the other fields rank
+     * the hits, and a hit only it matches scores 0, after every ranked one.
+     * One text column beside it ranks too, rather than being the principal.
+     */
+    public void testMultiMatchFieldWeighingZeroScoresZero() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("message"), cols, TABLE, NOW);
+        assertNull(t.principal());
+        InfinoQueryTranslator.Across across = t.scoring().across();
+        assertNotNull(across);
+        assertEquals(List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk error", "or"))), across.clauses());
+        assertEquals("text_match(\"message\", 'disk error', 'or')", across.ranks());
+        assertEquals(
+            "SELECT * FROM (SELECT * FROM (SELECT osid, score, \"_id\" AS infino_row FROM bm25_search_fields('os_logs_0', "
+                + "'[{\"query\":\"disk error\",\"fields\":[\"message\"]}]', 10, 'or') ORDER BY score DESC, infino_row ASC LIMIT 10) AS infino_ranked"
+                + " UNION ALL SELECT * FROM (SELECT osid, 0.0 AS score, \"_id\" AS infino_row FROM \"os_logs_0\" WHERE ("
+                + t.where()
+                + ") AND NOT COALESCE((text_match(\"message\", 'disk error', 'or')), FALSE) ORDER BY infino_row ASC LIMIT 10) AS infino_unranked) AS infino_hits"
+                + " ORDER BY score DESC, infino_row ASC LIMIT 10",
+            hits(t, null, 10)
+        );
+
+        // Over one column weighing more than 0, a tie_breaker or a sum under operator and weighs only 0s: that column ranks.
+        Translation tie = InfinoQueryTranslator.translate(
+            QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("message").tieBreaker(0.3f),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertNull(tie.scoring().refused());
+        assertEquals(across.clauses(), tie.scoring().across().clauses());
+        Translation mostAnd = InfinoQueryTranslator.translate(
+            QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("message").type(MultiMatchQueryBuilder.Type.MOST_FIELDS).operator(Operator.AND),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertEquals("and", mostAnd.scoring().across().mode());
+        assertEquals(List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk error", "and"))), mostAnd.scoring().across().clauses());
+        assertEquals("text_match(\"message\", 'disk error', 'and')", mostAnd.scoring().across().ranks());
+        // Over two such columns a tie_breaker between 0 and 1 is still refused.
+        assertNotNull(
+            InfinoQueryTranslator.translate(
+                QueryBuilders.multiMatchQuery("disk error").field("title").field("message").field("level", 0f).tieBreaker(0.3f),
+                cols,
+                TABLE,
+                NOW
+            ).scoring().refused()
+        );
+        // A column weighing 0 through one named field weighs 0 whatever another adds: 0 times 2.
+        assertEquals(
+            across.clauses(),
+            InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("ti*", 2f).field("message"), cols, TABLE, NOW)
+                .scoring()
+                .across()
+                .clauses()
+        );
+
+        // A keyword field weighing 0 is no value bonus: the text ranks, its matches alone score 0.
+        Translation keyword = InfinoQueryTranslator.translate(QueryBuilders.multiMatchQuery("disk").field("title").field("message").field("level", 0f), cols, TABLE, NOW);
+        assertEquals(2, keyword.scoring().across().clauses().get(0).size());
+        assertNotNull(keyword.scoring().across().ranks());
+    }
+
+    /**
+     * A full-text query whose boost is 0, or whose every field weighs 0,
+     * scores 0 on every hit, as stock's: it matches as before and ranks
+     * nothing, as a filter clause. So does a constant-score clause of boost 0.
+     * Beside a clause that scores, it adds nothing.
+     */
+    public void testQueriesWeighingZeroScoreZero() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        for (org.opensearch.index.query.QueryBuilder zero : List.<org.opensearch.index.query.QueryBuilder>of(
+            QueryBuilders.multiMatchQuery("disk error", "title", "message").boost(0f),
+            QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.MOST_FIELDS).boost(0f),
+            QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("message", 0f),
+            QueryBuilders.multiMatchQuery("disk error", "title").boost(0f),
+            QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.CROSS_FIELDS).boost(0f),
+            QueryBuilders.matchQuery("message", "disk error").boost(0f),
+            QueryBuilders.matchPhraseQuery("message", "disk error").boost(0f),
+            QueryBuilders.queryStringQuery("disk error").field("title").field("message").boost(0f),
+            QueryBuilders.termsQuery("level", "error").boost(0f),
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk").boost(0f))
+        )) {
+            Translation t = InfinoQueryTranslator.translate(zero, cols, TABLE, NOW);
+            assertNull(zero.toString(), t.ranked());
+            assertTrue(zero.toString(), t.scoring().zero());
+        }
+        // The match keeps the rows it matched before.
+        assertEquals(
+            InfinoQueryTranslator.translate(QueryBuilders.matchQuery("message", "disk error"), cols, TABLE, NOW).principal(),
+            InfinoQueryTranslator.translate(QueryBuilders.matchQuery("message", "disk error").boost(0f), cols, TABLE, NOW).principal()
+        );
+        // Beside a ranked match it adds nothing: the match ranks.
+        Translation beside = InfinoQueryTranslator.translate(
+            QueryBuilders.boolQuery().must(QueryBuilders.multiMatchQuery("disk", "title", "message").boost(0f)).must(QueryBuilders.matchQuery("message", "error")),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertEquals(new InfinoQueryTranslator.TextClause("message", "error", "or"), beside.ranked());
+        assertFalse(beside.scoring().zero());
     }
 
     /**

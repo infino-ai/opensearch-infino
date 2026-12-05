@@ -1,0 +1,692 @@
+---
+"A multi_match with a field or query boost of 0, or a field pattern, ranks as a Lucene twin ranks it":
+  # Stock scores each field's BM25 times its weight (the field's boost
+  # times the query's), combined as a dis_max. A field weighing 0 adds 0:
+  # the other fields rank the hits, and a hit only it matches scores 0,
+  # after every ranked hit. A query boost of 0 scores every hit 0. A field
+  # pattern reaches each field it matches, at the pattern's boost. Proxy
+  # and default mode answer the same. Every document is under 16 tokens,
+  # so the engine keeps the same lengths as Lucene and the scores agree.
+  - do:
+      indices.create:
+        index: mmw_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword }, n: { type: integer } } }
+  - do:
+      indices.create:
+        index: mmw_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword }, n: { type: integer } } }
+  - do:
+      indices.create:
+        index: mmw_default
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword }, n: { type: integer } } }
+  - do:
+      bulk:
+        refresh: true
+        index: mmw_luc
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk", "n": 1}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan", "n": 2}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu", "n": 3}
+          - index: { _id: "d4" }
+          - {"title": "error report", "body": "error log", "tag": "error", "n": 4}
+          - index: { _id: "d5" }
+          - {"title": "fan", "body": "noise", "tag": "noise", "n": 5}
+          - index: { _id: "d6" }
+          - {"title": "disk full", "body": "disk error now gone", "tag": "disk", "n": 6}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmw_proxy
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk", "n": 1}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan", "n": 2}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu", "n": 3}
+          - index: { _id: "d4" }
+          - {"title": "error report", "body": "error log", "tag": "error", "n": 4}
+          - index: { _id: "d5" }
+          - {"title": "fan", "body": "noise", "tag": "noise", "n": 5}
+          - index: { _id: "d6" }
+          - {"title": "disk full", "body": "disk error now gone", "tag": "disk", "n": 6}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmw_default
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk", "n": 1}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan", "n": 2}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu", "n": 3}
+          - index: { _id: "d4" }
+          - {"title": "error report", "body": "error log", "tag": "error", "n": 4}
+          - index: { _id: "d5" }
+          - {"title": "fan", "body": "noise", "tag": "noise", "n": 5}
+          - index: { _id: "d6" }
+          - {"title": "disk full", "body": "disk error now gone", "tag": "disk", "n": 6}
+  - match: { errors: false }
+  # title^0: body ranks; d2 matches on its title alone and scores 0, last.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.2273 }
+  - lt: { hits.hits.3._score: 0.2293 }
+  - match: { hits.hits.4._id: "d2" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.2273 }
+  - lt: { hits.hits.3._score: 0.2293 }
+  - match: { hits.hits.4._id: "d2" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.2273 }
+  - lt: { hits.hits.3._score: 0.2293 }
+  - match: { hits.hits.4._id: "d2" }
+  - match: { hits.hits.4._score: 0.0 }
+  # Paged past the ranked hits into those scoring 0.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"from": 3, "size": 2, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 2 }
+  - gt: { hits.max_score: 0.6213 }
+  - lt: { hits.max_score: 0.6233 }
+  - match: { hits.hits.0._id: "d4" }
+  - gt: { hits.hits.0._score: 0.2273 }
+  - lt: { hits.hits.0._score: 0.2293 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"from": 3, "size": 2, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 2 }
+  - gt: { hits.max_score: 0.6213 }
+  - lt: { hits.max_score: 0.6233 }
+  - match: { hits.hits.0._id: "d4" }
+  - gt: { hits.hits.0._score: 0.2273 }
+  - lt: { hits.hits.0._score: 0.2293 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"from": 3, "size": 2, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 2 }
+  - gt: { hits.max_score: 0.6213 }
+  - lt: { hits.max_score: 0.6233 }
+  - match: { hits.hits.0._id: "d4" }
+  - gt: { hits.hits.0._score: 0.2273 }
+  - lt: { hits.hits.0._score: 0.2293 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  # Under most_fields and operator and, one field weighing more than 0 is a sum of one: body ranks, d2 scores 0.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"], "type": "most_fields", "operator": "and"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"], "type": "most_fields", "operator": "and"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"], "type": "most_fields", "operator": "and"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d3" }
+  - gt: { hits.hits.0._score: 0.6213 }
+  - lt: { hits.hits.0._score: 0.6233 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.4405 }
+  - lt: { hits.hits.1._score: 0.4425 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3920 }
+  - lt: { hits.hits.2._score: 0.3940 }
+  - match: { hits.hits.3._id: "d2" }
+  - match: { hits.hits.3._score: 0.0 }
+  # A query boost of 0: every hit scores 0, in the order written.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title", "body"], "boost": 0}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - gt: { hits.max_score: -0.0010 }
+  - lt: { hits.max_score: 0.0010 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "d6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title", "body"], "boost": 0}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - gt: { hits.max_score: -0.0010 }
+  - lt: { hits.max_score: 0.0010 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "d6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title", "body"], "boost": 0}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - gt: { hits.max_score: -0.0010 }
+  - lt: { hits.max_score: 0.0010 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "d6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # A match with a boost of 0 scores 0 too.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"match": {"title": {"query": "disk error", "boost": 0}}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"match": {"title": {"query": "disk error", "boost": 0}}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"match": {"title": {"query": "disk error", "boost": 0}}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "d1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "d2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "d4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "d6" }
+  - match: { hits.hits.3._score: 0.0 }
+  # Field patterns rank the fields they match, as named fields do.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.6881 }
+  - lt: { hits.hits.0._score: 0.6901 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.6213 }
+  - lt: { hits.hits.1._score: 0.6233 }
+  - match: { hits.hits.2._id: "d6" }
+  - gt: { hits.hits.2._score: 0.4405 }
+  - lt: { hits.hits.2._score: 0.4425 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.4108 }
+  - lt: { hits.hits.3._score: 0.4128 }
+  - match: { hits.hits.4._id: "d1" }
+  - gt: { hits.hits.4._score: 0.3920 }
+  - lt: { hits.hits.4._score: 0.3940 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.6881 }
+  - lt: { hits.hits.0._score: 0.6901 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.6213 }
+  - lt: { hits.hits.1._score: 0.6233 }
+  - match: { hits.hits.2._id: "d6" }
+  - gt: { hits.hits.2._score: 0.4405 }
+  - lt: { hits.hits.2._score: 0.4425 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.4108 }
+  - lt: { hits.hits.3._score: 0.4128 }
+  - match: { hits.hits.4._id: "d1" }
+  - gt: { hits.hits.4._score: 0.3920 }
+  - lt: { hits.hits.4._score: 0.3940 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.6881 }
+  - lt: { hits.hits.0._score: 0.6901 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.6213 }
+  - lt: { hits.hits.1._score: 0.6233 }
+  - match: { hits.hits.2._id: "d6" }
+  - gt: { hits.hits.2._score: 0.4405 }
+  - lt: { hits.hits.2._score: 0.4425 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.4108 }
+  - lt: { hits.hits.3._score: 0.4128 }
+  - match: { hits.hits.4._id: "d1" }
+  - gt: { hits.hits.4._score: 0.3920 }
+  - lt: { hits.hits.4._score: 0.3940 }
+  # A pattern's boost weighs each field it matches.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^3", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 2.0663 }
+  - lt: { hits.hits.0._score: 2.0683 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 1.2345 }
+  - lt: { hits.hits.1._score: 1.2365 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 1.0934 }
+  - lt: { hits.hits.2._score: 1.0954 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 0.8308 }
+  - lt: { hits.hits.3._score: 0.8328 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^3", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 2.0663 }
+  - lt: { hits.hits.0._score: 2.0683 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 1.2345 }
+  - lt: { hits.hits.1._score: 1.2365 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 1.0934 }
+  - lt: { hits.hits.2._score: 1.0954 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 0.8308 }
+  - lt: { hits.hits.3._score: 0.8328 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^3", "bo*"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 2.0663 }
+  - lt: { hits.hits.0._score: 2.0683 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 1.2345 }
+  - lt: { hits.hits.1._score: 1.2365 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 1.0934 }
+  - lt: { hits.hits.2._score: 1.0954 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 0.8308 }
+  - lt: { hits.hits.3._score: 0.8328 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  # most_fields over patterns sums the fields they match.
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d1" }
+  - gt: { hits.hits.0._score: 0.7568 }
+  - lt: { hits.hits.0._score: 0.7588 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.7178 }
+  - lt: { hits.hits.1._score: 0.7198 }
+  - match: { hits.hits.2._id: "d2" }
+  - gt: { hits.hits.2._score: 0.6881 }
+  - lt: { hits.hits.2._score: 0.6901 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.6392 }
+  - lt: { hits.hits.3._score: 0.6412 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d1" }
+  - gt: { hits.hits.0._score: 0.7568 }
+  - lt: { hits.hits.0._score: 0.7588 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.7178 }
+  - lt: { hits.hits.1._score: 0.7198 }
+  - match: { hits.hits.2._id: "d2" }
+  - gt: { hits.hits.2._score: 0.6881 }
+  - lt: { hits.hits.2._score: 0.6901 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.6392 }
+  - lt: { hits.hits.3._score: 0.6412 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*", "bo*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d1" }
+  - gt: { hits.hits.0._score: 0.7568 }
+  - lt: { hits.hits.0._score: 0.7588 }
+  - match: { hits.hits.1._id: "d6" }
+  - gt: { hits.hits.1._score: 0.7178 }
+  - lt: { hits.hits.1._score: 0.7198 }
+  - match: { hits.hits.2._id: "d2" }
+  - gt: { hits.hits.2._score: 0.6881 }
+  - lt: { hits.hits.2._score: 0.6901 }
+  - match: { hits.hits.3._id: "d4" }
+  - gt: { hits.hits.3._score: 0.6392 }
+  - lt: { hits.hits.3._score: 0.6412 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  # A field named and matched by a pattern weighs the product of their boosts (2 times 3).
+  - do:
+      search:
+        index: mmw_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "ti*^3", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 4.1336 }
+  - lt: { hits.hits.0._score: 4.1356 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 2.4701 }
+  - lt: { hits.hits.1._score: 2.4721 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 2.1879 }
+  - lt: { hits.hits.2._score: 2.1899 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 1.6626 }
+  - lt: { hits.hits.3._score: 1.6646 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "ti*^3", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 4.1336 }
+  - lt: { hits.hits.0._score: 4.1356 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 2.4701 }
+  - lt: { hits.hits.1._score: 2.4721 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 2.1879 }
+  - lt: { hits.hits.2._score: 2.1899 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 1.6626 }
+  - lt: { hits.hits.3._score: 1.6646 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+  - do:
+      search:
+        index: mmw_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "ti*^3", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 4.1336 }
+  - lt: { hits.hits.0._score: 4.1356 }
+  - match: { hits.hits.1._id: "d4" }
+  - gt: { hits.hits.1._score: 2.4701 }
+  - lt: { hits.hits.1._score: 2.4721 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 2.1879 }
+  - lt: { hits.hits.2._score: 2.1899 }
+  - match: { hits.hits.3._id: "d6" }
+  - gt: { hits.hits.3._score: 1.6626 }
+  - lt: { hits.hits.3._score: 1.6646 }
+  - match: { hits.hits.4._id: "d3" }
+  - gt: { hits.hits.4._score: 0.6213 }
+  - lt: { hits.hits.4._score: 0.6233 }
+
+---
+"A multi_match with no fields ranks over the index's default fields as a Lucene twin ranks it":
+  # With no fields the query reads index.query.default_field, here two text
+  # fields, and ranks over them as over the same fields named.
+  - do:
+      indices.create:
+        index: mmd_luc
+        body:
+          settings: { index.infino.enabled: false, index.query.default_field: [title, body], number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: mmd_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.query.default_field: [title, body], number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: mmd_default
+        body:
+          settings: { index.infino.enabled: true, index.query.default_field: [title, body], number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { title: { type: text }, body: { type: text }, tag: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: mmd_luc
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk"}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan"}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmd_proxy
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk"}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan"}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmd_default
+        body:
+          - index: { _id: "d1" }
+          - {"title": "disk", "body": "error on the old disk", "tag": "disk"}
+          - index: { _id: "d2" }
+          - {"title": "disk error", "body": "fan noise", "tag": "fan"}
+          - index: { _id: "d3" }
+          - {"title": "cpu", "body": "disk error disk", "tag": "cpu"}
+  - match: { errors: false }
+  - do:
+      search:
+        index: mmd_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error"}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.5465 }
+  - lt: { hits.hits.0._score: 0.5485 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.5240 }
+  - lt: { hits.hits.1._score: 0.5260 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3537 }
+  - lt: { hits.hits.2._score: 0.3557 }
+  - do:
+      search:
+        index: mmd_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error"}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.5465 }
+  - lt: { hits.hits.0._score: 0.5485 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.5240 }
+  - lt: { hits.hits.1._score: 0.5260 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3537 }
+  - lt: { hits.hits.2._score: 0.3557 }
+  - do:
+      search:
+        index: mmd_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error"}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "d2" }
+  - gt: { hits.hits.0._score: 0.5465 }
+  - lt: { hits.hits.0._score: 0.5485 }
+  - match: { hits.hits.1._id: "d3" }
+  - gt: { hits.hits.1._score: 0.5240 }
+  - lt: { hits.hits.1._score: 0.5260 }
+  - match: { hits.hits.2._id: "d1" }
+  - gt: { hits.hits.2._score: 0.3537 }
+  - lt: { hits.hits.2._score: 0.3557 }
