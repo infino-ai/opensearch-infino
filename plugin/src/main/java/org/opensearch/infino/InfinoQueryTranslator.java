@@ -3193,9 +3193,12 @@ final class InfinoQueryTranslator {
         return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
     }
 
-    /** Whether field {@code field} is listed as indexed with the engine's {@code pattern} analyzer, read without resolving its column (which refuses some fields). */
+    /**
+     * Whether field {@code field}, or the field it is an alias of, is listed as indexed with the engine's
+     * {@code pattern} analyzer, read without resolving its column (which refuses some fields).
+     */
     private boolean patternField(String field) {
-        return field != null && InfinoNative.patternFields(table).contains(field);
+        return InfinoNative.patternField(table, field);
     }
 
     /** Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}). */

@@ -1171,6 +1171,23 @@ public final class InfinoNative {
     }
 
     /**
+     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
+     * directly or through a field alias, which OpenSearch analyzes as the
+     * field it names.
+     */
+    static boolean patternField(String table, String field) {
+        if (table == null || field == null) {
+            return false;
+        }
+        Set<String> fields = patternFields(table);
+        if (fields.contains(field)) {
+            return true;
+        }
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
+    }
+
+    /**
      * What a mapping declares beyond the columns: every field path, of any
      * type, a multi-field and an alias included ({@link #maps}); each field
      * alias's dotted path to the path it points at, since an alias has no

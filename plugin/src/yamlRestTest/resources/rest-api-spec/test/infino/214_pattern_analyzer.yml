@@ -1384,3 +1384,148 @@ teardown:
       catch: bad_request
       search: { index: pa_def, body: { query: { match: { p: { query: google, analyzer: standard } } } } }
 
+
+---
+"A field alias of a pattern field is queried as the field: its terms, its token rules and its analyzer refusals":
+  # Stock analyzes `a` as `p`: `foo.bar` indexes `foo` and `bar`, never `Foo`
+  # or `foo.bar`.
+  - do:
+      indices.create:
+        index: pa_al_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern }, a: { type: alias, path: p } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_al_luc
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "foo.bar"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "www.google.com"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "mail.google.com"}
+  - do:
+      indices.create:
+        index: pa_al_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern }, a: { type: alias, path: p } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_al_prx
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "foo.bar"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "www.google.com"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "mail.google.com"}
+  - do:
+      indices.create:
+        index: pa_al_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern }, a: { type: alias, path: p } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_al_def
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "foo.bar"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "www.google.com"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "mail.google.com"}
+  - do: { search: { index: pa_al_luc, body: {"query": {"terms": {"a": ["foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_prx, body: {"query": {"terms": {"a": ["foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_def, body: {"query": {"terms": {"a": ["foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_luc, body: {"query": {"terms": {"a": ["foo", "mail"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_al_prx, body: {"query": {"terms": {"a": ["foo", "mail"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_al_def, body: {"query": {"terms": {"a": ["foo", "mail"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_al_luc, body: {"query": {"terms": {"a": ["foo.bar", "Foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_prx, body: {"query": {"terms": {"a": ["foo.bar", "Foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_def, body: {"query": {"terms": {"a": ["foo.bar", "Foo"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_luc, body: {"query": {"term": {"a": "foo.bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_prx, body: {"query": {"term": {"a": "foo.bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_def, body: {"query": {"term": {"a": "foo.bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_luc, body: {"query": {"term": {"a": "Foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_prx, body: {"query": {"term": {"a": "Foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_def, body: {"query": {"term": {"a": "Foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_luc, body: {"query": {"term": {"a": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_prx, body: {"query": {"term": {"a": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_def, body: {"query": {"term": {"a": "foo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_al_luc, body: {"query": {"wildcard": {"a": "foo*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_prx, body: {"query": {"wildcard": {"a": "foo*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_def, body: {"query": {"wildcard": {"a": "foo*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_luc, body: {"query": {"regexp": {"a": "foo.*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_prx, body: {"query": {"regexp": {"a": "foo.*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_def, body: {"query": {"regexp": {"a": "foo.*bar"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_al_luc, body: {"query": {"query_string": {"query": "+www.google.com -mail", "default_field": "a"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_al_prx, body: {"query": {"query_string": {"query": "+www.google.com -mail", "default_field": "a"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_al_def, body: {"query": {"query_string": {"query": "+www.google.com -mail", "default_field": "a"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  # Through the alias as on the field, an analyzer of the query's own is refused.
+  - do:
+      catch: bad_request
+      search: { index: pa_al_prx, body: { query: { match: { a: { query: foo.bar, analyzer: standard } } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[a\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_al_prx, body: { query: { match_phrase: { a: { query: foo.bar, analyzer: standard } } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[a\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_al_def, body: { query: { match: { a: { query: foo.bar, analyzer: standard } } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[a\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_al_def, body: { query: { match_phrase: { a: { query: foo.bar, analyzer: standard } } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[a\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      indices.delete:
+        index: pa_al_luc,pa_al_prx,pa_al_def
