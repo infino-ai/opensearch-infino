@@ -247,6 +247,47 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of("x", "y"), maskedA.field("target").getValues());
     }
 
+    /** The doc values a hit shows of {@code target}, of column {@code c}, which {@code a} copies into. */
+    private static List<Object> copiedInto(String raw, InfinoNative.Column c) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(field("target")),
+            List.of(),
+            c == null ? Map.of() : Map.of("target", c),
+            List.of(),
+            Map.of("a", List.of("target")),
+            raw,
+            InfinoAccess.NONE
+        );
+        return h.field("target").getValues();
+    }
+
+    public void testACopiedValueIsReadByTheTargetsType() {
+        // Keyword strings copied into a long: numbers, sorted as numbers, as the long's doc values hold them.
+        assertEquals(List.of(2L, 10L), copiedInto("{\"a\":[\"10\",\"2\"]}", new InfinoNative.Column("target", "i64", false, false)));
+        assertEquals(List.of(2L, 7L, 10L), copiedInto("{\"a\":[\"10\",\"2\"],\"target\":7}", new InfinoNative.Column("target", "i64", false, false)));
+        // A list column reads each value as its element.
+        assertEquals(List.of(2L, 10L), copiedInto("{\"a\":[\"10\",\"2\"]}", InfinoNative.Column.list("target", "i64")));
+        // A double, and a float kept at its precision.
+        assertEquals(List.of(1.5, 10.0), copiedInto("{\"a\":[\"10\",\"1.5\"]}", new InfinoNative.Column("target", "f64", false, false)));
+        InfinoNative.Column floatColumn = new InfinoNative.Column("target", "f64", false, false).typed(
+            new InfinoNative.FieldType(InfinoNative.FieldType.FLOAT, 0)
+        );
+        assertEquals(List.of((double) 1.1f), copiedInto("{\"a\":\"1.1\"}", floatColumn));
+        // Numbers copied into a keyword: their text, sorted as bytes, each once.
+        assertEquals(List.of("10", "2"), copiedInto("{\"a\":[2,10,2]}", new InfinoNative.Column("target", "str", false, false)));
+        assertEquals(List.of("7", "x"), copiedInto("{\"a\":7,\"target\":\"x\"}", new InfinoNative.Column("target", "str", false, false)));
+        // Strings copied into a boolean: booleans, false first.
+        assertEquals(List.of(false, true), copiedInto("{\"a\":[\"true\",\"false\"]}", new InfinoNative.Column("target", "bool", false, false)));
+        // A date is read by its mapping's format, as the target's own values are; a target with no column keeps the source's.
+        assertEquals(List.of("2024-05-06T00:00:00.000Z"), copiedInto("{\"a\":\"2024-05-06\"}", new InfinoNative.Column("target", "ts", false, false)));
+        assertEquals(List.of("10", "2"), copiedInto("{\"a\":[\"10\",\"2\"]}", null));
+    }
+
     /** The fields a hit shows of a source holding {@code a} alone, which copies into {@code target}. */
     private static SearchHit copiedAndFetched(List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields) {
         String raw = "{\"a\":\"x\"}";

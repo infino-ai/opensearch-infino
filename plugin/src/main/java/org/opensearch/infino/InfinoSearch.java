@@ -36,6 +36,7 @@ import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexSettings;
+import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.index.mapper.SeqNoFieldMapper;
 import org.opensearch.index.mapper.SourceFieldMapper;
 import org.opensearch.index.query.QueryBuilder;
@@ -2761,7 +2762,7 @@ public final class InfinoSearch {
                 // The source the access shows is the one sent when no field rule applies.
                 Map<String, Object> sent = access.restrictsFields() || access.masks() ? withoutIgnored(flat(raw), ignored) : flat;
                 // A copy of its own: the fields option below reads the source, which holds no copied value.
-                docValues = withCopies(new LinkedHashMap<>(flat), sent, copies, ignored, access);
+                docValues = withCopies(new LinkedHashMap<>(flat), sent, copies, ignored, cols, access);
             }
             fillFields(h, docValues, docValueFields, cols, true);
         }
@@ -2785,16 +2786,19 @@ public final class InfinoSearch {
      * to its targets, as the bridge adds them to the row: a copy is never
      * copied on, and a target the mapper ignored keeps none. A target's
      * values, its own and the copied ones, are read from {@code sent}, the
-     * source as it was sent, put in the order its doc values keep them, as
-     * stock gives them (strings sorted with each once, numbers sorted), and
-     * then shown as {@code access} shows the target: none on a target hidden
-     * from the user, each value's hash on a masked one.
+     * source as it was sent, each read by the target's column ({@code cols},
+     * {@link #docValue}) as its mapping indexed it, put in the order its doc
+     * values keep them, as stock gives them (strings sorted with each once,
+     * numbers sorted), and then shown as {@code access} shows the target:
+     * none on a target hidden from the user, each value's hash on a masked
+     * one.
      */
     private static Map<String, Object> withCopies(
         Map<String, Object> flat,
         Map<String, Object> sent,
         Map<String, List<String>> copies,
         List<String> ignored,
+        Map<String, Column> cols,
         InfinoAccess access
     ) {
         Map<String, List<Object>> added = new LinkedHashMap<>();
@@ -2810,8 +2814,16 @@ public final class InfinoSearch {
             }
         }
         added.forEach((target, values) -> {
-            List<Object> shown = new ArrayList<>(values.size());
-            for (Object v : docValuesOrder(values)) {
+            Column c = cols.get(target);
+            List<Object> typed = new ArrayList<>(values.size());
+            for (Object v : values) {
+                Object d = c == null ? v : docValue(c.element(), v);
+                if (d != null) {
+                    typed.add(d);
+                }
+            }
+            List<Object> shown = new ArrayList<>(typed.size());
+            for (Object v : docValuesOrder(typed)) {
                 Object s = access.value(target, v);
                 if (s != null) {
                     shown.add(s);
@@ -2826,13 +2838,47 @@ public final class InfinoSearch {
         return flat;
     }
 
-    /** {@code values} as doc values keep them: strings sorted, each once; numbers sorted; anything else as it is. */
+    /**
+     * A source value as a field of column {@code c} indexed it, which is what
+     * its doc values give whatever field it was copied from: a number on a
+     * numeric column (a long's whole part, a float's kept precision), a
+     * boolean on a boolean one, the value's text on a string one; anything
+     * else, a date or an ip, as it is. Null for a value the column could not
+     * read, which the target then holds none of, as the bridge refuses it
+     * unless the target ignores it.
+     */
+    private static Object docValue(Column c, Object v) {
+        try {
+            if ("i64".equals(c.type())) {
+                return NumberFieldMapper.NumberType.LONG.parse(v, true).longValue();
+            }
+            if ("f64".equals(c.type())) {
+                return c.fieldType() != null && c.fieldType().rounds()
+                    ? c.fieldType().kept(v)
+                    : NumberFieldMapper.NumberType.DOUBLE.parse(v, true).doubleValue();
+            }
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (c.isBoolean()) {
+            return v instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(v));
+        }
+        if (c.isString() && (c.fieldType() == null || !c.fieldType().isIp())) {
+            return String.valueOf(v);
+        }
+        return v;
+    }
+
+    /** {@code values} as doc values keep them: strings sorted, each once; numbers sorted; booleans false first; anything else as it is. */
     private static List<Object> docValuesOrder(List<Object> values) {
         if (values.stream().allMatch(v -> v instanceof String)) {
             return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
         }
         if (values.stream().allMatch(v -> v instanceof Number)) {
             return values.stream().sorted(Comparator.comparingDouble(v -> ((Number) v).doubleValue())).toList();
+        }
+        if (values.stream().allMatch(v -> v instanceof Boolean)) {
+            return values.stream().sorted(Comparator.comparing(v -> (Boolean) v)).toList();
         }
         return values;
     }
