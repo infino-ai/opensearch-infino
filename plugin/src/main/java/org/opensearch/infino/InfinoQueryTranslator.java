@@ -84,6 +84,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -3241,6 +3242,124 @@ final class InfinoQueryTranslator {
                 "[infino] a knn filter matching text on [" + column + "] (" + query + ") is not served: the engine narrows its vector search by column values, and a text match is a search of its own"
             );
         }
+        String inOneValue = phraseInOneValue(column, query);
+        String clause = textClauseOverValues(column, query, mode, positive);
+        return inOneValue == null ? clause : "(" + clause + " AND " + inOneValue + ")";
+    }
+
+    /**
+     * Where a phrase of {@code query} on text column {@code column} holds
+     * within one of a document's values, or null when nothing needs saying:
+     * no document gives the field several values (it has no list column),
+     * or the query has no phrase of two words or more. The table's text
+     * index reads a document's values as one run of words, while stock keeps
+     * a gap of positions between two values (the field's
+     * {@code position_increment_gap}, 100 by default), so a phrase never
+     * spans two of them: the words of {@code "brown fox"} found in the values
+     * {@code "quick brown"} and {@code "fox jumps"} are no match (with a gap
+     * of 0 they are, and nothing needs saying). A field
+     * filled by {@code copy_to} holds a value from each field copied to it,
+     * so it meets this on most documents. The index still finds the phrase's
+     * candidates, and each document that gave several values is kept only
+     * when one of them holds the words adjacent and in order, as the field's
+     * analyzer reads them ({@link #phraseInValuePattern}).
+     *
+     * <p>Refused where that cannot be said: a phrase among other clauses of
+     * one engine query, whose rows are not the phrase's own, and a word the
+     * pattern cannot find as the analyzer finds it ({@link #phrasePrefixWord}).
+     */
+    private String phraseInOneValue(String column, String query) {
+        Column c = cols.get(fieldOf(column));
+        Column list = c == null || !c.name().equals(column) ? null : listOf(cols, c);
+        if (list == null || query.indexOf('"') < 0 || InfinoNative.noValueGap(table, fieldOf(column))) {
+            return null;
+        }
+        Matcher quoted = QUOTED_RUN.matcher(query);
+        List<String> phrase = null;
+        boolean several = false;
+        while (quoted.find()) {
+            List<String> words = pattern(c) ? InfinoPatternAnalyzer.tokens(quoted.group(1)) : standardWords(quoted.group(1));
+            if (words.size() > 1) {
+                several = phrase != null;
+                phrase = words;
+            }
+        }
+        if (phrase == null) {
+            return null;
+        }
+        String field = fieldOf(column);
+        if (several || !query.trim().equals(phrase(query.trim().substring(1, query.trim().length() - 1)))) {
+            throw new IllegalArgumentException(
+                "[infino] a phrase among other clauses on ["
+                    + field
+                    + "] is not served: some documents give the field several values, and the table finds a phrase within one value only for a phrase on its own"
+            );
+        }
+        if (!pattern(c)) {
+            for (String w : phrase) {
+                if (!phrasePrefixWord(w)) {
+                    throw new IllegalArgumentException(
+                        "[infino] a phrase on ["
+                            + field
+                            + "] is not served for the word ["
+                            + w
+                            + "]: some documents give the field several values, and the table finds a phrase within one of them only for words of ASCII letters and digits, with _ . ' : , ; inside"
+                    );
+                }
+            }
+        }
+        String regex = phraseInValuePattern(phrase, pattern(c));
+        String each = anyValue(table, null, quoteIdent(list.name()), v -> regexpMatches(v, regex));
+        return "(" + quoteIdent(list.name()) + " IS NULL OR " + each + ")";
+    }
+
+    /** A double-quoted run of a query the engine reads, with the text inside it. */
+    private static final Pattern QUOTED_RUN = Pattern.compile("\"([^\"]*)\"");
+
+    /**
+     * A pattern that finds {@code words} as adjacent tokens of one value: the
+     * standard analyzer's ({@link #phrasePrefixPattern}, its last word a whole
+     * token, {@link #tokenEnd}), or with {@code pattern} the default pattern
+     * analyzer's, each a run of ASCII letters, digits and {@code _} between
+     * runs of any other characters.
+     */
+    static String phraseInValuePattern(List<String> words, boolean pattern) {
+        if (!pattern) {
+            String last = words.get(words.size() - 1);
+            return phrasePrefixPattern(words) + tokenEnd(wordClass(last.charAt(last.length() - 1)));
+        }
+        StringBuilder out = new StringBuilder("(?:^|" + PATTERN_GAP + ")");
+        for (int i = 0; i < words.size(); i++) {
+            if (i > 0) {
+                out.append(PATTERN_GAP).append('+');
+            }
+            for (char ch : words.get(i).toCharArray()) {
+                out.append(ch >= 'a' && ch <= 'z' ? "[" + ch + Character.toUpperCase(ch) + "]" : String.valueOf(ch));
+            }
+        }
+        return out.append("(?:$|").append(PATTERN_GAP).append(')').toString();
+    }
+
+    /**
+     * Where a token whose last character is of class {@code end} ends: at the
+     * end of the text; before a character no word holds that is no format
+     * control and no joiner of its kind; or before such a joiner that has
+     * no character of the token's kind after it (a letter after a letter
+     * joiner, a digit after a digit joiner), which UAX #29 would keep in the
+     * token. Where the two may differ the token reads as going on, so the
+     * table misses a match rather than adds one.
+     */
+    private static String tokenEnd(int end) {
+        String joiners = classChars(joiners(end, end));
+        if (joiners.isEmpty()) {
+            return "(?:$|[^\\w" + FORMAT + "])";
+        }
+        String kind = end == LETTER ? "\\p{L}\\p{M}" : "\\p{Nd}";
+        return "(?:$|[^\\w" + FORMAT + joiners + "]|[" + joiners + "](?:$|[^" + kind + FORMAT + "]))";
+    }
+
+    /** {@link #textClause}, as the text index alone reads it: over all of a document's values as one run of words. */
+    private String textClauseOverValues(String column, String query, String mode, boolean positive) {
         // A clause in filter context scores nothing: it may still be the
         // principal the rows are read through, unranked, unless another text
         // clause scores the hits.

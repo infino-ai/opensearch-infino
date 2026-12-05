@@ -2417,6 +2417,9 @@ struct Indexed {
     /// At the root: the mapping maps every new field before its document is
     /// written ([`MAPPED_FIRST`]).
     mapped_first: bool,
+    /// At the root: each field with a `copy_to`, by its dotted path, and the
+    /// paths it copies its values to ([`copied`]).
+    copies: Vec<(String, Vec<String>)>,
 }
 
 /// One property of an object of a mapping ([`Indexed`]).
@@ -2494,6 +2497,71 @@ enum Rule<'a> {
     In(&'a Indexed, Dynamic),
 }
 
+/// The paths a field's mapping copies its values to: its `copy_to`, one
+/// path or a list of them. None for a field without one.
+fn copy_targets(field: &Map<String, Value>) -> Vec<String> {
+    match field.get("copy_to") {
+        Some(Value::String(path)) => vec![path.clone()],
+        Some(Value::Array(paths)) => paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Add to a flattened document the values its fields copy elsewhere
+/// (`copy_to`), as OpenSearch's mapper copies them: each value the source
+/// field gives, as written (an array's at any depth, a null left out), is
+/// added to every field the source names, after the values that field
+/// holds itself. The target's own mapping then reads them, as it reads its
+/// own: its type, `ignore_above`, `ignore_malformed` and keyword
+/// multi-fields. A copy is never copied on: the values a target receives
+/// are only those its sources hold themselves, so they are all read before
+/// any is added. A target the mapping does not index (a new field under
+/// `dynamic: false`) gets nothing, as in stock; under `dynamic: true` it is
+/// a new field the document's mapping update maps first. The source keeps
+/// none of this: the row's source is the document as sent.
+fn copied(flat: &mut Map<String, Value>, indexed: &Indexed, columns: &Columns) {
+    if indexed.copies.is_empty() || indexed.disabled {
+        return;
+    }
+    let mut adds: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (source, targets) in &indexed.copies {
+        let Some(value) = flat.get(source) else {
+            continue;
+        };
+        let mut values = Vec::new();
+        array_values(vec![value.clone()], &mut values);
+        if values.is_empty() {
+            continue;
+        }
+        for target in targets {
+            let receives = match indexed.step(target, indexed.dynamic.unwrap_or(Dynamic::Kept)) {
+                Step::Into(_) | Step::New => true,
+                Step::Held => columns.has(target),
+                Step::Drop | Step::Whole(_) | Step::Range(_) => false,
+            };
+            if receives {
+                adds.push((target, values.clone()));
+            }
+        }
+    }
+    for (target, values) in adds {
+        let mut all = Vec::new();
+        if let Some(own) = flat.remove(target) {
+            array_values(vec![own], &mut all);
+        }
+        all.extend(values);
+        let value = match all.len() {
+            1 => all.pop().unwrap_or(Value::Null),
+            _ => Value::Array(all),
+        };
+        flat.insert(target.to_string(), value);
+    }
+}
+
 /// What [`flatten`] does with one key ([`Indexed::step`]).
 enum Step<'a> {
     /// Not indexed: left out of the row.
@@ -2516,13 +2584,23 @@ enum Step<'a> {
 impl Indexed {
     /// What `mapping` indexes, from its root object ([`root_of`]).
     fn of(mapping: &Value) -> Self {
-        let mut rule: Self = root_of(mapping).map(Self::object).unwrap_or_default();
+        let mut copies = Vec::new();
+        let mut rule: Self = root_of(mapping)
+            .map(|root| Self::object(root, "", &mut copies))
+            .unwrap_or_default();
         rule.mapped_first = mapping.get(MAPPED_FIRST).and_then(Value::as_bool) == Some(true);
+        rule.copies = copies;
         rule
     }
 
-    /// The rule of one object of the mapping, or of its root.
-    fn object(def: &Map<String, Value>) -> Self {
+    /// The rule of one object of the mapping, or of its root, at the dotted
+    /// path `prefix`; each field under it with a `copy_to` is added to
+    /// `copies` ([`Indexed::copies`]).
+    fn object(
+        def: &Map<String, Value>,
+        prefix: &str,
+        copies: &mut Vec<(String, Vec<String>)>,
+    ) -> Self {
         let disabled = mapping_flag(def.get("enabled")) == Some(false);
         let dynamic = mapping_flag(def.get("dynamic")).map(Dynamic::of);
         let mut properties = HashMap::new();
@@ -2531,8 +2609,19 @@ impl Indexed {
                 let Some(field) = field.as_object() else {
                     continue;
                 };
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let targets = copy_targets(field);
+                if !targets.is_empty() && !disabled {
+                    copies.push((path.clone(), targets));
+                }
                 let property = match field.get("type").and_then(Value::as_str) {
-                    None | Some("object") | Some("nested") => Property::Object(Self::object(field)),
+                    None | Some("object") | Some("nested") => {
+                        Property::Object(Self::object(field, &path, copies))
+                    }
                     Some(ty) if range_field::is_range_type(ty) => {
                         Property::Range(RangeKind::of(ty, field))
                     }
@@ -2550,6 +2639,7 @@ impl Indexed {
             properties,
             acts: false,
             mapped_first: false,
+            copies: Vec::new(),
         };
         rule.acts = rule.acting();
         rule
@@ -4110,6 +4200,7 @@ fn conform_doc(
         // `enabled: false` at the root: the document is source only.
     } else {
         flatten_by(obj, "", indexed.rule(), &mut flat, &mut f);
+        copied(&mut flat, indexed, columns);
         // A field kept whole goes in as a string, or as a list of strings in
         // an array of objects, whose first commit gives it a list column.
         // A table written before keeps any column an earlier document typed
@@ -11576,6 +11667,93 @@ mod tests {
         assert_eq!(given(json!(null)), 0);
         assert_eq!(given(json!([null, 1, [2, null, [3]]])), 3);
         assert_eq!(given(json!("x")), 1);
+        close(h);
+    }
+
+    /// A `copy_to` fills its targets' columns with each value its source
+    /// gives, after any the target gives itself, and never chains on; the
+    /// source kept for the document is the one sent.
+    #[test]
+    fn a_copy_to_fills_its_targets_and_leaves_the_source_as_sent() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"properties":{
+                "a":{"type":"text","copy_to":"all"},
+                "b":{"type":"text","copy_to":["all","chain"]},
+                "chain":{"type":"text","copy_to":"end"},
+                "end":{"type":"text"},
+                "all":{"type":"text"},
+                "k":{"type":"keyword","copy_to":"kall"},
+                "n":{"type":"long","copy_to":"kall"},
+                "kall":{"type":"keyword"},
+                "obj":{"properties":{"x":{"type":"keyword","copy_to":"kall"}}}
+            }}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        let one = r#"{"a":"hello","b":"world"}"#;
+        let two = r#"{"a":["red fox",null,["blue whale"]],"all":"own","k":["x","y"],"n":7,"obj":[{"x":"o1"},{"x":"o2"}]}"#;
+        let three = r#"{"chain":"own chain","k":null}"#;
+        let out = index(h, &[("1", one), ("2", two), ("3", three)]);
+        assert_eq!(out["ok"], 3, "{out}");
+        assert_eq!(get(h, "1"), one);
+        assert_eq!(get(h, "2"), two);
+        let rows = sql(
+            h,
+            r#"SELECT osid, "all", array_to_string("all[]", '|') AS all_list, "kall", array_to_string("kall[]", '|') AS kall_list, "chain", "end" FROM "logs" ORDER BY osid"#,
+        );
+        let row = |i: usize| &rows[i];
+        assert_eq!(row(0)["all_list"], "hello|world", "{rows}");
+        assert_eq!(row(0)["all"], "hello world", "{rows}");
+        assert_eq!(row(0)["chain"], "world", "{rows}");
+        // A copy is not copied on: `end` gets nothing from `b` through `chain`.
+        assert!(row(0)["end"].is_null(), "{rows}");
+        // The target's own value first, then the copies, nulls left out.
+        assert_eq!(row(1)["all_list"], "own|red fox|blue whale", "{rows}");
+        assert_eq!(row(1)["kall_list"], "x|y|7|o1|o2", "{rows}");
+        // `chain`'s own value is copied on to `end`; a null copies nothing.
+        assert_eq!(row(2)["end"], "own chain", "{rows}");
+        assert!(
+            row(2)["kall"].is_null() && row(2)["kall_list"].is_null(),
+            "{rows}"
+        );
+        close(h);
+    }
+
+    /// A target the mapping does not index gets nothing: a new field under
+    /// `dynamic: false`; and a value the target cannot take refuses the
+    /// document, as the target's own mapper refuses it.
+    #[test]
+    fn a_copy_to_reads_the_target_by_its_own_mapping() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"dynamic":"false","properties":{
+                "s":{"type":"keyword","copy_to":["count","nowhere"]},
+                "count":{"type":"long"}
+            }}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        assert_eq!(check(h, r#"{"s":"12"}"#), "");
+        let why = check(h, r#"{"s":"twelve"}"#);
+        assert!(why.contains("count"), "{why}");
+        assert_eq!(index(h, &[("1", r#"{"s":"12"}"#)])["ok"], 1);
+        let rows = sql(h, r#"SELECT "count" FROM "logs""#);
+        assert_eq!(rows[0]["count"], 12, "{rows}");
+        assert!(columns(h).get("nowhere").is_none(), "{}", columns(h));
+        let copies = Indexed::of(&json!({"properties":{
+            "a":{"type":"text","copy_to":"t"},
+            "o":{"properties":{"b":{"type":"keyword","copy_to":["t","u"]}}},
+            "off":{"enabled":false,"properties":{"c":{"type":"keyword","copy_to":"t"}}}
+        }}))
+        .copies;
+        assert_eq!(
+            copies,
+            vec![
+                ("a".to_string(), vec!["t".to_string()]),
+                ("o.b".to_string(), vec!["t".to_string(), "u".to_string()]),
+            ]
+        );
         close(h);
     }
 

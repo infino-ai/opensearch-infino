@@ -157,6 +157,27 @@ public final class InfinoNative {
     private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
+    /** A text field's mapping parameter: the positions between two of a document's values. */
+    private static final String POSITION_INCREMENT_GAP = "position_increment_gap";
+    /** A field's mapping parameter naming the fields it copies its values to. */
+    private static final String COPY_TO = "copy_to";
+    /** An object's mapping parameter: false when nothing at or under it is indexed. */
+    private static final String ENABLED = "enabled";
+    /**
+     * The field types no copy goes from or into ({@link Mapping#copyRefusal}):
+     * those kept whole as one string, and vectors.
+     */
+    private static final Set<String> UNCOPIABLE_TYPES = Set.of(
+        "geo_point",
+        "xy_point",
+        "geo_shape",
+        "xy_shape",
+        "join",
+        "completion",
+        "percolator",
+        "knn_vector",
+        "flat_object"
+    );
     /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
@@ -1204,6 +1225,12 @@ public final class InfinoNative {
      * every multi-field's path, and {@code normalized} the keyword and
      * wildcard fields with a normalizer, whose values the table keeps as
      * written: a query on either is refused ({@link #unservedField}).
+     * {@code copies} are each field's {@code copy_to} paths by the field's
+     * path, none under an object with {@code enabled: false}, which stock
+     * never parses and so copies nothing from; and {@code types} each field's declared type by its path, which
+     * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
+     * whose {@code position_increment_gap} is 0, where a phrase may run from
+     * one of a document's values into the next.
      */
     record Mapping(
         Set<String> paths,
@@ -1218,6 +1245,9 @@ public final class InfinoNative {
         Set<String> multiFields,
         Set<String> normalized,
         Map<String, InfinoRangeField.Declared> rangeFields,
+        Map<String, List<String>> copies,
+        Map<String, String> types,
+        Set<String> noValueGap,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1231,8 +1261,13 @@ public final class InfinoNative {
          * {@code defaultBm25}: each field scoring by another similarity is in
          * {@code otherSimilarityFields}.
          */
-        @SuppressWarnings("unchecked")
         static Mapping of(String mappingJson, boolean defaultBm25) {
+            return of(object(mappingJson), defaultBm25);
+        }
+
+        /** {@link #of(String, boolean)} over a mapping already read into maps. */
+        @SuppressWarnings("unchecked")
+        static Mapping of(Object mapping, boolean defaultBm25) {
             Mapping out = new Mapping(
                 new HashSet<>(),
                 new LinkedHashMap<>(),
@@ -1246,21 +1281,29 @@ public final class InfinoNative {
                 new HashSet<>(),
                 new HashSet<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
+                new HashSet<>(),
                 defaultBm25
             );
-            Object root = object(mappingJson);
+            Object root = mapping;
             // The mapping as the cluster keeps it sits under its type name.
             while (root instanceof Map<?, ?> m && !m.containsKey(PROPERTIES) && m.size() == 1) {
                 root = m.values().iterator().next();
             }
             if (root instanceof Map<?, ?> m && m.get(PROPERTIES) instanceof Map<?, ?> properties) {
-                out.walk((Map<String, Object>) properties, "");
+                out.walk((Map<String, Object>) properties, "", disabled(m));
             }
             return out;
         }
 
+        /**
+         * Walk the fields of {@code properties} under the dotted path
+         * {@code prefix}; {@code disabled} when they sit under an object with
+         * {@code enabled: false}, whose {@code copy_to} copies nothing.
+         */
         @SuppressWarnings("unchecked")
-        private void walk(Map<String, Object> properties, String prefix) {
+        private void walk(Map<String, Object> properties, String prefix, boolean disabled) {
             for (Map.Entry<String, Object> entry : properties.entrySet()) {
                 if (!(entry.getValue() instanceof Map<?, ?> field)) {
                     continue;
@@ -1269,6 +1312,19 @@ public final class InfinoNative {
                 paths.add(path);
                 if (ALIAS_TYPE.equals(field.get(TYPE)) && field.get(ALIAS_PATH) instanceof String target) {
                     aliases.put(path, target);
+                }
+                if (field.get(TYPE) instanceof String type) {
+                    types.put(path, type);
+                }
+                if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
+                    noValueGap.add(path);
+                }
+                // Stock never parses what an object with enabled: false holds,
+                // so a copy_to under one copies nothing.
+                if (!disabled && field.get(COPY_TO) instanceof String target) {
+                    copies.put(path, List.of(target));
+                } else if (!disabled && field.get(COPY_TO) instanceof List<?> targets && !targets.isEmpty()) {
+                    copies.put(path, targets.stream().map(String::valueOf).toList());
                 }
                 // An object field has no type.
                 if (field.get(TYPE) instanceof String type && DATE_TYPES.contains(type) && field.get(FORMAT) instanceof String format) {
@@ -1325,9 +1381,14 @@ public final class InfinoNative {
                     }
                 }
                 if (field.get(PROPERTIES) instanceof Map<?, ?> inner) {
-                    walk((Map<String, Object>) inner, path);
+                    walk((Map<String, Object>) inner, path, disabled || disabled(field));
                 }
             }
+        }
+
+        /** Whether object {@code field}'s mapping sets {@code enabled: false} (a boolean or its string). */
+        private static boolean disabled(Map<?, ?> field) {
+            return XContentMapValues.nodeBooleanValue(field.get(ENABLED), ENABLED, true) == false;
         }
 
         /**
@@ -1340,6 +1401,62 @@ public final class InfinoNative {
         private boolean scoresByOtherSimilarity(Map<?, ?> field) {
             Object named = field.get(SIMILARITY);
             return named == null ? !defaultBm25 : !BM25.equals(String.valueOf(named));
+        }
+
+        /**
+         * The fields some field copies its values to ({@code copy_to}): their
+         * columns hold the copied values beside any of their own.
+         */
+        Set<String> copyTargets() {
+            Set<String> out = new HashSet<>();
+            copies.values().forEach(out::addAll);
+            return out;
+        }
+
+        /**
+         * Why this mapping's {@code copy_to} cannot be served, or null when
+         * it can: a copy from or into a field the table keeps whole as one
+         * string ({@code geo_point}, {@code geo_shape} and the like), keeps
+         * as two ends (a range), or keeps as a vector. Stock copies each
+         * value the source gives into the target's own mapper, which such a
+         * column cannot take value by value.
+         */
+        String copyRefusal() {
+            return copyRefusal(copies, types);
+        }
+
+        /**
+         * {@link #copyRefusal()} of the {@code copies} and {@code types} of
+         * mappings read together: an index's mapping and an update to it.
+         */
+        static String copyRefusal(Map<String, List<String>> copies, Map<String, String> types) {
+            for (Map.Entry<String, List<String>> e : copies.entrySet()) {
+                String why = uncopiable(e.getKey(), types);
+                for (int i = 0; why == null && i < e.getValue().size(); i++) {
+                    why = uncopiable(e.getValue().get(i), types);
+                }
+                if (why != null) {
+                    return "[infino] copy_to of field ["
+                        + e.getKey()
+                        + "] to "
+                        + e.getValue()
+                        + " is not served: "
+                        + why;
+                }
+            }
+            return null;
+        }
+
+        /** Why field {@code path}, of the type {@code types} gives it, can be no source or target of a copy, or null. */
+        private static String uncopiable(String path, Map<String, String> types) {
+            String type = types.get(path);
+            if (type == null) {
+                return null;
+            }
+            if (UNCOPIABLE_TYPES.contains(type) || InfinoRangeField.TYPES.contains(type)) {
+                return "[" + path + "] is a field of type [" + type + "], which the table does not hold value by value";
+            }
+            return null;
         }
 
         /** Whether {@code field} is a keyword or wildcard field with a normalizer. */
@@ -1406,6 +1523,37 @@ public final class InfinoNative {
             return "a field of type [" + range.type() + "]";
         }
         return null;
+    }
+
+    /**
+     * The fields of {@code table}'s mapping that some field copies its values
+     * to ({@code copy_to}); empty for a table no mapping has declared yet.
+     * Their columns hold values no document's source gives there.
+     */
+    static Set<String> copyTargets(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Set.of() : mapping.copyTargets();
+    }
+
+    /**
+     * Whether text field {@code field} of {@code table} keeps no gap between
+     * a document's values ({@code position_increment_gap: 0}), so a phrase
+     * may run from one value into the next, as the table's text index reads
+     * them anyway.
+     */
+    static boolean noValueGap(String table, String field) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping != null && mapping.noValueGap().contains(field);
+    }
+
+    /**
+     * The paths each field of {@code table}'s mapping copies its values to
+     * ({@code copy_to}), by the field's path; empty for a table no mapping
+     * has declared yet.
+     */
+    static Map<String, List<String>> copies(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Map.of() : mapping.copies();
     }
 
     /**
