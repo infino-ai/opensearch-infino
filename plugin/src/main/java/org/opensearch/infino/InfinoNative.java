@@ -161,6 +161,8 @@ public final class InfinoNative {
     private static final String POSITION_INCREMENT_GAP = "position_increment_gap";
     /** A field's mapping parameter naming the fields it copies its values to. */
     private static final String COPY_TO = "copy_to";
+    /** An object's mapping parameter: false when nothing at or under it is indexed. */
+    private static final String ENABLED = "enabled";
     /**
      * The field types no copy goes from or into ({@link Mapping#copyRefusal}):
      * those kept whole as one string, and vectors.
@@ -1207,7 +1209,8 @@ public final class InfinoNative {
      * wildcard fields with a normalizer, whose values the table keeps as
      * written: a query on either is refused ({@link #unservedField}).
      * {@code copies} are each field's {@code copy_to} paths by the field's
-     * path, and {@code types} each field's declared type by its path, which
+     * path, none under an object with {@code enabled: false}, which stock
+     * never parses and so copies nothing from; and {@code types} each field's declared type by its path, which
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next.
@@ -1272,13 +1275,18 @@ public final class InfinoNative {
                 root = m.values().iterator().next();
             }
             if (root instanceof Map<?, ?> m && m.get(PROPERTIES) instanceof Map<?, ?> properties) {
-                out.walk((Map<String, Object>) properties, "");
+                out.walk((Map<String, Object>) properties, "", disabled(m));
             }
             return out;
         }
 
+        /**
+         * Walk the fields of {@code properties} under the dotted path
+         * {@code prefix}; {@code disabled} when they sit under an object with
+         * {@code enabled: false}, whose {@code copy_to} copies nothing.
+         */
         @SuppressWarnings("unchecked")
-        private void walk(Map<String, Object> properties, String prefix) {
+        private void walk(Map<String, Object> properties, String prefix, boolean disabled) {
             for (Map.Entry<String, Object> entry : properties.entrySet()) {
                 if (!(entry.getValue() instanceof Map<?, ?> field)) {
                     continue;
@@ -1294,9 +1302,11 @@ public final class InfinoNative {
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
                 }
-                if (field.get(COPY_TO) instanceof String target) {
+                // Stock never parses what an object with enabled: false holds,
+                // so a copy_to under one copies nothing.
+                if (!disabled && field.get(COPY_TO) instanceof String target) {
                     copies.put(path, List.of(target));
-                } else if (field.get(COPY_TO) instanceof List<?> targets && !targets.isEmpty()) {
+                } else if (!disabled && field.get(COPY_TO) instanceof List<?> targets && !targets.isEmpty()) {
                     copies.put(path, targets.stream().map(String::valueOf).toList());
                 }
                 // An object field has no type.
@@ -1354,9 +1364,14 @@ public final class InfinoNative {
                     }
                 }
                 if (field.get(PROPERTIES) instanceof Map<?, ?> inner) {
-                    walk((Map<String, Object>) inner, path);
+                    walk((Map<String, Object>) inner, path, disabled || disabled(field));
                 }
             }
+        }
+
+        /** Whether object {@code field}'s mapping sets {@code enabled: false} (a boolean or its string). */
+        private static boolean disabled(Map<?, ?> field) {
+            return XContentMapValues.nodeBooleanValue(field.get(ENABLED), ENABLED, true) == false;
         }
 
         /**

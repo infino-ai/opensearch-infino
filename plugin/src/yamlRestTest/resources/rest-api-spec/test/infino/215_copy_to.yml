@@ -692,6 +692,61 @@ teardown:
       indices.delete: { index: "ctu_luc,ctu_prx,ctu_def" }
 
 ---
+"docvalue_fields on a target gives nothing copied from under a disabled object":
+  - do:
+      indices.create:
+        index: cto_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, o: { type: object, enabled: false, properties: { a: { type: keyword, copy_to: target } } }, b: { type: keyword, copy_to: target }, target: { type: keyword } } }
+  - do:
+      indices.create:
+        index: cto_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, o: { type: object, enabled: false, properties: { a: { type: keyword, copy_to: target } } }, b: { type: keyword, copy_to: target }, target: { type: keyword } } }
+  - do:
+      indices.create:
+        index: cto_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, o: { type: object, enabled: false, properties: { a: { type: keyword, copy_to: target } } }, b: { type: keyword, copy_to: target }, target: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: cto_luc, _id: "1" }
+          - {"n": 1, "o": {"a": "x"}}
+          - index: { _index: cto_luc, _id: "2" }
+          - {"n": 2, "o": {"a": "x"}, "b": "y"}
+          - index: { _index: cto_prx, _id: "1" }
+          - {"n": 1, "o": {"a": "x"}}
+          - index: { _index: cto_prx, _id: "2" }
+          - {"n": 2, "o": {"a": "x"}, "b": "y"}
+          - index: { _index: cto_def, _id: "1" }
+          - {"n": 1, "o": {"a": "x"}}
+          - index: { _index: cto_def, _id: "2" }
+          - {"n": 2, "o": {"a": "x"}, "b": "y"}
+  - match: { errors: false }
+  - do: { search: { index: cto_luc, body: {"docvalue_fields": ["target"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields.target
+  - match: { hits.hits.1.fields.target: [ "y" ] }
+  - do: { search: { index: cto_prx, body: {"docvalue_fields": ["target"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields.target
+  - match: { hits.hits.1.fields.target: [ "y" ] }
+  - do: { search: { index: cto_def, body: {"docvalue_fields": ["target"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields.target
+  - match: { hits.hits.1.fields.target: [ "y" ] }
+  - do: { search: { index: cto_luc, body: {"query": {"term": {"target": "x"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: cto_prx, body: {"query": {"term": {"target": "x"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: cto_def, body: {"query": {"term": {"target": "x"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.delete: { index: "cto_luc,cto_prx,cto_def" }
+
+---
 "an update fills the target again from the new source":
   - do: { update: { index: ct_luc, id: "1", refresh: true, body: { doc: { a: new1 } } } }
   - do: { search: { index: ct_luc, body: {"query": {"match": {"all": "hello"}}, "_source": false} } }

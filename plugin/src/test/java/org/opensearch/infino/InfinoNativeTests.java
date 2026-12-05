@@ -100,6 +100,32 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
+     * A copy_to under an object with enabled: false, at any depth, copies nothing, as stock
+     * never parses what such an object holds; one under an enabled object, or beside the
+     * disabled one, still copies.
+     */
+    public void testACopyUnderADisabledObjectCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"properties":{
+              "o":{"type":"object","enabled":false,"properties":{
+                "a":{"type":"keyword","copy_to":"target"},
+                "in":{"properties":{"b":{"type":"keyword","copy_to":["target"]}}}}},
+              "s":{"enabled":"false","properties":{"c":{"type":"keyword","copy_to":"target"}}},
+              "on":{"enabled":true,"properties":{"d":{"type":"keyword","copy_to":"target"}}},
+              "e":{"type":"keyword","copy_to":"other"},
+              "target":{"type":"keyword"},"other":{"type":"keyword"}}}""");
+        assertEquals(Map.of("on.d", List.of("target"), "e", List.of("other")), m.copies());
+        assertEquals(Set.of("target", "other"), m.copyTargets());
+    }
+
+    /** A mapping with enabled: false at its root copies nothing. */
+    public void testACopyUnderADisabledRootCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"_doc":{"enabled":false,"properties":{"a":{"type":"keyword","copy_to":"target"}}}}""");
+        assertTrue(m.copies().isEmpty());
+    }
+
+    /**
      * A wildcard multi-field reads its field's value whole, as a keyword one; one with a
      * normalizer, and a keyword or wildcard field with one, are normalized, not read as written.
      */
