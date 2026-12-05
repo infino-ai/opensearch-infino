@@ -325,6 +325,69 @@ teardown:
   - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
 
 ---
+"A null entry of a list of strings keys the empty string, as stock keys it":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+
+---
 "A script returning a list over no hits and over several indices":
   - do:
       search:

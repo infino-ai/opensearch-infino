@@ -73,14 +73,25 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(SqlType.STRING, pair.element());
         String noQty = sql("doc['qty'].size() == 0").expr();
         String pairText = sql("doc['name'].value + '_' + doc['qty'].value").expr();
-        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(" + pairText + ") END", pair.expr());
+        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(COALESCE(" + pairText + ", '')) END", pair.expr());
         Sql two = values("doc['qty'].size() == 0 ? [doc['name'].value] : [doc['name'].value, 'x']");
         assertEquals(SqlType.LIST, two.type());
-        assertEquals("CASE WHEN " + noQty + " THEN make_array(\"name\") ELSE make_array(\"name\", 'x') END", two.expr());
+        assertEquals(
+            "CASE WHEN " + noQty + " THEN make_array(COALESCE(\"name\", '')) ELSE make_array(COALESCE(\"name\", ''), 'x') END",
+            two.expr()
+        );
         Sql none = values("return [];");
         assertEquals("make_array()", none.expr());
         assertEquals(SqlType.UNKNOWN, none.element());
         assertEquals(SqlType.FLOAT, values("[doc['qty'].value, doc['price'].value]").element());
+        // A null entry of a list of strings is the empty string, as stock keys it; a string literal is as written.
+        Sql withNull = values("['x', null]");
+        assertEquals("make_array('x', '')", withNull.expr());
+        assertEquals(SqlType.STRING, withNull.element());
+        assertEquals("make_array('')", values("[params.missing]").expr());
+        assertEquals(SqlType.STRING, values("[null]").element());
+        // A list of numbers keeps its nulls; it is refused where it is read.
+        assertEquals("make_array(\"qty\", NULL)", values("[doc['qty'].value, null]").expr());
         // One value is read as before.
         assertEquals(sql("doc['qty'].value").expr(), values("doc['qty'].value").expr());
     }

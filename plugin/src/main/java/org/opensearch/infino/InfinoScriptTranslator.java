@@ -808,11 +808,13 @@ final class InfinoScriptTranslator {
     /**
      * What a script returns, a list literal included: {@code [a, b]} is the
      * list of the values, as {@code make_array}, and {@code []} is no value;
-     * a list is read only here, so it never reaches an operator.
+     * a list is read only here, so it never reaches an operator. In a list
+     * of strings a null entry is the empty string, as stock keys it: its
+     * terms script's values copy each entry's text, a null one's as empty.
      */
     private Sql emitValue(Expr e, Scope scope) {
         if (e instanceof ListOf l) {
-            List<String> items = new ArrayList<>();
+            List<Sql> values = new ArrayList<>();
             SqlType element = SqlType.UNKNOWN;
             for (Expr item : l.items()) {
                 Sql v = emit(item, scope);
@@ -821,7 +823,23 @@ final class InfinoScriptTranslator {
                     throw refuse("returns a list of " + element.name().toLowerCase(Locale.ROOT) + " and " + v.type().name().toLowerCase(Locale.ROOT) + " values");
                 }
                 element = common(element, v.type());
-                items.add(v.expr());
+                values.add(v);
+            }
+            List<String> items = new ArrayList<>();
+            boolean strings = element == SqlType.STRING || element == SqlType.UNKNOWN;
+            for (int i = 0; i < values.size(); i++) {
+                Sql v = values.get(i);
+                if (l.items().get(i) instanceof Str) {
+                    items.add(v.expr());
+                } else if (strings && v.type() == SqlType.STRING) {
+                    items.add("COALESCE(" + v.expr() + ", '')");
+                } else if (strings && v.expr().equals("NULL")) {
+                    // A null of no known type: a null literal, a missing parameter or field.
+                    items.add("''");
+                    element = SqlType.STRING;
+                } else {
+                    items.add(v.expr());
+                }
             }
             return new Sql("make_array(" + String.join(", ", items) + ")", SqlType.LIST, element);
         }
