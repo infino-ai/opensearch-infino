@@ -833,9 +833,10 @@ final class InfinoScriptTranslator {
                     items.add(v.expr());
                 } else if (strings && v.type() == SqlType.STRING) {
                     items.add("COALESCE(" + v.expr() + ", '')");
-                } else if (strings && v.expr().equals("NULL")) {
-                    // A null of no known type: a null literal, a missing parameter or field.
-                    items.add("''");
+                } else if (strings && v.type() == SqlType.UNKNOWN) {
+                    // A value of no known type: a null literal, a missing parameter or
+                    // field, or an expression of them, such as a CASE between two nulls.
+                    items.add(v.expr().equals("NULL") ? "''" : "COALESCE(" + v.expr() + ", '')");
                     element = SqlType.STRING;
                 } else {
                     items.add(v.expr());

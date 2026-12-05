@@ -94,6 +94,10 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(SqlType.STRING, withNull.element());
         assertEquals("make_array('')", values("[params.missing]").expr());
         assertEquals(SqlType.STRING, values("[null]").element());
+        // So is a null expression of no known type, a CASE between two nulls.
+        Sql nulls = values("def d = doc['qty'].size() == 0 ? null : null; return [d, 'x'];");
+        assertEquals("make_array(COALESCE(CASE WHEN " + noQty + " THEN NULL ELSE NULL END, ''), 'x')", nulls.expr());
+        assertEquals(SqlType.STRING, nulls.element());
         // A list of numbers keeps its nulls; it is refused where it is read.
         assertEquals("make_array(\"qty\", NULL)", values("[doc['qty'].value, null]").expr());
         // One value is read as before.
