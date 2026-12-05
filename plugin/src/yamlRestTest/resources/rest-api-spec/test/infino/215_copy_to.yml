@@ -606,42 +606,45 @@ teardown:
         index: ctt_luc
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean } } }
+          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, l: { type: keyword, copy_to: lall }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean }, lall: { type: long } } }
   - do:
       indices.create:
         index: ctt_prx
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean } } }
+          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, l: { type: keyword, copy_to: lall }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean }, lall: { type: long } } }
   - do:
       indices.create:
         index: ctt_def
         body:
           settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean } } }
+          mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, l: { type: keyword, copy_to: lall }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean }, lall: { type: long } } }
   - do:
       bulk:
         refresh: true
         body:
           - index: { _index: ctt_luc, _id: "1" }
-          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"]}
+          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"], "l": ["9007199254740993", "9007199254740992"]}
           - index: { _index: ctt_prx, _id: "1" }
-          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"]}
+          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"], "l": ["9007199254740993", "9007199254740992"]}
           - index: { _index: ctt_def, _id: "1" }
-          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"]}
+          - {"s": ["10", "2"], "m": 7, "b": ["true", "false"], "l": ["9007199254740993", "9007199254740992"]}
   - match: { errors: false }
-  - do: { search: { index: ctt_luc, body: {"docvalue_fields": ["nall", "kall", "ball"], "_source": false} } }
+  - do: { search: { index: ctt_luc, body: {"docvalue_fields": ["nall", "kall", "ball", "lall"], "_source": false} } }
   - match: { hits.hits.0.fields.nall: [ 2, 10 ] }
   - match: { hits.hits.0.fields.kall: [ "10", "2", "7" ] }
   - match: { hits.hits.0.fields.ball: [ false, true ] }
-  - do: { search: { index: ctt_prx, body: {"docvalue_fields": ["nall", "kall", "ball"], "_source": false} } }
+  - match: { hits.hits.0.fields.lall: [ 9007199254740992, 9007199254740993 ] }
+  - do: { search: { index: ctt_prx, body: {"docvalue_fields": ["nall", "kall", "ball", "lall"], "_source": false} } }
   - match: { hits.hits.0.fields.nall: [ 2, 10 ] }
   - match: { hits.hits.0.fields.kall: [ "10", "2", "7" ] }
   - match: { hits.hits.0.fields.ball: [ false, true ] }
-  - do: { search: { index: ctt_def, body: {"docvalue_fields": ["nall", "kall", "ball"], "_source": false} } }
+  - match: { hits.hits.0.fields.lall: [ 9007199254740992, 9007199254740993 ] }
+  - do: { search: { index: ctt_def, body: {"docvalue_fields": ["nall", "kall", "ball", "lall"], "_source": false} } }
   - match: { hits.hits.0.fields.nall: [ 2, 10 ] }
   - match: { hits.hits.0.fields.kall: [ "10", "2", "7" ] }
   - match: { hits.hits.0.fields.ball: [ false, true ] }
+  - match: { hits.hits.0.fields.lall: [ 9007199254740992, 9007199254740993 ] }
   - do:
       indices.delete: { index: "ctt_luc,ctt_prx,ctt_def" }
 

@@ -273,6 +273,15 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of(2L, 7L, 10L), copiedInto("{\"a\":[\"10\",\"2\"],\"target\":7}", new InfinoNative.Column("target", "i64", false, false)));
         // A list column reads each value as its element.
         assertEquals(List.of(2L, 10L), copiedInto("{\"a\":[\"10\",\"2\"]}", InfinoNative.Column.list("target", "i64")));
+        // Past 2^53 two longs read as the same double, and still sort apart.
+        assertEquals(
+            List.of(9007199254740992L, 9007199254740993L),
+            copiedInto("{\"a\":[\"9007199254740993\",\"9007199254740992\"]}", new InfinoNative.Column("target", "i64", false, false))
+        );
+        assertEquals(
+            List.of(9007199254740992L, 9007199254740993L),
+            copiedInto("{\"a\":[9007199254740993,9007199254740992]}", new InfinoNative.Column("target", "i64", false, false))
+        );
         // A double, and a float kept at its precision.
         assertEquals(List.of(1.5, 10.0), copiedInto("{\"a\":[\"10\",\"1.5\"]}", new InfinoNative.Column("target", "f64", false, false)));
         InfinoNative.Column floatColumn = new InfinoNative.Column("target", "f64", false, false).typed(

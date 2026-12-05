@@ -2871,10 +2871,17 @@ public final class InfinoSearch {
         return v;
     }
 
-    /** {@code values} as doc values keep them: strings sorted, each once; numbers sorted; booleans false first; anything else as it is. */
+    /**
+     * {@code values} as doc values keep them: strings sorted, each once;
+     * numbers sorted, whole numbers as longs, since past 2^53 distinct longs
+     * read as the same double; booleans false first; anything else as it is.
+     */
     private static List<Object> docValuesOrder(List<Object> values) {
         if (values.stream().allMatch(v -> v instanceof String)) {
             return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
+        }
+        if (values.stream().allMatch(v -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte)) {
+            return values.stream().sorted(Comparator.comparingLong(v -> ((Number) v).longValue())).toList();
         }
         if (values.stream().allMatch(v -> v instanceof Number)) {
             return values.stream().sorted(Comparator.comparingDouble(v -> ((Number) v).doubleValue())).toList();
