@@ -1407,6 +1407,10 @@ public class InfinoAggregationProcessor {
                 if (b instanceof TermsAggregationBuilder) {
                     // A terms script may return a list of values, each a key of its own.
                     Sql sql = InfinoScriptTranslator.translateValues(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
+                    if (sql.type() == SqlType.LIST && b.field() != null) {
+                        // Stock keys a value script's list as its text, one key per field value, not each entry.
+                        throw new Unsupported(label + " beside [" + b.field() + "] returns a list; a value script's list is not served");
+                    }
                     Source source = sql.type() == SqlType.LIST ? Source.ofList(sql, label, cols, table) : new Source(sql.expr(), sql.type(), label, null);
                     return withMissing(b, source, now);
                 }

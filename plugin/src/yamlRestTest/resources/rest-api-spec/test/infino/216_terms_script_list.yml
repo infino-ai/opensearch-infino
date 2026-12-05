@@ -2,7 +2,8 @@
 # each value once per document, and a document whose list is empty in no
 # bucket, on a stock index, in proxy mode and in default mode, as an
 # application's address and address-and-port graphs read it. A list of
-# numbers is refused: stock keys a script's values as their text.
+# numbers is refused: stock keys a script's values as their text. So is a
+# list from a value script beside a field, which stock keys as the list's text.
 
 ---
 setup:
@@ -505,3 +506,42 @@ teardown:
       search:
         index: sl_def
         body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [doc['port'].value]" } } } } }
+
+---
+"A value script beside a field returning a list is refused, not keyed per entry":
+  # Stock keys the list as its text, once per field value: [a, x] and [b, x].
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "[a, x]" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: "[b, x]" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - do:
+      catch: /beside \[g\] returns a list; a value script's list is not served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" } } } } }
+  - do:
+      catch: /beside \[g\] returns a list; a value script's list is not served/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" } } } } }
+  # A value script returning one value is still served.
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "_value + '_x'" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a_x }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: b_x }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "_value + '_x'" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a_x }
+  - match: { aggregations.t.buckets.1.key: b_x }
