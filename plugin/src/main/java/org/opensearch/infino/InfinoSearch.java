@@ -2786,7 +2786,8 @@ public final class InfinoSearch {
     /**
      * {@code flat} with the values each field copies ({@code copies}) added
      * to its targets, as the bridge adds them to the row: a copy is never
-     * copied on, and a target the mapper ignored keeps none. A target's
+     * copied on, and a target the mapper ignored, or one with no column in
+     * {@code cols} (the index does not map it), keeps none. A target's
      * values, its own and the copied ones, are read from {@code sent}, the
      * source as it was sent, each read by the target's column ({@code cols},
      * {@link #docValue}) as its mapping indexed it, put in the order its doc
@@ -2810,7 +2811,8 @@ public final class InfinoSearch {
                 continue;
             }
             for (String target : e.getValue()) {
-                if (!ignored.contains(target)) {
+                // A target the index does not map has no doc values: stock and the bridge keep no copy of it.
+                if (!ignored.contains(target) && cols.containsKey(target)) {
                     added.computeIfAbsent(target, t -> leaves(sent.get(t), new ArrayList<>())).addAll(values);
                 }
             }
@@ -2819,7 +2821,7 @@ public final class InfinoSearch {
             Column c = cols.get(target);
             List<Object> typed = new ArrayList<>(values.size());
             for (Object v : values) {
-                Object d = c == null ? v : docValue(c.element(), v);
+                Object d = docValue(c.element(), v);
                 if (d != null) {
                     typed.add(d);
                 }

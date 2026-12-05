@@ -207,6 +207,14 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(Set.of("la"), h.getDocumentFields().keySet());
     }
 
+    /** {@code a} and {@code target}, which {@code a} copies into, as keyword columns. */
+    private static final Map<String, InfinoNative.Column> KEYWORDS = Map.of(
+        "a",
+        new InfinoNative.Column("a", "str", false, false),
+        "target",
+        new InfinoNative.Column("target", "str", false, false)
+    );
+
     /** The doc values a hit shows of {@code a} and of {@code target}, which {@code a} copies into, under {@code access}. */
     private static SearchHit copied(String raw, InfinoAccess access) {
         SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
@@ -217,7 +225,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             InfinoRangeFetch.Requested.NONE,
             List.of(field("a"), field("target")),
             List.of(),
-            Map.of(),
+            KEYWORDS,
             List.of(),
             Map.of("a", List.of("target")),
             raw,
@@ -264,7 +272,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             raw,
             InfinoAccess.NONE
         );
-        return h.field("target").getValues();
+        return h.field("target") == null ? null : h.field("target").getValues();
     }
 
     public void testACopiedValueIsReadByTheTargetsType() {
@@ -293,9 +301,10 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of("7", "x"), copiedInto("{\"a\":7,\"target\":\"x\"}", new InfinoNative.Column("target", "str", false, false)));
         // Strings copied into a boolean: booleans, false first.
         assertEquals(List.of(false, true), copiedInto("{\"a\":[\"true\",\"false\"]}", new InfinoNative.Column("target", "bool", false, false)));
-        // A date is read by its mapping's format, as the target's own values are; a target with no column keeps the source's.
+        // A date is read by its mapping's format, as the target's own values are.
         assertEquals(List.of("2024-05-06T00:00:00.000Z"), copiedInto("{\"a\":\"2024-05-06\"}", new InfinoNative.Column("target", "ts", false, false)));
-        assertEquals(List.of("10", "2"), copiedInto("{\"a\":[\"10\",\"2\"]}", null));
+        // A target the index does not map holds no copy: it has no doc values.
+        assertNull(copiedInto("{\"a\":[\"10\",\"2\"]}", null));
     }
 
     /** The fields a hit shows of a source holding {@code a} alone, which copies into {@code target}. */
@@ -309,7 +318,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             InfinoRangeFetch.Requested.NONE,
             docValueFields,
             fetchFields,
-            Map.of(),
+            KEYWORDS,
             List.of(),
             Map.of("a", List.of("target")),
             raw,
@@ -340,7 +349,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             null,
             List.of(field("a"), field("target")),
             List.of(),
-            Map.of(),
+            KEYWORDS,
             access,
             Map.of("a", List.of("target")),
             List.of(Map.of(InfinoQueryTranslator.OSID, "d", InfinoQueryTranslator.SOURCE, raw)),
