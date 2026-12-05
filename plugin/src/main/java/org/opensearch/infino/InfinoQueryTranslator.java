@@ -4854,7 +4854,7 @@ final class InfinoQueryTranslator {
             if (r.field() == null) {
                 return anyOf(
                     targets,
-                    c -> pattern(c) ? patternRegexp(c, r.pattern(), true) : termPattern(c, "(?:" + r.pattern() + ")", false),
+                    c -> pattern(c) ? queryStringRegexp(c, r.pattern()) : termPattern(c, "(?:" + r.pattern() + ")", false),
                     c -> wholeValueMatches(c, r.pattern()),
                     "the regular expression [/" + r.pattern() + "/]",
                     null
@@ -4865,7 +4865,7 @@ final class InfinoQueryTranslator {
                 return NONE;
             }
             if (pattern(c)) {
-                return patternRegexp(c, r.pattern(), true);
+                return queryStringRegexp(c, r.pattern());
             }
             if (c.fts()) {
                 return termPattern(c, "(?:" + r.pattern() + ")", false);
@@ -5129,6 +5129,19 @@ final class InfinoQueryTranslator {
         String tokens = "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
         String bounded = "(^| )(?:" + tokenRegex(regex) + ")($| )";
         return "(" + tokens + " <> '' AND regexp_like(" + tokens + ", " + literal(bounded) + (caseInsensitive ? ", 'i'" : "") + "))";
+    }
+
+    /**
+     * A query string's regexp on a {@code pattern} column. Stock first
+     * normalizes the whole expression with the field's analyzer, which
+     * lowercases it character by character, escapes included, so
+     * {@code \W} reads as {@code \w} and {@code FOO} as {@code foo}; it then
+     * matches what is left as written against the lowercase terms.
+     */
+    private static String queryStringRegexp(Column c, String regex) {
+        StringBuilder lower = new StringBuilder(regex.length());
+        regex.codePoints().map(Character::toLowerCase).forEach(lower::appendCodePoint);
+        return patternRegexp(c, lower.toString(), false);
     }
 
     /** A character class that holds no character. */
