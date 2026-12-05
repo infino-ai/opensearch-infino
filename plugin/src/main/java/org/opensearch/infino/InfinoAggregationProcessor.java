@@ -3231,9 +3231,9 @@ public class InfinoAggregationProcessor {
         }
 
         /**
-         * Whether this level's key may stand in a row value, {@code (k0, k1) IN (..)}:
-         * the engine's planner takes only columns and literals there, so not a
-         * computed key such as a {@code missing} stand-in, a script or a
+         * Whether this level's key may lead a row value, {@code (k0, k1) IN (..)}:
+         * the engine's planner takes only a column or a literal first there, so
+         * not a computed key such as a {@code missing} stand-in, a script or a
          * filtered include.
          */
         boolean keyIsColumn() {
@@ -6015,14 +6015,16 @@ public class InfinoAggregationProcessor {
      * the engine skip the files that hold none of that key's values, which it
      * cannot read off the row-value list. A tuple with a missing key, or under a
      * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
-     * OR beside the list. The engine's planner takes only columns and literals
-     * in a row value, so past one level a computed key keeps every tuple out
-     * of the list, and a negative key, a negation to the planner, keeps its own.
+     * OR beside the list. The engine's planner reads a row value by its first
+     * element alone, which must be a column or a literal: past one level a
+     * computed first key keeps every tuple out of the list, and a negative
+     * first key, a negation to the planner, keeps its own. A later key may be
+     * either, so a wide level under the first keeps its tuples in the list.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
-        boolean listed = kept.size() > 1;
+        boolean listed = kept.size() > 1 && (level == 1 || chain.get(0).keyIsColumn());
         for (int j = 0; j < level && listed; j++) {
-            listed = chain.get(j).keyedByEquality(perValue) && (level == 1 || chain.get(j).keyIsColumn());
+            listed = chain.get(j).keyedByEquality(perValue);
         }
         List<String> ors = new ArrayList<>();
         List<Set<String>> perKey = new ArrayList<>(level);
@@ -6038,7 +6040,7 @@ public class InfinoAggregationProcessor {
                 for (int j = 0; j < level; j++) {
                     literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
                 }
-                if (level > 1 && literals.stream().anyMatch(l -> l.startsWith("-"))) {
+                if (level > 1 && literals.get(0).startsWith("-")) {
                     literals = null;
                 }
             }

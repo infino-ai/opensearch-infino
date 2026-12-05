@@ -467,6 +467,95 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertEquals(Map.of("-3", Map.of("x", List.of("a")), "2", Map.of("y", List.of("b")), "5", Map.of("z", List.of("c"))), got);
     }
 
+    /**
+     * 600 tag buckets under one p, the tag level keyed by its stand-in for a
+     * missing tag: the planner reads a row value by its first element, so a
+     * computed key after it keeps the pairs in the list, where 600 equality
+     * chains would pass the engine's limit on connectives.
+     */
+    public void testAWideComputedSecondKeyKeepsItsPairsInTheRowValueList() {
+        List<String> sources = new ArrayList<>();
+        for (int i = 0; i < 599; i++) {
+            sources.add("{\"p\":\"a\",\"tag\":\"t" + i + "\",\"code\":1}");
+        }
+        sources.add("{\"p\":\"a\",\"code\":2}");
+        indexSources(0, sources);
+        AggregationBuilder agg = AggregationBuilders.terms("p")
+            .field("p")
+            .subAggregation(
+                AggregationBuilders.terms("tag")
+                    .field("tag")
+                    .missing("missing")
+                    .size(600)
+                    .shardSize(600)
+                    .subAggregation(AggregationBuilders.terms("code").field("code"))
+            );
+        Run r = run(agg, new SearchSourceBuilder());
+        String leaf = null;
+        for (String s : r.statements()) {
+            if (s.contains(") IN ((")) {
+                leaf = s;
+            }
+        }
+        assertNotNull(r.statements().toString(), leaf);
+        assertTrue(leaf, leaf.contains("('a', 'missing')"));
+        assertFalse(leaf, leaf.contains("\"p\" = 'a' AND"));
+        Map<String, List<Long>> want = new java.util.TreeMap<>();
+        for (int i = 0; i < 599; i++) {
+            want.put("t" + i, List.of(1L));
+        }
+        want.put("missing", List.of(2L));
+        assertEquals(Map.of("a", want), threeLevels(r));
+    }
+
+    /**
+     * 600 negative code buckets under one p: a negative key after the first
+     * is no first element for the planner to refuse, so the pairs stay in the
+     * list rather than 600 equality chains.
+     */
+    public void testWideNegativeSecondKeysKeepTheirPairsInTheRowValueList() {
+        List<String> sources = new ArrayList<>();
+        for (int i = 1; i <= 600; i++) {
+            sources.add("{\"p\":\"a\",\"code\":-" + i + ",\"tag\":\"x" + (i % 2) + "\"}");
+        }
+        indexSources(0, sources);
+        AggregationBuilder agg = AggregationBuilders.terms("p")
+            .field("p")
+            .subAggregation(
+                AggregationBuilders.terms("code")
+                    .field("code")
+                    .size(600)
+                    .shardSize(600)
+                    .subAggregation(AggregationBuilders.terms("tag").field("tag"))
+            );
+        Run r = run(agg, new SearchSourceBuilder());
+        String leaf = null;
+        for (String s : r.statements()) {
+            if (s.contains(") IN ((")) {
+                leaf = s;
+            }
+        }
+        assertNotNull(r.statements().toString(), leaf);
+        assertTrue(leaf, leaf.contains("('a', -1)"));
+        assertTrue(leaf, leaf.contains("('a', -600)"));
+        assertFalse(leaf, leaf.contains("\"p\" = 'a' AND"));
+        Map<Long, String> got = new java.util.TreeMap<>();
+        StringTerms.Bucket pb = ((StringTerms) r.result()).getBuckets().get(0);
+        assertEquals("a", pb.getKeyAsString());
+        for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) pb
+            .getAggregations()
+            .get("code")).getBuckets()) {
+            List<StringTerms.Bucket> tags = ((StringTerms) cb.getAggregations().get("tag")).getBuckets();
+            assertEquals(1, tags.size());
+            got.put(cb.getKeyAsNumber().longValue(), tags.get(0).getKeyAsString());
+        }
+        Map<Long, String> want = new java.util.TreeMap<>();
+        for (int i = 1; i <= 600; i++) {
+            want.put((long) -i, "x" + (i % 2));
+        }
+        assertEquals(want, got);
+    }
+
     /** The p, tag and code buckets of a terms p, tag, code nesting, by key. */
     private static Map<String, Map<String, List<Long>>> threeLevels(Run r) {
         Map<String, Map<String, List<Long>>> got = new java.util.TreeMap<>();
