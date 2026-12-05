@@ -1542,7 +1542,7 @@ public class InfinoAggregationProcessor {
          * reads as strings.
          */
         static Source ofList(Sql list, String label, Map<String, Column> cols, String table) {
-            String name = SCRIPT_VALUES + SCRIPT_VALUES_NAMES.incrementAndGet();
+            String name = scriptValuesName(cols);
             String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
             SqlType type = list.element() == SqlType.UNKNOWN ? SqlType.STRING : list.element();
             if (type != SqlType.STRING) {
@@ -1551,6 +1551,20 @@ public class InfinoAggregationProcessor {
             }
             Values values = new Values(name, list.expr(), true, valuesTable, null, true);
             return new Source(quoteIdent(name), type, label, null, null, null, values, null);
+        }
+
+        /**
+         * A name for a script's values that no column of {@code cols} has:
+         * read beside the row's columns, one named alike would make the
+         * relation's column ambiguous.
+         */
+        private static String scriptValuesName(Map<String, Column> cols) {
+            while (true) {
+                String name = SCRIPT_VALUES + SCRIPT_VALUES_NAMES.incrementAndGet();
+                if (!cols.containsKey(name) && cols.values().stream().noneMatch(c -> c.name().equals(name))) {
+                    return name;
+                }
+            }
         }
 
         /** Whether some document gives the field several values. */

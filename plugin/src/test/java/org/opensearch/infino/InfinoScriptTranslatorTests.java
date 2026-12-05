@@ -4,13 +4,17 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.infino.InfinoAggregationProcessor.Source;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -94,6 +98,26 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals("make_array(\"qty\", NULL)", values("[doc['qty'].value, null]").expr());
         // One value is read as before.
         assertEquals(sql("doc['qty'].value").expr(), values("doc['qty'].value").expr());
+    }
+
+    /**
+     * A terms script's list takes a name no column of the table has: read
+     * beside the row's columns, a field already named as the next one would
+     * make the relation's column ambiguous, so that name is passed over. A
+     * name no column has is taken as it comes.
+     */
+    public void testAListOfValuesIsNamedApartFromTheColumns() {
+        TermsAggregationBuilder terms = AggregationBuilders.terms("t").script(new Script("['x']"));
+        String prefix = "\"_infino_script_values_";
+        Source first = InfinoAggregationProcessor.Spec.sourceOf(terms, COLS, "os_logs_0", NOW);
+        assertTrue(first.expr(), first.expr().startsWith(prefix));
+        long n = Long.parseLong(first.expr().substring(prefix.length(), first.expr().length() - 1));
+        assertEquals(prefix + (n + 1) + "\"", InfinoAggregationProcessor.Spec.sourceOf(terms, COLS, "os_logs_0", NOW).expr());
+        Map<String, Column> cols = new LinkedHashMap<>(COLS);
+        cols.put("_infino_script_values_" + (n + 2), new Column("_infino_script_values_" + (n + 2), "str", false, false));
+        cols.put("renamed", new Column("_infino_script_values_" + (n + 3), "str", false, false));
+        Source apart = InfinoAggregationProcessor.Spec.sourceOf(terms, cols, "os_logs_0", NOW);
+        assertEquals(prefix + (n + 4) + "\"", apart.expr());
     }
 
     public void testAListIsReadOnlyAsWhatAScriptReturns() {
