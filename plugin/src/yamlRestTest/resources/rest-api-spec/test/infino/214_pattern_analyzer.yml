@@ -1384,6 +1384,51 @@ teardown:
       catch: bad_request
       search: { index: pa_def, body: { query: { match: { p: { query: google, analyzer: standard } } } } }
 
+---
+"A multi_match with an analyzer of its own over a pattern field is refused, the field named or reached by a wildcard":
+  # Stock reads `www.google.com` with the standard analyzer as one term,
+  # which the pattern field never indexed: no hits.
+  - do:
+      search: { index: pa_luc, body: { query: { multi_match: { query: www.google.com, fields: [p], analyzer: standard } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: { query: { multi_match: { query: www.google.com, fields: [p], analyzer: standard } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: { query: { multi_match: { query: www.google.com, fields: [p], analyzer: standard } } } }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: { query: { multi_match: { query: www.google.com, fields: [s, "p*"], analyzer: standard } } } }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: { query: { multi_match: { query: www.google.com, fields: [s, "p*"], analyzer: standard } } } }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: { query: { multi_match: { query: www.google.com, fields: ["*"], analyzer: standard, lenient: true } } } }
+  # Over a standard field alone the analyzer is the field's own, and the
+  # pattern field with its own analyzer named is read as it is indexed.
+  - do:
+      search: { index: pa_luc, body: { query: { multi_match: { query: www.google.com, fields: [s], analyzer: standard } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_prx, body: { query: { multi_match: { query: www.google.com, fields: [s], analyzer: standard } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_def, body: { query: { multi_match: { query: www.google.com, fields: [s], analyzer: standard } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_luc, body: { query: { multi_match: { query: www.google.com, fields: [b], analyzer: pattern, operator: and } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_prx, body: { query: { multi_match: { query: www.google.com, fields: [b], analyzer: pattern, operator: and } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_def, body: { query: { multi_match: { query: www.google.com, fields: [b], analyzer: pattern, operator: and } } } }
+  - match: { hits.total.value: 1 }
+
 
 ---
 "A field alias of a pattern field is queried as the field: its terms, its token rules and its analyzer refusals":

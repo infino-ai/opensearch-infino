@@ -2113,10 +2113,15 @@ final class InfinoQueryTranslator {
             boolean asPhrase = mm.type() == MultiMatchQueryBuilder.Type.PHRASE;
             // No fields: the index's default ones (index.query.default_field), as stock reads it.
             List<String> named = mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet());
+            List<String> searched = searchedFields(named, mm.fields().isEmpty());
+            for (String f : searched) {
+                // Stock reads every field's words with the query's analyzer, a pattern one named by a wildcard too.
+                refuseOwnAnalyzer(f, mm.analyzer());
+            }
             boolean was = lenient;
             lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
             try {
-                return textOnFields(searchedFields(named, mm.fields().isEmpty()), String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                return textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
             } finally {
                 lenient = was;
             }
