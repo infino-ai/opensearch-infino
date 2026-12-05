@@ -3201,9 +3201,13 @@ final class InfinoQueryTranslator {
         return InfinoNative.patternField(table, field);
     }
 
-    /** Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}). */
+    /**
+     * Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}).
+     * The listed names are the mapping's fields, so a field named like a reserved column is looked up by its field
+     * name, not its column's ({@link #keyOf}).
+     */
     private boolean pattern(Column c) {
-        return c != null && c.fts() && InfinoNative.patternFields(table).contains(c.name());
+        return c != null && c.fts() && InfinoNative.patternFields(table).contains(keyOf(c.name()));
     }
 
     /**
