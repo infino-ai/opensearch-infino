@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.opensearch.infino.InfinoQueryTranslator.listOf;
 import static org.opensearch.infino.InfinoQueryTranslator.literal;
@@ -104,6 +105,11 @@ final class InfinoScriptTranslator {
     private static final long SECOND_MS = 1_000L;
     /** What Painless puts before a member's name to call it as a getter ({@code .hour} is {@code getHour()}). */
     private static final String GETTER_PREFIX = "get";
+    /**
+     * The {@code params} entries stock binds when the script runs, over any
+     * the request gives: the document, its source and its fields.
+     */
+    private static final Set<String> RUNTIME_PARAMS = Set.of("doc", "_doc", "_source", "_fields");
 
     private final Map<String, Column> cols;
     private final Map<String, Object> params;
@@ -865,7 +871,8 @@ final class InfinoScriptTranslator {
             return s.value();
         }
         String param = paramName(e, scope);
-        if (param != null && params.get(param) instanceof String s) {
+        // A name stock binds when the script runs reads that binding, not the request's string.
+        if (param != null && RUNTIME_PARAMS.contains(param) == false && params.get(param) instanceof String s) {
             return s;
         }
         Sql v = emit(e, scope);

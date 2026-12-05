@@ -184,3 +184,25 @@ teardown:
   - match: { aggregations.t.buckets.1.key: b }
   - match: { aggregations.t.buckets.1.doc_count: 2 }
   - match: { aggregations.t.buckets.1.has.value: 0.0 }
+
+---
+"A parameter stock binds when the script runs names no field":
+  # Stock puts the document's _source in params over the request's string, so the key is no field
+  # name there; the Infino modes refuse it rather than read the string as one.
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { has: { max: { script: { source: "doc.containsKey(params._source) ? 1 : 0", params: { _source: bytes } } } } } }
+  - match: { aggregations.has.value: 0.0 }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { has: { max: { script: { source: "doc.containsKey(params._source) ? 1 : 0", params: { _source: bytes } } } } } }
+  - match: { error.root_cause.0.reason: "/.*params._source.*as.a.key.where.a.string.literal.is.read/" }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { has: { max: { script: { source: "doc.containsKey(params._source) ? 1 : 0", params: { _source: bytes } } } } } }
+  - match: { error.root_cause.0.reason: "/.*params._source.*as.a.key.where.a.string.literal.is.read/" }

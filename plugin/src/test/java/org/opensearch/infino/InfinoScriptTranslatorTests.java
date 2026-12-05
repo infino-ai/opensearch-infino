@@ -82,6 +82,22 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         }
     }
 
+    public void testDocKeyFromAParameterStockBindsIsRefused() {
+        // Stock binds doc, _doc, _source and _fields in params when the script runs, over the request's
+        // strings: doc[params._source] reads no field there, so the request's string names none here.
+        Map<String, Object> params = Map.of("doc", "qty", "_doc", "qty", "_source", "qty", "_fields", "qty", "f", "qty");
+        for (String name : List.of("doc", "_doc", "_source", "_fields")) {
+            for (String key : List.of("params." + name, "params['" + name + "']", "params.get('" + name + "')")) {
+                for (String code : List.of("doc[" + key + "].value", "doc.containsKey(" + key + ") ? 1 : 0")) {
+                    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> sql(code, params));
+                    assertTrue(e.getMessage(), e.getMessage().contains("as a key where a string literal is read"));
+                }
+            }
+        }
+        // A name stock leaves to the request still reads as its string.
+        assertEquals(sql("doc['qty'].value").expr(), sql("doc[params.f].value", params).expr());
+    }
+
     public void testStringsConcatenateWithPlus() {
         Sql s = sql("doc['name'].value + '-' + doc['qty'].value");
         assertEquals(SqlType.STRING, s.type());
