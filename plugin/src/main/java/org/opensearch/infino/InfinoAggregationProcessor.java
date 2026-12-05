@@ -125,6 +125,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -3218,6 +3219,29 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * Whether a bucket of this level is the rows whose key equals the
+         * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
+         * {@link #docPredicate} for a field each document gives one value), so
+         * a list of keys may stand for a list of buckets: not a date bucket,
+         * which is a range of dates, nor a double or date key, which a list
+         * of keys would compare as another type.
+         */
+        boolean keyedByEquality(boolean perValue) {
+            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE && (perValue || !source.multi());
+        }
+
+        /**
+         * Whether this level's key may lead a row value, {@code (k0, k1) IN (..)}:
+         * the engine's planner takes only a column or a literal first there, so
+         * not a computed key such as a {@code missing} stand-in, a script or a
+         * filtered include.
+         */
+        boolean keyIsColumn() {
+            int n = keyExpr.length();
+            return n >= 2 && keyExpr.charAt(0) == '"' && keyExpr.charAt(n - 1) == '"' && keyExpr.substring(1, n - 1).replace("\"\"", "").indexOf('"') < 0;
+        }
+
+        /**
          * The documents in this level's bucket keyed {@code key}: as
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
@@ -5979,20 +6003,74 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code ((k0 = a AND k1 = b) OR ...)} over the parent levels' buckets,
-     * for the tuples they kept: over rows that each hold one value of a
-     * field ({@code perValue}, {@link Grouped#rowPredicate}), else over the
-     * documents ({@link Grouped#docPredicate}).
+     * The rows in the parent levels' buckets, for the tuples they kept: over
+     * rows that each hold one value of a field ({@code perValue},
+     * {@link Grouped#rowPredicate}), else over the documents
+     * ({@link Grouped#docPredicate}). Where every level's bucket is its key
+     * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
+     * {@code k0 IN (a, ..) AND k1 IN (b, ..) AND (k0, k1) IN ((a, b), ..)},
+     * whose connectives grow with the depth, not with how many buckets the
+     * levels keep: a deep nesting keeps many, and the engine refuses a
+     * statement past a fixed count of connectives. Each key's own list lets
+     * the engine skip the files that hold none of that key's values, which it
+     * cannot read off the row-value list. A tuple with a missing key, or under a
+     * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
+     * OR beside the list. The engine's planner reads a row value by its first
+     * element alone, which must be a column or a literal: past one level a
+     * computed first key keeps every tuple out of the list, and a negative
+     * first key, a negation to the planner, keeps its own. A later key may be
+     * either, so a wide level under the first keeps its tuples in the list.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
+        boolean listed = kept.size() > 1 && (level == 1 || chain.get(0).keyIsColumn());
+        for (int j = 0; j < level && listed; j++) {
+            listed = chain.get(j).keyedByEquality(perValue);
+        }
         List<String> ors = new ArrayList<>();
+        List<Set<String>> perKey = new ArrayList<>(level);
+        for (int j = 0; j < level; j++) {
+            perKey.add(new LinkedHashSet<>());
+        }
+        Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
+            List<Object> keys = tuple.subList(0, level);
+            List<String> literals = null;
+            if (listed && !keys.contains(null)) {
+                literals = new ArrayList<>(level);
+                for (int j = 0; j < level; j++) {
+                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                }
+                if (level > 1 && literals.get(0).startsWith("-")) {
+                    literals = null;
+                }
+            }
+            if (literals != null) {
+                for (int j = 0; j < level; j++) {
+                    perKey.get(j).add(literals.get(j));
+                }
+                rows.add("(" + String.join(", ", literals) + ")");
+                continue;
+            }
             List<String> ands = new ArrayList<>();
             for (int j = 0; j < level; j++) {
                 Grouped g = chain.get(j);
                 ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j)));
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
+        }
+        if (!rows.isEmpty()) {
+            List<String> lists = new ArrayList<>(level + 1);
+            List<String> keyExprs = new ArrayList<>(level);
+            for (int j = 0; j < level; j++) {
+                keyExprs.add(chain.get(j).keyExpr);
+                lists.add(chain.get(j).keyExpr + " IN (" + String.join(", ", perKey.get(j)) + ")");
+            }
+            if (level == 1) {
+                ors.add(0, lists.get(0));
+            } else {
+                lists.add("(" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + ")");
+                ors.add(0, "(" + String.join(" AND ", lists) + ")");
+            }
         }
         return "(" + String.join(" OR ", ors) + ")";
     }
