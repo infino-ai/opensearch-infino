@@ -9,8 +9,6 @@ import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
-import org.opensearch.common.network.InetAddresses;
-import org.opensearch.common.network.NetworkAddress;
 import org.opensearch.infino.InfinoAggregationProcessor.Unsupported;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.AggregationExecutionException;
@@ -260,14 +258,15 @@ final class InfinoIncludeExclude {
             texts.add(String.valueOf(v));
         }
         if (type == KeyType.IP) {
-            // The column keeps each address in the one spelling stock prints it in
-            // (InfinoIp#canonical), so an address is that spelling, as a term on the field reads it.
-            Set<String> spellings = new LinkedHashSet<>();
+            // A row written before the column kept one spelling (InfinoIp#canonical) holds
+            // the address as its document wrote it, so the key's address is compared, as
+            // stock compares it: its 16 bytes, whatever the spelling, against each value's.
+            Set<String> keys = new LinkedHashSet<>();
             for (String text : texts) {
-                spellings.add(literal(NetworkAddress.format(InetAddresses.forString(text))));
+                keys.add(InfinoIp.keyLiteral(text));
             }
-            String list = String.join(", ", spellings);
-            return key -> key + " IN (" + list + ")";
+            String list = String.join(", ", keys);
+            return key -> "(" + InfinoIp.key(key) + ") IN (" + list + ")";
         }
         List<String> lits = new ArrayList<>(texts.size());
         for (String text : texts) {
