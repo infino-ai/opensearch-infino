@@ -1684,3 +1684,114 @@ teardown:
   - do:
       indices.delete:
         index: pa_rs_luc,pa_rs_prx,pa_rs_def
+---
+"A query_string word that splits into several tokens ranks by their BM25, as stock sums them":
+  # `foo.bar OR missing` under OR is should(should(foo, bar), missing): each hit
+  # scores the BM25 of the tokens it holds, so 2 (foo and bar) ranks over 0
+  # (the rarer missing) over 1 (foo alone). Under AND the word needs both
+  # its tokens, so 1 is no hit.
+  - do:
+      indices.create:
+        index: pa_sc_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_sc_luc
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "missing.zzz.yyy.xxx"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "foo.qqq.rrr.sss"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _id: "3" }
+          - {"n": 3, "p": "zzz"}
+  - do:
+      indices.create:
+        index: pa_sc_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_sc_prx
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "missing.zzz.yyy.xxx"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "foo.qqq.rrr.sss"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _id: "3" }
+          - {"n": 3, "p": "zzz"}
+  - do:
+      indices.create:
+        index: pa_sc_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_sc_def
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "missing.zzz.yyy.xxx"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "foo.qqq.rrr.sss"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _id: "3" }
+          - {"n": 3, "p": "zzz"}
+  - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "2" }
+  - gt: { hits.hits.0._score: 0.969620 }
+  - lt: { hits.hits.0._score: 0.971620 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.460453 }
+  - lt: { hits.hits.1._score: 0.462453 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.264666 }
+  - lt: { hits.hits.2._score: 0.266666 }
+  - do: { search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "2" }
+  - gt: { hits.hits.0._score: 0.969620 }
+  - lt: { hits.hits.0._score: 0.971620 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.460453 }
+  - lt: { hits.hits.1._score: 0.462453 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.264666 }
+  - lt: { hits.hits.2._score: 0.266666 }
+  - do: { search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "2" }
+  - gt: { hits.hits.0._score: 0.969620 }
+  - lt: { hits.hits.0._score: 0.971620 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.460453 }
+  - lt: { hits.hits.1._score: 0.462453 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.264666 }
+  - lt: { hits.hits.2._score: 0.266666 }
+  - do: { search: { index: pa_sc_luc, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_sc_prx, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pa_sc_def, body: {"query": {"query_string": {"query": "foo.bar OR missing", "default_field": "p", "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      indices.delete:
+        index: pa_sc_luc,pa_sc_prx,pa_sc_def

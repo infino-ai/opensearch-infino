@@ -4640,7 +4640,7 @@ final class InfinoQueryTranslator {
         }
         String count = atLeast(optional, required);
         // A composed engine query reads the text columns alone: beside another column it would drop that column's matches.
-        String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
+        String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
@@ -4754,7 +4754,7 @@ final class InfinoQueryTranslator {
         if (n instanceof Bool b) {
             // A composed engine query reads the text columns alone; beside another
             // column each clause is its own predicate, which reaches that column too.
-            String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
+            String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
@@ -4909,9 +4909,9 @@ final class InfinoQueryTranslator {
      * stock reads the run as one value on {@code _index}, which names no
      * index ({@link InfinoLuceneQuery.Term#run}).
      */
-    private boolean composable(Bool b, List<String> targets) {
-        if (splitsAWord(b, targets)) {
-            // One engine clause per word cannot say "any of this word's tokens".
+    private boolean composable(Bool b, List<String> targets, Operator op) {
+        if (splitsAWord(b, targets, op)) {
+            // The engine reads that word's tokens under its sigil, not under the default operator.
             return false;
         }
         if (!targets.contains(InfinoIndexField.NAME)) {
@@ -4929,10 +4929,15 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether a plain word of {@code b} is several tokens on a {@code pattern}
-     * column among {@code targets}: stock reads such a word as any of its
-     * tokens under the clause's sigil, which one engine clause cannot say.
+     * column among {@code targets} that one engine clause would read otherwise
+     * than stock. Stock reads the word's tokens under the default operator
+     * {@code op}, all of them under AND and any under OR, and then the clause's
+     * sigil; the engine reads them under the sigil alone: a required word needs
+     * all its tokens, a prohibited one excludes any, and an optional one scores
+     * any. So a required word composes under AND, and an optional or a
+     * prohibited one under OR, ranked by every token's BM25 as stock sums them.
      */
-    private boolean splitsAWord(Bool b, List<String> targets) {
+    private boolean splitsAWord(Bool b, List<String> targets, Operator op) {
         boolean any = false;
         for (String f : targets) {
             any |= patternField(f) && pattern(column(f));
@@ -4941,6 +4946,9 @@ final class InfinoQueryTranslator {
             return false;
         }
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+            if ((group == b.must()) == (op == Operator.AND)) {
+                continue; // the engine's sigil reads the word's tokens as stock's default operator does
+            }
             for (Node n : group) {
                 if (n instanceof Term t && !t.quoted() && InfinoPatternAnalyzer.tokens(plainTerms(t.text())).size() > 1) {
                     return true;
