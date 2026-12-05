@@ -147,6 +147,12 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
      * it finds.
      */
     static Made merged(CreateIndexRequest create, Settings requested, ClusterService clusters) {
+        Made made = withTemplates(create, requested, clusters);
+        return made.settings().isEmpty() ? null : made;
+    }
+
+    /** As {@link #merged}, also when neither gives any setting. */
+    static Made withTemplates(CreateIndexRequest create, Settings requested, ClusterService clusters) {
         Settings.Builder settings = Settings.builder();
         List<String> mappings = new ArrayList<>();
         if (clusters != null) {
@@ -180,7 +186,7 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
         }
         mappings.add(mappingOf(create));
         Settings all = settings.normalizePrefix(INDEX_SETTING_PREFIX).build();
-        return all.isEmpty() ? null : new Made(all, mergedMapping(mappings));
+        return new Made(all, mergedMapping(mappings));
     }
 
     private static String mappingOf(CreateIndexRequest create) {
