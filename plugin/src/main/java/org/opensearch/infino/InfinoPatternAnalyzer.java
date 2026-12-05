@@ -216,16 +216,18 @@ final class InfinoPatternAnalyzer {
         return TEXT.equals(type) || MATCH_ONLY_TEXT.equals(type);
     }
 
-    /** The field's index, search and quoted-search analyzers, each resolved as OpenSearch resolves it. */
+    /**
+     * The field's index, search and quoted-search analyzers, each resolved as
+     * OpenSearch resolves it: an index-level {@code default_search} wins over
+     * the field's {@code analyzer}, and {@code default_search_quoted} over its
+     * search analyzer, unless the field names its own.
+     */
     private static String[] analyzers(Map<String, Object> field, Settings settings) {
         String index = field.get("analyzer") instanceof String a ? a : defined(settings, DEFAULT) ? DEFAULT : STANDARD;
         String search = field.get("search_analyzer") instanceof String s ? s
-            : field.get("analyzer") instanceof String a ? a
             : defined(settings, DEFAULT_SEARCH) ? DEFAULT_SEARCH
             : index;
         String quoted = field.get("search_quote_analyzer") instanceof String q ? q
-            : field.get("search_analyzer") instanceof String s ? s
-            : field.get("analyzer") instanceof String a ? a
             : defined(settings, DEFAULT_SEARCH_QUOTED) ? DEFAULT_SEARCH_QUOTED
             : search;
         return new String[] { index, search, quoted };

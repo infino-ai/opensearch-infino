@@ -1120,6 +1120,69 @@ teardown:
   - do: { indices.delete: { index: pa_put_default } }
 
 ---
+"An index-level default_search or default_search_quoted searches a pattern field over its analyzer, so it is refused":
+  # Stock searches a field that names only `analyzer` with the index's
+  # `default_search`: here a standard analyzer that drops `example`, so
+  # `match: example` finds nothing.
+  - do:
+      indices.create:
+        index: pa_ds_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] } } } }
+          mappings: { properties: { f: { type: text, analyzer: pattern }, g: { type: text, analyzer: pattern, search_analyzer: pattern } } }
+  - do:
+      index: { index: pa_ds_luc, id: "0", refresh: true, body: { f: "example.com", g: "example.com" } }
+  - do:
+      search: { index: pa_ds_luc, body: { query: { match: { f: example } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search: { index: pa_ds_luc, body: { query: { match: { g: example } } } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.delete: { index: pa_ds_luc } }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_ds_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] } } } }
+          mappings: { properties: { f: { type: text, analyzer: pattern } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].is.indexed.with.analyzer.\\[pattern\\].and.searched.with.\\[default_search\\].*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_ds_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] } } } }
+          mappings: { properties: { f: { type: text, analyzer: pattern } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].is.indexed.with.analyzer.\\[pattern\\].and.searched.with.\\[default_search\\].*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_ds_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { default_search_quoted: { type: standard } } } }
+          mappings: { properties: { f: { type: text, analyzer: pattern, search_analyzer: pattern } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*searched.with.\\[pattern\\].\\(quoted:.\\[default_search_quoted\\]\\).*/" }
+  # A field that names its own search analyzer is searched with it over
+  # `default_search`, and a pattern `default_search_quoted` is the field's
+  # analyzer: the field is served.
+  - do:
+      indices.create:
+        index: pa_ds_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] }, default_search_quoted: { type: pattern } } } }
+          mappings: { properties: { g: { type: text, analyzer: pattern, search_analyzer: pattern } } }
+  - do:
+      index: { index: pa_ds_default, id: "0", refresh: true, body: { g: "example.com" } }
+  - do:
+      search: { index: pa_ds_default, body: { query: { match: { g: example } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: pa_ds_default, body: { query: { match_phrase: { g: example.com } } } }
+  - match: { hits.total.value: 1 }
+  - do: { indices.delete: { index: pa_ds_default } }
+
+---
 "On a pattern field, match_phrase_prefix and a match with an analyzer of its own are refused":
   - do:
       catch: bad_request
