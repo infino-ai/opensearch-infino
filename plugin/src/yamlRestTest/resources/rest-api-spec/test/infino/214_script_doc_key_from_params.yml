@@ -206,3 +206,26 @@ teardown:
         index: pk_def
         body: { size: 0, aggs: { has: { max: { script: { source: "doc.containsKey(params._source) ? 1 : 0", params: { _source: bytes } } } } } }
   - match: { error.root_cause.0.reason: "/.*params._source.*as.a.key.where.a.string.literal.is.read/" }
+
+---
+"A script query reads a parameter named _source as the request gives it":
+  # A script query's filter script keeps the request's params as given, with no document bound
+  # over them, so params._source names the field there and only the document holding it matches.
+  - do:
+      search:
+        index: pk_luc
+        body: { query: { script: { script: { source: "doc.containsKey(params._source) && doc[params._source].size() > 0", params: { _source: bytes } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: pk_px
+        body: { query: { script: { script: { source: "doc.containsKey(params._source) && doc[params._source].size() > 0", params: { _source: bytes } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: pk_def
+        body: { query: { script: { script: { source: "doc.containsKey(params._source) && doc[params._source].size() > 0", params: { _source: bytes } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }

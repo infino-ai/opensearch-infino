@@ -107,19 +107,31 @@ final class InfinoScriptTranslator {
     private static final String GETTER_PREFIX = "get";
     /**
      * The {@code params} entries stock binds when the script runs, over any
-     * the request gives: the document, its source and its fields.
+     * the request gives: the document, its source and its fields. Every
+     * context but a script query's puts them there; a filter script keeps the
+     * request's map as it is.
      */
     private static final Set<String> RUNTIME_PARAMS = Set.of("doc", "_doc", "_source", "_fields");
 
     private final Map<String, Column> cols;
     private final Map<String, Object> params;
+    /** Whether stock binds {@link #RUNTIME_PARAMS} in {@code params} over the request's entries. */
+    private final boolean bindsLookup;
     private final Column valueColumn;
     private final long nowMillis;
     private final String source;
 
-    private InfinoScriptTranslator(Map<String, Column> cols, Map<String, Object> params, Column valueColumn, long nowMillis, String source) {
+    private InfinoScriptTranslator(
+        Map<String, Column> cols,
+        Map<String, Object> params,
+        boolean bindsLookup,
+        Column valueColumn,
+        long nowMillis,
+        String source
+    ) {
         this.cols = cols;
         this.params = params == null ? Map.of() : params;
+        this.bindsLookup = bindsLookup;
         this.valueColumn = valueColumn;
         this.nowMillis = nowMillis;
         this.source = source;
@@ -131,6 +143,19 @@ final class InfinoScriptTranslator {
      * otherwise. Throws {@link Unsupported} naming what cannot be read.
      */
     static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
+        return translate(script, cols, valueColumn, nowMillis, true);
+    }
+
+    /**
+     * The SQL expression of a script query's {@code script}: stock's filter
+     * script keeps the request's {@code params} as given, so a parameter named
+     * {@code _source} or {@code doc} is the request's value there.
+     */
+    static Sql translateFilter(Script script, Map<String, Column> cols, long nowMillis) {
+        return translate(script, cols, null, nowMillis, false);
+    }
+
+    private static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis, boolean bindsLookup) {
         if (script.getType() != ScriptType.INLINE) {
             throw new Unsupported("[" + script.getIdOrCode() + "] is a stored script; only inline scripts are served");
         }
@@ -139,7 +164,7 @@ final class InfinoScriptTranslator {
             throw new Unsupported("language [" + lang + "] is not served; painless is");
         }
         String code = script.getIdOrCode();
-        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), valueColumn, nowMillis, code);
+        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), bindsLookup, valueColumn, nowMillis, code);
         List<Stmt> statements = new Parser(code, t).program();
         Sql out = t.block(statements, new Scope(null), null);
         if (out == null) {
@@ -872,7 +897,7 @@ final class InfinoScriptTranslator {
         }
         String param = paramName(e, scope);
         // A name stock binds when the script runs reads that binding, not the request's string.
-        if (param != null && RUNTIME_PARAMS.contains(param) == false && params.get(param) instanceof String s) {
+        if (param != null && (bindsLookup == false || RUNTIME_PARAMS.contains(param) == false) && params.get(param) instanceof String s) {
             return s;
         }
         Sql v = emit(e, scope);

@@ -98,6 +98,24 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(sql("doc['qty'].value").expr(), sql("doc[params.f].value", params).expr());
     }
 
+    public void testDocKeyFromAParameterStockBindsElsewhereReadsInAScriptQuery() {
+        // A script query's filter script keeps the request's params as given, with no document
+        // bound over them, so doc[params._source] reads the field the request names there.
+        Map<String, Object> params = Map.of("doc", "qty", "_doc", "qty", "_source", "qty", "_fields", "qty");
+        String literal = filter("doc.containsKey('qty') && doc['qty'].size() > 0", Map.of()).expr();
+        for (String name : List.of("doc", "_doc", "_source", "_fields")) {
+            for (String key : List.of("params." + name, "params['" + name + "']", "params.get('" + name + "')")) {
+                assertEquals(literal, filter("doc.containsKey(" + key + ") && doc[" + key + "].size() > 0", params).expr());
+            }
+        }
+        // A name absent from the request is no key in either context.
+        expectThrows(IllegalArgumentException.class, () -> filter("doc.containsKey(params._source)", Map.of()));
+    }
+
+    private static Sql filter(String code, Map<String, Object> params) {
+        return InfinoScriptTranslator.translateFilter(new Script(ScriptType.INLINE, "painless", code, params), COLS, NOW);
+    }
+
     public void testStringsConcatenateWithPlus() {
         Sql s = sql("doc['name'].value + '-' + doc['qty'].value");
         assertEquals(SqlType.STRING, s.type());
