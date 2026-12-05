@@ -61,6 +61,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.LongUnaryOperator;
@@ -2316,32 +2317,101 @@ public class InfinoEngine extends InternalEngine {
         }
     }
 
+    /** What writing an operation of the history into the batch did ({@link #writeHistory}). */
+    enum Added {
+        /** Nothing: the operation writes no row, or the batch holds a write of its id at least as new. */
+        SKIPPED,
+        ADDED,
+        /** Added, and the batch is full: a commit would take it now. */
+        FULL
+    }
+
     /**
-     * Commit a full batch of the history {@link #fillTable} writes. A commit
-     * the rate limit holds back, or one that fails, leaves the writes in the
-     * batch; the fill then waits, while as many writes wait as new writes may
-     * ({@link #backlogged}), and commits again (see {@link #commitHeldBack}),
-     * so it never reads more of the history into memory than that. A
-     * closing engine or an interrupt stops it: its history keeps what the
-     * table lacks.
+     * Write {@code history} into the batch, an operation at a time
+     * ({@code add}), and commit each full batch: the history
+     * {@link #fillTable} writes. A commit the rate limit holds back, or one
+     * that fails, leaves the writes in the batch; the fill then waits, while
+     * as many writes wait as new writes may ({@code backlogged}), and commits
+     * again (see {@link #commitHeldBack}), so it never reads more of the
+     * history into memory than that. A closing engine or an interrupt stops
+     * it: its history keeps what the table lacks. Returns how many
+     * operations it wrote.
      */
-    private void commitPartOfFill() {
-        boolean committed = commitHeldBack(() -> {
-            try {
-                return commitBatch();
-            } catch (RuntimeException e) {
-                // The writes stay in the batch for the next commit, as the last one's do.
-                log.warn("[infino] committing part of the history {} took over to {} failed", shardId, table, e);
-                return false;
+    static int writeHistory(
+        Translog.Snapshot history,
+        Function<Translog.Operation, Added> add,
+        BooleanSupplier commit,
+        BooleanSupplier backlogged,
+        RateLimit limit,
+        BooleanSupplier stopped,
+        LongSupplier clock,
+        LongConsumer park,
+        ShardId shard,
+        String table
+    ) throws IOException {
+        int written = 0;
+        Translog.Operation op;
+        while ((op = history.next()) != null) {
+            Added added = add.apply(op);
+            if (added == Added.SKIPPED) {
+                continue;
             }
-        }, this::backlogged, rateLimit, () -> closing || isClosed.get(), System::nanoTime, LockSupport::parkNanos);
-        if (!committed && Thread.currentThread().isInterrupted()) {
-            throw new ThreadInterruptedException(
-                new InterruptedException("[infino] " + shardId + " interrupted while writing its history into " + table + "; the history keeps the rest")
-            );
+            written++;
+            if (added == Added.FULL && !commitHeldBack(commit, backlogged, limit, stopped, clock, park)) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new ThreadInterruptedException(
+                        new InterruptedException("[infino] " + shard + " interrupted while writing its history into " + table + "; the history keeps the rest")
+                    );
+                }
+                throw new AlreadyClosedException("[infino] " + shard + " closed while writing its history into " + table + "; the history keeps the rest");
+            }
         }
-        if (!committed) {
-            throw new AlreadyClosedException("[infino] " + shardId + " closed while writing its history into " + table + "; the history keeps the rest");
+        return written;
+    }
+
+    /** Commit part of the history {@link #fillTable} writes: false, rather than a failure, when the writes stay in the batch. */
+    private boolean commitPartOfFill() {
+        try {
+            return commitBatch();
+        } catch (RuntimeException e) {
+            // The writes stay in the batch for the next commit, as the last one's do.
+            log.warn("[infino] committing part of the history {} took over to {} failed", shardId, table, e);
+            return false;
+        }
+    }
+
+    /** Write {@code op} of this copy's history into the batch, for {@link #fillTable}. */
+    private Added addFromHistory(Translog.Operation op, MapperService ignoring) {
+        Version v;
+        String id;
+        switch (op.opType()) {
+            case INDEX, CREATE -> {
+                Translog.Index index = (Translog.Index) op;
+                id = index.id();
+                String source = InfinoBulkActionFilter.sourceAsJson(
+                    index.source(),
+                    index.source() == null ? null : MediaTypeRegistry.xContentType(index.source())
+                );
+                v = new Version(op.seqNo(), false, source, index.routing(), UNSTAMPED, fillIgnored(ignoring, id, source, index.routing()));
+            }
+            case DELETE -> {
+                id = ((Translog.Delete) op).id();
+                v = new Version(op.seqNo(), false, null, null, UNSTAMPED, List.of());
+            }
+            default -> {
+                return Added.SKIPPED;
+            }
+        }
+        synchronized (idLock(id)) {
+            synchronized (batchLock) {
+                // A newer write of the id waits in the batch already: this copy took it.
+                Version newer = batch.latest(id);
+                if (newer != null && newer.seq() >= op.seqNo()) {
+                    return Added.SKIPPED;
+                }
+                batch.add(id, Base.UNKNOWN, v);
+                return batchFull() ? Added.FULL : Added.ADDED;
+            }
         }
     }
 
@@ -2431,49 +2501,22 @@ public class InfinoEngine extends InternalEngine {
             return;
         }
         long start = System.nanoTime();
-        int written = 0;
+        int written;
         // The history keeps sources, not parsed documents: an index that may ignore a malformed value parses each again.
         MapperService ignoring = InfinoIgnored.mayIgnore(config().getMapperService()) ? config().getMapperService() : null;
         try (Translog.Snapshot history = newChangesSnapshot(FILL_SOURCE, from, to, lease != null, false)) {
-            Translog.Operation op;
-            while ((op = history.next()) != null) {
-                Version v;
-                String id;
-                switch (op.opType()) {
-                    case INDEX, CREATE -> {
-                        Translog.Index index = (Translog.Index) op;
-                        id = index.id();
-                        String source = InfinoBulkActionFilter.sourceAsJson(
-                            index.source(),
-                            index.source() == null ? null : MediaTypeRegistry.xContentType(index.source())
-                        );
-                        v = new Version(op.seqNo(), false, source, index.routing(), UNSTAMPED, fillIgnored(ignoring, id, source, index.routing()));
-                    }
-                    case DELETE -> {
-                        id = ((Translog.Delete) op).id();
-                        v = new Version(op.seqNo(), false, null, null, UNSTAMPED, List.of());
-                    }
-                    default -> {
-                        continue;
-                    }
-                }
-                boolean full;
-                synchronized (idLock(id)) {
-                    synchronized (batchLock) {
-                        // A newer write of the id waits in the batch already: this copy took it.
-                        Version newer = batch.latest(id);
-                        if (newer != null && newer.seq() >= op.seqNo()) {
-                            continue;
-                        }
-                        batch.add(id, Base.UNKNOWN, v);
-                        full = batchFull();
-                    }
-                }
-                written++;
-                if (full) {
-                    commitPartOfFill();
-                }
-            }
+            written = writeHistory(
+                history,
+                op -> addFromHistory(op, ignoring),
+                this::commitPartOfFill,
+                this::backlogged,
+                rateLimit,
+                () -> closing || isClosed.get(),
+                System::nanoTime,
+                LockSupport::parkNanos,
+                shardId,
+                table
+            );
         }
         try {
             commitBatch();

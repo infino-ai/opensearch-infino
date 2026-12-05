@@ -13,8 +13,12 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.ReaderManager;
 import org.apache.lucene.search.ReferenceManager;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.ThreadInterruptedException;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.seqno.ReplicationTracker;
+import org.opensearch.index.translog.Translog;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -37,6 +41,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.LongConsumer;
 
 import static org.mockito.Mockito.mock;
@@ -553,14 +558,15 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * A new primary writing its history into the table under a rate limit:
-     * each commit of a full batch is held back until the pause ends, and
-     * once as many writes wait as may, the fill waits for the pause rather
-     * than reading more of the history into memory. It makes no call before
-     * a pause ends, holds no more than the backlog, and every operation
-     * reaches the table: none is dropped.
+     * A new primary writing its history into the table under a rate limit
+     * ({@link InfinoEngine#writeHistory}): each commit of a full batch is
+     * held back until the pause ends, and once as many writes wait as may,
+     * the fill waits for the pause rather than reading more of the history
+     * into memory. It makes no call before a pause ends, holds no more than
+     * the backlog, and every operation reaches the table: none is dropped.
+     * An operation that writes no row is not counted.
      */
-    public void testAHistoryFillHeldBackByARateLimitWaitsWithItsBacklogBounded() {
+    public void testAHistoryFillHeldBackByARateLimitWaitsWithItsBacklogBounded() throws IOException {
         int perBatch = 10;
         int backlog = 4 * perBatch;
         int history = 50 * perBatch;
@@ -571,7 +577,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         AtomicInteger committed = new AtomicInteger();
         AtomicInteger calls = new AtomicInteger();
         List<Long> callTimes = new ArrayList<>();
-        int most = 0;
+        AtomicInteger most = new AtomicInteger();
         // As commitBatch: no call while the pause holds; the first calls are turned away.
         BooleanSupplier commit = () -> {
             if (limit.waits(clock.get())) {
@@ -586,18 +592,31 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             committed.addAndGet(pending.getAndSet(0));
             return true;
         };
-        for (int op = 1; op <= history; op++) {
-            pending.incrementAndGet();
-            most = Math.max(most, pending.get());
-            if (pending.get() % perBatch == 0) {
-                assertTrue(
-                    InfinoEngine.commitHeldBack(commit, () -> pending.get() >= backlog, limit, () -> false, clock::get, clock::addAndGet)
-                );
+        // As the engine's batch: an operation that writes no row adds nothing; a full batch asks for a commit.
+        Function<Translog.Operation, InfinoEngine.Added> add = op -> {
+            if (op.opType() == Translog.Operation.Type.NO_OP) {
+                return InfinoEngine.Added.SKIPPED;
             }
-        }
+            most.accumulateAndGet(pending.incrementAndGet(), Math::max);
+            return pending.get() % perBatch == 0 ? InfinoEngine.Added.FULL : InfinoEngine.Added.ADDED;
+        };
+        AtomicInteger read = new AtomicInteger();
+        int written = InfinoEngine.writeHistory(
+            history(history, read),
+            add,
+            commit,
+            () -> pending.get() >= backlog,
+            limit,
+            () -> false,
+            clock::get,
+            clock::addAndGet,
+            new ShardId("i", "_na_", 0),
+            "t"
+        );
+        assertEquals("every operation that writes a row is written", history, written);
         assertTrue(commit.getAsBoolean());
         assertEquals("every operation of the history reaches the table", history, committed.get());
-        assertTrue("the fill holds no more than the backlog: " + most, most <= backlog);
+        assertTrue("the fill holds no more than the backlog: " + most.get(), most.get() <= backlog);
         // The calls turned away, the one that takes the backlog, one per batch after it, and the last commit.
         assertEquals(turnedAway + 1 + (history - backlog) / perBatch + 1, calls.get());
         // Each call after one turned away waits out the doubled pause.
@@ -606,6 +625,80 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             assertTrue("call " + i + " waited", callTimes.get(i) - callTimes.get(i - 1) >= pause);
             pause = Math.min(InfinoEngine.RATE_LIMIT_PAUSE_MAX_NANOS, pause * 2);
         }
+    }
+
+    /**
+     * A history fill whose commits keep failing stops when the engine closes
+     * or the thread is interrupted, as a close or an interrupt it passes on
+     * (the interrupt left set), and reads no further operation of the
+     * history: the history keeps what the table lacks.
+     */
+    public void testAHistoryFillStopsOnACloseOrAnInterruptAndReadsNoFurther() {
+        for (boolean interrupt : new boolean[] { false, true }) {
+            AtomicLong clock = new AtomicLong();
+            AtomicBoolean closing = new AtomicBoolean();
+            AtomicInteger calls = new AtomicInteger();
+            AtomicInteger read = new AtomicInteger();
+            BooleanSupplier failing = () -> {
+                if (calls.incrementAndGet() == 3) {
+                    if (interrupt) {
+                        Thread.currentThread().interrupt();
+                    } else {
+                        closing.set(true);
+                    }
+                }
+                return false;
+            };
+            Class<? extends RuntimeException> stop = interrupt ? ThreadInterruptedException.class : AlreadyClosedException.class;
+            try {
+                expectThrows(
+                    stop,
+                    () -> InfinoEngine.writeHistory(
+                        history(100, read),
+                        op -> InfinoEngine.Added.FULL,
+                        failing,
+                        () -> true,
+                        new InfinoEngine.RateLimit(pause -> pause),
+                        closing::get,
+                        clock::get,
+                        clock::addAndGet,
+                        new ShardId("i", "_na_", 0),
+                        "t"
+                    )
+                );
+            } finally {
+                assertEquals("the interrupt stays set", interrupt, Thread.interrupted());
+            }
+            assertEquals("no commit after it stopped", 3, calls.get());
+            assertEquals("no operation read after the batch it stopped on", 1, read.get());
+        }
+    }
+
+    /**
+     * A history of {@code rows} operations that each write a row, one that
+     * writes none after every fourth of them; {@code read} counts what was read.
+     */
+    private static Translog.Snapshot history(int rows, AtomicInteger read) {
+        int ops = rows + rows / 4;
+        return new Translog.Snapshot() {
+            @Override
+            public int totalOperations() {
+                return ops;
+            }
+
+            @Override
+            public Translog.Operation next() {
+                int seq = read.get();
+                if (seq >= ops) {
+                    return null;
+                }
+                read.incrementAndGet();
+                return seq % 5 == 4 ? new Translog.NoOp(seq, 1, "gap") : new Translog.Delete("d" + seq, seq, 1);
+            }
+
+            @Override
+            public void close() {}
+        };
     }
 
     /**
