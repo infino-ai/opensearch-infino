@@ -2063,6 +2063,9 @@ final class InfinoQueryTranslator {
             if (c == null || !c.element().isString()) {
                 return c == null ? NONE : null;
             }
+            if (pattern(c)) {
+                return patternRegexp(c, re.value(), re.caseInsensitive());
+            }
             if (c.fts()) {
                 return termPattern(c, "(?:" + re.value() + ")", false);
             }
@@ -4813,7 +4816,7 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
+                    c -> pattern(c) ? patternWildcard(c, w.pattern()) : termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
                     c -> like(c, wildcardToLike(w.pattern())),
                     "the wildcard [" + w.pattern() + "]",
                     () -> indexMatches(w.pattern(), false)
@@ -4826,6 +4829,9 @@ final class InfinoQueryTranslator {
             if (c == null) {
                 return NONE;
             }
+            if (pattern(c)) {
+                return patternWildcard(c, w.pattern());
+            }
             if (c.fts()) {
                 return termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*"));
             }
@@ -4836,7 +4842,7 @@ final class InfinoQueryTranslator {
             if (r.field() == null) {
                 return anyOf(
                     targets,
-                    c -> termPattern(c, "(?:" + r.pattern() + ")", false),
+                    c -> pattern(c) ? patternRegexp(c, r.pattern(), true) : termPattern(c, "(?:" + r.pattern() + ")", false),
                     c -> wholeValueMatches(c, r.pattern()),
                     "the regular expression [/" + r.pattern() + "/]",
                     null
@@ -4845,6 +4851,9 @@ final class InfinoQueryTranslator {
             Column c = column(r.field());
             if (c == null) {
                 return NONE;
+            }
+            if (pattern(c)) {
+                return patternRegexp(c, r.pattern(), true);
             }
             if (c.fts()) {
                 return termPattern(c, "(?:" + r.pattern() + ")", false);
@@ -5072,6 +5081,163 @@ final class InfinoQueryTranslator {
         }
         String bounded = "(^|" + PATTERN_GAP + ")" + body + "($|" + PATTERN_GAP + ")";
         return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
+    }
+
+    /**
+     * A query string's wildcard on a {@code pattern} column: a match within
+     * one of its tokens ({@link #patternTerm}), without regard to case, as
+     * stock lowercases the pattern with the field's analyzer. The query
+     * string's own escapes are already read, so a backslash left in the
+     * pattern is a literal one, which no token holds.
+     */
+    private static String patternWildcard(Column c, String pattern) {
+        return pattern.indexOf('\\') >= 0 ? NONE : patternTerm(c, pattern, true, true);
+    }
+
+    /**
+     * A regexp on a {@code pattern} column: the rows where one of its tokens
+     * matches the whole expression, as stock matches it against each term.
+     * The value's tokens, lowercased, are joined by single spaces, and the
+     * expression reads token characters only ({@link #tokenRegex}), so a
+     * match bounded by spaces is one whole token and never runs over the
+     * characters between two. A value with no token joins to the empty
+     * string, which an expression matching the empty string would match, as
+     * no term does. The terms are lowercase: the expression reads them as
+     * written unless {@code caseInsensitive}.
+     */
+    private static String patternRegexp(Column c, String regex, boolean caseInsensitive) {
+        String tokens = "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
+        String bounded = "(^| )(?:" + tokenRegex(regex) + ")($| )";
+        return "(" + tokens + " <> '' AND regexp_like(" + tokens + ", " + literal(bounded) + (caseInsensitive ? ", 'i'" : "") + "))";
+    }
+
+    /** A character class that holds no character. */
+    private static final String NO_CHAR = "[^\\x{0}-\\x{10FFFF}]";
+
+    /**
+     * A Lucene regular expression as one that reads the pattern analyzer's
+     * token characters only: {@code .}, each character class and each class
+     * escape ({@code \d}, {@code \w}, ...) narrowed to them, and a literal
+     * character outside them a class that holds none, since no term has
+     * it. Lucene's optional operators ({@code ~ & < > @ # "}), which the
+     * engine's expressions have no form of, are refused, as is an
+     * expression that is not well formed.
+     */
+    static String tokenRegex(String regex) {
+        StringBuilder out = new StringBuilder();
+        int n = regex.length();
+        int i = 0;
+        while (i < n) {
+            int ch = regex.codePointAt(i);
+            i += Character.charCount(ch);
+            switch (ch) {
+                case '\\' -> {
+                    if (i >= n) {
+                        throw refusedRegexp(regex, "ends in a backslash");
+                    }
+                    int esc = regex.codePointAt(i);
+                    i += Character.charCount(esc);
+                    out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + PATTERN_WORD + "]" : tokenChar(esc));
+                }
+                case '.' -> out.append(PATTERN_WORD);
+                case '[' -> i = tokenClass(regex, i, out);
+                case '(' -> {
+                    if (i < n && regex.charAt(i) == '?') {
+                        throw refusedRegexp(regex, "has a group starting with ?");
+                    }
+                    out.append('(');
+                }
+                case ')', '|', '*', '+', '?' -> out.appendCodePoint(ch);
+                case '{' -> {
+                    int end = regex.indexOf('}', i);
+                    if (end < 0 || !REPEAT.matcher(regex.substring(i, end)).matches()) {
+                        throw refusedRegexp(regex, "has a repeat that is not {n}, {n,} or {n,m}");
+                    }
+                    out.append(regex, i - 1, end + 1);
+                    i = end + 1;
+                }
+                case '~', '&', '<', '>', '@', '#', '"' -> throw refusedRegexp(regex, "uses the operator [" + (char) ch + "], which a pattern field does not serve");
+                default -> out.append(tokenChar(ch));
+            }
+        }
+        return out.toString();
+    }
+
+    /** The class escapes a Lucene regular expression reads, which the engine's expressions read alike over token characters. */
+    private static final String CLASS_ESCAPES = "dDsSwW";
+
+    /** The bounds of a Lucene repeat, between its braces. */
+    private static final Pattern REPEAT = Pattern.compile("[0-9]+(,[0-9]*)?");
+
+    /** A literal character of a regexp over token characters: itself, or a class that holds none when no token has it. */
+    private static String tokenChar(int ch) {
+        return ch < 0x80 && InfinoPatternAnalyzer.word((char) ch) ? String.valueOf((char) ch) : NO_CHAR;
+    }
+
+    /**
+     * The character class of a Lucene regexp that starts after {@code [} at
+     * {@code start}, appended to {@code out} narrowed to token characters;
+     * the index after its {@code ]}.
+     */
+    private static int tokenClass(String regex, int start, StringBuilder out) {
+        int n = regex.length();
+        int i = start;
+        boolean negated = i < n && regex.charAt(i) == '^';
+        if (negated) {
+            i++;
+        }
+        StringBuilder items = new StringBuilder();
+        while (true) {
+            if (i >= n) {
+                throw refusedRegexp(regex, "has an unclosed character class");
+            }
+            if (regex.charAt(i) == ']') {
+                break;
+            }
+            int lo = regex.codePointAt(i);
+            i += Character.charCount(lo);
+            if (lo == '\\') {
+                if (i >= n) {
+                    throw refusedRegexp(regex, "ends in a backslash");
+                }
+                lo = regex.codePointAt(i);
+                i += Character.charCount(lo);
+                if (CLASS_ESCAPES.indexOf(lo) >= 0) {
+                    items.append('\\').append((char) lo);
+                    continue;
+                }
+            }
+            items.append(classChar(lo));
+            if (i + 1 < n && regex.charAt(i) == '-' && regex.charAt(i + 1) != ']') {
+                int hi = regex.codePointAt(i + 1);
+                i += 1 + Character.charCount(hi);
+                if (hi == '\\') {
+                    if (i >= n) {
+                        throw refusedRegexp(regex, "ends in a backslash");
+                    }
+                    hi = regex.codePointAt(i);
+                    i += Character.charCount(hi);
+                }
+                if (hi < lo) {
+                    throw refusedRegexp(regex, "has a character range whose end is before its start");
+                }
+                items.append('-').append(classChar(hi));
+            }
+        }
+        if (items.isEmpty()) {
+            throw refusedRegexp(regex, "has an empty character class");
+        }
+        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(PATTERN_WORD).append(']');
+        return i + 1;
+    }
+
+    /** One character of a character class, escaped so the engine reads it as itself. */
+    private static String classChar(int ch) {
+        return String.format(Locale.ROOT, "\\x{%X}", ch);
+    }
+
+    private static IllegalArgumentException refusedRegexp(String regex, String why) {
+        return new IllegalArgumentException("[infino] the regular expression [" + regex + "] on a pattern field is not served: it " + why);
     }
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
