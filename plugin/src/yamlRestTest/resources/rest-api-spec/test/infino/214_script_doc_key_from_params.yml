@@ -229,3 +229,59 @@ teardown:
         body: { query: { script: { script: { source: "doc.containsKey(params._source) && doc[params._source].size() > 0", params: { _source: bytes } } } } }
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "1" }
+
+---
+"A params lookup keyed by a parameter naming a binding is refused":
+  # Stock binds _source in params when an aggregation script runs, so params.containsKey(params.f)
+  # and params[params.f] read that binding there; the Infino modes refuse rather than read the request's map.
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) ? 1 : 0", params: { f: _source } } } } } }
+  - match: { aggregations.has.value: 1.0 }
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { has: { max: { script: { source: "params[params.f] == null ? 1 : 0", params: { f: _source } } } } } }
+  - match: { aggregations.has.value: 0.0 }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) ? 1 : 0", params: { f: _source } } } } } }
+  - match: { error.root_cause.0.reason: "/.*by.a.key.taken.from.a.parameter.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { has: { max: { script: { source: "params[params.f] == null ? 1 : 0", params: { f: _source } } } } } }
+  - match: { error.root_cause.0.reason: "/.*by.a.key.taken.from.a.parameter.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) ? 1 : 0", params: { f: _source } } } } } }
+  - match: { error.root_cause.0.reason: "/.*by.a.key.taken.from.a.parameter.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { has: { max: { script: { source: "params[params.f] == null ? 1 : 0", params: { f: _source } } } } } }
+  - match: { error.root_cause.0.reason: "/.*by.a.key.taken.from.a.parameter.*/" }
+
+  # A key naming an entry stock leaves to the request reads it, in every mode.
+  - do:
+      search:
+        index: pk_luc
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) && params[params.f] == 7 ? 1 : 0", params: { f: n, n: 7 } } } } } }
+  - match: { aggregations.has.value: 1.0 }
+  - do:
+      search:
+        index: pk_px
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) && params[params.f] == 7 ? 1 : 0", params: { f: n, n: 7 } } } } } }
+  - match: { aggregations.has.value: 1.0 }
+  - do:
+      search:
+        index: pk_def
+        body: { size: 0, aggs: { has: { max: { script: { source: "params.containsKey(params.f) && params[params.f] == 7 ? 1 : 0", params: { f: n, n: 7 } } } } } }
+  - match: { aggregations.has.value: 1.0 }

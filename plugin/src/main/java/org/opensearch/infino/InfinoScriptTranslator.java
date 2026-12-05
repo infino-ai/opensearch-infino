@@ -872,7 +872,7 @@ final class InfinoScriptTranslator {
                     return docField(key, null);
                 }
                 case "params" -> {
-                    return param(key);
+                    return param(paramKey(ix.index(), key));
                 }
                 case "_source" -> {
                     return columnValue(key);
@@ -902,6 +902,19 @@ final class InfinoScriptTranslator {
         }
         Sql v = emit(e, scope);
         throw refuse("uses [" + v.expr() + "] as a key where a string literal is read");
+    }
+
+    /**
+     * {@code key}, read from {@code e}, as a key into the script's
+     * {@code params}. Where stock binds {@link #RUNTIME_PARAMS} when the
+     * script runs, a key taken from another parameter that names one of them
+     * reads that binding, not the request's entry: refused.
+     */
+    private String paramKey(Expr e, String key) {
+        if (bindsLookup && e instanceof Str == false && RUNTIME_PARAMS.contains(key)) {
+            throw refuse("reads params['" + key + "'] by a key taken from a parameter; stock binds that entry when the script runs");
+        }
+        return key;
     }
 
     /** The name {@code e} reads from the script's {@code params}, written {@code params.f}, {@code params['f']} or {@code params.get('f')}; null for anything else. */
@@ -1069,10 +1082,11 @@ final class InfinoScriptTranslator {
                 }
                 case "params" -> {
                     if (c.name().equals("get") && c.args().size() == 1) {
-                        return param(constantString(c.args().get(0), scope));
+                        return param(paramKey(c.args().get(0), constantString(c.args().get(0), scope)));
                     }
                     if (c.name().equals("containsKey") && c.args().size() == 1) {
-                        return new Sql(params.containsKey(constantString(c.args().get(0), scope)) ? "TRUE" : "FALSE", SqlType.BOOL);
+                        String key = paramKey(c.args().get(0), constantString(c.args().get(0), scope));
+                        return new Sql(params.containsKey(key) ? "TRUE" : "FALSE", SqlType.BOOL);
                     }
                     throw refuse("calls params." + c.name() + ", which is not served");
                 }

@@ -98,6 +98,33 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(sql("doc['qty'].value").expr(), sql("doc[params.f].value", params).expr());
     }
 
+    public void testParamsKeyFromAParameterNamingABindingIsRefused() {
+        // Stock binds doc, _doc, _source and _fields in params when the script runs, so a key taken
+        // from another parameter that names one of them reads the binding, not the request's map.
+        for (String name : List.of("doc", "_doc", "_source", "_fields")) {
+            Map<String, Object> params = Map.of("f", name);
+            for (String key : List.of("params.f", "params['f']", "params.get('f')")) {
+                for (String code : List.of(
+                    "params.containsKey(" + key + ") ? 1 : 0",
+                    "params[" + key + "] == null ? 1 : 0",
+                    "params.get(" + key + ") == null ? 1 : 0"
+                )) {
+                    IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> sql(code, params));
+                    assertTrue(e.getMessage(), e.getMessage().contains("by a key taken from a parameter"));
+                }
+            }
+        }
+        // A key naming any other entry still reads the request's map.
+        Map<String, Object> params = Map.of("f", "who", "who", "x");
+        assertEquals("TRUE", sql("params.containsKey(params.f)", params).expr());
+        assertEquals("'x'", sql("params[params.f]", params).expr());
+        assertEquals("'x'", sql("params.get(params['f'])", params).expr());
+        assertEquals("FALSE", sql("params.containsKey(params.get('f'))", Map.of("f", "nope")).expr());
+        // A script query's filter script binds nothing over the request's params.
+        assertEquals("FALSE", filter("params.containsKey(params.f)", Map.of("f", "_source")).expr());
+        assertEquals("'y'", filter("params[params.f]", Map.of("f", "_source", "_source", "y")).expr());
+    }
+
     public void testDocKeyFromAParameterStockBindsElsewhereReadsInAScriptQuery() {
         // A script query's filter script keeps the request's params as given, with no document
         // bound over them, so doc[params._source] reads the field the request names there.
