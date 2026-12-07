@@ -125,10 +125,11 @@ final class InfinoStockKnn {
         if (mapping == null) {
             throw new IllegalStateException("[infino] knn on [" + field + "]: the index mapping could not be read, so its space type is unknown");
         }
-        Object node = mapping.sourceAsMap();
+        Object props = InfinoSearchChecks.properties(mapping);
+        Object node = null;
         for (String part : field.split("\\.")) {
-            Object props = node instanceof Map<?, ?> m ? m.get("properties") : null;
             node = props instanceof Map<?, ?> p ? p.get(part) : null;
+            props = node instanceof Map<?, ?> m ? m.get("properties") : null;
         }
         if (!(node instanceof Map<?, ?> def)) {
             throw new IllegalArgumentException("[infino] knn on [" + field + "]: the field is not in the index mapping");
