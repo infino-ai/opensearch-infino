@@ -5,18 +5,21 @@
 package org.opensearch.infino;
 
 import org.opensearch.Version;
+import org.opensearch.action.OriginalIndices;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.functionscore.ScoreFunctionBuilders;
 import org.opensearch.indices.IndicesRequestCache;
 import org.opensearch.script.Script;
+import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.InternalSearchResponse;
@@ -179,6 +182,60 @@ public class InfinoRequestCacheTests extends OpenSearchTestCase {
         assertSame(response.getInternalResponse(), hit.getInternalResponse());
         assertTrue(hit.getTook().millis() < KEPT_TOOK_MILLIS);
         cache.put(key, response, TimeValue.ZERO);
+        assertNull(cache.get(key, System.nanoTime()));
+    }
+
+    /**
+     * A response kept for a table this node never wrote (as on a node that
+     * holds only a replica) is not served once the table is dropped: the
+     * same search over a table made again under the name, still unwritten
+     * here, builds a different key.
+     */
+    public void testAResponseKeptBeforeADropIsNotServedAfterIt() {
+        InfinoRequestCache.configure(Settings.EMPTY);
+        InfinoRequestCache cache = InfinoRequestCache.node();
+        assertNotNull(cache);
+        InfinoRequestCache.dropped(TABLE);
+        SearchResponse response = new SearchResponse(
+            InternalSearchResponse.empty(),
+            null,
+            1,
+            1,
+            0,
+            KEPT_TOOK_MILLIS,
+            ShardSearchFailure.EMPTY_ARRAY,
+            SearchResponse.Clusters.EMPTY
+        );
+        String before = key(aggregationOnly());
+        cache.put(before, response, TimeValue.timeValueMinutes(1));
+        assertNotNull(cache.get(before, System.nanoTime()));
+
+        InfinoRequestCache.dropped(TABLE);
+        String after = key(aggregationOnly());
+        assertNotEquals(before, after);
+        assertNull(cache.get(after, System.nanoTime()));
+    }
+
+    /**
+     * A response some index failed is not kept: a hit is served without
+     * failures, so it would report a partial answer as whole.
+     */
+    public void testAResponseWithAFailedIndexIsNotKept() {
+        InfinoRequestCache.configure(Settings.EMPTY);
+        InfinoRequestCache cache = InfinoRequestCache.node();
+        SearchShardTarget target = new SearchShardTarget("node", new ShardId("b", "_na_", 0), null, OriginalIndices.NONE);
+        SearchResponse partial = new SearchResponse(
+            InternalSearchResponse.empty(),
+            null,
+            2,
+            1,
+            0,
+            KEPT_TOOK_MILLIS,
+            new ShardSearchFailure[] { new ShardSearchFailure(new IllegalArgumentException("unaggregatable"), target) },
+            SearchResponse.Clusters.EMPTY
+        );
+        String key = key(aggregationOnly());
+        cache.put(key, partial, TimeValue.timeValueMinutes(1));
         assertNull(cache.get(key, System.nanoTime()));
     }
 }

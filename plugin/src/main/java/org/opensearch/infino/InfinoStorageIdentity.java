@@ -4,7 +4,6 @@
 
 package org.opensearch.infino;
 
-import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
@@ -79,7 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class InfinoStorageIdentity {
 
-    private static final Logger log = LogManager.getLogger(InfinoStorageIdentity.class);
+    private static final Logger log = InfinoLog.getLogger(InfinoStorageIdentity.class);
 
     /**
      * The token of the storage the cluster's Infino indices live on, set by

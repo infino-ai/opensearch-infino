@@ -1,0 +1,519 @@
+# Each write of a document in proxy mode answers the version stock counts:
+# one past the version before it (1 for a new document), a delete included,
+# and a write soon after a delete continues the count. A get, a multi-get and
+# a search with version: true report the stored version, and an external
+# version is checked as stock checks it. Every step runs on a plain Lucene
+# twin and on a proxy-mode index, and both must answer the same.
+setup:
+  - do:
+      indices.create:
+        index: dv_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              n: { type: long }
+  - do:
+      indices.create:
+        index: dv_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              n: { type: long }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: dv_luc,dv_px
+        ignore_unavailable: true
+
+---
+"Index, update and delete count each document's version as stock does":
+  - do:
+      index:
+        index: dv_luc
+        id: a
+        body: { n: 1 }
+  - match: { _version: 1 }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_px
+        id: a
+        body: { n: 1 }
+  - match: { _version: 1 }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_luc
+        id: a
+        body: { n: 2 }
+  - match: { _version: 2 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: a
+        body: { n: 2 }
+  - match: { _version: 2 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: a
+        body: { n: 3 }
+  - match: { _version: 3 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: a
+        body: { n: 3 }
+  - match: { _version: 3 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: a
+        body: { n: 4 }
+  - match: { _version: 4 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: a
+        body: { n: 4 }
+  - match: { _version: 4 }
+  - match: { result: updated }
+  - do:
+      update:
+        index: dv_luc
+        id: a
+        body: { doc: { n: 5 } }
+  - match: { _version: 5 }
+  - match: { result: updated }
+  - do:
+      update:
+        index: dv_px
+        id: a
+        body: { doc: { n: 5 } }
+  - match: { _version: 5 }
+  - match: { result: updated }
+  - do:
+      delete:
+        index: dv_luc
+        id: a
+  - match: { _version: 6 }
+  - match: { result: deleted }
+  - do:
+      delete:
+        index: dv_px
+        id: a
+  - match: { _version: 6 }
+  - match: { result: deleted }
+  - do:
+      index:
+        index: dv_luc
+        id: a
+        op_type: create
+        body: { n: 7 }
+  - match: { _version: 7 }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_px
+        id: a
+        op_type: create
+        body: { n: 7 }
+  - match: { _version: 7 }
+  - match: { result: created }
+  - do:
+      update:
+        index: dv_luc
+        id: a
+        body: { script: { source: "ctx._source.n += 1" } }
+  - match: { _version: 8 }
+  - do:
+      get:
+        index: dv_luc
+        id: a
+  - match: { _version: 8 }
+  - match: { _source.n: 8 }
+  - do:
+      get:
+        index: dv_luc
+        id: a
+        version: 8
+  - match: { _version: 8 }
+  - do:
+      catch: conflict
+      get:
+        index: dv_luc
+        id: a
+        version: 3
+  - do:
+      mget:
+        body: { docs: [ { _index: dv_luc, _id: a } ] }
+  - match: { docs.0._version: 8 }
+  - do:
+      indices.refresh:
+        index: dv_luc
+  - do:
+      search:
+        index: dv_luc
+        body: { version: true, query: { ids: { values: [a] } } }
+  - match: { hits.hits.0._version: 8 }
+  - do:
+      update:
+        index: dv_px
+        id: a
+        body: { script: { source: "ctx._source.n += 1" } }
+  - match: { _version: 8 }
+  - do:
+      get:
+        index: dv_px
+        id: a
+  - match: { _version: 8 }
+  - match: { _source.n: 8 }
+  - do:
+      get:
+        index: dv_px
+        id: a
+        version: 8
+  - match: { _version: 8 }
+  - do:
+      catch: conflict
+      get:
+        index: dv_px
+        id: a
+        version: 3
+  - do:
+      mget:
+        body: { docs: [ { _index: dv_px, _id: a } ] }
+  - match: { docs.0._version: 8 }
+  - do:
+      indices.refresh:
+        index: dv_px
+  - do:
+      search:
+        index: dv_px
+        body: { version: true, query: { ids: { values: [a] } } }
+  - match: { hits.hits.0._version: 8 }
+
+---
+"A delete of a missing document is at version 1 and a write after it continues the count":
+  - do:
+      catch: missing
+      delete:
+        index: dv_luc
+        id: m
+  - match: { _version: 1 }
+  - match: { result: not_found }
+  - do:
+      index:
+        index: dv_luc
+        id: m
+        body: { n: 1 }
+  - match: { _version: 2 }
+  - match: { result: created }
+  - do:
+      catch: missing
+      delete:
+        index: dv_px
+        id: m
+  - match: { _version: 1 }
+  - match: { result: not_found }
+  - do:
+      index:
+        index: dv_px
+        id: m
+        body: { n: 1 }
+  - match: { _version: 2 }
+  - match: { result: created }
+
+---
+"A bulk that writes one id several times answers each write at the next version":
+  - do:
+      bulk:
+        body:
+          - index: { _index: dv_luc, _id: b }
+          - { n: 1 }
+          - index: { _index: dv_luc, _id: b }
+          - { n: 2 }
+          - update: { _index: dv_luc, _id: b }
+          - { doc: { n: 3 } }
+          - delete: { _index: dv_luc, _id: b }
+          - index: { _index: dv_luc, _id: b }
+          - { n: 5 }
+          - index: { _index: dv_luc, _id: c }
+          - { n: 1 }
+  - match: { errors: false }
+  - match: { items.0.index._version: 1 }
+  - match: { items.1.index._version: 2 }
+  - match: { items.2.update._version: 3 }
+  - match: { items.3.delete._version: 4 }
+  - match: { items.4.index._version: 5 }
+  - match: { items.5.index._version: 1 }
+  - do:
+      bulk:
+        body:
+          - index: { _index: dv_luc, _id: b }
+          - { n: 6 }
+          - index: { _index: dv_luc, _id: c }
+          - { n: 2 }
+  - match: { items.0.index._version: 6 }
+  - match: { items.1.index._version: 2 }
+  - do:
+      bulk:
+        body:
+          - index: { _index: dv_px, _id: b }
+          - { n: 1 }
+          - index: { _index: dv_px, _id: b }
+          - { n: 2 }
+          - update: { _index: dv_px, _id: b }
+          - { doc: { n: 3 } }
+          - delete: { _index: dv_px, _id: b }
+          - index: { _index: dv_px, _id: b }
+          - { n: 5 }
+          - index: { _index: dv_px, _id: c }
+          - { n: 1 }
+  - match: { errors: false }
+  - match: { items.0.index._version: 1 }
+  - match: { items.1.index._version: 2 }
+  - match: { items.2.update._version: 3 }
+  - match: { items.3.delete._version: 4 }
+  - match: { items.4.index._version: 5 }
+  - match: { items.5.index._version: 1 }
+  - do:
+      bulk:
+        body:
+          - index: { _index: dv_px, _id: b }
+          - { n: 6 }
+          - index: { _index: dv_px, _id: c }
+          - { n: 2 }
+  - match: { items.0.index._version: 6 }
+  - match: { items.1.index._version: 2 }
+
+---
+"A counter document written again and again answers 1, 2, 3 and on":
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 1 }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 1 }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 2 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 2 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 3 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 3 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 4 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 4 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 5 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 5 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_luc
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 6 }
+  - match: { result: updated }
+  - do:
+      index:
+        index: dv_px
+        id: fn-node1
+        body: { n: 1 }
+  - match: { _version: 6 }
+  - match: { result: updated }
+
+---
+"An external version is taken, and checked, as stock takes it":
+  - do:
+      index:
+        index: dv_luc
+        id: e
+        version: 5
+        version_type: external
+        body: { n: 1 }
+  - match: { _version: 5 }
+  - do:
+      catch: conflict
+      index:
+        index: dv_luc
+        id: e
+        version: 5
+        version_type: external
+        body: { n: 2 }
+  - do:
+      index:
+        index: dv_luc
+        id: e
+        version: 5
+        version_type: external_gte
+        body: { n: 3 }
+  - match: { _version: 5 }
+  - do:
+      index:
+        index: dv_luc
+        id: e
+        body: { n: 4 }
+  - match: { _version: 6 }
+  - do:
+      catch: conflict
+      delete:
+        index: dv_luc
+        id: e
+        version: 6
+        version_type: external
+  - do:
+      delete:
+        index: dv_luc
+        id: e
+        version: 10
+        version_type: external
+  - match: { _version: 10 }
+  - do:
+      catch: conflict
+      index:
+        index: dv_luc
+        id: e
+        version: 9
+        version_type: external
+        body: { n: 5 }
+  - do:
+      index:
+        index: dv_luc
+        id: e
+        version: 11
+        version_type: external
+        body: { n: 5 }
+  - match: { _version: 11 }
+  - do:
+      get:
+        index: dv_luc
+        id: e
+  - match: { _version: 11 }
+  - match: { _source.n: 5 }
+  - do:
+      index:
+        index: dv_px
+        id: e
+        version: 5
+        version_type: external
+        body: { n: 1 }
+  - match: { _version: 5 }
+  - do:
+      catch: conflict
+      index:
+        index: dv_px
+        id: e
+        version: 5
+        version_type: external
+        body: { n: 2 }
+  - do:
+      index:
+        index: dv_px
+        id: e
+        version: 5
+        version_type: external_gte
+        body: { n: 3 }
+  - match: { _version: 5 }
+  - do:
+      index:
+        index: dv_px
+        id: e
+        body: { n: 4 }
+  - match: { _version: 6 }
+  - do:
+      catch: conflict
+      delete:
+        index: dv_px
+        id: e
+        version: 6
+        version_type: external
+  - do:
+      delete:
+        index: dv_px
+        id: e
+        version: 10
+        version_type: external
+  - match: { _version: 10 }
+  - do:
+      catch: conflict
+      index:
+        index: dv_px
+        id: e
+        version: 9
+        version_type: external
+        body: { n: 5 }
+  - do:
+      index:
+        index: dv_px
+        id: e
+        version: 11
+        version_type: external
+        body: { n: 5 }
+  - match: { _version: 11 }
+  - do:
+      get:
+        index: dv_px
+        id: e
+  - match: { _version: 11 }
+  - match: { _source.n: 5 }

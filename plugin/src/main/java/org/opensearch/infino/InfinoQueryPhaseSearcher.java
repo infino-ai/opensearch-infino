@@ -27,6 +27,7 @@ import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.fieldvisitor.FieldsVisitor;
 import org.opensearch.index.mapper.Uid;
@@ -55,6 +56,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * The query phase of a default-mode shard ({@code index.infino.mode: default}),
@@ -97,6 +99,15 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     private static final String SORT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
     /** Pages one later scroll round reads at most while it looks for rows its reader knows (see scrollRows). */
     private static final int MAX_SCROLL_PAGES = 100;
+    /**
+     * The refusal of a search that returns hits from a copy whose skeleton
+     * is being rebuilt ({@link InfinoEngine#answersSearches}), followed by
+     * the shard: its page would leave out rows its total counts, so it
+     * answers 503, as a shard that is not ready does, until the rebuild is
+     * done. A count or an aggregation is answered meanwhile.
+     */
+    static final String SKELETON_INCOMPLETE = "[infino] the index is rebuilding its documents from its table and answers "
+        + "searches that return hits once every row has one; try again shortly: ";
 
     /** The hits of each shard's query phase, by search, shard and id, until its fetch phase takes them. */
     private static final Cache<String, SearchHit> KEPT = CacheBuilder.<String, SearchHit>builder()
@@ -237,6 +248,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                     b,
                     plan.cols(),
                     table,
+                    List.of(table),
                     qb -> InfinoQueryTranslator.predicate(qb, plan.cols(), table, now),
                     access,
                     position++,
@@ -255,6 +267,13 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         ShardId shardId = context.indexShard().shardId();
         Index index = shardId.getIndex();
         String table = InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
+        ScrollContext scroll = context.scrollContext();
+        // A search that returns hits names skeleton documents; one that returns
+        // none (a count, an aggregation) reads the table alone.
+        boolean returnsHits = scroll != null || carried.source().size() != 0;
+        if (returnsHits && !InfinoEngine.answersSearches(shardId, table, readerVersion(searcher))) {
+            throw new InfinoNative.InfinoException(SKELETON_INCOMPLETE + shardId, RestStatus.SERVICE_UNAVAILABLE);
+        }
         // What the security plugin lets the user see, narrowed to what a filtering
         // alias the search reached the index through keeps: the cluster resolved
         // it for this shard, as it does for a stock shard (null: the index whole).
@@ -263,12 +282,14 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         InfinoAccess access = InfinoAccess.searching(index.getName())
             .filteredBy(aliases == null ? null : aliases.getQueryBuilder());
 
-        ScrollContext scroll = context.scrollContext();
         if (scroll != null && carried.source().terminateAfter() > 0) {
             throw new IllegalArgumentException(InfinoSearch.TERMINATE_AFTER_SCROLL);
         }
         boolean laterRound = scroll != null && scroll.totalHits != null;
-        SearchSourceBuilder source = scroll == null ? carried.source() : scrollRound(carried.source(), scroll, laterRound, searcher);
+        // The sorts a later round's last hit carries values of, read only when it resumes from them.
+        Supplier<List<SortSpec>> roundSorts = () -> InfinoSearch.plan(table, InfinoSearch.scrollSource(carried.source()), clock(context, carried), access)
+            .sorts();
+        SearchSourceBuilder source = scroll == null ? carried.source() : scrollRound(carried.source(), scroll, laterRound, searcher, roundSorts);
         // The coordinating node's clock, so every shard reads `now` the same.
         long now = clock(context, carried);
         // The rows this search's skeleton reader holds, as a stock shard's search sees its reader.
@@ -397,6 +418,13 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         if (sortFields != null) {
             formats = new DocValueFormat[sortFields.length];
             Arrays.fill(formats, DocValueFormat.RAW);
+            for (int i = 0; sorted && i < formats.length; i++) {
+                // An address goes to the coordinating node in its 16-byte form, as stock's does, so the
+                // shards' hits merge in address order; the format prints it.
+                if (plan.sorts().get(i).ip()) {
+                    formats[i] = DocValueFormat.IP;
+                }
+            }
         }
         context.queryResult().topDocs(new TopDocsAndMaxScore(topDocs, page.maxScore()), formats);
         if (scroll != null && !laterRound) {
@@ -427,7 +455,8 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         SearchSourceBuilder written,
         ScrollContext scroll,
         boolean laterRound,
-        ContextIndexSearcher searcher
+        ContextIndexSearcher searcher,
+        Supplier<List<SortSpec>> sorts
     ) throws IOException {
         SearchSourceBuilder round = InfinoSearch.scrollSource(written);
         if (!laterRound) {
@@ -452,7 +481,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                 round.searchAfter(new Object[] { id });
             }
         } else if (scroll.lastEmittedDoc instanceof FieldDoc last) {
-            round.searchAfter(searchAfter(last.fields));
+            round.searchAfter(searchAfter(last.fields, sorts.get()));
         }
         return round;
     }
@@ -509,7 +538,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                 return known;
             }
             SearchHit last = page.get(page.size() - 1);
-            SearchSourceBuilder next = InfinoSearch.scrollSource(written).searchAfter(searchAfter(sortValues(last.getSortValues(), plan.sorts())));
+            SearchSourceBuilder next = InfinoSearch.scrollSource(written).searchAfter(searchAfter(sortValues(last.getSortValues(), plan.sorts()), plan.sorts()));
             InfinoSearch.Plan nextPlan = visibleTo(InfinoSearch.plan(plan.table(), next, plan.nowMillis(), plan.access()), cut, generation);
             InfinoSearch.Page read = InfinoSearch.page(index, nextPlan, next, false);
             page = read.hits();
@@ -621,6 +650,10 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                 out[i] = type == SortField.Type.STRING ? null : missing(type, s);
                 continue;
             }
+            if (s.ip()) {
+                out[i] = InfinoIp.encoded(v);
+                continue;
+            }
             out[i] = switch (type) {
                 case LONG -> v instanceof Number n ? (Object) n.longValue() : (Object) epochMillis(v.toString());
                 case DOUBLE -> v instanceof Number n ? n.doubleValue() : Double.parseDouble(v.toString());
@@ -637,13 +670,15 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      * back as missing by the plan ({@link InfinoSearch.SortSpec#missingStandIn}),
      * which knows the side its sort puts the missing rows on and whether a
      * {@code missing} value leaves none missing; that value, even the least
-     * or greatest long, is a present one there.
+     * or greatest long, is a present one there. An ip field's address,
+     * carried in its 16-byte form, is the address as text.
      */
-    static Object[] searchAfter(Object[] fields) {
+    static Object[] searchAfter(Object[] fields, List<SortSpec> sorts) {
         Object[] out = new Object[fields.length];
         for (int i = 0; i < fields.length; i++) {
             Object v = fields[i];
-            out[i] = v instanceof BytesRef b ? b.utf8ToString() : v;
+            boolean ip = i < sorts.size() && sorts.get(i).ip();
+            out[i] = v instanceof BytesRef b ? (ip ? InfinoIp.shownEncoded(b) : b.utf8ToString()) : v;
         }
         return out;
     }

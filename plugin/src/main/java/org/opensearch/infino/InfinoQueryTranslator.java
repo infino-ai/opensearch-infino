@@ -6,12 +6,15 @@ package org.opensearch.infino;
 
 import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.join.ScoreMode;
+import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchParseException;
 import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.network.InetAddresses;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.time.DateMathParser;
 import org.opensearch.common.unit.Fuzziness;
@@ -22,11 +25,13 @@ import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.ExistsQueryBuilder;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
+import org.opensearch.index.query.MatchPhrasePrefixQueryBuilder;
 import org.opensearch.index.query.MatchPhraseQueryBuilder;
 import org.opensearch.index.query.MatchQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
@@ -43,6 +48,8 @@ import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
+import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
+import org.opensearch.index.search.QueryParserHelper;
 import org.opensearch.infino.InfinoLuceneQuery.All;
 import org.opensearch.infino.InfinoLuceneQuery.Bool;
 import org.opensearch.infino.InfinoLuceneQuery.Node;
@@ -66,13 +73,17 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import java.util.regex.Pattern;
 
@@ -123,6 +134,11 @@ final class InfinoQueryTranslator {
      * (see {@link InfinoDocumentVersion}), the shard's own in default mode, stamped by its writer.
      */
     static final String SEQ = "osseq";
+    /**
+     * The reserved column holding each document's {@code _version} in proxy mode (see
+     * {@link InfinoDocumentVersion}); null for a row written without one, which reads as version 1.
+     */
+    static final String VER = "osver";
     /** The reserved column holding the sequence number of the operation that wrote each default-mode commit's newest row. */
     static final String OP = "osop";
     /**
@@ -145,8 +161,8 @@ final class InfinoQueryTranslator {
      */
     static final String LIST_SUFFIX = "[]";
     /**
-     * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ} or
-     * {@link #IGNORED} for the column holding it: no mapping names a field so.
+     * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ},
+     * {@link #VER} or {@link #IGNORED} for the column holding it: no mapping names a field so.
      */
     static final String OWN_COLUMN_PREFIX = ".";
     /**
@@ -162,6 +178,19 @@ final class InfinoQueryTranslator {
     private static final String KEYWORD_SUFFIX = ".keyword";
     /** How a date range or histogram bound is read when the request names no format. */
     private static final String DEFAULT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
+    /** The table's own columns, which hold no field of the documents: a field pattern never names one. */
+    private static final Set<String> RESERVED_COLUMNS = Set.of(OSID, SOURCE, SEQ, VER, OP, GEN, IGNORED, ROUTING);
+    /** The pattern naming every field ({@code index.query.default_field}'s default). */
+    private static final String ALL_FIELDS = "*";
+    /** What starts the name of a metadata field, which the pattern naming every field leaves out, as stock does. */
+    private static final String METADATA_PREFIX = "_";
+    /**
+     * How a multi_match's or simple_query_string's JSON names {@code lenient}
+     * when the request set it: neither builder has a getter that tells an
+     * unset value from false, and stock reads them differently over every
+     * field (unset is lenient there).
+     */
+    private static final Pattern LENIENT_SET = Pattern.compile("\"lenient\"\\s*:");
     /**
      * How a clause joins the relation by id, through a subquery: a text
      * clause other than the ranked one over its token index, or a field's
@@ -178,6 +207,10 @@ final class InfinoQueryTranslator {
      * every matching id before the outer query starts nor joins on them.
      */
     private static final String TEXT_PREDICATE = "text_match(";
+    /** {@link #groupKey} tag of clauses that are one term on one field each, read as one IN list. */
+    private static final String IN_GROUP = "in";
+    /** {@link #groupKey} tag of clauses that are a term on each of the same columns, read as one IN list of tuples. */
+    private static final String TUPLE_GROUP = "tuple";
     /** Predicate that keeps every row. */
     static final String ALL = "1=1";
     /** Predicate that keeps no row. */
@@ -214,26 +247,99 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * A query string's BM25 over several text columns, as stock scores it:
-     * each of {@code clauses} scores the best of its columns' BM25 (a
+     * A full-text query that is one clause over one text column and some
+     * columns that read a value whole (keyword, number, date): {@code text}
+     * the clause on the text column, {@code values} the predicates of the
+     * others, and {@code match} the predicate the query translated to, any
+     * of them; {@code columns} the columns of {@code values}, in order.
+     * Stock scores such a clause as a {@code dis_max} of its fields: the
+     * text field's BM25, and on another field the boost (1) where the value
+     * matches, as a term query there scores. So the hits rank by the text's
+     * BM25 with a value match as a bonus ({@link #valueRanking}), combined
+     * by the query's tie_breaker: {@code best} (0) takes the greater,
+     * otherwise (1) the sum, each value field that matches adding its own.
+     * TODO(engine): one multi-column search with per-column scoring
+     * (infino-ai/infino#1540), see {@link #liveTargets}.
+     */
+    record ValueRanking(TextClause text, List<String> values, List<Column> columns, String match, boolean best) {
+        /**
+         * What a hit adds where {@link #values} match it: 1 where any does under {@code best}, else 1 for each.
+         * {@code table} is the table the hits are read from ({@link #matchBonus}).
+         */
+        List<Bonus> bonuses(String table) {
+            List<Bonus> out = new ArrayList<>();
+            for (List<String> each : best ? List.of(values) : values.stream().map(List::of).toList()) {
+                out.add(matchBonus("(" + String.join(" OR ", each) + ")", VALUE_MATCH_SCORE, table, "infino_value" + out.size()));
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    /** What a term query on a field other than a text one scores in stock: its boost, 1 (a constant-score query). */
+    private static final double VALUE_MATCH_SCORE = 1.0;
+
+    /**
+     * A query string's or a multi_match's BM25 over several text columns, as
+     * stock scores it: each of {@code clauses} scores the best of its
+     * columns' BM25, each times its column's weight in {@code weights} (a
      * {@code dis_max} with tie_breaker 0, one {@link TextClause} per column),
      * and a hit scores the sum over the clauses it matches (a bool's should
-     * clauses). {@code match} is the predicate the query string translated
-     * to, every row any clause matches; the ranked clauses read the same rows.
-     * {@code match} is null for a bool's match clauses beside a ranked
-     * principal, each on one column ({@link #summedClauses}): the
-     * translation's predicate and the principal's own keep the rows they
-     * match, and the clauses only score them.
+     * clauses). Under {@code mode} {@code or} a hit matches any clause and
+     * any of a clause's words; under {@code and}, one clause alone, all its
+     * words on one column. A column not in {@code weights} weighs 1.
+     * {@code match} is the predicate the query translated to, every row the
+     * clauses match; the ranked clauses read the same rows. {@code match} is
+     * null for a bool's match clauses beside a ranked principal, each on one
+     * column ({@link #summedClauses}): the translation's predicate and the
+     * principal's own keep the rows they match, and the clauses only score them.
+     * {@code ranks} is the predicate of the rows the clauses score, when
+     * {@code match} keeps others too: those a field weighing 0 matches
+     * alone ({@code title^0}), which score 0 in stock, after every ranked
+     * row. Null when the clauses score every row {@code match} keeps.
      */
-    record Across(List<List<TextClause>> clauses, String match) {
-        /** The columns of a clause share its query, and every clause matches any of its words ({@code or}). */
+    record Across(List<List<TextClause>> clauses, String match, String mode, Map<String, Float> weights, String ranks) {
+        /** The columns of a clause share its query, every clause reads {@code mode}, and {@code and} holds one clause. */
         Across {
+            if ("and".equals(mode) ? clauses.size() != 1 : !"or".equals(mode)) {
+                throw new IllegalArgumentException("ranked clauses under mode [" + mode + "]: " + clauses);
+            }
             for (List<TextClause> clause : clauses) {
                 for (TextClause c : clause) {
-                    if (!c.query().equals(clause.get(0).query()) || !"or".equals(c.mode())) {
+                    if (!c.query().equals(clause.get(0).query()) || !mode.equals(c.mode())) {
                         throw new IllegalArgumentException("a ranked clause's columns differ in query or mode: " + clause);
                     }
                 }
+            }
+            weights = Map.copyOf(weights);
+        }
+
+        /** Clauses that match any of their words, every column weighing 1. */
+        Across(List<List<TextClause>> clauses, String match) {
+            this(clauses, match, "or", Map.of());
+        }
+
+        /** Clauses that score every row {@code match} keeps. */
+        Across(List<List<TextClause>> clauses, String match, String mode, Map<String, Float> weights) {
+            this(clauses, match, mode, weights, null);
+        }
+
+        /**
+         * The weights as {@code bm25_search_fields} reads them, a JSON object
+         * of column to factor, sorted by column name; null when every column weighs 1.
+         */
+        String weightsJson() {
+            if (weights.isEmpty()) {
+                return null;
+            }
+            try (XContentBuilder b = XContentFactory.jsonBuilder()) {
+                b.startObject();
+                for (Map.Entry<String, Float> w : new java.util.TreeMap<>(weights).entrySet()) {
+                    b.field(w.getKey(), w.getValue());
+                }
+                b.endObject();
+                return BytesReference.bytes(b).utf8ToString();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
         }
 
@@ -274,30 +380,49 @@ final class InfinoQueryTranslator {
      * the table cannot score, or several text clauses with no principal. Its
      * hits then all carry {@code offset}. {@code zero} when no clause of the
      * query scores at all (a bool of filter and must_not clauses alone,
-     * {@link #scoresNothing}): every hit scores 0, as in stock.
+     * {@link #scoresNothing}), or every clause that scores adds one constant
+     * and they sum to 0 (a boost of 0): every hit scores 0, as in stock.
      * {@code across} when a required query string over several text columns
      * is the one scoring clause, or when a ranked principal shares the score
      * with other match clauses: its hits rank by the sum of the clauses'
-     * BM25 ({@link Across}), beside {@code offset}.
+     * BM25 ({@link Across}), beside {@code offset}. {@code refused}, set on
+     * an unrankable scoring, is why: the one clause that would rank the hits
+     * is a multi_match whose score the table cannot give
+     * ({@link #unscorable}). A request that reads the hits by their score
+     * is refused with it; one that pages them in another order is served.
+     * {@code best} when {@code text}'s BM25 and the bonuses compete rather
+     * than add: a hit scores the greater of the two, as stock's
+     * {@code dis_max} with tie_breaker 0 scores a clause over a text field
+     * and a keyword field by the better of its fields ({@link ValueRanking}).
      */
-    record Scoring(TextClause text, double offset, List<Bonus> bonuses, boolean ascending, boolean unrankable, boolean zero, Across across) {
+    record Scoring(
+        TextClause text,
+        double offset,
+        List<Bonus> bonuses,
+        boolean ascending,
+        boolean unrankable,
+        boolean zero,
+        Across across,
+        boolean best,
+        String refused
+    ) {
         static final Scoring NONE = new Scoring(null, 0, List.of());
-        static final Scoring ZERO = new Scoring(null, 0, List.of(), false, false, true, null);
+        static final Scoring ZERO = new Scoring(null, 0, List.of(), false, false, true, null, false, null);
 
         Scoring(TextClause text, double offset, List<Bonus> bonuses) {
-            this(text, offset, bonuses, false, false, false, null);
+            this(text, offset, bonuses, false, false, false, null, false, null);
         }
 
         Scoring(TextClause text, double offset, List<Bonus> bonuses, boolean ascending) {
-            this(text, offset, bonuses, ascending, false, false, null);
+            this(text, offset, bonuses, ascending, false, false, null, false, null);
         }
 
         Scoring(TextClause text, double offset, List<Bonus> bonuses, boolean ascending, boolean unrankable) {
-            this(text, offset, bonuses, ascending, unrankable, false, null);
+            this(text, offset, bonuses, ascending, unrankable, false, null, false, null);
         }
 
         Scoring(TextClause text, double offset, List<Bonus> bonuses, boolean ascending, boolean unrankable, boolean zero) {
-            this(text, offset, bonuses, ascending, unrankable, zero, null);
+            this(text, offset, bonuses, ascending, unrankable, zero, null, false, null);
         }
 
         /** Whether hits rank by more than the principal's BM25 alone: then {@code offset} only shifts every score alike. */
@@ -343,7 +468,7 @@ final class InfinoQueryTranslator {
             if (ranked() != null || scoring.text() != null || scoring.across() != null) {
                 return unscored();
             }
-            Scoring up = new Scoring(null, scoring.offset(), scoring.bonuses(), true, scoring.unrankable(), scoring.zero());
+            Scoring up = new Scoring(null, scoring.offset(), scoring.bonuses(), true, scoring.unrankable(), scoring.zero(), null, false, scoring.refused());
             return new Translation(table, where, principal, ranks, up, span);
         }
 
@@ -394,13 +519,23 @@ final class InfinoQueryTranslator {
         }
 
         /**
-         * The ranked relation for a query string across several text columns:
-         * the engine's {@code bm25_search_fields}, which scores each clause by
-         * its best column and sums the clauses a row matches, {@code k}
+         * The ranked relation for a query across several text columns: the
+         * engine's {@code bm25_search_fields}, which scores each clause by its
+         * best weighted column and sums the clauses a row matches, {@code k}
          * candidates.
          */
         String rankedFrom(Across across, int k) {
-            return "bm25_search_fields(" + literal(table) + ", " + literal(across.clausesJson()) + ", " + k + ", 'or')";
+            String weights = across.weightsJson();
+            return "bm25_search_fields("
+                + literal(table)
+                + ", "
+                + literal(across.clausesJson())
+                + ", "
+                + k
+                + ", "
+                + literal(across.mode())
+                + (weights == null ? "" : ", " + literal(weights))
+                + ")";
         }
 
         /**
@@ -446,10 +581,30 @@ final class InfinoQueryTranslator {
     /** How the translator reads rows of the table: a nested query's candidates, with their sources. */
     private final Function<String, List<Map<String, Object>>> rows;
     private TextClause principal;
+    /**
+     * The fields the query string last translated searched on its default
+     * fields, as {@link #liveTargets} left them; null before one.
+     */
+    private List<String> searched;
     /** Whether {@link #principal} came from a clause that scores, not one in filter context. */
     private boolean principalRanks;
     /** How many filter clauses enclose the clause being translated: within any, a clause scores nothing. */
     private int filtering;
+    /**
+     * Whether the full-text query being translated (a multi_match or a query
+     * string) is lenient: a field its value cannot be read on (a word on a
+     * number field) adds nothing to it, where it would otherwise fail the
+     * request, as stock's does.
+     */
+    private boolean lenient;
+    /**
+     * The time zone a query string's word on a date field is read in, where
+     * stock reads it there: the query's {@code default_field} names that one
+     * field (stock's parser then reads the word as a range in the query's
+     * {@code time_zone}). Null otherwise: over several fields, or a pattern,
+     * stock reads the word through the field's term query, in UTC.
+     */
+    private ZoneId wordZone;
     /**
      * Whether a text clause in filter context is a predicate rather than the
      * principal: so when another text clause scores the hits, which must
@@ -458,10 +613,38 @@ final class InfinoQueryTranslator {
     private boolean filterTextIsPredicate;
     /** A required query string's ranking across its columns ({@link #across(QueryStringQueryBuilder)}), found while scoring. */
     private Across across;
+    /**
+     * The refusals of the required multi_match clauses that would rank the
+     * hits but whose score the table cannot give ({@link #unscorable}), found
+     * while scoring.
+     */
+    private final List<String> unscorable = new ArrayList<>();
+    /** Whether a clause every hit matches scored them all one constant ({@link #constantScore}), found while scoring. */
+    private boolean constantScored;
+    /** A required full-text query's ranking by its text column and value matches ({@link #valueRanking}), found while scoring. */
+    private ValueRanking valueRanking;
+    /**
+     * The clause the last {@link #textOnFields} call wrote when it was one
+     * clause over one text column and value columns, ranked (positive, in
+     * no filter): what {@link #valueRanking} reads it as. Null otherwise.
+     */
+    private ValueRanking onFields;
+    /**
+     * The bool clauses enclosing the clause being translated, each with its
+     * child on the way to it: every hit of that clause that the query
+     * returns also matches each such bool's other must and filter clauses
+     * ({@link #enclosingConstraints}).
+     */
+    private final List<Enclosing> enclosing = new ArrayList<>();
+
+    /** A bool enclosing the clause being translated, and its clause that holds it. */
+    private record Enclosing(BoolQueryBuilder bool, QueryBuilder child) {}
     /** Each nested clause's matching documents with their scores, read once whether it filters, scores or both. */
     private final Map<NestedQueryBuilder, Map<String, Double>> nestedScores = new java.util.IdentityHashMap<>();
     /** Each BM25-scored term clause's score ({@link #bm25TermScore}), read once per clause. */
     private final Map<QueryBuilder, Double> termScores = new java.util.IdentityHashMap<>();
+    /** Whether each value given to a clause on {@code _index} matches the table's index, resolved once per value ({@link #onIndex}). */
+    private final Map<String, Boolean> indexMatched = new java.util.HashMap<>();
 
     private InfinoQueryTranslator(Map<String, Column> cols, String table, long nowMillis, boolean trusted) {
         this(cols, table, nowMillis, trusted, false);
@@ -494,7 +677,9 @@ final class InfinoQueryTranslator {
 
     /** {@link #translate(QueryBuilder, Map, String, long)}, reading the table's rows through {@code rows}. */
     static Translation translate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis, Function<String, List<Map<String, Object>>> rows) {
-        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, false, false, rows);
+        // The query is read more than once (what scores it, how it ranks): each read of the table is made once.
+        Map<String, List<Map<String, Object>>> read = new HashMap<>();
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, false, false, sql -> read.computeIfAbsent(sql, rows));
         t.filterTextIsPredicate = t.scoresText(qb);
         String where = t.predicate(qb, true);
         if (where == null) {
@@ -511,12 +696,12 @@ final class InfinoQueryTranslator {
     private boolean scoresText(QueryBuilder qb) {
         if (qb instanceof BoolQueryBuilder b) {
             for (QueryBuilder c : b.must()) {
-                if (scoresText(c)) {
+                if (within(b, c, () -> scoresText(c))) {
                     return true;
                 }
             }
             for (QueryBuilder c : b.should()) {
-                if (scoresText(c)) {
+                if (within(b, c, () -> scoresText(c))) {
                     return true;
                 }
             }
@@ -529,14 +714,98 @@ final class InfinoQueryTranslator {
             || qb instanceof SimpleQueryStringBuilder)) {
             return false;
         }
-        InfinoQueryTranslator alone = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
+        InfinoQueryTranslator alone = alone();
         try {
             alone.predicate(qb, true);
         } catch (RuntimeException e) {
             // A clause the table cannot read is refused when the query is translated.
             return false;
         }
-        return alone.principal != null;
+        // A clause weighing 0 reads its principal as a filter clause does, scoring nothing (scoresZero).
+        return alone.principal != null && alone.principalRanks;
+    }
+
+    /**
+     * Whether full-text query {@code qb} scores 0 on every document it
+     * matches, as stock scores it: its {@code boost} is 0, or every column a
+     * multi_match reaches weighs 0 ({@link #weightedColumns}), as with
+     * {@code title^0}, {@code ["*^0", "body"]} (body weighs 0 × 1) or
+     * {@code ["title^0", "nosuch"]} (a field the mapping does not have adds
+     * nothing). Each field's score is its BM25 times its weight and the
+     * query's boost, so every one is 0. Such a clause matches as before and
+     * is read as a filter clause is: it adds nothing to a hit's score. A
+     * multi_match whose fields cannot be weighed (one masked for the user)
+     * is not read so; its translation refuses it.
+     */
+    private boolean scoresZero(QueryBuilder qb) {
+        if (!(qb instanceof MatchQueryBuilder
+            || qb instanceof MatchPhraseQueryBuilder
+            || qb instanceof MatchPhrasePrefixQueryBuilder
+            || qb instanceof MultiMatchQueryBuilder
+            || qb instanceof QueryStringQueryBuilder
+            || qb instanceof SimpleQueryStringBuilder)) {
+            return false;
+        }
+        if (qb.boost() == 0f) {
+            return true;
+        }
+        if (!(qb instanceof MultiMatchQueryBuilder mm)) {
+            return false;
+        }
+        try {
+            List<Weighted> columns = weightedColumns(mm);
+            return !columns.isEmpty() && columns.stream().allMatch(w -> w.weight() == 0f);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return false;
+        }
+    }
+
+    /** A translator of a clause of this query on its own, within the same enclosing bools ({@link #enclosing}). */
+    private InfinoQueryTranslator alone() {
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
+        t.enclosing.addAll(enclosing);
+        return t;
+    }
+
+    /** {@code read}, with {@code child} of {@code bool} the clause being translated ({@link #enclosing}). */
+    private <T> T within(BoolQueryBuilder bool, QueryBuilder child, Supplier<T> read) {
+        enclosing.add(new Enclosing(bool, child));
+        try {
+            return read.get();
+        } finally {
+            enclosing.remove(enclosing.size() - 1);
+        }
+    }
+
+    /**
+     * What every hit of the clause being translated that the query returns
+     * also matches: each enclosing bool's other must and filter clauses
+     * ({@link #enclosing}), those the table reads by column values alone. A
+     * clause read by its text, a nested one (read entry by entry) or one the
+     * table cannot take is left out, which only narrows less.
+     */
+    private List<String> enclosingConstraints() {
+        List<String> out = new ArrayList<>();
+        for (Enclosing e : enclosing) {
+            List<QueryBuilder> clauses = new ArrayList<>(e.bool().must());
+            clauses.addAll(e.bool().filter());
+            for (QueryBuilder c : clauses) {
+                if (c == e.child() || c instanceof NestedQueryBuilder) {
+                    continue;
+                }
+                InfinoQueryTranslator values = new InfinoQueryTranslator(cols, table, nowMillis, trusted, true, rows);
+                String p;
+                try {
+                    p = values.predicate(c, false);
+                } catch (IllegalArgumentException | OpenSearchException ignored) {
+                    continue;
+                }
+                if (p != null && !ALL.equals(p) && !out.contains(p)) {
+                    out.add(p);
+                }
+            }
+        }
+        return out;
     }
 
     /**
@@ -578,17 +847,37 @@ final class InfinoQueryTranslator {
         if (scoresNothing(root)) {
             return Scoring.ZERO;
         }
+        unscorable.clear();
+        constantScored = false;
         required(root, offset, bonuses, texts, summed, unscored, stray);
+        String refused = null;
+        if (!unscorable.isEmpty()) {
+            // Such a multi_match is refused only when it alone would rank the
+            // hits; beside another scoring clause the hits are unranked, as
+            // they are beside any clause the table cannot score.
+            if (unscorable.size() == 1 && across == null && valueRanking == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
+                refused = unscorable.get(0);
+            }
+            unscored[0] = true;
+        }
         TextClause ranked = principalRanks ? principal : null;
         Across clauses = ranked == null || across != null || stray[0] || !bonuses.isEmpty() ? null : summedClauses(summed);
         if (clauses != null) {
             // The principal's BM25 and every other match clause's, summed where each matches.
-            return new Scoring(null, offset[0], List.of(), false, false, false, clauses);
+            return new Scoring(null, offset[0], List.of(), false, false, false, clauses, false, null);
+        }
+        if (valueRanking != null) {
+            if (principal == null && across == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
+                // The text column's BM25 and a value match, combined as stock's dis_max combines its fields.
+                return new Scoring(valueRanking.text(), offset[0], valueRanking.bonuses(table), false, false, false, null, valueRanking.best(), null);
+            }
+            // Beside another scoring clause the hits no longer score by this one alone.
+            unscored[0] = true;
         }
         if (across != null) {
             if (principal == null && !unscored[0] && texts.isEmpty() && bonuses.isEmpty()) {
                 // The query string's BM25 across its columns is the only score beside the offset.
-                return new Scoring(null, offset[0], List.of(), false, false, false, across);
+                return new Scoring(null, offset[0], List.of(), false, false, false, across, false, null);
             }
             // Beside another scoring clause the sum is no longer the query string's alone.
             unscored[0] = true;
@@ -598,11 +887,16 @@ final class InfinoQueryTranslator {
             // which would add its BM25 beside the first) would leave some of the
             // hits it matches at 0, under hits it outscores in stock: with no
             // ranked clause, the hits keep the one score they all had.
-            return new Scoring(null, offset[0], List.of(), false, true);
+            return new Scoring(null, offset[0], List.of(), false, true, false, null, false, refused);
         }
         // Beside a ranked clause a should clause the table cannot score adds
         // nothing, as before; the others add theirs.
         TextClause text = ranked == null && texts.size() == 1 ? texts.get(0) : null;
+        if (constantScored && offset[0] == 0 && bonuses.isEmpty() && text == null && ranked == null) {
+            // Every clause that scores adds one constant, and they sum to 0
+            // (a boost of 0): stock scores each hit 0, as when none scores.
+            return Scoring.ZERO;
+        }
         return offset[0] == 0 && bonuses.isEmpty() && text == null ? Scoring.NONE : new Scoring(text, offset[0], List.copyOf(bonuses));
     }
 
@@ -631,7 +925,10 @@ final class InfinoQueryTranslator {
             }
             // A filter or must_not clause scores nothing.
             for (QueryBuilder c : b.must()) {
-                required(c, offset, bonuses, texts, summed, unscored, stray);
+                within(b, c, () -> {
+                    required(c, offset, bonuses, texts, summed, unscored, stray);
+                    return null;
+                });
             }
             for (QueryBuilder c : b.should()) {
                 int known = texts.size();
@@ -654,6 +951,7 @@ final class InfinoQueryTranslator {
         Double w = constantScore(qb);
         if (w != null) {
             offset[0] += w;
+            constantScored = true;
         } else if (qb instanceof NestedQueryBuilder n && !entriesScoredApart(n.query())) {
             Bonus nb = nestedBonus(n);
             if (nb != null) {
@@ -670,10 +968,19 @@ final class InfinoQueryTranslator {
                 stray[0] = true;
             }
             if (t == null || !principalRanks || !t.equals(principal)) {
-                // A query string over several columns ranks across them when it is the one text clause.
-                Across a = principal == null && across == null && qb instanceof QueryStringQueryBuilder qs ? across(qs) : null;
-                if (a != null) {
+                // A query string or a multi_match over several text columns ranks across them when it is the one text clause;
+                // a query string or multi_match over one text column and value columns, by that column.
+                boolean ranks = principal == null && across == null && valueRanking == null;
+                String why = ranks && qb instanceof MultiMatchQueryBuilder mm ? unscorable(mm) : null;
+                Across a = ranks && why == null ? across(qb) : null;
+                ValueRanking v = ranks && why == null && a == null ? valueRanking(qb) : null;
+                if (why != null) {
+                    // Whether it is the one clause ranking the hits is known once every clause is read (scoring).
+                    unscorable.add(why);
+                } else if (a != null) {
                     across = a;
+                } else if (v != null) {
+                    valueRanking = v;
                 } else {
                     unscored[0] = true;
                 }
@@ -722,6 +1029,400 @@ final class InfinoQueryTranslator {
             && m.analyzer() == null;
     }
 
+    /** How {@code qb} ranks across its text columns ({@link Across}): a query string's or a multi_match's, else null. */
+    private Across across(QueryBuilder qb) {
+        if (qb instanceof QueryStringQueryBuilder qs) {
+            return across(qs);
+        }
+        if (qb instanceof MultiMatchQueryBuilder mm) {
+            return across(mm);
+        }
+        return null;
+    }
+
+    /**
+     * How stock ranks {@code mm} across its text columns ({@link Across}), or
+     * null when the plugin does not rank it that way: it reaches one text
+     * column (then it is the principal), a column with no text index that
+     * weighs more than 0, or it sets an option that changes which words it
+     * reads. A pattern reaches the columns it matches ({@link #weightedColumns}).
+     *
+     * <p>Stock scores each field's match of the words, times the field's
+     * weight ({@link #weightedColumns}), and combines the fields as a {@code dis_max}
+     * with the query's tie_breaker ({@link #tieBreaker}): the best field's
+     * score plus tie_breaker times the others'. Tie_breaker 0 is one clause
+     * over every column, scored by the best; 1 is a clause per column,
+     * summed. Under operator and every field must match all the words, which
+     * one clause in mode {@code and} reads; a sum of such fields is past the
+     * engine's modes, and is left unranked. A phrase is one run of words, so
+     * the operator changes nothing for it, as in stock. A field weighing 0
+     * adds 0 to the dis_max: the others rank, and a hit only it matches
+     * scores 0 ({@link Across#ranks}), so one text column weighing more than
+     * 0 is ranked here too.
+     */
+    private Across across(MultiMatchQueryBuilder mm) {
+        MultiMatchQueryBuilder.Type type = mm.type();
+        if ((type != MultiMatchQueryBuilder.Type.BEST_FIELDS
+            && type != MultiMatchQueryBuilder.Type.MOST_FIELDS
+            && type != MultiMatchQueryBuilder.Type.PHRASE)
+            || mm.minimumShouldMatch() != null
+            || mm.analyzer() != null
+            || mm.slop() != 0
+            || mm.cutoffFrequency() != null) {
+            return null;
+        }
+        float tieBreaker = tieBreaker(mm);
+        boolean all = type != MultiMatchQueryBuilder.Type.PHRASE && mm.operator() == Operator.AND;
+        // The predicate the multi_match is; one that set a principal is ranked by it.
+        InfinoQueryTranslator alone = alone();
+        String match;
+        try {
+            match = alone.predicate(mm, true);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return null;
+        }
+        if (match == null || alone.principal != null || ALL.equals(match) || NONE.equals(match)) {
+            return null;
+        }
+        List<String> columns = new ArrayList<>();
+        Map<String, Float> weights = new LinkedHashMap<>();
+        // Whether a field weighing 0 matches: its hits score 0 there.
+        boolean zero = false;
+        try {
+            // A field the mapping does not have adds no score to stock's dis_max.
+            for (Weighted w : weightedColumns(mm)) {
+                if (!Float.isFinite(w.weight()) || w.weight() < 0) {
+                    return null;
+                }
+                if (w.weight() == 0) {
+                    zero = true;
+                    continue;
+                }
+                if (!w.column().fts()) {
+                    return null; // a value column, whose match scores a constant beside the text's BM25
+                }
+                columns.add(w.column().name());
+                if (w.weight() != 1f) {
+                    weights.put(w.column().name(), w.weight());
+                }
+            }
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return null; // a field the table serves no column of, or one masked for the user
+        }
+        // One text column is the principal, unless a field weighing 0 matches beside it.
+        if (columns.size() < (zero ? 1 : 2) || columns.size() > MAX_ACROSS_SEARCHES) {
+            return null;
+        }
+        // Over one column that weighs more than 0 the tie_breaker weighs only 0s: the column's BM25 is the score.
+        boolean summed = columns.size() > 1 && tieBreaker == 1f;
+        if (columns.size() > 1 && ((!summed && tieBreaker != 0f) || (summed && all))) {
+            return null;
+        }
+        String value = String.valueOf(mm.value());
+        String query = type == MultiMatchQueryBuilder.Type.PHRASE ? phrase(value) : plainTerms(value);
+        String mode = all ? "and" : "or";
+        List<TextClause> each = new ArrayList<>();
+        List<String> ranks = new ArrayList<>();
+        for (String c : columns) {
+            each.add(new TextClause(c, query, mode));
+            ranks.add(textPredicate(table, new TextClause(c, query, mode)));
+        }
+        List<List<TextClause>> clauses = new ArrayList<>();
+        if (summed) {
+            for (TextClause c : each) {
+                clauses.add(List.of(c));
+            }
+        } else {
+            clauses.add(List.copyOf(each));
+        }
+        // The rows only a field weighing 0 matches score 0, past the ranked ones.
+        String ranked = zero ? (ranks.size() == 1 ? ranks.get(0) : "(" + String.join(" OR ", ranks) + ")") : null;
+        return new Across(List.copyOf(clauses), match, mode, weights, ranked);
+    }
+
+    /**
+     * The tie_breaker stock combines a multi_match's fields with: the one it
+     * names, else its type's (0 for best_fields and the phrase types, 1 for
+     * most_fields, the sum of the fields' scores).
+     */
+    private static float tieBreaker(MultiMatchQueryBuilder mm) {
+        return mm.tieBreaker() != null ? mm.tieBreaker() : mm.type().tieBreaker();
+    }
+
+    /**
+     * Why a scored multi_match over several text columns has a score the
+     * table cannot give, to refuse it rather than leave its hits unranked
+     * ({@link Scoring#refused}): cross_fields,
+     * which scores each word as if the fields were one, blending their term
+     * statistics, and a tie_breaker between 0 and 1, which adds that share
+     * of the other fields' scores to the best field's. The engine scores a
+     * clause by its best column or sums the columns, nothing between. Null
+     * when the table gives its score.
+     */
+    private String unscorable(MultiMatchQueryBuilder mm) {
+        if (textColumns(mm) < 2) {
+            return null;
+        }
+        if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS) {
+            return crossFieldsRefused(mm).getMessage();
+        }
+        if (scoringTextColumns(mm) < 2) {
+            // The tie_breaker weighs the other columns' scores, each 0.
+            return null;
+        }
+        float tieBreaker = tieBreaker(mm);
+        if (tieBreaker != 0f && tieBreaker != 1f) {
+            return "[infino] multi_match on ["
+                + searchedNames(mm)
+                + "] with tie_breaker ["
+                + tieBreaker
+                + "] is not served: the table scores several text fields by the best one (tie_breaker 0) or by their sum (tie_breaker 1)";
+        }
+        return null;
+    }
+
+    /** A cross_fields multi_match over several text fields, refused: the table scores and matches each field apart. */
+    private IllegalArgumentException crossFieldsRefused(MultiMatchQueryBuilder mm) {
+        return new IllegalArgumentException(
+            "[infino] multi_match of type [cross_fields] on ["
+                + searchedNames(mm)
+                + "] is not served: the table matches and scores each text field apart, not as one field"
+        );
+    }
+
+    /**
+     * The text fields {@code mm} searches, for a refusal about them: each
+     * name or pattern resolved to the fields it reaches
+     * ({@link #resolvedFields}), so a query naming none lists the index's
+     * default fields it read, not {@code []}. The names as written when
+     * they cannot be resolved.
+     */
+    private String searchedNames(MultiMatchQueryBuilder mm) {
+        try {
+            List<String> text = new ArrayList<>();
+            for (String f : resolvedFields(mm).keySet()) {
+                if (column(f).fts()) {
+                    text.add(f);
+                }
+            }
+            return String.join(", ", text);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return String.join(", ", mm.fields().keySet());
+        }
+    }
+
+    /**
+     * How many distinct text columns the fields of {@code mm} reach
+     * ({@link #weightedColumns}): the index's default ones when it names
+     * none, a pattern ({@code *}) reaching every one it matches. When the
+     * fields cannot be weighed (a field masked for the user, or one the
+     * table keeps no column of), each one named is counted by the column it
+     * reads, as the match reads it.
+     */
+    private int textColumns(MultiMatchQueryBuilder mm) {
+        try {
+            return (int) weightedColumns(mm).stream().filter(w -> w.column().fts()).count();
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            List<String> text = new ArrayList<>();
+            for (String f : searchedFields(new ArrayList<>(weighted(mm.fields()).keySet()), mm.fields().isEmpty())) {
+                Column c = InfinoIndexField.NAME.equals(f) ? null : resolve(f);
+                if (c != null && c.fts() && !text.contains(c.name())) {
+                    text.add(c.name());
+                }
+            }
+            return text.size();
+        }
+    }
+
+    /**
+     * How many distinct text columns the fields of {@code mm} reach with a
+     * weight above 0 ({@link #weightedColumns}); as {@link #textColumns}
+     * when the weights cannot be read.
+     */
+    private int scoringTextColumns(MultiMatchQueryBuilder mm) {
+        try {
+            return (int) weightedColumns(mm).stream().filter(w -> w.column().fts() && w.weight() != 0).count();
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return textColumns(mm);
+        }
+    }
+
+    /** A column a multi_match searches, with its weight: what the fields that reach it add, per unit of the column's score. */
+    private record Weighted(Column column, float weight) {}
+
+    /**
+     * The fields {@code mm} searches, each with its weight, keyed as stock
+     * keys them (OpenSearch's {@code QueryParserHelper.resolveMappingFields}),
+     * in the order first reached. Stock builds one clause per key and
+     * combines them by the query's type.
+     *
+     * <ul>
+     *   <li>Each name or pattern written (the index's default ones when none
+     *   is, {@link #defaultFieldWeights}) is expanded on its own: a name is
+     *   that field, a pattern every field it matches ({@link #matching}),
+     *   aliases and keyword multi-fields ({@code title.keyword}) included.</li>
+     *   <li>Within one expansion an alias whose field the same pattern also
+     *   matched is keyed by that field, and the pattern's boost multiplies
+     *   in again: {@code t*^2} over {@code title} and its alias {@code t}
+     *   gives {@code title} 4. An alias matched alone keeps its own name, so
+     *   {@code ["title^2", "t^3"]} are two keys reading one column.</li>
+     *   <li>A key two of the names or patterns reach weighs the product of
+     *   their weights ({@code ["title^2", "ti*^3"]} gives {@code title} 6).</li>
+     *   <li>A field the mapping does not have (and {@code _index}) adds no key.</li>
+     * </ul>
+     *
+     * The builder already keeps one boost per name written twice (the last),
+     * as stock's does.
+     */
+    private Map<String, Float> resolvedFields(MultiMatchQueryBuilder mm) {
+        boolean byDefault = mm.fields().isEmpty();
+        Map<String, Float> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Float> named : weighted(mm.fields()).entrySet()) {
+            float weight = named.getValue() == null ? 1f : named.getValue();
+            List<String> reached = isPattern(named.getKey()) ? matching(named.getKey(), byDefault) : List.of(named.getKey());
+            Map<String, Float> one = new LinkedHashMap<>();
+            for (String f : reached) {
+                Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+                if (c == null) {
+                    continue;
+                }
+                String field = fieldOfColumn(f, c);
+                one.merge(reached.contains(field) ? field : f, weight, (a, b) -> a * b);
+            }
+            one.forEach((key, w) -> out.merge(key, w, (a, b) -> a * b));
+        }
+        return out;
+    }
+
+    /**
+     * The field whose column {@code c}, read under the name {@code f}, is:
+     * the column's own field when that name reads this same column (so an
+     * alias gives its target), else {@code f} (a keyword multi-field such
+     * as {@code title.keyword} is a field of its own).
+     */
+    private String fieldOfColumn(String f, Column c) {
+        String own = keyOf(c.name());
+        return c.equals(cols.get(own)) ? own : f;
+    }
+
+    /**
+     * The columns the fields of {@code mm} search ({@link #resolvedFields}),
+     * each once, with the weight stock gives its score, times the query's
+     * boost. Stock scores each key's clause on its column and combines the
+     * clauses as a dis_max with the query's tie_breaker ({@link #tieBreaker}):
+     * the best plus tie_breaker times the others. Keys that read one column
+     * (a field and its alias named apart) all score that column's BM25
+     * times their weights, so their share of the dis_max is the column's
+     * BM25 times the greatest weight plus tie_breaker times the rest:
+     * exactly the weight given here, whatever the other columns score.
+     */
+    private List<Weighted> weightedColumns(MultiMatchQueryBuilder mm) {
+        float tieBreaker = tieBreaker(mm);
+        Map<String, Column> columns = new LinkedHashMap<>();
+        Map<String, List<Float>> weights = new LinkedHashMap<>();
+        for (Map.Entry<String, Float> key : resolvedFields(mm).entrySet()) {
+            Column c = column(key.getKey());
+            String id = c.name() + "|" + c.fts();
+            columns.putIfAbsent(id, c);
+            weights.computeIfAbsent(id, k -> new ArrayList<>()).add(key.getValue());
+        }
+        List<Weighted> out = new ArrayList<>();
+        for (Map.Entry<String, Column> c : columns.entrySet()) {
+            List<Float> each = weights.get(c.getKey());
+            float best = Collections.max(each);
+            float sum = 0;
+            for (float w : each) {
+                sum += w;
+            }
+            out.add(new Weighted(c.getValue(), (best + tieBreaker * (sum - best)) * mm.boost()));
+        }
+        return out;
+    }
+
+    /**
+     * The text columns a field pattern ({@code ti*}, {@code *}) names, each
+     * once: those whose field or alias it matches, as stock expands a
+     * pattern to the mapped fields. The id column is no field of the
+     * documents, and a field masked for the user is left out rather than
+     * matched by its clear values. Empty when {@code field} is no pattern.
+     */
+    private List<String> textColumnsMatching(String field) {
+        List<String> names = new ArrayList<>();
+        if (!org.opensearch.common.regex.Regex.isSimpleMatchPattern(field)) {
+            return names;
+        }
+        for (Map.Entry<String, Column> entry : cols.entrySet()) {
+            Column c = entry.getValue();
+            if (c.fts()
+                && !c.name().equals(OSID)
+                && (trusted || !c.masked())
+                && !names.contains(c.name())
+                && org.opensearch.common.regex.Regex.simpleMatch(field, fieldOf(entry.getKey()))) {
+                names.add(c.name());
+            }
+        }
+        return names;
+    }
+
+    /**
+     * How stock ranks {@code qb} when it is one clause over one text column
+     * and columns that read a value whole ({@link ValueRanking}), or null
+     * when the plugin does not rank it that way. Stock combines the
+     * clause's fields by the query's tie_breaker: a query string's (0
+     * unless set), a multi_match's (its type's unless set: 0 for
+     * best_fields and phrase, 1 for most_fields). Read here: tie_breaker 0
+     * or 1, no boost on the query or its fields, and no option that changes
+     * which words it reads (minimum_should_match, an analyzer, slop).
+     */
+    private ValueRanking valueRanking(QueryBuilder qb) {
+        Float tieBreaker = null;
+        if (qb instanceof QueryStringQueryBuilder qs) {
+            if (qs.minimumShouldMatch() == null
+                && BEST_FIELDS.matcher(qs.toString()).find()
+                && qs.analyzer() == null
+                && qs.boost() == 1f
+                && (qs.defaultField() != null || unboosted(weighted(qs.fields())))) {
+                tieBreaker = qs.tieBreaker() == null ? 0f : qs.tieBreaker();
+            }
+        } else if (qb instanceof MultiMatchQueryBuilder mm) {
+            MultiMatchQueryBuilder.Type type = mm.type();
+            if ((type == MultiMatchQueryBuilder.Type.BEST_FIELDS || type == MultiMatchQueryBuilder.Type.MOST_FIELDS || type == MultiMatchQueryBuilder.Type.PHRASE)
+                && mm.minimumShouldMatch() == null
+                && mm.analyzer() == null
+                && mm.slop() == 0
+                && mm.cutoffFrequency() == null
+                && mm.boost() == 1f
+                && unboosted(weighted(mm.fields()))) {
+                tieBreaker = mm.tieBreaker() != null ? mm.tieBreaker() : type.tieBreaker();
+            }
+        }
+        if (tieBreaker == null || (tieBreaker != 0f && tieBreaker != 1f)) {
+            return null;
+        }
+        InfinoQueryTranslator alone = alone();
+        String match;
+        try {
+            match = alone.predicate(qb, true);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return null;
+        }
+        ValueRanking v = alone.onFields;
+        // The query is that one clause, not one of several (each would score its own dis_max, summed).
+        if (v == null || alone.principal != null || !v.match().equals(match)) {
+            return null;
+        }
+        // A boolean field, or a keyword field with use_similarity, scores a match by BM25 in stock, not by 1.
+        if (v.columns().stream().anyMatch(Column::scoresTermsByBm25)) {
+            return null;
+        }
+        return new ValueRanking(v.text(), v.values(), v.columns(), v.match(), tieBreaker == 0f);
+    }
+
+    /** Whether every field of a query weighs 1 (no {@code field^boost}). */
+    private static boolean unboosted(Map<String, Float> fields) {
+        return fields.values().stream().allMatch(b -> b == 1f);
+    }
+
     /** How a query string's JSON names its default type, best_fields: the builder has no getter for it. */
     private static final Pattern BEST_FIELDS = Pattern.compile("\"type\"\\s*:\\s*\"best_fields\"");
 
@@ -761,13 +1462,11 @@ final class InfinoQueryTranslator {
             || qs.queryString() == null) {
             return null;
         }
-        for (float b : qs.fields().values()) {
-            if (b != 1f) {
-                return null;
-            }
+        if (qs.defaultField() == null && !unboosted(weighted(qs.fields()))) {
+            return null;
         }
         // The predicate the query string is; one that set a principal is ranked by it.
-        InfinoQueryTranslator alone = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
+        InfinoQueryTranslator alone = alone();
         String match;
         try {
             match = alone.predicate(qs, true);
@@ -779,7 +1478,8 @@ final class InfinoQueryTranslator {
         }
         List<String> defaults = new ArrayList<>();
         try {
-            for (String f : queryTargets(new ArrayList<>(qs.fields().keySet()), qs.defaultField())) {
+            // The fields its translation searched: a keyword field no clause matches in any row is no part of the dis_max.
+            for (String f : alone.searched) {
                 Column c = column(f);
                 if (c == null && f.indexOf('*') < 0) {
                     continue; // stock's dis_max has no clause for a field the mapping does not have
@@ -913,19 +1613,20 @@ final class InfinoQueryTranslator {
     /** Scores a should clause; false when the table cannot score it as stock does. */
     private boolean scoreOptional(QueryBuilder qb, List<Bonus> bonuses, List<TextClause> texts) {
         Double w = constantScore(qb);
+        if (w != null && w == 0) {
+            // It adds 0 where it matches: no bonus to read. Every hit still
+            // scores what the clause adds, so a bool whose one scoring clause
+            // this is scores 0 (scoring), not 1.
+            constantScored = true;
+            return true;
+        }
         if (w != null) {
             String p = predicate(qb, false);
             if (p == null) {
                 return false;
             }
-            if (joinsAfterRanking(p)) {
-                // The rows it matches, read in a filter and joined to the hits by id.
-                String alias = "infino_match" + bonuses.size();
-                String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + p + ") AS " + alias + " ON " + OSID
-                    + " = " + alias + ".infino_hit";
-                bonuses.add(new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join));
-            } else if (!NONE.equals(p)) {
-                bonuses.add(new Bonus("CASE WHEN " + p + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w)));
+            if (!NONE.equals(p)) {
+                bonuses.add(matchBonus(p, w, table, "infino_match" + bonuses.size()));
             }
             return true;
         }
@@ -957,9 +1658,13 @@ final class InfinoQueryTranslator {
      * {@code use_similarity}, Lucene scores by BM25 instead: the same score
      * on every document it matches ({@link #bm25TermScore}) while each
      * document gives the field one value, and apart (null) once some give
-     * several.
+     * several. A full-text query that weighs 0 ({@link #scoresZero}) scores
+     * 0 on every document.
      */
     private Double constantScore(QueryBuilder qb) {
+        if (scoresZero(qb)) {
+            return 0.0;
+        }
         if (qb instanceof TermsQueryBuilder
             || qb instanceof RangeQueryBuilder
             || qb instanceof ExistsQueryBuilder
@@ -1086,7 +1791,7 @@ final class InfinoQueryTranslator {
         if (!(qb instanceof MatchQueryBuilder || qb instanceof MatchPhraseQueryBuilder)) {
             return null;
         }
-        InfinoQueryTranslator alone = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
+        InfinoQueryTranslator alone = alone();
         String p = alone.predicate(qb, true);
         return ALL.equals(p) ? alone.principal : null;
     }
@@ -1113,6 +1818,22 @@ final class InfinoQueryTranslator {
         }
         expr.append(" ELSE 0.0 END");
         return new Bonus(expr.toString(), List.copyOf(byScore.keySet()));
+    }
+
+    /**
+     * The bonus {@code w} where {@code predicate} matches a hit. A predicate
+     * the engine applies above a ranked search ({@link #joinsAfterRanking}:
+     * a subquery by id, such as a list field's values, it plans only in a
+     * filter) is read in one over {@code table} and joined to the hits by
+     * id, as {@code alias}.
+     */
+    static Bonus matchBonus(String predicate, double w, String table, String alias) {
+        if (joinsAfterRanking(predicate)) {
+            String join = " LEFT JOIN (SELECT " + OSID + " AS infino_hit FROM " + quoteIdent(table) + " WHERE " + predicate + ") AS " + alias + " ON " + OSID
+                + " = " + alias + ".infino_hit";
+            return new Bonus("CASE WHEN " + alias + ".infino_hit IS NOT NULL THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w), join);
+        }
+        return new Bonus("CASE WHEN " + predicate + " THEN " + scoreLiteral(w) + " ELSE 0.0 END", List.of(w));
     }
 
     /** A score as a SQL number: plain digits, never an exponent. */
@@ -1169,6 +1890,12 @@ final class InfinoQueryTranslator {
      * rule or an alias filter, which the user did not write, compares them.
      */
     Column column(String field) {
+        if (InfinoIndexField.NAME.equals(field)) {
+            // The field has no column: read as one, it would be unmapped and match nothing.
+            throw new IllegalArgumentException(
+                "[infino] this query on [" + field + "] is not served; term, terms, prefix, wildcard, match, match_phrase and exists are"
+            );
+        }
         refuseColumnless(field);
         Column c = resolve(field);
         if (c != null && c.masked() && !trusted) {
@@ -1217,6 +1944,19 @@ final class InfinoQueryTranslator {
     /** The list column holding a field's values for the documents that give it several; null when no document has. */
     static Column listOf(Map<String, Column> cols, Column c) {
         return c.isList() ? null : cols.get(c.name() + LIST_SUFFIX);
+    }
+
+    /**
+     * One value of field {@code c} for each document: its own value, or for a
+     * document that gave the field several, which its list column
+     * {@code values} holds (the field's own column when that is the list) with
+     * its own column null, the least of them, or the greatest when
+     * {@code greatest}. Values compare as doc values sort them: numbers and
+     * dates by value, keywords by their UTF-8 bytes.
+     */
+    static String oneValue(Column c, Column values, boolean greatest) {
+        String pick = (greatest ? "array_max(" : "array_min(") + quoteIdent(values.name()) + ")";
+        return c.isList() ? pick : "CASE WHEN " + quoteIdent(values.name()) + " IS NULL THEN " + quoteIdent(c.name()) + " ELSE " + pick + " END";
     }
 
     /**
@@ -1271,6 +2011,10 @@ final class InfinoQueryTranslator {
         if (meta != null) {
             return meta;
         }
+        InfinoRangeField ranges = rangeField(field);
+        if (ranges != null) {
+            return ranges.exists();
+        }
         // Whether a field has a value tells nothing of a masked one's: its hash is shown.
         Column c = resolve(field);
         List<String> present = new ArrayList<>();
@@ -1288,7 +2032,7 @@ final class InfinoQueryTranslator {
         boolean pattern = c == null && org.opensearch.common.regex.Regex.isSimpleMatchPattern(field);
         for (Column sub : cols.values()) {
             String name = sub.name();
-            if (name.equals(OSID) || name.equals(SOURCE) || name.equals(SEQ) || name.equals(IGNORED)) {
+            if (name.equals(OSID) || name.equals(SOURCE) || name.equals(SEQ) || name.equals(VER) || name.equals(IGNORED)) {
                 continue;
             }
             String held = fieldOf(name);
@@ -1329,6 +2073,64 @@ final class InfinoQueryTranslator {
                 return null;
             }
         }
+    }
+
+    /**
+     * The rows a clause on the {@code _index} metadata field matches, as
+     * stock's: the field has one value over the table, its index's name
+     * ({@link InfinoIndexField}), so a term, terms, prefix or wildcard
+     * matches every row or none. A match or match_phrase reads the field
+     * as a keyword reads it, as one term. Null for a clause on another
+     * field; any other clause on the field is refused by {@link #column}.
+     */
+    private String indexField(QueryBuilder qb) {
+        if (qb instanceof TermQueryBuilder t && InfinoIndexField.NAME.equals(t.fieldName())) {
+            return indexMatches(t.value(), t.caseInsensitive());
+        }
+        if (qb instanceof TermsQueryBuilder ts && InfinoIndexField.NAME.equals(ts.fieldName())) {
+            for (Object value : termsOf(ts)) {
+                if (onIndex(String.valueOf(value), false)) {
+                    return ALL;
+                }
+            }
+            return NONE;
+        }
+        if (qb instanceof PrefixQueryBuilder p && InfinoIndexField.NAME.equals(p.fieldName())) {
+            return indexMatches(p.value() + "*", p.caseInsensitive());
+        }
+        if (qb instanceof WildcardQueryBuilder w && InfinoIndexField.NAME.equals(w.fieldName())) {
+            return indexMatches(w.value(), w.caseInsensitive());
+        }
+        if (qb instanceof MatchQueryBuilder m && InfinoIndexField.NAME.equals(m.fieldName())) {
+            unfuzzy("match", m.fieldName(), m.fuzziness());
+            return indexMatches(m.value(), false);
+        }
+        if (qb instanceof MatchPhraseQueryBuilder mp && InfinoIndexField.NAME.equals(mp.fieldName())) {
+            return indexMatches(mp.value(), false);
+        }
+        return null;
+    }
+
+    /** Every row when {@code value} on {@code _index} matches the table's index ({@link InfinoIndexField#matches}), else none. */
+    private String indexMatches(Object value, boolean caseInsensitive) {
+        return onIndex(String.valueOf(value), caseInsensitive) ? ALL : NONE;
+    }
+
+    /** {@link InfinoIndexField#matches} for this table, each value resolved against the cluster's indices once. */
+    private boolean onIndex(String value, boolean caseInsensitive) {
+        return indexMatched.computeIfAbsent((caseInsensitive ? "i:" : "s:") + value, k -> InfinoIndexField.matches(table, value, caseInsensitive));
+    }
+
+    /** The values a terms query names: its own, or a terms lookup's, which only a trusted query (a security rule) reads. */
+    private List<Object> termsOf(TermsQueryBuilder ts) {
+        refuseBitmap(ts);
+        if (ts.termsLookup() == null) {
+            return ts.values();
+        }
+        if (!trusted) {
+            throw new IllegalArgumentException("[infino] a terms lookup into [" + ts.termsLookup().index() + "] is not served by the table");
+        }
+        return InfinoTermsLookup.values(ts.termsLookup());
     }
 
     /**
@@ -1382,16 +2184,38 @@ final class InfinoQueryTranslator {
      * SQL boolean expression for a builder, or null if not translatable.
      * {@code positive} is true where a full-text clause may become the FROM
      * source: at the root and down must / filter chains, never under should
-     * or must_not.
+     * or must_not. A full-text clause that weighs 0 ({@link #scoresZero}) is
+     * read as a filter clause is: it scores nothing, so it ranks nothing.
      */
     private String predicate(QueryBuilder qb, boolean positive) {
+        if (scoresZero(qb)) {
+            filtering++;
+            try {
+                return translatePredicate(qb, positive);
+            } finally {
+                filtering--;
+            }
+        }
+        return translatePredicate(qb, positive);
+    }
+
+    /** {@link #predicate}, the clause's weight aside. */
+    private String translatePredicate(QueryBuilder qb, boolean positive) {
         if (qb == null || qb instanceof MatchAllQueryBuilder) {
             return ALL;
         }
         if (qb instanceof MatchNoneQueryBuilder) {
             return NONE;
         }
+        String onIndex = indexField(qb);
+        if (onIndex != null) {
+            return onIndex;
+        }
         if (qb instanceof TermQueryBuilder t) {
+            InfinoRangeField ranges = rangeField(t.fieldName());
+            if (ranges != null) {
+                return ranges.term(t.value(), nowMillis, columnValuesOnly);
+            }
             // A term on a text column is one indexed term, as in Lucene; on an exact column the value.
             Column c = column(t.fieldName());
             if (c != null && c.fts()) {
@@ -1405,14 +2229,9 @@ final class InfinoQueryTranslator {
             return equality(t.fieldName(), t.value());
         }
         if (qb instanceof TermsQueryBuilder ts) {
-            refuseBitmap(ts);
-            if (ts.termsLookup() != null) {
-                if (!trusted) {
-                    throw new IllegalArgumentException("[infino] a terms lookup into [" + ts.termsLookup().index() + "] is not served by the table");
-                }
-                return inList(ts.fieldName(), InfinoTermsLookup.values(ts.termsLookup()));
-            }
-            return inList(ts.fieldName(), ts.values());
+            List<Object> values = termsOf(ts);
+            InfinoRangeField ranges = rangeField(ts.fieldName());
+            return ranges != null ? rangesHolding(ranges, values) : inList(ts.fieldName(), values);
         }
         if (qb instanceof RangeQueryBuilder r) {
             return range(r);
@@ -1474,6 +2293,9 @@ final class InfinoQueryTranslator {
             // A quoted query is a phrase to the engine: the terms adjacent, in order.
             return text(mp.fieldName(), String.valueOf(mp.value()), Operator.AND, positive, true);
         }
+        if (qb instanceof MatchPhrasePrefixQueryBuilder mpp) {
+            return phrasePrefix(mpp);
+        }
         if (qb instanceof MultiMatchQueryBuilder mm) {
             if (mm.type() == MultiMatchQueryBuilder.Type.BOOL_PREFIX || mm.type() == MultiMatchQueryBuilder.Type.PHRASE_PREFIX) {
                 // Their last term is a prefix, which the table's text match does not read; as
@@ -1483,14 +2305,41 @@ final class InfinoQueryTranslator {
                 );
             }
             unfuzzy("multi_match", String.join(", ", mm.fields().keySet()), mm.fuzziness());
+            if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS && mm.operator() == Operator.AND && textColumns(mm) >= 2) {
+                // Stock needs each word in some field; each field matching all of them keeps fewer rows.
+                throw crossFieldsRefused(mm);
+            }
             boolean asPhrase = mm.type() == MultiMatchQueryBuilder.Type.PHRASE;
-            return textOnFields(new ArrayList<>(mm.fields().keySet()), String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+            // No fields: the index's default ones (index.query.default_field), as stock reads it.
+            List<String> named = mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet());
+            boolean was = lenient;
+            lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
+            try {
+                return textOnFields(searchedFields(named, mm.fields().isEmpty()), String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+            } finally {
+                lenient = was;
+            }
         }
         if (qb instanceof QueryStringQueryBuilder qs) {
-            return queryString(qs.queryString(), qs.defaultField(), new ArrayList<>(qs.fields().keySet()), qs.defaultOperator(), qs.minimumShouldMatch(), false, positive);
+            if (!qs.fields().isEmpty() && qs.defaultField() != null) {
+                // Stock refuses the pair, with this message.
+                throw new IllegalArgumentException("cannot use [fields] parameter in conjunction with [default_field]");
+            }
+            return queryString(
+                qs.queryString(),
+                qs.defaultField(),
+                new ArrayList<>(qs.fields().keySet()),
+                qs.defaultOperator(),
+                qs.minimumShouldMatch(),
+                false,
+                qs.lenient(),
+                positive,
+                qs.timeZone()
+            );
         }
         if (qb instanceof SimpleQueryStringBuilder sqs) {
-            return queryString(sqs.value(), null, new ArrayList<>(sqs.fields().keySet()), sqs.defaultOperator(), sqs.minimumShouldMatch(), true, positive);
+            Boolean asked = LENIENT_SET.matcher(sqs.toString()).find() ? sqs.lenient() : null;
+            return queryString(sqs.value(), null, new ArrayList<>(sqs.fields().keySet()), sqs.defaultOperator(), sqs.minimumShouldMatch(), true, asked, positive, null);
         }
         if (qb instanceof BoolQueryBuilder b) {
             return bool(b, positive);
@@ -1516,9 +2365,12 @@ final class InfinoQueryTranslator {
     }
 
     private String bool(BoolQueryBuilder b, boolean positive) {
+        refuseTooManyClauses(b);
         List<String> and = new ArrayList<>();
+        // requires() reads must and filter clauses as this does, for a bool
+        // under a should: a change here belongs there too.
         for (QueryBuilder c : b.must()) {
-            and.add(predicate(c, positive));
+            and.add(within(b, c, () -> predicate(c, positive)));
         }
         for (QueryBuilder c : b.filter()) {
             filtering++;
@@ -1535,7 +2387,13 @@ final class InfinoQueryTranslator {
         // minimum_should_match asks for some; otherwise it only affects scoring.
         boolean nothingRequired = b.must().isEmpty() && b.filter().isEmpty();
         int required = minimumShouldMatch(b.minimumShouldMatch(), b.should().size(), nothingRequired);
-        if (!b.should().isEmpty() && required > 0) {
+        if (!b.should().isEmpty() && required == 1) {
+            String any = anyOf(b.should());
+            if (any == null) {
+                return null;
+            }
+            and.add(any);
+        } else if (!b.should().isEmpty() && required > 0) {
             List<String> or = new ArrayList<>();
             for (QueryBuilder c : b.should()) {
                 String p = predicate(c, false);
@@ -1557,6 +2415,245 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         return "(" + String.join(" AND ", and) + ")";
+    }
+
+    /**
+     * Refuses a bool with more clauses than one Lucene boolean query holds
+     * ({@code indices.query.bool.max_clause_count}), with the error stock
+     * gives when it builds the query. The limit is each bool's own, not the
+     * whole query's: stock serves a bool of many small bools. A bool of
+     * must_not clauses alone takes one more, the match_all stock adds for
+     * the documents to exclude from.
+     */
+    private static void refuseTooManyClauses(BoolQueryBuilder b) {
+        int positive = b.must().size() + b.filter().size() + b.should().size();
+        int clauses = positive + b.mustNot().size() + (positive == 0 && !b.mustNot().isEmpty() ? 1 : 0);
+        if (clauses > IndexSearcher.getMaxClauseCount()) {
+            IndexSearcher.TooManyClauses e = new IndexSearcher.TooManyClauses();
+            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
+        }
+    }
+
+    /** One clause a should clause requires, with its predicate. */
+    private record Required(QueryBuilder clause, String predicate) {}
+
+    /**
+     * The rows at least one of {@code should} matches, or null when a clause
+     * has no predicate. The engine refuses a statement past a fixed count of
+     * AND / OR connectives, where stock limits each bool's own clauses (and
+     * the whole query's only once Lucene has rewritten it, dropping a term on
+     * a number outside a shard's values), so a few hundred small bools under
+     * one should (each a term on a node and a term on a file, say) would be
+     * refused here and served there. The disjunction is written short
+     * instead: each clause read as the clauses it requires
+     * ({@link #requires}), a clause every one requires is required once,
+     * clauses that are each one term on the same field are one IN list, and
+     * clauses that are each a term on the same few columns are one IN list
+     * of tuples ({@link #tupleIn}); a match on an exact field is read as a
+     * term ({@link #exactValue}). Each step keeps the rows: AND and OR
+     * distribute over each other in SQL's three-valued logic too. When none
+     * applies, the clauses are joined by OR as written, and a statement past
+     * the engine's limit is refused with a 400 naming it
+     * ({@link InfinoNative#tooManyConnectives}).
+     */
+    private String anyOf(List<QueryBuilder> should) {
+        List<String> whole = new ArrayList<>();
+        List<List<Required>> branches = new ArrayList<>();
+        for (QueryBuilder c : should) {
+            List<Required> branch = new ArrayList<>();
+            String p = requires(c, branch);
+            if (p == null) {
+                return null;
+            }
+            whole.add(p);
+            branch.removeIf(r -> ALL.equals(r.predicate()));
+            branches.add(branch);
+        }
+        String plain = "(" + String.join(" OR ", whole) + ")";
+        if (whole.size() < 2) {
+            return plain;
+        }
+        List<String> common = new ArrayList<>();
+        for (Required r : branches.get(0)) {
+            String p = r.predicate();
+            if (!common.contains(p) && branches.stream().allMatch(br -> br.stream().anyMatch(o -> o.predicate().equals(p)))) {
+                common.add(p);
+            }
+        }
+        // Each clause's own rest, grouped where one predicate can read a group.
+        Map<List<Object>, List<List<Required>>> groups = new LinkedHashMap<>();
+        for (int i = 0; i < branches.size(); i++) {
+            List<Required> rest = branches.get(i).stream().filter(r -> !common.contains(r.predicate())).toList();
+            if (rest.isEmpty()) {
+                // This clause holds wherever the common ones do.
+                return and(common);
+            }
+            groups.computeIfAbsent(groupKey(rest, i), k -> new ArrayList<>()).add(rest);
+        }
+        boolean merged = false;
+        List<String> or = new ArrayList<>();
+        for (Map.Entry<List<Object>, List<List<Required>>> g : groups.entrySet()) {
+            List<List<Required>> members = g.getValue();
+            if (members.size() > 1 && IN_GROUP.equals(g.getKey().get(0))) {
+                List<Object> values = new ArrayList<>();
+                for (List<Required> m : members) {
+                    QueryBuilder c = m.get(0).clause();
+                    values.addAll(c instanceof TermsQueryBuilder ts ? ts.values() : List.of(exactValue(c)));
+                }
+                or.add(inList((String) g.getKey().get(1), values.stream().distinct().toList()));
+                merged = true;
+            } else if (members.size() > 1 && TUPLE_GROUP.equals(g.getKey().get(0))) {
+                or.add(tupleIn(members));
+                merged = true;
+            } else {
+                for (List<Required> m : members) {
+                    or.add(m.size() == 1 ? m.get(0).predicate() : "(" + String.join(" AND ", m.stream().map(Required::predicate).toList()) + ")");
+                }
+            }
+        }
+        if (common.isEmpty() && !merged) {
+            return plain;
+        }
+        List<String> parts = new ArrayList<>(common);
+        parts.add(or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")");
+        return and(parts);
+    }
+
+    /**
+     * Which group the rest of the {@code i}th should clause joins: one term
+     * (or terms, or a match on an exact field) on a field, the field's IN
+     * group; a term or match on each of two or more columns, each compared
+     * as a plain {@code column = literal} (no list column, no address block,
+     * no case folding), the tuple group of those columns; anything else, a
+     * group of its own.
+     */
+    private List<Object> groupKey(List<Required> rest, int i) {
+        if (rest.size() == 1) {
+            QueryBuilder c = rest.get(0).clause();
+            String field = c instanceof TermQueryBuilder t && !t.caseInsensitive() ? t.fieldName()
+                : c instanceof TermsQueryBuilder ts && ts.termsLookup() == null ? ts.fieldName()
+                : c instanceof MatchQueryBuilder m && exactValue(m) != null ? m.fieldName()
+                : null;
+            if (field != null && listable(field)) {
+                return List.of(IN_GROUP, field);
+            }
+            return List.of(i);
+        }
+        List<Object> key = new ArrayList<>(List.of(TUPLE_GROUP));
+        for (Required r : rest) {
+            Column c = plainEquality(r);
+            if (c == null || key.contains(c.name())) {
+                return List.of(i);
+            }
+            key.add(c.name());
+        }
+        // The same columns in any order are one group.
+        key.subList(1, key.size()).sort(null);
+        return key;
+    }
+
+    /** Whether a term on {@code field} reads as {@link #inList} reads it: not on a text column's terms, nor on an unmapped field. */
+    private boolean listable(String field) {
+        if ("_id".equals(field) || IGNORED_FIELD.equals(field)) {
+            return true;
+        }
+        Column c = column(field);
+        return c != null && !c.fts();
+    }
+
+    /**
+     * The value {@code qb} compares its field's column with, as an equality
+     * does: a term's own (not case-insensitive), or a match's on an exact
+     * column, which {@link #text} reads as an equality of the value as
+     * written. Null for any other clause, and for a match on a text column
+     * or on a field with no column ({@code _id} among them), which the
+     * match reads otherwise.
+     */
+    private Object exactValue(QueryBuilder qb) {
+        if (qb instanceof TermQueryBuilder t && !t.caseInsensitive()) {
+            return t.value();
+        }
+        if (qb instanceof MatchQueryBuilder m && m.value() != null) {
+            Column c = column(m.fieldName());
+            return c != null && !c.fts() ? String.valueOf(m.value()) : null;
+        }
+        return null;
+    }
+
+    /** The column {@code r} compares as exactly {@code column = literal}, or null when it is any other clause. */
+    private Column plainEquality(Required r) {
+        Object value = exactValue(r.clause());
+        if (value == null || !listable(exactField(r.clause()))) {
+            return null;
+        }
+        Column c = column(exactField(r.clause()));
+        if (c == null) {
+            return null;
+        }
+        String lit = scalar(c.element(), value, false);
+        return lit != null && r.predicate().equals(quoteIdent(c.name()) + " = " + lit) ? c : null;
+    }
+
+    /** The field of a clause {@link #exactValue} reads. */
+    private static String exactField(QueryBuilder qb) {
+        return qb instanceof TermQueryBuilder t ? t.fieldName() : ((MatchQueryBuilder) qb).fieldName();
+    }
+
+    /**
+     * Clauses that are each a term on the same columns ({@link #plainEquality}),
+     * as one IN list of tuples: {@code (a, b) IN ((1, 'x'), (2, 'y'))}, no
+     * connective however many. A row with a null in any of the columns
+     * matches none, as none of the equalities holds there.
+     */
+    private String tupleIn(List<List<Required>> members) {
+        List<String> names = new ArrayList<>();
+        for (Required r : members.get(0)) {
+            names.add(plainEquality(r).name());
+        }
+        names.sort(null);
+        List<String> rows = new ArrayList<>();
+        for (List<Required> m : members) {
+            String[] row = new String[names.size()];
+            for (Required r : m) {
+                Column c = plainEquality(r);
+                row[names.indexOf(c.name())] = scalar(c.element(), exactValue(r.clause()), false);
+            }
+            rows.add("(" + String.join(", ", row) + ")");
+        }
+        List<String> quoted = names.stream().map(InfinoQueryTranslator::quoteIdent).toList();
+        return "(" + String.join(", ", quoted) + ") IN (" + String.join(", ", rows.stream().distinct().toList()) + ")";
+    }
+
+    /**
+     * {@code qb}'s predicate as {@link #predicate} reads it under a should,
+     * with the clauses it requires added to {@code out}: a bool of must and
+     * filter clauses alone requires each of theirs, any other clause itself.
+     * Null when it has no predicate.
+     */
+    private String requires(QueryBuilder qb, List<Required> out) {
+        if (qb instanceof BoolQueryBuilder b && b.hasClauses() && b.should().isEmpty() && b.mustNot().isEmpty()) {
+            // The must and filter part of bool(), keeping each clause it
+            // requires: a change there belongs here too.
+            refuseTooManyClauses(b);
+            List<String> and = new ArrayList<>();
+            for (QueryBuilder c : b.must()) {
+                and.add(requires(c, out));
+            }
+            for (QueryBuilder c : b.filter()) {
+                filtering++;
+                try {
+                    and.add(requires(c, out));
+                } finally {
+                    filtering--;
+                }
+            }
+            return and.contains(null) ? null : "(" + String.join(" AND ", and) + ")";
+        }
+        String p = predicate(qb, false);
+        if (p != null) {
+            out.add(new Required(qb, p));
+        }
+        return p;
     }
 
     /**
@@ -2080,7 +3177,10 @@ final class InfinoQueryTranslator {
             return false;
         }
         if (isCidr(c, q)) {
-            return inBlock(v.toString(), q.toString());
+            return InfinoIp.inBlock(v, q.toString());
+        }
+        if (isIp(c)) {
+            return InfinoIp.sameAddress(v, q);
         }
         if (c.isString()) {
             return v.toString().equals(q.toString());
@@ -2106,6 +3206,16 @@ final class InfinoQueryTranslator {
     private static boolean inRange(Column c, Object v, RangeQueryBuilder r) {
         if (v == null) {
             return false;
+        }
+        if (isIp(c)) {
+            // An address by its key, as the statement compares it; text that is not one is in no range.
+            String x;
+            try {
+                x = InfinoIp.keyOf(v);
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            return within(r, b -> x.compareTo(InfinoIp.keyOf(b)));
         }
         if (c.isString()) {
             byte[] x = v.toString().getBytes(StandardCharsets.UTF_8);
@@ -2170,26 +3280,44 @@ final class InfinoQueryTranslator {
 
     /** Whether {@code value}, in a term on {@code c}, is a CIDR block: on an ip field, text with a prefix length. */
     private static boolean isCidr(Column c, Object value) {
+        return isIp(c) && value != null && value.toString().indexOf('/') >= 0;
+    }
+
+    /** Whether {@code c} is an ip field's column (its element, for a list). */
+    static boolean isIp(Column c) {
         InfinoNative.FieldType type = c.element().fieldType();
-        return type != null && type.isIp() && value != null && value.toString().indexOf('/') >= 0;
+        return type != null && type.isIp();
     }
 
     /**
-     * The test a CIDR block in a term on the ip field {@code field} makes of
-     * a value of its column, which holds each address as written: whether
-     * it lies in the block, as stock reads such a term (the addresses the
-     * block covers, its host bits ignored). An IPv4 address is written as
-     * four decimal octets, so the block is a prefix of that text: its whole
-     * octets as written, then a partial octet as the values it allows. An
-     * IPv6 block is refused: an IPv6 address has several textual forms
-     * (zeros compressed or not, an embedded IPv4 tail), so no pattern over
-     * the text finds every address in the block.
+     * An address in a term on an ip field as a literal of the spelling the
+     * column keeps it in ({@link InfinoIp#canonical}), so any spelling of it
+     * finds the rows; null for text that is not an address, which no row
+     * holds.
      */
-    static Function<String, String> cidr(String field, String block) {
+    private static String ipLiteral(Object value) {
+        String canonical = InfinoIp.canonical(value);
+        return canonical == null ? null : literal(canonical);
+    }
+
+    /**
+     * The test a CIDR block in a term on an ip field makes of a value of its
+     * column: whether it lies in the block, as stock reads such a term (the
+     * addresses the block covers, its host bits ignored). The column keeps
+     * an IPv4 address as four decimal octets, so an IPv4 block is a prefix
+     * of that text: its whole octets as written, then a partial octet as the
+     * values it allows. An IPv6 address has no such prefix in its text
+     * (zeros are compressed), so an IPv6 block compares each address's key
+     * ({@link InfinoIp#key}) to the keys the block spans; an IPv4 address
+     * keys as its IPv4-mapped form, so a block over that range finds it.
+     */
+    static Function<String, String> cidr(String block) {
         // A malformed block is refused with stock's message.
         Tuple<InetAddress, Integer> parsed = InetAddresses.parseCidr(block);
         if (!(parsed.v1() instanceof Inet4Address)) {
-            throw new IllegalArgumentException("[infino] a term with the IPv6 CIDR block [" + block + "] on [" + field + "] is not served");
+            String[] keys = InfinoIp.blockKeys(block);
+            String between = " BETWEEN '" + keys[0] + "' AND '" + keys[1] + "'";
+            return v -> "(" + InfinoIp.key(v) + between + ")";
         }
         byte[] address = parsed.v1().getAddress();
         int bits = parsed.v2();
@@ -2218,29 +3346,6 @@ final class InfinoQueryTranslator {
         String pattern = "^" + whole.toString().replace(".", "\\.") + "(?:" + String.join("|", allowed) + ")" + (octet < 3 ? "\\." : "$");
         String lit = literal(pattern);
         return v -> "regexp_like(" + v + ", " + lit + ")";
-    }
-
-    /** Whether the address {@code address} lies in the CIDR block {@code block}; false for text that is not an address. */
-    private static boolean inBlock(String address, String block) {
-        Tuple<InetAddress, Integer> parsed = InetAddresses.parseCidr(block);
-        byte[] net = parsed.v1().getAddress();
-        byte[] ip;
-        try {
-            ip = InetAddresses.forString(address).getAddress();
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-        if (ip.length != net.length) {
-            return false;
-        }
-        int bits = parsed.v2();
-        for (int i = 0; i < net.length && bits > 0; i++, bits -= 8) {
-            int mask = bits >= 8 ? 0xff : 0xff << (8 - bits) & 0xff;
-            if ((ip[i] & mask) != (net[i] & mask)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static BigDecimal decimal(Object v) {
@@ -2558,10 +3663,11 @@ final class InfinoQueryTranslator {
     /**
      * A clause over several {@code fields}: any of the text columns matching
      * the query (as a phrase when {@code asPhrase}), or, with
-     * {@code exactToo}, any of the exact columns equal to the value as
-     * given (a multi_match or a bare query-string term reaches keyword
-     * fields that way; a composed engine query does not). A field the table
-     * has no column for matches nothing.
+     * {@code exactToo}, any of the other columns holding the value as given
+     * ({@link #exactValue}: a multi_match or a bare query-string term
+     * reaches keyword, number, date and boolean fields that way; a composed
+     * engine query does not). A field the table has no column for matches
+     * nothing.
      */
     private String textOnFields(List<String> fields, String value, Operator op, boolean positive, boolean asPhrase, boolean exactToo) {
         return textOnFields(fields, value, op, positive, asPhrase, exactToo, false);
@@ -2573,17 +3679,41 @@ final class InfinoQueryTranslator {
      * built itself (a query string's clauses with their sigils), sent as it is.
      */
     private String textOnFields(List<String> fields, String value, Operator op, boolean positive, boolean asPhrase, boolean exactToo, boolean composed) {
+        onFields = null;
         List<String> indexed = new ArrayList<>();
         List<String> exact = new ArrayList<>();
+        List<Column> exactColumns = new ArrayList<>();
         for (String f : fields) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                // As stock reads _index among a query's fields: one keyword value,
+                // the index's name. Where it is another index's name the field
+                // matches nothing and adds nothing, so the text fields still rank
+                // the hits. A composed query reaches here only when none of its
+                // words is this index's name (see composable).
+                if (exactToo && !composed && onIndex(value, false)) {
+                    exact.add(ALL);
+                }
+                continue;
+            }
             Column c = column(f);
             if (c == null) {
+                // A pattern searches the text fields it matches.
+                for (String each : textColumnsMatching(f)) {
+                    if (!indexed.contains(each)) {
+                        indexed.add(each);
+                    }
+                }
                 continue;
             }
             if (c.fts()) {
                 indexed.add(c.name());
             } else if (exactToo) {
-                exact.add(equality(f, value));
+                // A phrase is read through the field's term query, in UTC, as stock reads it.
+                String p = exactValue(f, c, value, asPhrase ? null : wordZone);
+                if (p != null) {
+                    exact.add(p);
+                    exactColumns.add(c);
+                }
             }
         }
         if (indexed.isEmpty() && exact.isEmpty()) {
@@ -2605,7 +3735,12 @@ final class InfinoQueryTranslator {
         for (String column : indexed) {
             or.add(textClause(column, query, mode, false));
         }
-        return or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")";
+        String p = or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")";
+        if (indexed.size() == 1 && !exact.isEmpty() && positive && filtering == 0 && !composed) {
+            // One text column beside value columns: it may rank, the values a bonus (see valueRanking).
+            onFields = new ValueRanking(new TextClause(indexed.get(0), query, mode), List.copyOf(exact), List.copyOf(exactColumns), p, true);
+        }
+        return p;
     }
 
     /** The query that matches {@code value} as a phrase: the engine reads a quoted run as adjacent terms in order. */
@@ -2613,8 +3748,321 @@ final class InfinoQueryTranslator {
         return "\"" + value.replace("\"", " ") + "\"";
     }
 
+    /** The analyzer whose words a phrase prefix reads its query in: the one a text column's index is built with. */
+    private static final String STANDARD_ANALYZER = "standard";
+
+    /**
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two letters (MidLetter, MidNumLet and the single quote):
+     * {@code my:dash}, {@code a·b}, {@code my.dashboard} and {@code o'reilly}
+     * are each one token to Lucene's standard tokenizer and to the engine's.
+     */
+    private static final String LETTER_JOINERS = ":\u00B7\u0387\u055F\u05F4\u2027\uFE13\uFE55\uFF1A.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * The characters UAX #29 keeps inside a word when one stands alone
+     * between two digits (MidNum, MidNumLet and the single quote):
+     * {@code 1,000} and {@code 7.10.2} are each one token.
+     */
+    private static final String DIGIT_JOINERS = ",;\u037E\u0589\u060C\u060D\u066C\u07F8\u2044\uFE10\uFE14\uFE50\uFE54\uFF0C\uFF1B.'\u2018\u2019\u2024\uFE52\uFF07\uFF0E";
+
+    /**
+     * A format control, inside a character class: a soft hyphen or a
+     * zero-width joiner, which UAX #29 reads through ({@code my}, a soft
+     * hyphen and {@code dash} are one token), so it never parts two words.
+     */
+    private static final String FORMAT = "\\p{Cf}";
+
+    /**
+     * What the standard tokenizer makes a token of though a pattern's
+     * {@code \w} does not hold it, inside a character class: an emoji, a
+     * flag's regional indicators and a skin tone.
+     */
+    private static final String EMOJI = "\\p{Extended_Pictographic}\\x{1F1E6}-\\x{1F1FF}\\x{1F3FB}-\\x{1F3FF}";
+
+    /**
+     * A character of the run between two words, where a boundary before it
+     * makes it one no word holds: no format control and no emoji.
+     */
+    private static final String GAP_CHAR = "[^" + FORMAT + EMOJI + "]";
+
+    /**
+     * A match_phrase_prefix, as stock builds it on a text field: the words
+     * the standard analyzer makes of the query, adjacent and in order, the
+     * last one the start of a word. One word is the prefix of a word, as a
+     * prefix query on the field is ({@link #termPattern}). Over several, the
+     * words before the last are a phrase the token index finds, as a
+     * match_phrase does, and the whole run is a pattern on each of the
+     * field's values, so the last word follows the others in the same value.
+     *
+     * <p>Stock refuses the query on a field that is not a text one, and so
+     * does the table. It is refused, too, where the table would read it
+     * otherwise: an analyzer other than the standard one, a slop over
+     * several words (the token index finds the words adjacent only), or a
+     * word the engine's analyzer and Lucene's may split apart (any but ASCII
+     * letters and digits joined as UAX #29 joins them, {@link #phrasePrefixWord}).
+     * The pattern finds the words where the standard tokenizer would
+     * ({@link #phrasePrefixPattern}). Stock reads the last word as
+     * at most {@code max_expansions} of the words the shard's index holds
+     * that start with it, the first in each segment's order; the table has
+     * no such order, so it reads every word that does.
+     *
+     * <p>The clause scores nothing the table ranks: stock scores it by the
+     * BM25 of each word the last one expands to, which only the shard's own
+     * term index knows.
+     */
+    private String phrasePrefix(MatchPhrasePrefixQueryBuilder q) {
+        String field = q.fieldName();
+        Column c = column(field);
+        if (c == null) {
+            // Stock matches nothing on a field the index does not map.
+            return NONE;
+        }
+        if (!c.fts()) {
+            throw new IllegalArgumentException("Can only use phrase prefix queries on text fields - not on [" + field + "]");
+        }
+        if (q.analyzer() != null && !STANDARD_ANALYZER.equals(q.analyzer())) {
+            throw new IllegalArgumentException(
+                "[infino] match_phrase_prefix with analyzer [" + q.analyzer() + "] is not served: the table reads the query's words with the standard analyzer"
+            );
+        }
+        List<String> words = standardWords(String.valueOf(q.value()));
+        if (words.isEmpty()) {
+            return q.zeroTermsQuery() == ZeroTermsQuery.ALL ? ALL : NONE;
+        }
+        for (String w : words) {
+            if (!phrasePrefixWord(w)) {
+                throw new IllegalArgumentException(
+                    "[infino] match_phrase_prefix on ["
+                        + field
+                        + "] is not served for the word ["
+                        + w
+                        + "]: only words of ASCII letters and digits, with _ . ' : , ; inside, are read as stock reads them"
+                );
+            }
+        }
+        if (words.size() == 1) {
+            return phrasePrefixMatches(quoteIdent(c.name()), words);
+        }
+        if (q.slop() > 0) {
+            throw new IllegalArgumentException("[infino] match_phrase_prefix with slop over several words is not served: the token index finds the words adjacent only");
+        }
+        List<String> leading = words.subList(0, words.size() - 1);
+        String inOneValue = anyValue(c, v -> phrasePrefixMatches(v, words));
+        if (inOneValue == null) {
+            return null;
+        }
+        return "(" + textClause(c.name(), phrase(String.join(" ", leading)), "and", false) + " AND " + inOneValue + ")";
+    }
+
+    /**
+     * Whether a column expression holds {@code words} as {@link #phrasePrefixPattern}
+     * finds them. The first word alone, a plain run of characters, goes
+     * first: the regular-expression engine looks such a run up quickly, and
+     * the engine reads the full pattern only on the rows it leaves, which
+     * are all a match can be in.
+     */
+    private static String phrasePrefixMatches(String value, List<String> words) {
+        return "(" + regexpMatches(value, quoteWord(words.get(0))) + " AND " + regexpMatches(value, phrasePrefixPattern(words)) + ")";
+    }
+
+    /**
+     * Whether a word of a match_phrase_prefix is one token to both analyzers,
+     * so the table finds it where stock does: ASCII letters and digits, with
+     * {@code _} or a character of {@link #LETTER_JOINERS} or
+     * {@link #DIGIT_JOINERS} inside, starting and ending with a letter, a
+     * digit or {@code _}, and no longer than {@link #MAX_TOKEN_CHARS}. The
+     * word is one Lucene made, so a joiner in it stands where UAX #29 keeps
+     * it ({@code 7.10}, {@code o'reilly}); the engine's tokenizer follows the
+     * same rules, so it keeps the word whole too. A letter outside ASCII may
+     * be split otherwise by the two ({@code café} is refused).
+     */
+    static boolean phrasePrefixWord(String word) {
+        if (word.isEmpty() || word.length() > MAX_TOKEN_CHARS) {
+            return false;
+        }
+        if (wordClass(word.charAt(0)) == 0 || wordClass(word.charAt(word.length() - 1)) == 0) {
+            return false;
+        }
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            if (wordClass(ch) == 0 && LETTER_JOINERS.indexOf(ch) < 0 && DIGIT_JOINERS.indexOf(ch) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** {@link #wordClass} of an ASCII letter. */
+    private static final int LETTER = 1;
+    /** {@link #wordClass} of an ASCII digit. */
+    private static final int DIGIT = 2;
+    /** {@link #wordClass} of {@code _}, which UAX #29 joins to letters, digits and itself. */
+    private static final int CONNECTOR = 3;
+
+    /** The UAX #29 class of a character a {@link #phrasePrefixWord} may start or end with, or 0 for any other. */
+    private static int wordClass(char ch) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            return LETTER;
+        }
+        if (ch >= '0' && ch <= '9') {
+            return DIGIT;
+        }
+        return ch == '_' ? CONNECTOR : 0;
+    }
+
+    /**
+     * The characters that keep a word whole when one stands alone between
+     * a character of class {@code before} and one of class {@code after}:
+     * the letter joiners between two letters, the digit joiners between two
+     * digits, none otherwise ({@code x.10} is two tokens, {@code 10:30} too).
+     */
+    private static String joiners(int before, int after) {
+        if (before == LETTER && after == LETTER) {
+            return LETTER_JOINERS;
+        }
+        if (before == DIGIT && after == DIGIT) {
+            return DIGIT_JOINERS;
+        }
+        return "";
+    }
+
+    /**
+     * A pattern that finds {@code words} where the standard tokenizer makes
+     * them adjacent tokens, the last one only the start of a token. Lucene
+     * reads a word by UAX #29, where a {@code \b} would not do:
+     * <ul>
+     *   <li>the first word starts a token: at the start, after a character
+     *   no word holds, or after a joiner that has no letter (or digit, as the
+     *   word starts) before it. {@code dash} does not start a token in
+     *   {@code my.dashboard}, nor {@code 10} in {@code 7.10.2}, nor
+     *   {@code 000} in {@code 1,000}; {@code 30} does in {@code 10:30};</li>
+     *   <li>between two words stands a run of characters no token holds: a
+     *   joiner alone between the two ends ({@code my.dash}) keeps them one
+     *   word; an emoji, a flag or a skin tone is a token, so it parts them;
+     *   and an {@code _} is dropped inside the run ({@code my _ dash}), but
+     *   joins the word it touches ({@code my_ dash}).</li>
+     * </ul>
+     * A character UAX #29 may join a word to, though a pattern reads it as
+     * none (a letter of another script, a combining mark, a format control),
+     * is read as joined, so where the two differ the table misses a hit
+     * rather than adds one. Each word is one {@link #phrasePrefixWord} takes.
+     *
+     * <p>The engine compiles the pattern again for each batch of rows it
+     * reads, and a character class over all of Unicode's word characters
+     * costs several times what the rest of the pattern does to compile. So
+     * the pattern names what no word holds by a word boundary ({@code \b}
+     * where a word character meets another, {@code \B} where it does not)
+     * beside a small class, never by a class such as {@code [^\w]}; and only
+     * the words are read without regard to case, not the classes.
+     */
+    static String phrasePrefixPattern(List<String> words) {
+        String first = words.get(0);
+        StringBuilder out = new StringBuilder(tokenStart(wordClass(first.charAt(0)))).append(quoteWord(first));
+        for (int i = 1; i < words.size(); i++) {
+            String before = words.get(i - 1);
+            String word = words.get(i);
+            int end = wordClass(before.charAt(before.length() - 1));
+            int start = wordClass(word.charAt(0));
+            out.append(wordGap(joiners(end, start))).append(quoteWord(word));
+        }
+        return out.toString();
+    }
+
+    /**
+     * Where a token starts, before a word whose first character, a word
+     * character, is of class {@code start}: the start of the text; a
+     * character that is no word character (the boundary says so), no format
+     * control and no joiner to the word; or such a joiner, with the start of
+     * the text before it, a character that is no word character (no boundary
+     * between it and the joiner), or a word character of another kind than
+     * the word's first. That kind is a digit or {@code _} before a letter, a
+     * letter or {@code _} before a digit; the letters are ASCII only, so
+     * {@code é.10} misses a hit stock finds ({@code 10} starts a token there).
+     */
+    private static String tokenStart(int start) {
+        String joiners = classChars(joiners(start, start));
+        String breaks = "[^" + joiners + FORMAT + "]\\b";
+        if (joiners.isEmpty()) {
+            return "(?:^|" + breaks + ")";
+        }
+        String otherKind = start == LETTER ? "[\\p{Nd}\\p{Pc}]" : "[A-Za-z\\p{Pc}]";
+        return "(?:^|" + breaks + "|(?:^|[^" + FORMAT + "]\\B|" + otherKind + ")[" + joiners + "])";
+    }
+
+    /**
+     * The run between two adjacent words, after a word that ends in a word
+     * character: two or more characters no token holds, any of them but the
+     * ends an {@code _} (each other one no word character: a boundary before
+     * the first, none between two such, one on each side of an {@code _});
+     * or one, which is none of {@code joiners}.
+     */
+    private static String wordGap(String joiners) {
+        String single = "[^" + FORMAT + EMOJI + classChars(joiners) + "]";
+        return "(?:\\b" + GAP_CHAR + "(?:\\B" + GAP_CHAR + "|\\b_+\\b" + GAP_CHAR + ")+|\\b" + single + ")";
+    }
+
+    /** {@code chars} for a pattern's character class: the ASCII ones as they are, any other as an escape. */
+    private static String classChars(String chars) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < chars.length(); i++) {
+            char ch = chars.charAt(i);
+            out.append(ch < 0x80 ? String.valueOf(ch) : String.format(Locale.ROOT, "\\x{%04X}", (int) ch));
+        }
+        return out.toString();
+    }
+
+    /**
+     * A {@link #phrasePrefixWord} as a pattern of itself, read without regard
+     * to case: a {@code .} escaped, a character past ASCII as an escape.
+     */
+    private static String quoteWord(String word) {
+        StringBuilder out = new StringBuilder("(?i:");
+        for (int i = 0; i < word.length(); i++) {
+            char ch = word.charAt(i);
+            out.append(ch == '.' ? "\\." : classChars(String.valueOf(ch)));
+        }
+        return out.append(')').toString();
+    }
+
+    /** The words Lucene's standard tokenizer makes of {@code text}, in order. */
+    static List<String> standardWords(String text) {
+        List<String> words = new ArrayList<>();
+        try (StandardTokenizer tokenizer = new StandardTokenizer()) {
+            CharTermAttribute term = tokenizer.addAttribute(CharTermAttribute.class);
+            tokenizer.setReader(new StringReader(text));
+            tokenizer.reset();
+            while (tokenizer.incrementToken()) {
+                words.add(term.toString());
+            }
+            tokenizer.end();
+        } catch (IOException e) {
+            // A string reader does not fail.
+            throw new UncheckedIOException(e);
+        }
+        return words;
+    }
+
     /** A closed phrase of a simple_query_string with no escape in it, whose words are no operators in either syntax. */
     private static final Pattern SIMPLE_PHRASE = Pattern.compile("\"[^\"\\\\]*\"");
+
+    /**
+     * A query string word's syntax around its text: sigils, parentheses and
+     * quotes, and a trailing boost or fuzziness ({@code 500^2}, {@code 500~}),
+     * which no value holds: the parser reads {@code 500^2} as the word 500.
+     */
+    private static final Pattern QUERY_WORD_EDGES = Pattern.compile("^[-+!(\"]+|(?:[)\"]*[\\^~][0-9.]*)?[)\"]*$");
+
+    /**
+     * The farthest from the epoch, either way, a date written as text in a
+     * statement may be, in milliseconds: the engine reads a date literal as
+     * nanoseconds in a long, which reach from 1677 to 2262. A date past it is
+     * written as its milliseconds ({@link #instantLiteral}).
+     */
+    private static final long COMPARABLE_MILLIS = Long.MAX_VALUE / 1_000_000L;
+
+    private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
 
     /** What separates the runs of an engine text query: Unicode white space, as the engine splits it. */
     private static final Pattern QUERY_WHITESPACE = Pattern.compile("(?U)\\s+");
@@ -2667,6 +4115,8 @@ final class InfinoQueryTranslator {
      * cannot tell that list's clauses as stock counts them, it is refused
      * (see {@link #refuseUncountedClauses}). {@code simple} is a
      * simple_query_string, which has no default field of its own.
+     * {@code asked} is the query's {@code lenient}, null when it sets none;
+     * {@code zone} its {@code time_zone}, null when it sets none.
      */
     private String queryString(
         String query,
@@ -2675,19 +4125,72 @@ final class InfinoQueryTranslator {
         Operator op,
         String minimumShouldMatch,
         boolean simple,
-        boolean positive
+        Boolean asked,
+        boolean positive,
+        ZoneId zone
     ) {
         String q = query == null ? "" : query.trim();
         if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
             return ALL;
         }
-        List<String> targets = queryTargets(fields, defaultField);
-        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op);
+        List<String> named = namedFields(fields, defaultField);
+        boolean was = lenient;
+        ZoneId wasZone = wordZone;
+        lenient = lenient(asked, named, !simple && IndexSettings.QUERY_STRING_LENIENT_SETTING.get(indexSettings()));
+        // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
+        wordZone = defaultField != null && !org.opensearch.common.regex.Regex.isSimpleMatchPattern(defaultField) ? zone : null;
+        try {
+            return queryString(q, named, defaultField == null && fields.isEmpty(), op, minimumShouldMatch, simple, positive);
+        } finally {
+            lenient = was;
+            wordZone = wasZone;
+        }
+    }
+
+    /**
+     * {@link #queryString(String, String, List, Operator, String, boolean, Boolean, boolean)} over the fields {@code named}, its leniency set;
+     * {@code byDefault} when they are the index's default fields, the query naming none.
+     */
+    private String queryString(String q, List<String> named, boolean byDefault, Operator op, String minimumShouldMatch, boolean simple, boolean positive) {
+        List<String> fields = searchedFields(named, byDefault);
+        // Stock's parser splits on operators, not on white space: a run of
+        // words with no operator between them is one clause, its words read
+        // together, which on a keyword, number or date field is one value
+        // ("disk full" is the keyword "disk full", not "disk" or "full"). On
+        // text fields alone that reads as a clause per word, the tree's
+        // usual shape; beside a field that reads a value whole, the tree
+        // keeps each run as one term (simple_query_string has no runs).
+        boolean runs = !simple && joinsRuns(q, op, fields);
+        if (runs && minimumShouldMatch != null) {
+            // The tree has a clause per word where stock counts the run as one:
+            // the cases it names are refused with its reasons.
+            refuseUncountedClauses(InfinoLuceneQuery.parseTop(q, op), q, minimumShouldMatch, simple, oneField(named), fields);
+            throw new InfinoLuceneQuery.Malformed(
+                "["
+                    + q
+                    + "] searches keyword, number or date fields ("
+                    + String.join(", ", named)
+                    + ") with words that have no operator between them and minimum_should_match ["
+                    + minimumShouldMatch
+                    + "]: stock reads such a run of words as one value on those fields, which the plugin does not tell apart from a clause per word; "
+                    + "put AND or OR between the words, or name only text fields"
+            );
+        }
+        // Only where the hits rank, and not under minimum_should_match: stock
+        // counts a run over several fields as one clause, matching fields or not.
+        List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
+            ? liveTargets(InfinoLuceneQuery.parseTop(q, op, runs).node(), fields, q, op)
+            : fields;
+        if (targets.size() < fields.size()) {
+            runs = !simple && joinsRuns(q, op, targets);
+        }
+        searched = targets;
+        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
         }
-        refuseUncountedClauses(top, q, minimumShouldMatch, simple, oneField(fields, simple ? null : defaultField), targets);
+        refuseUncountedClauses(top, q, minimumShouldMatch, simple, oneField(named), targets);
         // Stock applies the value only to a clause list; a lone clause with +
         // is a list of that one required clause, with no optional one.
         Bool b = top.requiredAlone() ? new Bool(List.of(parsed), List.of(), List.of()) : parsed instanceof Bool list ? list : null;
@@ -2720,32 +4223,389 @@ final class InfinoQueryTranslator {
         return node(parsed, targets, positive, q, op);
     }
 
-    /** The fields a query string's clauses without a field search: those named, the default field, or every text field. */
-    private List<String> queryTargets(List<String> fields, String defaultField) {
-        List<String> targets = new ArrayList<>(fields);
-        if (targets.isEmpty() && defaultField != null && !"*".equals(defaultField)) {
-            targets.add(defaultField);
+    /**
+     * {@code targets} without the columns that read a value whole (keyword,
+     * number, date, boolean) where none of the query's clauses on the
+     * default fields matches a row: as stock reads it, such a field adds
+     * no hit and no score (its term query matches nothing, so the clause's
+     * dis_max is its other fields'), and without it the query is read over
+     * the text columns, which rank it. A value such a field cannot read is
+     * refused here as it is where the query is read, unless the query is
+     * lenient. One read of the table asks for any row the clauses match
+     * there (a value, a pattern); the table as a search reads it.
+     *
+     * <p>TODO(engine): one multi-column search with per-column scoring
+     * (infino-ai/infino#1540; BM25 on text columns, a constant on keyword, number and date
+     * columns, combined by dis_max and tie_breaker) would replace this read
+     * and {@link ValueRanking}. The read and the search are two reads of the
+     * table, so a row written between them that matches only on a keyword
+     * field can be left out of the hits.
+     */
+    private List<String> liveTargets(Node parsed, List<String> targets, String q, Operator op) {
+        List<String> values = new ArrayList<>();
+        List<String> text = new ArrayList<>();
+        for (String f : targets) {
+            // _index has no column; its words are matched against the index's name, never probed.
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c != null && !c.fts()) {
+                values.add(f);
+            } else {
+                text.add(f);
+            }
         }
-        if (targets.isEmpty() || targets.contains("*")) {
-            targets.clear();
-            // Every text field once: an alias names a column already here. The id
-            // column carries a term index but is no field of the documents, and a
-            // field masked for the user is left out rather than matched by its
-            // clear values.
-            for (Map.Entry<String, Column> entry : cols.entrySet()) {
-                Column c = entry.getValue();
-                if (c.fts() && !InfinoNative.isAlias(entry.getKey(), c) && !c.name().equals(OSID) && (trusted || !c.masked())) {
-                    targets.add(entry.getKey());
+        List<Node> leaves = defaultFieldLeaves(parsed, new ArrayList<>());
+        if (leaves.stream().noneMatch(l -> l instanceof Term)) {
+            // Patterns alone: stock scores each match the same, and over the text
+            // columns alone they rank no better, so the read could change nothing.
+            return targets;
+        }
+        List<String> or = new ArrayList<>();
+        for (Node leaf : leaves) {
+            String p = node(leaf, values, false, q, op);
+            if (p == null) {
+                // A clause the table cannot take on those columns is refused as the query is read.
+                return targets;
+            }
+            if (!NONE.equals(p)) {
+                or.add(p);
+            }
+        }
+        if (or.isEmpty()) {
+            return text;
+        }
+        // Only the rows the query may return matter: those its enclosing must and filter clauses keep.
+        List<String> and = new ArrayList<>();
+        and.add(or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")");
+        and.addAll(enclosingConstraints());
+        if (!rows.apply("SELECT 1 AS infino_hit FROM " + quoteIdent(table) + " WHERE " + String.join(" AND ", and) + " LIMIT 1").isEmpty()) {
+            return targets;
+        }
+        return text;
+    }
+
+    /**
+     * Whether a query string's tree keeps each run as one term: where a run
+     * reaches a field that reads a value whole, a default field among
+     * {@code targets} or a field a group names ({@code level:(disk full)}).
+     */
+    private boolean joinsRuns(String q, Operator op, List<String> targets) {
+        if (!InfinoLuceneQuery.hasRun(q)) {
+            return false;
+        }
+        // _index reads a value whole too: a run there is one value, never one of its words.
+        return valueTargets(targets, q)
+            || targets.contains(InfinoIndexField.NAME)
+            || runOnValueField(InfinoLuceneQuery.parseTop(q, op, true).node());
+    }
+
+    /** Whether {@code n} holds a run on a named field that reads a value whole. */
+    private boolean runOnValueField(Node n) {
+        if (n instanceof Bool b) {
+            for (List<Node> clauses : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node c : clauses) {
+                    if (runOnValueField(c)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (n instanceof Term t && t.field() != null && !t.quoted() && QUERY_WHITESPACE.matcher(t.text()).find()) {
+            if (InfinoIndexField.NAME.equals(t.field())) {
+                return true; // _index reads a value whole: _index:(a b) is the one value "a b"
+            }
+            Column c = column(t.field());
+            return c != null && !c.fts();
+        }
+        return false;
+    }
+
+    /** The clauses of {@code n} on the default fields (no field of their own), at any depth, into {@code out}. */
+    private static List<Node> defaultFieldLeaves(Node n, List<Node> out) {
+        if (n instanceof Bool b) {
+            for (List<Node> clauses : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node c : clauses) {
+                    defaultFieldLeaves(c, out);
+                }
+            }
+        } else if ((n instanceof Term t && t.field() == null) || (n instanceof Wildcard w && w.field() == null) || (n instanceof Regex r && r.field() == null)) {
+            out.add(n);
+        }
+        return out;
+    }
+
+    /**
+     * The fields or patterns a query string's clauses without a field
+     * search, as stock picks them: its {@code default_field}, else its
+     * {@code fields}, else the index's default ones
+     * ({@code index.query.default_field}, every field unless set).
+     */
+    private List<String> namedFields(List<String> fields, String defaultField) {
+        if (defaultField != null) {
+            return List.of(defaultField);
+        }
+        return fields.isEmpty() ? defaultFields() : fields;
+    }
+
+    /** The fields a query naming none searches: the index's {@code index.query.default_field}, without their boosts. */
+    private List<String> defaultFields() {
+        return new ArrayList<>(defaultFieldWeights().keySet());
+    }
+
+    /**
+     * The index's {@code index.query.default_field}, each name (or pattern)
+     * with its boost, as stock reads the setting: an entry {@code title^2}
+     * is the field {@code title} weighing 2, any other weighing 1. In the
+     * setting's order.
+     */
+    private Map<String, Float> defaultFieldWeights() {
+        List<String> entries = IndexSettings.DEFAULT_FIELD_SETTING.get(indexSettings());
+        Map<String, Float> weights = QueryParserHelper.parseFieldsAndWeights(entries);
+        Map<String, Float> ordered = new LinkedHashMap<>();
+        for (String entry : entries) {
+            int caret = entry.indexOf('^');
+            String name = caret < 0 ? entry : entry.substring(0, caret);
+            ordered.putIfAbsent(name, weights.get(name));
+        }
+        return ordered;
+    }
+
+    /** The fields a full-text query searches with their boosts: those it names, else the index's default ones. */
+    private Map<String, Float> weighted(Map<String, Float> named) {
+        return named.isEmpty() ? defaultFieldWeights() : named;
+    }
+
+    /** The settings of the index the table backs, as the node last saw them; empty (every setting its default) when it knows none. */
+    private Settings indexSettings() {
+        return InfinoPlugin.tables().indexSettings(table);
+    }
+
+    /**
+     * Whether a full-text query over the fields {@code named} is lenient, as
+     * stock decides it: as the query asks ({@code asked}), else always over
+     * every field ({@code *}), else {@code byDefault}.
+     */
+    private static boolean lenient(Boolean asked, List<String> named, boolean byDefault) {
+        if (asked != null) {
+            return asked;
+        }
+        return named.contains(ALL_FIELDS) || byDefault;
+    }
+
+    /**
+     * The fields a full-text query over {@code named} searches, each once, as
+     * stock expands them: a name is that field (one the table has no column
+     * of matches nothing there); a pattern is every field it matches, other
+     * than the table's own columns, a list column, a vector field (stock
+     * cannot search one by its value) and a field masked for the user, which
+     * is left out rather than matched by its clear values; {@code *} leaves
+     * out the metadata fields too. A field and an alias of it are one field.
+     * A keyword multi-field ({@code message.keyword}) is a field of its own,
+     * its whole value. A multi-field the table keeps no column of (a text
+     * one with its own analyzer, or a normalized keyword) is left out under
+     * {@code *} and under the index's default fields ({@code byDefault}),
+     * which reach every field, so the search reads the fields it can rather
+     * than failing for one the request never named; stock would search it
+     * too, so such a field's own matches (a stemmed word) are missed. A
+     * pattern the request names that matches one is refused, as a query
+     * naming the field is.
+     */
+    private List<String> searchedFields(List<String> named, boolean byDefault) {
+        List<String> out = new ArrayList<>();
+        List<Column> seen = new ArrayList<>();
+        for (String f : named) {
+            if (!isPattern(f)) {
+                if (!out.contains(f)) {
+                    out.add(f);
+                }
+                continue;
+            }
+            for (String key : matching(f, byDefault)) {
+                Column c = cols.get(key);
+                // An alias reads its field's column as the field does: the same field.
+                boolean again = seen.stream().anyMatch(s -> s.name().equals(c.name()) && s.fts() == c.fts());
+                if (!again && !out.contains(key)) {
+                    seen.add(c);
+                    out.add(key);
                 }
             }
         }
-        return targets;
+        return out;
+    }
+
+    /** Whether {@code f} is a field pattern ({@code ti*}, {@code *}) rather than a name. */
+    private static boolean isPattern(String f) {
+        // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
+        return org.opensearch.common.regex.Regex.isSimpleMatchPattern(f);
+    }
+
+    /**
+     * Every field the pattern {@code f} matches, by each name the table
+     * reads it under, as stock's {@code simpleMatchToIndexNames} lists them:
+     * a field and an alias of it both, and a keyword multi-field. Left out,
+     * as {@link #searchedFields} says: the table's own columns, a list
+     * column, a vector field, a field masked for the user, and under
+     * {@code *} the metadata fields. A multi-field the table keeps no column
+     * of is refused, unless {@code f} is {@code *} or one of the index's
+     * default fields ({@code byDefault}).
+     */
+    private List<String> matching(String f, boolean byDefault) {
+        boolean every = ALL_FIELDS.equals(f);
+        for (String sub : InfinoNative.multiFields(table)) {
+            if (!every && !byDefault && !cols.containsKey(sub) && org.opensearch.common.regex.Regex.simpleMatch(f, sub)) {
+                refuseColumnless(sub);
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, Column> entry : cols.entrySet()) {
+            String key = entry.getKey();
+            Column c = entry.getValue();
+            if (RESERVED_COLUMNS.contains(c.name())
+                || c.isList()
+                || c.vector()
+                || (c.masked() && !trusted)
+                || (every && key.startsWith(METADATA_PREFIX))
+                || !org.opensearch.common.regex.Regex.simpleMatch(f, key)) {
+                continue;
+            }
+            out.add(key);
+        }
+        return out;
+    }
+
+    /**
+     * The {@code targets} a bare {@code word} may match: every text and
+     * keyword column, and a number, date or boolean column only where the
+     * word reads as its type ({@link #readable}); the others add nothing.
+     */
+    private List<String> reaching(List<String> targets, String word) {
+        List<String> out = new ArrayList<>();
+        for (String f : targets) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || c.fts() || keyword(c.element()) || readable(c.element(), word)) {
+                out.add(f);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Whether a word of the query string {@code q} may match one of
+     * {@code targets} that has no text index, which reads a value whole: a
+     * keyword column always may, a number, date or boolean column when a word
+     * reads as its type ({@link #readable}). A run of words (white space
+     * inside) is never a number, date or boolean, so only a column that may
+     * match a word tells a run apart from a clause per word.
+     */
+    private boolean valueTargets(List<String> targets, String q) {
+        String[] words = QUERY_WHITESPACE.split(q.trim());
+        for (String f : targets) {
+            // _index is matched against the index's name (see composable), not read from a column.
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || c.fts()) {
+                continue;
+            }
+            if (keyword(c.element())) {
+                return true;
+            }
+            for (String w : words) {
+                if (readable(c.element(), QUERY_WORD_EDGES.matcher(w).replaceAll(""))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a column with no text index reads any text as a value, as a
+     * keyword field does: a string column other than an ip address, which
+     * reads only an address or a CIDR block ({@link #readable}).
+     */
+    private static boolean keyword(Column t) {
+        return t.isString() && !ip(t);
+    }
+
+    /** Whether a column holds an ip field's addresses. */
+    private static boolean ip(Column t) {
+        return t.fieldType() != null && t.fieldType().isIp();
+    }
+
+    /** Whether a column with no text index reads {@code value} as one of its values, as stock's term query on its field would. */
+    private boolean readable(Column t, String value) {
+        if (t.isString()) {
+            // A CIDR block is a value of an ip field too, the addresses in it.
+            return !ip(t) || value.indexOf('/') >= 0 || InetAddresses.isInetAddress(value);
+        }
+        if (t.isNumeric()) {
+            if (wholeNumbers(t) && !InfinoNative.intFields(table).contains(fieldOf(t.name()))) {
+                // A long field reads a term as a whole number in its range ("7d" is none); a
+                // decimal it reads too, and matches nothing. An integer, short or byte field
+                // reads it as a double first, as the number fields below do ("7d" is 7).
+                BigDecimal d = decimal(value);
+                return d != null && (d.stripTrailingZeros().scale() > 0 || fitsLong(d));
+            }
+            // A double, float or scaled_float field reads a term as Java reads a double, "7d" included.
+            String n = number(value);
+            return n != null && Double.isFinite(Double.parseDouble(n));
+        }
+        if (t.isBoolean()) {
+            return Boolean.TRUE.toString().equals(value) || Boolean.FALSE.toString().equals(value);
+        }
+        if (t.isTimestamp()) {
+            return dateLiteral(value, t.dateFormat(), false, null) != null && dateLiteral(value, t.dateFormat(), true, null) != null;
+        }
+        return false;
+    }
+
+    /**
+     * A full-text query's value on {@code field}, a column with no text
+     * index, as stock reads it there (the field's own term query): a keyword
+     * field holding the whole value, an ip field the address, a number field
+     * the number, a boolean field {@code true} or {@code false}, and a date
+     * field the date, which covers every instant it names
+     * ({@code 2026-10-24} is the whole day), read in the field's format and
+     * in {@code zone} (UTC when null). A value the field's type cannot read
+     * ({@code timeout} on a number field) is null when the query is
+     * {@link #lenient}, so the field adds nothing, and otherwise refused, as
+     * stock fails the request.
+     */
+    private String exactValue(String field, Column c, String value, ZoneId zone) {
+        Column t = c.element();
+        if (readable(t, value)) {
+            if (t.isTimestamp()) {
+                String from = dateLiteral(value, t.dateFormat(), false, zone);
+                String to = dateLiteral(value, t.dateFormat(), true, zone);
+                return anyValue(c, v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")");
+            }
+            return equality(field, value);
+        }
+        if (lenient) {
+            return null;
+        }
+        throw new IllegalArgumentException(
+            "[infino] [" + value + "] is no value of the field [" + field + "]; a query that should skip such fields sets lenient: true"
+        );
+    }
+
+    /**
+     * A date column's literal for the instant {@code millis}: the instant as
+     * text, which the statement reads as nanoseconds, or, for a date outside
+     * {@link #COMPARABLE_MILLIS} (before 1677 or after 2262, a long id read as
+     * epoch milliseconds among them), the milliseconds themselves, which the
+     * column holds and compares at any date.
+     */
+    private static String instantLiteral(long millis) {
+        if (millis >= -COMPARABLE_MILLIS && millis <= COMPARABLE_MILLIS) {
+            return literal(Instant.ofEpochMilli(millis).toString());
+        }
+        // In UTC, as a date column of the plugin's is: a literal with no zone does not compare with it.
+        return "arrow_cast(" + millis + ", 'Timestamp(Millisecond, Some(\"UTC\"))')";
     }
 
     /** Whether stock reads a query string over exactly one field: one named, with no pattern. */
-    private static boolean oneField(List<String> fields, String defaultField) {
-        String only = fields.size() == 1 ? fields.get(0) : fields.isEmpty() ? defaultField : null;
-        return only != null && only.indexOf('*') < 0;
+    private static boolean oneField(List<String> named) {
+        return named.size() == 1 && named.get(0).indexOf('*') < 0;
     }
 
     /**
@@ -2850,7 +4710,7 @@ final class InfinoQueryTranslator {
             return false;
         }
         for (String f : fields) {
-            Column c = column(f);
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (c == null || !c.fts()) {
                 return false;
             }
@@ -2862,6 +4722,9 @@ final class InfinoQueryTranslator {
     private boolean textTerm(Term t, List<String> targets) {
         if (t.field() == null) {
             return textTargets(targets);
+        }
+        if (InfinoIndexField.NAME.equals(t.field())) {
+            return false;
         }
         Column c = column(t.field());
         return c != null && c.fts();
@@ -2877,6 +4740,9 @@ final class InfinoQueryTranslator {
             return true;
         }
         for (String f : targets) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                continue; // one keyword value, never text
+            }
             Column c = column(f);
             if (c == null || c.fts()) {
                 return true;
@@ -2904,17 +4770,8 @@ final class InfinoQueryTranslator {
 
     /** Whether the standard tokenizer makes exactly one token of the whole of {@code text}. */
     private static boolean oneStandardToken(String text) {
-        try (StandardTokenizer tokenizer = new StandardTokenizer()) {
-            CharTermAttribute term = tokenizer.addAttribute(CharTermAttribute.class);
-            tokenizer.setReader(new StringReader(text));
-            tokenizer.reset();
-            boolean one = tokenizer.incrementToken() && term.length() == text.length() && !tokenizer.incrementToken();
-            tokenizer.end();
-            return one;
-        } catch (IOException e) {
-            // A string reader does not fail.
-            throw new UncheckedIOException(e);
-        }
+        List<String> words = standardWords(text);
+        return words.size() == 1 && words.get(0).length() == text.length();
     }
 
     /**
@@ -2958,7 +4815,8 @@ final class InfinoQueryTranslator {
             optional.add(p);
         }
         String count = atLeast(optional, required);
-        String engine = engineQuery(b);
+        // A composed engine query reads the text columns alone: beside another column it would drop that column's matches.
+        String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
@@ -3002,7 +4860,10 @@ final class InfinoQueryTranslator {
             if (!oneToken(word)) {
                 return null;
             }
-            String reached = t.field() == null ? onlyTextColumn(targets) : onlyTextColumn(List.of(t.field()));
+            if (t.field() == null ? targets.contains(InfinoIndexField.NAME) : InfinoIndexField.NAME.equals(t.field())) {
+                return null; // the word may match the index's name, which no text column holds
+            }
+            String reached = t.field() == null ? onlyTextColumn(reaching(targets, word)) : onlyTextColumn(List.of(t.field()));
             if (reached == null || (column != null && !column.equals(reached))) {
                 return null;
             }
@@ -3067,7 +4928,9 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         if (n instanceof Bool b) {
-            String engine = engineQuery(b);
+            // A composed engine query reads the text columns alone; beside another
+            // column each clause is its own predicate, which reaches that column too.
+            String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
@@ -3119,7 +4982,20 @@ final class InfinoQueryTranslator {
                 throw new InfinoLuceneQuery.Malformed("[" + query + "] asks for proximity on [\"" + t.text() + "\"], which the token index does not serve; a phrase matches adjacent terms");
             }
             if (t.field() == null) {
-                return textOnFields(targets, t.text(), op, positive, t.quoted(), true);
+                // A run is one value on _index, with a space in it, which names no index.
+                List<String> fields = t.run() ? targets.stream().filter(f -> !InfinoIndexField.NAME.equals(f)).toList() : targets;
+                return textOnFields(fields, t.text(), op, positive, t.quoted(), true);
+            }
+            if (t.run() && InfinoIndexField.NAME.equals(t.field())) {
+                // _index:(a b) is the one value "a b", and no index's name has a space in it.
+                return NONE;
+            }
+            if (!t.quoted() && QUERY_WHITESPACE.matcher(t.text()).find() && !"_exists_".equals(t.field()) && !"_id".equals(t.field())) {
+                // A run on a named field (field:(disk full)), read as stock reads
+                // it there: a text field's words under the default operator, any
+                // other field the whole run as its one value. On a text field the
+                // run ranks by its BM25 where a clause there may, as its words would.
+                return textOnFields(List.of(t.field()), t.text(), op, positive, false, true);
             }
             return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted()));
         }
@@ -3127,8 +5003,14 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> c.fts() ? termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")) : like(c, wildcardToLike(w.pattern()))
+                    c -> termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
+                    c -> like(c, wildcardToLike(w.pattern())),
+                    "the wildcard [" + w.pattern() + "]",
+                    () -> indexMatches(w.pattern(), false)
                 );
+            }
+            if (InfinoIndexField.NAME.equals(w.field())) {
+                return indexMatches(w.pattern(), false);
             }
             Column c = column(w.field());
             if (c == null) {
@@ -3142,7 +5024,13 @@ final class InfinoQueryTranslator {
         }
         if (n instanceof Regex r) {
             if (r.field() == null) {
-                return anyOf(targets, c -> c.fts() ? termPattern(c, "(?:" + r.pattern() + ")", false) : wholeValueMatches(c, r.pattern()));
+                return anyOf(
+                    targets,
+                    c -> termPattern(c, "(?:" + r.pattern() + ")", false),
+                    c -> wholeValueMatches(c, r.pattern()),
+                    "the regular expression [/" + r.pattern() + "/]",
+                    null
+                );
             }
             Column c = column(r.field());
             if (c == null) {
@@ -3175,6 +5063,33 @@ final class InfinoQueryTranslator {
             return range(rb);
         }
         return null;
+    }
+
+    /**
+     * Whether {@code b}'s clauses may be sent as one engine query over the
+     * text fields of {@code targets} ({@link #engineQuery}): unless
+     * {@code _index} is among the fields and one of the words is this
+     * table's index's name. The engine query reads text columns only, so the
+     * word would match the index's rows only where it is also in their
+     * text; the clauses are then read one by one, each word matching the
+     * index's name as a lone term does. Where no word is the name,
+     * {@code _index} matches none of them and the engine query is the
+     * whole answer, ranked. A word of a run of bare words is no lone term:
+     * stock reads the run as one value on {@code _index}, which names no
+     * index ({@link InfinoLuceneQuery.Term#run}).
+     */
+    private boolean composable(Bool b, List<String> targets) {
+        if (!targets.contains(InfinoIndexField.NAME)) {
+            return true;
+        }
+        for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+            for (Node n : group) {
+                if (n instanceof Term t && t.field() == null && !t.run() && onIndex(t.text(), false)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**
@@ -3213,22 +5128,50 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * The predicate over the text and string columns named, any of them
-     * matching; none matches nothing. A keyword field is reached as a bare
-     * term reaches it ({@link #textOnFields}): a pattern on the default
-     * fields matches its values whole.
+     * The predicate of a pattern ({@code what}) over the fields named, any of
+     * them matching: {@code onText} on a text column, matching a term of its
+     * text, and {@code onValue} on a keyword column, matching its whole value,
+     * as stock reads a pattern on each. Stock reads a pattern on no other
+     * field (a number, a date, an ip address): such a field adds nothing when
+     * the query is {@link #lenient} and is refused otherwise, as stock fails
+     * the request. None matches nothing. {@code _index} among them, which
+     * has no column, matches as {@code onIndex} says (the index's name
+     * matched as stock's field matches a shard's); with none, it is refused.
      */
-    private String anyOf(List<String> targets, Function<Column, String> perColumn) {
+    private String anyOf(
+        List<String> targets,
+        Function<Column, String> onText,
+        Function<Column, String> onValue,
+        String what,
+        Supplier<String> onIndex
+    ) {
         List<String> or = new ArrayList<>();
         for (String f : targets) {
-            Column c = column(f);
-            if (c != null && (c.fts() || c.element().isString())) {
-                String p = perColumn.apply(c);
-                if (p == null) {
-                    return null;
-                }
-                or.add(p);
+            if (InfinoIndexField.NAME.equals(f) && onIndex != null) {
+                or.add(onIndex.get());
+                continue;
             }
+            Column c = column(f);
+            if (c == null) {
+                continue;
+            }
+            Column t = c.element();
+            String p;
+            if (c.fts()) {
+                p = onText.apply(c);
+            } else if (keyword(t)) {
+                p = onValue.apply(c);
+            } else if (lenient) {
+                continue;
+            } else {
+                throw new IllegalArgumentException(
+                    "[infino] query_string " + what + " on [" + f + "], which is not a text or keyword field, is not served; a query that should skip such fields sets lenient: true"
+                );
+            }
+            if (p == null) {
+                return null;
+            }
+            or.add(p);
         }
         if (or.isEmpty()) {
             return NONE;
@@ -3243,8 +5186,18 @@ final class InfinoQueryTranslator {
      * its terms.
      */
     private static String termPattern(Column c, String regex, boolean openEnd) {
+        return termPattern(quoteIdent(c.name()), regex, openEnd);
+    }
+
+    /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
+    private static String termPattern(String value, String regex, boolean openEnd) {
         String bounded = "\\b" + regex + (openEnd ? "" : "\\b");
-        return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
+        return "regexp_like(" + value + ", " + literal(bounded) + ", 'i')";
+    }
+
+    /** Whether a column expression holds a match of {@code regex} anywhere, case as the pattern's own flags say. */
+    private static String regexpMatches(String value, String regex) {
+        return "regexp_like(" + value + ", " + literal(regex) + ")";
     }
 
     /**
@@ -3297,6 +5250,10 @@ final class InfinoQueryTranslator {
         if ("_id".equals(a.field())) {
             return OSID + " = " + literal(a.text());
         }
+        if (InfinoIndexField.NAME.equals(a.field())) {
+            // As stock: a term or phrase is one value, a wildcard one a pattern, either matched against the index.
+            return indexMatches(a.text(), false);
+        }
         Column c = column(a.field());
         if (c == null) {
             return NONE;
@@ -3338,7 +5295,11 @@ final class InfinoQueryTranslator {
             return c == null ? NONE : null;
         }
         if (isCidr(c, value)) {
-            return anyValue(c, cidr(field, value.toString()));
+            return anyValue(c, cidr(value.toString()));
+        }
+        if (isIp(c)) {
+            String lit = ipLiteral(value);
+            return lit == null ? NONE : anyValue(c, v -> v + " = " + lit);
         }
         String lit = scalar(c.element(), value, false);
         return lit == null ? null : anyValue(c, v -> v + " = " + lit);
@@ -3369,16 +5330,30 @@ final class InfinoQueryTranslator {
         if (values == null || values.isEmpty()) {
             return NONE;
         }
-        if (values.stream().anyMatch(v -> isCidr(c, v))) {
-            // Each value its own test, a block's addresses or one address, any of them a match.
+        if (isIp(c)) {
+            // Each value its own test, a block's addresses or one address,
+            // any of them a match; text that is no address matches nothing.
+            List<String> lits = new ArrayList<>();
             List<Function<String, String>> tests = new ArrayList<>();
             for (Object v : values) {
                 if (isCidr(c, v)) {
-                    tests.add(cidr(field, v.toString()));
-                } else if (v != null) {
-                    String lit = scalar(c.element(), v, false);
-                    tests.add(x -> x + " = " + lit);
+                    tests.add(cidr(v.toString()));
+                } else {
+                    String lit = ipLiteral(v);
+                    if (lit != null && !lits.contains(lit)) {
+                        lits.add(lit);
+                    }
                 }
+            }
+            if (!lits.isEmpty()) {
+                String in = lits.size() == 1 ? " = " + lits.get(0) : " IN (" + String.join(", ", lits) + ")";
+                tests.add(0, x -> x + in);
+            }
+            if (tests.isEmpty()) {
+                return NONE;
+            }
+            if (tests.size() == 1) {
+                return anyValue(c, tests.get(0));
             }
             return anyValue(c, x -> {
                 List<String> any = new ArrayList<>(tests.size());
@@ -3429,7 +5404,25 @@ final class InfinoQueryTranslator {
         return "array_to_string(" + column + ", chr(10)) AS " + column;
     }
 
+    /**
+     * The range field {@code field} names ({@link InfinoRangeField}), or
+     * null for a field of any other type.
+     */
+    private InfinoRangeField rangeField(String field) {
+        return InfinoRangeField.of(table, cols, field);
+    }
+
+    /** The rows a terms query on a range field matches: a range holding any of {@code values}. */
+    private String rangesHolding(InfinoRangeField ranges, List<Object> values) {
+        return values == null || values.isEmpty() ? NONE : ranges.holdingAny(values, nowMillis, columnValuesOnly);
+    }
+
     private String range(RangeQueryBuilder r) {
+        InfinoRangeField ranges = rangeField(r.fieldName());
+        if (ranges != null) {
+            ZoneId zone = r.timeZone() == null ? null : ZoneId.of(r.timeZone());
+            return ranges.range(r.from(), r.to(), r.includeLower(), r.includeUpper(), r.relation(), r.format(), zone, nowMillis, columnValuesOnly);
+        }
         Column c = column(r.fieldName());
         if (c == null) {
             return NONE;
@@ -3437,6 +5430,9 @@ final class InfinoQueryTranslator {
         Column typed = c.element();
         if (!(typed.isNumeric() || typed.isTimestamp() || typed.isString())) {
             return null;
+        }
+        if (isIp(typed)) {
+            return ipRange(c, r);
         }
         // Each bound as a comparison and its literal, applied to whichever values the field has.
         List<String> bounds = new ArrayList<>();
@@ -3508,6 +5504,29 @@ final class InfinoQueryTranslator {
             }
             return "(" + String.join(" AND ", parts) + ")";
         });
+    }
+
+    /**
+     * A range on an ip field: each address compared by its key
+     * ({@link InfinoIp#key}), in the order stock compares addresses, not as
+     * text. Each bound is the address it admits inclusive, as stock reads
+     * it (past {@code 10.0.0.0} is from {@code 10.0.0.1}), so the key is
+     * computed once per value. A bound that is not an address is refused
+     * with stock's message.
+     */
+    private String ipRange(Column c, RangeQueryBuilder r) {
+        String lower = r.from() == null ? null : InfinoIp.lowerKey(r.from(), r.includeLower());
+        String upper = r.to() == null ? null : InfinoIp.upperKey(r.to(), r.includeUpper());
+        if ((r.from() != null && lower == null) || (r.to() != null && upper == null)) {
+            return NONE; // past the greatest address, or before the least
+        }
+        if (lower == null && upper == null) {
+            return ALL;
+        }
+        String test = lower == null ? " <= '" + upper + "'"
+            : upper == null ? " >= '" + lower + "'"
+            : " BETWEEN '" + lower + "' AND '" + upper + "'";
+        return anyValue(c, v -> "(" + InfinoIp.key(v) + test + ")");
     }
 
     /** The epoch milliseconds of a bound {@link #range} wrote: a comparison and a quoted ISO instant. */
@@ -3640,12 +5659,42 @@ final class InfinoQueryTranslator {
                 Double kept = kept(c, value);
                 return kept == null ? null : number(kept);
             }
+            if (wholeNumbers(c)) {
+                // Every digit of a long, which a double keeps only up to 2^53 (a 17 to 19 digit id).
+                BigDecimal d = value instanceof Number n && !(n instanceof Double) && !(n instanceof Float) ? new BigDecimal(n.toString()) : decimal(value.toString());
+                if (d != null && d.stripTrailingZeros().scale() <= 0 && fitsLong(d)) {
+                    return d.toBigInteger().toString();
+                }
+            }
             return number(value);
         }
         if (c.isTimestamp()) {
             return dateLiteral(value, c.dateFormat(), roundUp, null);
         }
         return null;
+    }
+
+    /** Whether a number column holds whole numbers: a long, integer, short or byte field's, not a double's or a scaled one's. */
+    private static boolean wholeNumbers(Column c) {
+        return "i64".equals(c.type()) && c.fieldType() == null;
+    }
+
+    /**
+     * {@code value} as the number stock's long field reads a term as: a plain
+     * decimal ({@code 30}, {@code 7.0}, {@code 3e1}), not a Java double
+     * literal ({@code 7d}, {@code 1F}, {@code 0x1p3}); null when it is none.
+     */
+    private static BigDecimal decimal(String value) {
+        try {
+            return new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** Whether a whole number fits in a long, as a long field's term must. */
+    private static boolean fitsLong(BigDecimal d) {
+        return d.compareTo(LONG_MIN) >= 0 && d.compareTo(LONG_MAX) <= 0;
     }
 
     private static String number(Object v) {
@@ -3665,7 +5714,7 @@ final class InfinoQueryTranslator {
      * as OpenSearch refuses it, rather than matching nothing.
      */
     private String dateBound(Object value, String format, boolean roundUp, ZoneId zone) {
-        return literal(Instant.ofEpochMilli(dateBoundMillis(value, format, roundUp, zone, nowMillis)).toString());
+        return instantLiteral(dateBoundMillis(value, format, roundUp, zone, nowMillis));
     }
 
     /**
@@ -3711,6 +5760,6 @@ final class InfinoQueryTranslator {
     private String dateLiteral(Object value, String format, boolean roundUp, ZoneId zone) {
         Long at = dateMillis(value, format, roundUp, zone, nowMillis);
         // The column holds milliseconds; a rounded-up bound ends in .999.
-        return at == null ? null : literal(Instant.ofEpochMilli(at).toString());
+        return at == null ? null : instantLiteral(at);
     }
 }

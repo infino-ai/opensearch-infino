@@ -39,7 +39,7 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
     public void setUp() throws Exception {
         super.setUp();
         InfinoNative.dropTable(TABLE);
-        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"message\":{\"type\":\"text\"},\"seq\":{\"type\":\"long\"},\"status\":{\"type\":\"keyword\"},\"tags\":{\"type\":\"keyword\"}}}");
+        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"message\":{\"type\":\"text\"},\"note\":{\"type\":\"text\"},\"seq\":{\"type\":\"long\"},\"status\":{\"type\":\"keyword\"},\"tags\":{\"type\":\"keyword\"}}}");
         String[] ids = new String[DOCS];
         String[] sources = new String[DOCS];
         for (int i = 0; i < DOCS; i++) {
@@ -308,7 +308,11 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
         SearchSourceBuilder summed = new SearchSourceBuilder().query(
             QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("message", "full"))
         );
-        assertRefused(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "whose text clauses' scores are summed");
+        assertRefused(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "ranked across several text fields");
+        // So does a multi_match whose one other field weighs 0: one column ranks, through the same search.
+        SearchSourceBuilder zero = new SearchSourceBuilder().query(QueryBuilders.multiMatchQuery("disk").field("note", 0f).field("message"));
+        assertNotNull(plan(zero).query().scoring().across());
+        assertRefused(zero.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "ranked across several text fields");
         // The score alone, or beside _doc, is no sort beside a field.
         assertFalse(plan(disk().sort(new ScoreSortBuilder().order(SortOrder.ASC))).ranksByScore());
         assertTrue(plan(disk().sort(new ScoreSortBuilder()).sort("_doc")).sorts().isEmpty());
