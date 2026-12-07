@@ -597,13 +597,14 @@ pub struct Bridge {
     /// so it may hold columns the handle's Arrow schema, fixed when the
     /// handle is opened, lacks.
     schemas: RwLock<HashMap<String, TableSchema>>,
-    /// How many times each table's kept handle or schema document has been
-    /// dropped ([`Bridge::forget`]) or set to be replaced
+    /// When each table's kept handle or schema document was last dropped
+    /// ([`Bridge::forget`]) or set to be replaced
     /// ([`Bridge::replace_schema`]). A read keeps what it read only if the
-    /// count has not moved meanwhile ([`Bridge::keep_unless_moved`]). Never
-    /// reset, not even when a table is dropped: a read from before the drop
-    /// must not find the count it started from again.
-    forgets: Mutex<HashMap<String, u64>>,
+    /// mark has not moved meanwhile ([`Bridge::keep_unless_moved`]). A
+    /// dropped table's mark goes with it ([`Bridge::forget_table`]), and
+    /// a mark is never handed out twice ([`Forgets`]), so a read from before
+    /// the drop never finds the mark it started from again.
+    forgets: Mutex<Forgets>,
     /// Whether the connection forwards to the hosted service (an `http(s)://`
     /// URI) rather than running the engine over storage of its own.
     hosted: bool,
@@ -649,6 +650,48 @@ pub struct Bridge {
     /// The readers holding [`Bridge::latest`]'s connection open
     /// ([`Bridge::hold_latest`]); it is closed when the last lets it go.
     latest_holds: AtomicUsize,
+}
+
+/// The marks of [`Bridge::forgets`]: each forget of a table gives it a mark
+/// no table has had before, and a table without a mark of its own reads the
+/// mark of the last drop ([`Bridge::forget_table`]). A drop moves that mark
+/// for every unmarked table, so a read of another table that began before it
+/// keeps nothing either; that table is read again on its next use.
+///
+/// Why marks per table plus a shared `unmarked`, and not one counter for
+/// all tables: forgets are frequent (a refresh of the attached tables
+/// forgets each of them, and a mapping that adds a field forgets its
+/// table), while drops are rare. With one counter, each of those forgets
+/// would also throw away every other table's handle being opened at that
+/// moment. Only a drop moves the shared mark, since only a drop takes a
+/// table's own mark away.
+#[derive(Default)]
+struct Forgets {
+    marks: HashMap<String, u64>,
+    /// The mark of a table that has none of its own.
+    unmarked: u64,
+    /// The last mark handed out.
+    last: u64,
+}
+
+impl Forgets {
+    fn of(&self, name: &str) -> u64 {
+        self.marks.get(name).copied().unwrap_or(self.unmarked)
+    }
+
+    /// Give `name` a new mark and return it.
+    fn mark(&mut self, name: &str) -> u64 {
+        self.last += 1;
+        self.marks.insert(name.to_string(), self.last);
+        self.last
+    }
+
+    /// Take `name`'s mark away, moving the mark of every unmarked table.
+    fn unmark(&mut self, name: &str) {
+        self.marks.remove(name);
+        self.last += 1;
+        self.unmarked = self.last;
+    }
 }
 
 /// What [`Bridge::latest`] opens its connection from.
@@ -734,15 +777,6 @@ impl Bridge {
                 None => Indexed::of(mapping),
             };
             all.insert(name.to_string(), Arc::new(rule));
-        }
-    }
-
-    /// Drop the rules kept for `name` that a declaration merges with rather
-    /// than replaces ([`Bridge::index_rule`]): a table dropped and created
-    /// again under the same name starts from its new mapping alone.
-    fn forget_rules(&self, name: &str) {
-        if let Ok(mut all) = self.indexed.write() {
-            all.remove(name);
         }
     }
 
@@ -966,8 +1000,8 @@ impl Bridge {
         Ok(v)
     }
 
-    /// Keep `v` for `name` in `kept` if `name`'s count is still `seen`, the
-    /// count when the read that gave `v` began ([`Bridge::forgets`]).
+    /// Keep `v` for `name` in `kept` if `name`'s mark is still `seen`, the
+    /// mark when the read that gave `v` began ([`Bridge::forgets`]).
     fn keep_unless_moved<T: Clone>(
         &self,
         name: &str,
@@ -978,7 +1012,7 @@ impl Bridge {
         // Held while the value is kept, so a forget runs wholly before the
         // check or wholly after the insert.
         let forgets = self.forgets.lock().unwrap_or_else(PoisonError::into_inner);
-        if forgets.get(name).copied().unwrap_or(0) == seen {
+        if forgets.of(name) == seen {
             kept.write()
                 .map_err(poisoned)?
                 .insert(name.to_string(), v.clone());
@@ -986,26 +1020,50 @@ impl Bridge {
         Ok(())
     }
 
-    /// How many times `name`'s kept handle or schema document has been
-    /// dropped ([`Bridge::forgets`]).
+    /// The mark of the last forget of `name`'s kept handle or schema
+    /// document ([`Bridge::forgets`]).
     fn forgets_of(&self, name: &str) -> u64 {
         self.forgets
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .copied()
-            .unwrap_or(0)
+            .of(name)
     }
 
-    /// Count a forget of `name` and run `drop`, the dropping of what is kept
-    /// for it, under the count's lock ([`Bridge::keep_unless_moved`]).
-    /// Returns the count after this forget.
+    /// Mark a forget of `name` and run `drop`, the dropping of what is kept
+    /// for it, under the marks' lock ([`Bridge::keep_unless_moved`]).
+    /// Returns the mark of this forget.
     fn forgetting(&self, name: &str, drop: impl FnOnce()) -> u64 {
         let mut forgets = self.forgets.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = forgets.entry(name.to_string()).or_default();
-        *count += 1;
+        let mark = forgets.mark(name);
         drop();
-        *count
+        mark
+    }
+
+    /// Drop everything kept for `name`, a table just dropped: its handle,
+    /// its schema document and columns, the rules its mapping declared, its
+    /// writes' gate and its forget mark. A process that creates and drops
+    /// tables all day would otherwise keep a little of each table it ever
+    /// held. A table made again under the name starts from its new mapping
+    /// alone.
+    fn forget_table(&self, name: &str) {
+        let mut forgets = self.forgets.lock().unwrap_or_else(PoisonError::into_inner);
+        fn remove<T>(map: &RwLock<HashMap<String, T>>, name: &str) {
+            map.write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(name);
+        }
+        remove(&self.tables, name);
+        remove(&self.schemas, name);
+        remove(&self.columns, name);
+        remove(&self.kept, name);
+        remove(&self.stamps, name);
+        remove(&self.engine, name);
+        remove(&self.indexed, name);
+        self.gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+        forgets.unmark(name);
     }
 
     fn forget(&self, name: &str) {
@@ -1305,7 +1363,7 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         conn,
         tables: RwLock::new(HashMap::new()),
         schemas: RwLock::new(HashMap::new()),
-        forgets: Mutex::new(HashMap::new()),
+        forgets: Mutex::new(Forgets::default()),
         hosted,
         kept: RwLock::new(HashMap::new()),
         stamps: RwLock::new(HashMap::new()),
@@ -2522,7 +2580,7 @@ impl Indexed {
     /// them columns either ([`Dynamic::Held`]). A field this mapping maps is
     /// kept as it says, and so is a path the table already holds a column
     /// for. The rule is kept until the table is dropped
-    /// ([`Bridge::forget_rules`]) or the node restarts.
+    /// ([`Bridge::forget_table`]) or the node restarts.
     fn keeping_left_out(mut self, earlier: &Indexed) -> Self {
         self.keep_out_of(Some(earlier), Dynamic::Kept, true);
         self
@@ -7121,13 +7179,20 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
             note!("[capi] drop_table: {refused}");
             return -2;
         }
-        conn.forget(name);
-        conn.forget_rules(name);
+        // Forget after the drop, not before: a read that begins before the
+        // forget is refused by its mark, and one that begins after it finds
+        // no table. Forgetting first would let a read that begins between the
+        // two open the table, which still exists, and keep its handle.
         let dropped = match conn.conn.drop_table(name, true) {
-            Ok(_) => 0,
-            Err(InfinoError::NotFound(_)) => 0,
+            Ok(_) | Err(InfinoError::NotFound(_)) => {
+                conn.forget_table(name);
+                0
+            }
             Err(e) => {
                 note!("[capi] drop_table: {e}");
+                // The table may be half gone: read it afresh on its next
+                // use, but keep its rules, since it still exists.
+                conn.forget(name);
                 -2
             }
         };
@@ -15597,6 +15662,105 @@ mod tests {
         assert_eq!(*bridge.indexed("logs"), fresh);
         assert_eq!(index(h, &[("f", r#"{"tag":"f","free":{"x":1}}"#)])["ok"], 1);
         assert!(schema().field_with_name("free.x").is_ok(), "{:?}", schema());
+        close(h);
+    }
+
+    /// The per-table maps of `h`'s bridge that hold an entry for `name`.
+    fn kept_for(h: *mut Bridge, name: &str) -> Vec<&'static str> {
+        let b = bridge_ref(h).unwrap();
+        fn has<T>(map: &RwLock<HashMap<String, T>>, name: &str) -> bool {
+            map.read().unwrap().contains_key(name)
+        }
+        let held = [
+            ("tables", has(&b.tables, name)),
+            ("schemas", has(&b.schemas, name)),
+            ("columns", has(&b.columns, name)),
+            ("kept", has(&b.kept, name)),
+            ("stamps", has(&b.stamps, name)),
+            ("engine", has(&b.engine, name)),
+            ("indexed", has(&b.indexed, name)),
+            ("attached", has(&b.attached, name)),
+            ("gates", b.gates.lock().unwrap().contains_key(name)),
+            (
+                "forgets",
+                b.forgets.lock().unwrap().marks.contains_key(name),
+            ),
+        ];
+        held.into_iter()
+            .filter(|(_, h)| *h)
+            .map(|(m, _)| m)
+            .collect()
+    }
+
+    /// Dropping a table leaves nothing of it in the bridge: a node that
+    /// creates and drops indices all day would otherwise keep a little of
+    /// every table it ever held, until it restarts.
+    #[test]
+    fn a_dropped_table_leaves_nothing_in_the_bridge() {
+        let stream = r#"{"_data_stream_timestamp":{"enabled":true},"properties":{
+            "@timestamp":{"type":"date"},"took":{"type":"float"},"level":{"type":"keyword"}}}"#;
+        let h = open_storage();
+        assert!(ensure(h, stream).contains("\"created\":true"));
+        assert_eq!(
+            index(
+                h,
+                &[("a", r#"{"@timestamp":"2024-01-01T00:00:00Z","level":"a"}"#)]
+            )["ok"],
+            1
+        );
+        // A second declaration forgets the handle, so the table has a mark.
+        assert!(ensure(h, stream).contains("\"created\":false"));
+        assert_eq!(
+            index(
+                h,
+                &[("b", r#"{"@timestamp":"2024-01-01T00:00:00Z","level":"b"}"#)]
+            )["ok"],
+            1
+        );
+        assert_eq!(
+            check(h, r#"{"@timestamp":"2024-01-01T00:00:00Z","level":"c"}"#),
+            ""
+        );
+        let held = kept_for(h, "logs");
+        for map in [
+            "tables", "columns", "kept", "stamps", "engine", "indexed", "gates", "forgets",
+        ] {
+            assert!(held.contains(&map), "{map} before the drop: {held:?}");
+        }
+
+        assert_eq!(unsafe { infino_drop(h, c("logs").as_ptr()) }, 0);
+        assert_eq!(kept_for(h, "logs"), Vec::<&str>::new());
+        // Made again under the name, the table starts afresh and is written.
+        assert!(ensure(h, MAPPING).contains("\"created\":true"));
+        assert_eq!(index(h, &[("c", r#"{"level":"c"}"#)])["ok"], 1);
+        assert_eq!(sql(h, "SELECT osid FROM logs")[0]["osid"], "c");
+        close(h);
+    }
+
+    /// A read that began before a table was dropped keeps nothing of it,
+    /// though the drop took the table's mark away: a mark is never handed
+    /// out twice. The same holds for a table that was never forgotten, whose
+    /// mark a drop of any table moves.
+    #[test]
+    fn a_read_from_before_a_drop_is_not_kept() {
+        let h = open_logs();
+        let bridge = bridge_ref(h).unwrap();
+        let kept: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
+        bridge.forget("logs");
+        let marked = bridge.forgets_of("logs");
+        let unmarked = bridge.forgets_of("other");
+        bridge.forget_table("logs");
+        bridge.keep_unless_moved("logs", &kept, marked, &1).unwrap();
+        bridge
+            .keep_unless_moved("other", &kept, unmarked, &2)
+            .unwrap();
+        assert!(kept.read().unwrap().is_empty());
+        // A read that begins after the drop is kept.
+        let now = bridge.forgets_of("logs");
+        bridge.keep_unless_moved("logs", &kept, now, &3).unwrap();
+        assert_eq!(kept.read().unwrap().get("logs"), Some(&3));
+        assert_ne!(now, marked);
+        assert_ne!(now, unmarked);
         close(h);
     }
 

@@ -67,6 +67,16 @@ public class InfinoTablesTests extends OpenSearchTestCase {
     /** The settings of an index created while a live index its table could back named that table. */
     private static final Settings CREATED_REFUSED = Settings.builder().put(InfinoPlugin.INFINO_TABLE_CLAIMED.getKey(), false).build();
 
+    /** A table forgotten after its index was deleted keeps nothing of its declaration. */
+    public void testAForgottenTableKeepsNoDeclaration() {
+        InfinoTables tables = new InfinoTables();
+        String table = tables.ensure(index("forgotten", "u1", 1));
+        assertTrue(tables.keepsAnythingFor(table));
+        tables.forget(table);
+        assertFalse(tables.keepsAnythingFor(table));
+        InfinoNative.dropTable(table);
+    }
+
     public void testOfTwoIndicesWhoseNamesMapToOneTableTheOlderIsServed() {
         IndexMetadata dotted = index("logs.app", "u1", 1);
         IndexMetadata underscored = index("logs_app", "u2", 2);

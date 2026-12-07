@@ -1,0 +1,209 @@
+# An index deleted and created again under its name starts from its new
+# mapping alone: nothing the node kept for the first index (its mapping, the
+# rules its fields were written by, its writes' state) carries over to the
+# second, whose fields change type. Each step runs on a plain Lucene twin, a
+# default-mode index and a proxy-mode index, and all must answer the same.
+---
+teardown:
+  - do:
+      indices.delete:
+        index: drl,drd,drp
+        ignore_unavailable: true
+
+---
+"Deleted and created again with fields of other types, a plain Lucene index answers from the new mapping":
+  - do:
+      indices.create:
+        index: drl
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+              when: { type: date, format: "dd/MM/yyyy" }
+              price: { type: float }
+  - do:
+      index:
+        index: drl
+        id: "1"
+        refresh: true
+        body: { tag: "a", when: "01/02/2024", price: 1.1 }
+  - do:
+      indices.delete:
+        index: drl
+  - do:
+      indices.create:
+        index: drl
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: long }
+              when: { type: date }
+              note: { type: text }
+  - do:
+      index:
+        index: drl
+        id: "2"
+        refresh: true
+        body: { tag: 7, when: "2024-02-01", note: "hello world" }
+  - do:
+      search:
+        index: drl
+        body: { query: { range: { tag: { gte: 5 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: drl
+        body: { query: { match: { note: hello } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drl
+        body: { query: { range: { when: { gte: "2024-01-15", lte: "2024-02-15" } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drl
+        body: { size: 0, aggs: { tags: { terms: { field: tag } } } }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.tags.buckets: 1 }
+  - match: { aggregations.tags.buckets.0.key: 7 }
+  - do:
+      get:
+        index: drl
+        id: "1"
+      catch: missing
+
+---
+"Deleted and created again with fields of other types, a default-mode index answers from the new mapping":
+  - do:
+      indices.create:
+        index: drd
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+              when: { type: date, format: "dd/MM/yyyy" }
+              price: { type: float }
+  - do:
+      index:
+        index: drd
+        id: "1"
+        refresh: true
+        body: { tag: "a", when: "01/02/2024", price: 1.1 }
+  - do:
+      indices.delete:
+        index: drd
+  - do:
+      indices.create:
+        index: drd
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: long }
+              when: { type: date }
+              note: { type: text }
+  - do:
+      index:
+        index: drd
+        id: "2"
+        refresh: true
+        body: { tag: 7, when: "2024-02-01", note: "hello world" }
+  - do:
+      search:
+        index: drd
+        body: { query: { range: { tag: { gte: 5 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: drd
+        body: { query: { match: { note: hello } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drd
+        body: { query: { range: { when: { gte: "2024-01-15", lte: "2024-02-15" } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drd
+        body: { size: 0, aggs: { tags: { terms: { field: tag } } } }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.tags.buckets: 1 }
+  - match: { aggregations.tags.buckets.0.key: 7 }
+  - do:
+      get:
+        index: drd
+        id: "1"
+      catch: missing
+
+---
+"Deleted and created again with fields of other types, a proxy-mode index answers from the new mapping":
+  - do:
+      indices.create:
+        index: drp
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+              when: { type: date, format: "dd/MM/yyyy" }
+              price: { type: float }
+  - do:
+      index:
+        index: drp
+        id: "1"
+        refresh: true
+        body: { tag: "a", when: "01/02/2024", price: 1.1 }
+  - do:
+      indices.delete:
+        index: drp
+  - do:
+      indices.create:
+        index: drp
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: long }
+              when: { type: date }
+              note: { type: text }
+  - do:
+      index:
+        index: drp
+        id: "2"
+        refresh: true
+        body: { tag: 7, when: "2024-02-01", note: "hello world" }
+  - do:
+      search:
+        index: drp
+        body: { query: { range: { tag: { gte: 5 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: drp
+        body: { query: { match: { note: hello } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drp
+        body: { query: { range: { when: { gte: "2024-01-15", lte: "2024-02-15" } } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: drp
+        body: { size: 0, aggs: { tags: { terms: { field: tag } } } }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.tags.buckets: 1 }
+  - match: { aggregations.tags.buckets.0.key: 7 }
+  - do:
+      get:
+        index: drp
+        id: "1"
+      catch: missing
