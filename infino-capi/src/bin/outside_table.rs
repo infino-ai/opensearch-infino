@@ -27,14 +27,11 @@ fn make(uri: &str, table: &str) -> Result<(), InfinoError> {
         .fts(FtsField::new("title".to_string()))
         .fts(FtsField::new("lang".to_string()));
     conn.create_table(table, schema, spec)?;
-    conn.open_table(table)?.append_rows(
-        &[
-            json!({"title": "Pope Leo XIV", "lang": "en", "hits": 9}),
-            json!({"title": "India national team", "lang": "en", "hits": 5}),
-            json!({"title": "Papa Leone XIV", "lang": "it", "hits": 3}),
-        ],
-        None,
-    )?;
+    conn.open_table(table)?.append_rows(&[
+        json!({"title": "Pope Leo XIV", "lang": "en", "hits": 9}),
+        json!({"title": "India national team", "lang": "en", "hits": 5}),
+        json!({"title": "Papa Leone XIV", "lang": "it", "hits": 3}),
+    ], None)?;
     Ok(())
 }
 
