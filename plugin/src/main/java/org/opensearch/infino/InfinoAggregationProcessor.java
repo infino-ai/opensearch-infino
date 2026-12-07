@@ -2644,14 +2644,8 @@ public class InfinoAggregationProcessor {
 
         /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
         static boolean byCountOrKey(BucketOrder order) {
-            List<BucketOrder> elements = order instanceof InternalOrder.CompoundOrder compound ? compound.orderElements() : List.of(order);
-            for (BucketOrder element : elements) {
-                boolean count = InternalOrder.isCountDesc(element) || element.equals(BucketOrder.count(true));
-                if (!count && !InternalOrder.isKeyOrder(element)) {
-                    return false;
-                }
-            }
-            return true;
+            // With no metrics to sort by, the terms order accepts exactly the count and key orders.
+            return orderClause(order, List.of()) != null;
         }
 
         /**

@@ -756,6 +756,229 @@ teardown:
   - match: { aggregations.h.buckets.3.doc_count: 2 }
   - match: { aggregations.h.buckets.4.key_as_string: "2020-01-01T00:00:00.000Z" }
   - match: { aggregations.h.buckets.4.doc_count: 1 }
+  # The empty days between the keys sorted with the rest, fewest documents first.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  # extended_bounds (epoch milliseconds: 2019-12-31 to 2020-01-07) add empty days past
+  # the keys, sorted with the rest.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 0, extended_bounds: { min: 1577750400000, max: 1578355200000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2019-12-31T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key_as_string: "2020-01-06T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key_as_string: "2020-01-07T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 0, extended_bounds: { min: 1577750400000, max: 1578355200000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2019-12-31T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key_as_string: "2020-01-06T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key_as_string: "2020-01-07T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 0, extended_bounds: { min: 1577750400000, max: 1578355200000 }, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 8 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2019-12-31T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.h.buckets.5.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.5.doc_count: 0 }
+  - match: { aggregations.h.buckets.6.key_as_string: "2020-01-06T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.6.doc_count: 0 }
+  - match: { aggregations.h.buckets.7.key_as_string: "2020-01-07T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.7.doc_count: 0 }
+  # Two indices at once (each with another index of its own mode): twice each count.
+  - do:
+      search:
+        index: hco_luc,hco_luc2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_px,hco_px2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { _count: desc } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - do:
+      search:
+        index: hco_luc,hco_luc2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
+  - do:
+      search:
+        index: hco_px,hco_px2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { _count: asc } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-03T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-04T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.doc_count: 2 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.3.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.4.doc_count: 4 }
 
 ---
 "An order by a sub-aggregation is refused, not ignored":
@@ -786,3 +1009,38 @@ teardown:
       search:
         index: hco_def
         body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  # A compound order is refused when any element, not only the first, is a sub-aggregation.
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count or key/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
