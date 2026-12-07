@@ -772,8 +772,10 @@ public final class InfinoSearch {
             throw new IllegalArgumentException(what + " is not served for a query whose score the table does not rank");
         }
         if (scoring.across() != null) {
-            // The summed BM25 ranks only an unsorted page, so the hits would score apart from the max_score.
-            throw new IllegalArgumentException(what + " is not served for a query whose text clauses' scores are summed");
+            // The engine's multi-field search ranks only an unsorted page, so the hits would score apart from the max_score.
+            throw new IllegalArgumentException(
+                what + " is not served for a query ranked across several text fields (a multi_match or query_string over them, or a bool's match clauses)"
+            );
         }
         if (source.collapse() != null) {
             throw new IllegalArgumentException(what + " is not served with collapse on a scored query");

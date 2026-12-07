@@ -73,6 +73,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -726,13 +727,17 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether full-text query {@code qb} scores 0 on every document it
-     * matches, as stock scores it: its {@code boost} is 0, or every field a
-     * multi_match names weighs 0 ({@code title^0}). Each field's score is
-     * its BM25 times its weight and the query's boost, so every one is 0.
-     * Such a clause matches as before and is read as a filter clause is: it
-     * adds nothing to a hit's score.
+     * matches, as stock scores it: its {@code boost} is 0, or every column a
+     * multi_match reaches weighs 0 ({@link #weightedColumns}), as with
+     * {@code title^0}, {@code ["*^0", "body"]} (body weighs 0 × 1) or
+     * {@code ["title^0", "nosuch"]} (a field the mapping does not have adds
+     * nothing). Each field's score is its BM25 times its weight and the
+     * query's boost, so every one is 0. Such a clause matches as before and
+     * is read as a filter clause is: it adds nothing to a hit's score. A
+     * multi_match whose fields cannot be weighed (one masked for the user)
+     * is not read so; its translation refuses it.
      */
-    private static boolean scoresZero(QueryBuilder qb) {
+    private boolean scoresZero(QueryBuilder qb) {
         if (!(qb instanceof MatchQueryBuilder
             || qb instanceof MatchPhraseQueryBuilder
             || qb instanceof MatchPhrasePrefixQueryBuilder
@@ -744,7 +749,15 @@ final class InfinoQueryTranslator {
         if (qb.boost() == 0f) {
             return true;
         }
-        return qb instanceof MultiMatchQueryBuilder mm && !mm.fields().isEmpty() && mm.fields().values().stream().allMatch(w -> w == 0f);
+        if (!(qb instanceof MultiMatchQueryBuilder mm)) {
+            return false;
+        }
+        try {
+            List<Weighted> columns = weightedColumns(mm);
+            return !columns.isEmpty() && columns.stream().allMatch(w -> w.weight() == 0f);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return false;
+        }
     }
 
     /** A translator of a clause of this query on its own, within the same enclosing bools ({@link #enclosing}). */
@@ -1160,7 +1173,7 @@ final class InfinoQueryTranslator {
         float tieBreaker = tieBreaker(mm);
         if (tieBreaker != 0f && tieBreaker != 1f) {
             return "[infino] multi_match on ["
-                + String.join(", ", mm.fields().keySet())
+                + searchedNames(mm)
                 + "] with tie_breaker ["
                 + tieBreaker
                 + "] is not served: the table scores several text fields by the best one (tie_breaker 0) or by their sum (tie_breaker 1)";
@@ -1169,24 +1182,56 @@ final class InfinoQueryTranslator {
     }
 
     /** A cross_fields multi_match over several text fields, refused: the table scores and matches each field apart. */
-    private static IllegalArgumentException crossFieldsRefused(MultiMatchQueryBuilder mm) {
+    private IllegalArgumentException crossFieldsRefused(MultiMatchQueryBuilder mm) {
         return new IllegalArgumentException(
             "[infino] multi_match of type [cross_fields] on ["
-                + String.join(", ", mm.fields().keySet())
+                + searchedNames(mm)
                 + "] is not served: the table matches and scores each text field apart, not as one field"
         );
     }
 
-    /** How many distinct text columns the fields of {@code mm} name (the index's default ones when none), a pattern ({@code *}) naming every one it matches. */
-    private int textColumns(MultiMatchQueryBuilder mm) {
-        List<String> text = new ArrayList<>();
-        for (String f : searchedFields(new ArrayList<>(weighted(mm.fields()).keySet()), mm.fields().isEmpty())) {
-            Column c = InfinoIndexField.NAME.equals(f) ? null : resolve(f);
-            if (c != null && c.fts() && !text.contains(c.name())) {
-                text.add(c.name());
+    /**
+     * The text fields {@code mm} searches, for a refusal about them: each
+     * name or pattern resolved to the fields it reaches
+     * ({@link #resolvedFields}), so a query naming none lists the index's
+     * default fields it read, not {@code []}. The names as written when
+     * they cannot be resolved.
+     */
+    private String searchedNames(MultiMatchQueryBuilder mm) {
+        try {
+            List<String> text = new ArrayList<>();
+            for (String f : resolvedFields(mm).keySet()) {
+                if (column(f).fts()) {
+                    text.add(f);
+                }
             }
+            return String.join(", ", text);
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return String.join(", ", mm.fields().keySet());
         }
-        return text.size();
+    }
+
+    /**
+     * How many distinct text columns the fields of {@code mm} reach
+     * ({@link #weightedColumns}): the index's default ones when it names
+     * none, a pattern ({@code *}) reaching every one it matches. When the
+     * fields cannot be weighed (a field masked for the user, or one the
+     * table keeps no column of), each one named is counted by the column it
+     * reads, as the match reads it.
+     */
+    private int textColumns(MultiMatchQueryBuilder mm) {
+        try {
+            return (int) weightedColumns(mm).stream().filter(w -> w.column().fts()).count();
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            List<String> text = new ArrayList<>();
+            for (String f : searchedFields(new ArrayList<>(weighted(mm.fields()).keySet()), mm.fields().isEmpty())) {
+                Column c = InfinoIndexField.NAME.equals(f) ? null : resolve(f);
+                if (c != null && c.fts() && !text.contains(c.name())) {
+                    text.add(c.name());
+                }
+            }
+            return text.size();
+        }
     }
 
     /**
@@ -1202,43 +1247,95 @@ final class InfinoQueryTranslator {
         }
     }
 
-    /** A column a multi_match searches, with its weight: the boosts of the fields that reach it, times the query's. */
+    /** A column a multi_match searches, with its weight: what the fields that reach it add, per unit of the column's score. */
     private record Weighted(Column column, float weight) {}
 
     /**
-     * The columns the fields of {@code mm} search, each once, with its
-     * weight, as stock resolves them: a pattern ({@code ti*}) reaches each
-     * field it matches ({@link #searchedFields}) at the pattern's boost, a
-     * field and an alias of it are one column, and a column two of the
-     * named fields reach weighs the product of their boosts. Every weight is
-     * then times the query's boost. A field the mapping does not have (and
-     * {@code _index}) reaches no column. With no fields named, the index's
-     * default fields are read, as the match reads them.
+     * The fields {@code mm} searches, each with its weight, keyed as stock
+     * keys them (OpenSearch's {@code QueryParserHelper.resolveMappingFields}),
+     * in the order first reached. Stock builds one clause per key and
+     * combines them by the query's type.
+     *
+     * <ul>
+     *   <li>Each name or pattern written (the index's default ones when none
+     *   is, {@link #defaultFieldWeights}) is expanded on its own: a name is
+     *   that field, a pattern every field it matches ({@link #matching}),
+     *   aliases and keyword multi-fields ({@code title.keyword}) included.</li>
+     *   <li>Within one expansion an alias whose field the same pattern also
+     *   matched is keyed by that field, and the pattern's boost multiplies
+     *   in again: {@code t*^2} over {@code title} and its alias {@code t}
+     *   gives {@code title} 4. An alias matched alone keeps its own name, so
+     *   {@code ["title^2", "t^3"]} are two keys reading one column.</li>
+     *   <li>A key two of the names or patterns reach weighs the product of
+     *   their weights ({@code ["title^2", "ti*^3"]} gives {@code title} 6).</li>
+     *   <li>A field the mapping does not have (and {@code _index}) adds no key.</li>
+     * </ul>
+     *
+     * The builder already keeps one boost per name written twice (the last),
+     * as stock's does.
      */
-    private List<Weighted> weightedColumns(MultiMatchQueryBuilder mm) {
-        List<Weighted> out = new ArrayList<>();
-        // No fields: the index's default ones, as the match reads them.
+    private Map<String, Float> resolvedFields(MultiMatchQueryBuilder mm) {
+        boolean byDefault = mm.fields().isEmpty();
+        Map<String, Float> out = new LinkedHashMap<>();
         for (Map.Entry<String, Float> named : weighted(mm.fields()).entrySet()) {
-            for (String f : searchedFields(List.of(named.getKey()), mm.fields().isEmpty())) {
+            float weight = named.getValue() == null ? 1f : named.getValue();
+            List<String> reached = isPattern(named.getKey()) ? matching(named.getKey(), byDefault) : List.of(named.getKey());
+            Map<String, Float> one = new LinkedHashMap<>();
+            for (String f : reached) {
                 Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
                 if (c == null) {
                     continue;
                 }
-                int at = -1;
-                for (int i = 0; i < out.size(); i++) {
-                    Column seen = out.get(i).column();
-                    if (seen.name().equals(c.name()) && seen.fts() == c.fts()) {
-                        at = i;
-                    }
-                }
-                if (at < 0) {
-                    out.add(new Weighted(c, named.getValue()));
-                } else {
-                    out.set(at, new Weighted(c, out.get(at).weight() * named.getValue()));
-                }
+                String field = fieldOfColumn(f, c);
+                one.merge(reached.contains(field) ? field : f, weight, (a, b) -> a * b);
             }
+            one.forEach((key, w) -> out.merge(key, w, (a, b) -> a * b));
         }
-        out.replaceAll(w -> new Weighted(w.column(), w.weight() * mm.boost()));
+        return out;
+    }
+
+    /**
+     * The field whose column {@code c}, read under the name {@code f}, is:
+     * the column's own field when that name reads this same column (so an
+     * alias gives its target), else {@code f} (a keyword multi-field such
+     * as {@code title.keyword} is a field of its own).
+     */
+    private String fieldOfColumn(String f, Column c) {
+        String own = keyOf(c.name());
+        return c.equals(cols.get(own)) ? own : f;
+    }
+
+    /**
+     * The columns the fields of {@code mm} search ({@link #resolvedFields}),
+     * each once, with the weight stock gives its score, times the query's
+     * boost. Stock scores each key's clause on its column and combines the
+     * clauses as a dis_max with the query's tie_breaker ({@link #tieBreaker}):
+     * the best plus tie_breaker times the others. Keys that read one column
+     * (a field and its alias named apart) all score that column's BM25
+     * times their weights, so their share of the dis_max is the column's
+     * BM25 times the greatest weight plus tie_breaker times the rest:
+     * exactly the weight given here, whatever the other columns score.
+     */
+    private List<Weighted> weightedColumns(MultiMatchQueryBuilder mm) {
+        float tieBreaker = tieBreaker(mm);
+        Map<String, Column> columns = new LinkedHashMap<>();
+        Map<String, List<Float>> weights = new LinkedHashMap<>();
+        for (Map.Entry<String, Float> key : resolvedFields(mm).entrySet()) {
+            Column c = column(key.getKey());
+            String id = c.name() + "|" + c.fts();
+            columns.putIfAbsent(id, c);
+            weights.computeIfAbsent(id, k -> new ArrayList<>()).add(key.getValue());
+        }
+        List<Weighted> out = new ArrayList<>();
+        for (Map.Entry<String, Column> c : columns.entrySet()) {
+            List<Float> each = weights.get(c.getKey());
+            float best = Collections.max(each);
+            float sum = 0;
+            for (float w : each) {
+                sum += w;
+            }
+            out.add(new Weighted(c.getValue(), (best + tieBreaker * (sum - best)) * mm.boost()));
+        }
         return out;
     }
 
@@ -1516,6 +1613,13 @@ final class InfinoQueryTranslator {
     /** Scores a should clause; false when the table cannot score it as stock does. */
     private boolean scoreOptional(QueryBuilder qb, List<Bonus> bonuses, List<TextClause> texts) {
         Double w = constantScore(qb);
+        if (w != null && w == 0) {
+            // It adds 0 where it matches: no bonus to read. Every hit still
+            // scores what the clause adds, so a bool whose one scoring clause
+            // this is scores 0 (scoring), not 1.
+            constantScored = true;
+            return true;
+        }
         if (w != null) {
             String p = predicate(qb, false);
             if (p == null) {
@@ -2087,16 +2191,16 @@ final class InfinoQueryTranslator {
         if (scoresZero(qb)) {
             filtering++;
             try {
-                return predicateOf(qb, positive);
+                return translatePredicate(qb, positive);
             } finally {
                 filtering--;
             }
         }
-        return predicateOf(qb, positive);
+        return translatePredicate(qb, positive);
     }
 
     /** {@link #predicate}, the clause's weight aside. */
-    private String predicateOf(QueryBuilder qb, boolean positive) {
+    private String translatePredicate(QueryBuilder qb, boolean positive) {
         if (qb == null || qb instanceof MatchAllQueryBuilder) {
             return ALL;
         }
@@ -4310,30 +4414,14 @@ final class InfinoQueryTranslator {
         List<String> out = new ArrayList<>();
         List<Column> seen = new ArrayList<>();
         for (String f : named) {
-            // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
-            if (!org.opensearch.common.regex.Regex.isSimpleMatchPattern(f)) {
+            if (!isPattern(f)) {
                 if (!out.contains(f)) {
                     out.add(f);
                 }
                 continue;
             }
-            boolean every = ALL_FIELDS.equals(f);
-            for (String sub : InfinoNative.multiFields(table)) {
-                if (!every && !byDefault && !cols.containsKey(sub) && org.opensearch.common.regex.Regex.simpleMatch(f, sub)) {
-                    refuseColumnless(sub);
-                }
-            }
-            for (Map.Entry<String, Column> entry : cols.entrySet()) {
-                String key = entry.getKey();
-                Column c = entry.getValue();
-                if (RESERVED_COLUMNS.contains(c.name())
-                    || c.isList()
-                    || c.vector()
-                    || (c.masked() && !trusted)
-                    || (every && key.startsWith(METADATA_PREFIX))
-                    || !org.opensearch.common.regex.Regex.simpleMatch(f, key)) {
-                    continue;
-                }
+            for (String key : matching(f, byDefault)) {
+                Column c = cols.get(key);
                 // An alias reads its field's column as the field does: the same field.
                 boolean again = seen.stream().anyMatch(s -> s.name().equals(c.name()) && s.fts() == c.fts());
                 if (!again && !out.contains(key)) {
@@ -4341,6 +4429,46 @@ final class InfinoQueryTranslator {
                     out.add(key);
                 }
             }
+        }
+        return out;
+    }
+
+    /** Whether {@code f} is a field pattern ({@code ti*}, {@code *}) rather than a name. */
+    private static boolean isPattern(String f) {
+        // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
+        return org.opensearch.common.regex.Regex.isSimpleMatchPattern(f);
+    }
+
+    /**
+     * Every field the pattern {@code f} matches, by each name the table
+     * reads it under, as stock's {@code simpleMatchToIndexNames} lists them:
+     * a field and an alias of it both, and a keyword multi-field. Left out,
+     * as {@link #searchedFields} says: the table's own columns, a list
+     * column, a vector field, a field masked for the user, and under
+     * {@code *} the metadata fields. A multi-field the table keeps no column
+     * of is refused, unless {@code f} is {@code *} or one of the index's
+     * default fields ({@code byDefault}).
+     */
+    private List<String> matching(String f, boolean byDefault) {
+        boolean every = ALL_FIELDS.equals(f);
+        for (String sub : InfinoNative.multiFields(table)) {
+            if (!every && !byDefault && !cols.containsKey(sub) && org.opensearch.common.regex.Regex.simpleMatch(f, sub)) {
+                refuseColumnless(sub);
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, Column> entry : cols.entrySet()) {
+            String key = entry.getKey();
+            Column c = entry.getValue();
+            if (RESERVED_COLUMNS.contains(c.name())
+                || c.isList()
+                || c.vector()
+                || (c.masked() && !trusted)
+                || (every && key.startsWith(METADATA_PREFIX))
+                || !org.opensearch.common.regex.Regex.simpleMatch(f, key)) {
+                continue;
+            }
+            out.add(key);
         }
         return out;
     }

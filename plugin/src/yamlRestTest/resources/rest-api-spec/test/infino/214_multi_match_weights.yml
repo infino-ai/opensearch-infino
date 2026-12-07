@@ -690,3 +690,1180 @@
   - match: { hits.hits.2._id: "d1" }
   - gt: { hits.hits.2._score: 0.3537 }
   - lt: { hits.hits.2._score: 0.3557 }
+
+---
+"A field and its alias weigh as stock keys them, beside a Lucene twin":
+  # t is an alias of title. Named apart, title^2 and t^3 are two of stock's
+  # clauses on one column: the best (3) under best_fields, the sum (5) under
+  # most_fields. t* matches title and t, so stock weighs title by its boost
+  # twice (2 x 2), and title^2 beside t*^3 weighs 2 x 3 x 3.
+  - do:
+      indices.create:
+        index: mma_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text"}, "body": {"type": "text"}, "t": {"type": "alias", "path": "title"}}}
+  - do:
+      indices.create:
+        index: mma_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text"}, "body": {"type": "text"}, "t": {"type": "alias", "path": "title"}}}
+  - do:
+      indices.create:
+        index: mma_default
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text"}, "body": {"type": "text"}, "t": {"type": "alias", "path": "title"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: mma_luc
+        body:
+          - index: { _id: "a1" }
+          - {"title": "disk", "body": "error on the old disk"}
+          - index: { _id: "a2" }
+          - {"title": "disk error", "body": "fan noise"}
+          - index: { _id: "a3" }
+          - {"title": "cpu", "body": "disk error disk"}
+          - index: { _id: "a4" }
+          - {"title": "error report", "body": "error log"}
+          - index: { _id: "a5" }
+          - {"title": "fan", "body": "noise"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mma_proxy
+        body:
+          - index: { _id: "a1" }
+          - {"title": "disk", "body": "error on the old disk"}
+          - index: { _id: "a2" }
+          - {"title": "disk error", "body": "fan noise"}
+          - index: { _id: "a3" }
+          - {"title": "cpu", "body": "disk error disk"}
+          - index: { _id: "a4" }
+          - {"title": "error report", "body": "error log"}
+          - index: { _id: "a5" }
+          - {"title": "fan", "body": "noise"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mma_default
+        body:
+          - index: { _id: "a1" }
+          - {"title": "disk", "body": "error on the old disk"}
+          - index: { _id: "a2" }
+          - {"title": "disk error", "body": "fan noise"}
+          - index: { _id: "a3" }
+          - {"title": "cpu", "body": "disk error disk"}
+          - index: { _id: "a4" }
+          - {"title": "error report", "body": "error log"}
+          - index: { _id: "a5" }
+          - {"title": "fan", "body": "noise"}
+  - match: { errors: false }
+  # title^2 and its alias t^3, best_fields: stock gives a2 2.0314744, a1 1.3518267, a4 1.0157372, a3 0.7549663.
+  - do:
+      search:
+        index: mma_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.0305 }
+  - lt: { hits.hits.0._score: 2.0325 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.3508 }
+  - lt: { hits.hits.1._score: 1.3528 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.0147 }
+  - lt: { hits.hits.2._score: 1.0167 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.0305 }
+  - lt: { hits.hits.0._score: 2.0325 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.3508 }
+  - lt: { hits.hits.1._score: 1.3528 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.0147 }
+  - lt: { hits.hits.2._score: 1.0167 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.0305 }
+  - lt: { hits.hits.0._score: 2.0325 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.3508 }
+  - lt: { hits.hits.1._score: 1.3528 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.0147 }
+  - lt: { hits.hits.2._score: 1.0167 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  # title^2 and its alias t^3, most_fields: stock gives a2 3.3857908, a1 2.719746, a4 1.9634342, a3 0.7549663.
+  - do:
+      search:
+        index: mma_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 3.3848 }
+  - lt: { hits.hits.0._score: 3.3868 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 2.7187 }
+  - lt: { hits.hits.1._score: 2.7207 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.9624 }
+  - lt: { hits.hits.2._score: 1.9644 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 3.3848 }
+  - lt: { hits.hits.0._score: 3.3868 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 2.7187 }
+  - lt: { hits.hits.1._score: 2.7207 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.9624 }
+  - lt: { hits.hits.2._score: 1.9644 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t^3", "body"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 3.3848 }
+  - lt: { hits.hits.0._score: 3.3868 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 2.7187 }
+  - lt: { hits.hits.1._score: 2.7207 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.9624 }
+  - lt: { hits.hits.2._score: 1.9644 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  # t*^2 matching title and its alias: stock gives a2 2.7086325, a1 1.8024355, a4 1.3543162, a3 0.7549663.
+  - do:
+      search:
+        index: mma_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["t*^2", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.7076 }
+  - lt: { hits.hits.0._score: 2.7096 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.8014 }
+  - lt: { hits.hits.1._score: 1.8034 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.3533 }
+  - lt: { hits.hits.2._score: 1.3553 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["t*^2", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.7076 }
+  - lt: { hits.hits.0._score: 2.7096 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.8014 }
+  - lt: { hits.hits.1._score: 1.8034 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.3533 }
+  - lt: { hits.hits.2._score: 1.3553 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["t*^2", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 2.7076 }
+  - lt: { hits.hits.0._score: 2.7096 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 1.8014 }
+  - lt: { hits.hits.1._score: 1.8034 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 1.3533 }
+  - lt: { hits.hits.2._score: 1.3553 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  # title^2 beside t*^3: stock gives a2 12.188847, a1 8.11096, a4 6.0944233, a3 0.7549663.
+  - do:
+      search:
+        index: mma_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t*^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 12.1878 }
+  - lt: { hits.hits.0._score: 12.1898 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 8.1100 }
+  - lt: { hits.hits.1._score: 8.1120 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 6.0934 }
+  - lt: { hits.hits.2._score: 6.0954 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t*^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 12.1878 }
+  - lt: { hits.hits.0._score: 12.1898 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 8.1100 }
+  - lt: { hits.hits.1._score: 8.1120 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 6.0934 }
+  - lt: { hits.hits.2._score: 6.0954 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+  - do:
+      search:
+        index: mma_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^2", "t*^3", "body"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "a2" }
+  - gt: { hits.hits.0._score: 12.1878 }
+  - lt: { hits.hits.0._score: 12.1898 }
+  - match: { hits.hits.1._id: "a1" }
+  - gt: { hits.hits.1._score: 8.1100 }
+  - lt: { hits.hits.1._score: 8.1120 }
+  - match: { hits.hits.2._id: "a4" }
+  - gt: { hits.hits.2._score: 6.0934 }
+  - lt: { hits.hits.2._score: 6.0954 }
+  - match: { hits.hits.3._id: "a3" }
+  - gt: { hits.hits.3._score: 0.7540 }
+  - lt: { hits.hits.3._score: 0.7560 }
+
+---
+"Weights of 0 and a keyword multi-field rank as a Lucene twin ranks them":
+  # title has a keyword multi-field; k6 has no body. A field weighing 0
+  # beside two ranked ones adds 0, a hit only it matches scores 0 (k6 too,
+  # with no body), and beside a terms clause such hits score the terms' 1.
+  # A terms or match_all query with boost 0 scores 0. ti* reaches title and
+  # title.keyword, whose whole value scores 1. With no fields, cross_fields
+  # reads every field, so the table refuses it where it would rank.
+  - do:
+      indices.create:
+        index: mmk_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}}, "body": {"type": "text"}, "note": {"type": "text"}, "tag": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: mmk_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}}, "body": {"type": "text"}, "note": {"type": "text"}, "tag": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: mmk_default
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"dynamic": "strict", "properties": {"title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}}, "body": {"type": "text"}, "note": {"type": "text"}, "tag": {"type": "keyword"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: mmk_luc
+        body:
+          - index: { _id: "k1" }
+          - {"title": "disk", "body": "error on the old disk", "note": "disk", "tag": "a"}
+          - index: { _id: "k2" }
+          - {"title": "disk error", "body": "fan noise", "note": "fan", "tag": "b"}
+          - index: { _id: "k3" }
+          - {"title": "cpu", "body": "disk error disk", "note": "error error", "tag": "a"}
+          - index: { _id: "k4" }
+          - {"title": "error report", "body": "error log", "note": "cpu", "tag": "b"}
+          - index: { _id: "k5" }
+          - {"title": "fan", "body": "noise", "note": "noise", "tag": "a"}
+          - index: { _id: "k6" }
+          - {"title": "disk error", "tag": "a"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmk_proxy
+        body:
+          - index: { _id: "k1" }
+          - {"title": "disk", "body": "error on the old disk", "note": "disk", "tag": "a"}
+          - index: { _id: "k2" }
+          - {"title": "disk error", "body": "fan noise", "note": "fan", "tag": "b"}
+          - index: { _id: "k3" }
+          - {"title": "cpu", "body": "disk error disk", "note": "error error", "tag": "a"}
+          - index: { _id: "k4" }
+          - {"title": "error report", "body": "error log", "note": "cpu", "tag": "b"}
+          - index: { _id: "k5" }
+          - {"title": "fan", "body": "noise", "note": "noise", "tag": "a"}
+          - index: { _id: "k6" }
+          - {"title": "disk error", "tag": "a"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: mmk_default
+        body:
+          - index: { _id: "k1" }
+          - {"title": "disk", "body": "error on the old disk", "note": "disk", "tag": "a"}
+          - index: { _id: "k2" }
+          - {"title": "disk error", "body": "fan noise", "note": "fan", "tag": "b"}
+          - index: { _id: "k3" }
+          - {"title": "cpu", "body": "disk error disk", "note": "error error", "tag": "a"}
+          - index: { _id: "k4" }
+          - {"title": "error report", "body": "error log", "note": "cpu", "tag": "b"}
+          - index: { _id: "k5" }
+          - {"title": "fan", "body": "noise", "note": "noise", "tag": "a"}
+          - index: { _id: "k6" }
+          - {"title": "disk error", "tag": "a"}
+  - match: { errors: false }
+  # title^0 beside two text fields, best_fields: stock gives k3 0.7549663, k1 0.67624116, k4 0.2705388, k2 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.6752 }
+  - lt: { hits.hits.1._score: 0.6772 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.6752 }
+  - lt: { hits.hits.1._score: 0.6772 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.6752 }
+  - lt: { hits.hits.1._score: 0.6772 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # title^0 beside two text fields, most_fields: stock gives k3 1.484595, k1 1.1429429, k4 0.2705388, k2 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.4836 }
+  - lt: { hits.hits.0._score: 1.4856 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.1419 }
+  - lt: { hits.hits.1._score: 1.1439 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.4836 }
+  - lt: { hits.hits.0._score: 1.4856 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.1419 }
+  - lt: { hits.hits.1._score: 1.1439 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body", "note"], "type": "most_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.4836 }
+  - lt: { hits.hits.0._score: 1.4856 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.1419 }
+  - lt: { hits.hits.1._score: 1.1439 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # title^0 beside body, a hit with no body: stock gives k3 0.7549663, k1 0.46670175, k4 0.2705388, k2 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # *^0 times body's 1 is 0: stock gives k1 0.0, k2 0.0, k3 0.0, k4 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # title^0 beside an unmapped field: stock gives k1 0.0, k2 0.0, k4 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "nosuch"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "nosuch"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "nosuch"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  # a multi_match with title^0 in must beside terms: stock gives k3 1.7549663, k1 1.4667017, k4 1.2705388, k2 1.0, k6 1.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}, {"terms": {"tag": ["a", "b"]}}]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.7540 }
+  - lt: { hits.hits.0._score: 1.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.4657 }
+  - lt: { hits.hits.1._score: 1.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 1.2695 }
+  - lt: { hits.hits.2._score: 1.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 1.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 1.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}, {"terms": {"tag": ["a", "b"]}}]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.7540 }
+  - lt: { hits.hits.0._score: 1.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.4657 }
+  - lt: { hits.hits.1._score: 1.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 1.2695 }
+  - lt: { hits.hits.2._score: 1.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 1.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 1.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}, {"terms": {"tag": ["a", "b"]}}]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 1.7540 }
+  - lt: { hits.hits.0._score: 1.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 1.4657 }
+  - lt: { hits.hits.1._score: 1.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 1.2695 }
+  - lt: { hits.hits.2._score: 1.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 1.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 1.0 }
+  # a multi_match whose fields all weigh 0 in must beside terms: stock gives k1 1.0, k3 1.0, k6 1.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body^0"]}}, {"terms": {"tag": ["a"]}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k6" }
+  - match: { hits.hits.2._score: 1.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body^0"]}}, {"terms": {"tag": ["a"]}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k6" }
+  - match: { hits.hits.2._score: 1.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"bool": {"must": [{"multi_match": {"query": "disk error", "fields": ["title^0", "body^0"]}}, {"terms": {"tag": ["a"]}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k6" }
+  - match: { hits.hits.2._score: 1.0 }
+  # terms with boost 0: stock gives k1 0.0, k3 0.0, k5 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"terms": {"tag": ["a"], "boost": 0}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k5" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"terms": {"tag": ["a"], "boost": 0}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k5" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"terms": {"tag": ["a"], "boost": 0}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k3" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k5" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  # match_all with boost 0: stock gives k1 0.0, k2 0.0, k3 0.0, k4 0.0, k5 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"match_all": {"boost": 0}}}
+  - match: { hits.total.value: 6 }
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k5" }
+  - match: { hits.hits.4._score: 0.0 }
+  - match: { hits.hits.5._id: "k6" }
+  - match: { hits.hits.5._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"match_all": {"boost": 0}}}
+  - match: { hits.total.value: 6 }
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k5" }
+  - match: { hits.hits.4._score: 0.0 }
+  - match: { hits.hits.5._id: "k6" }
+  - match: { hits.hits.5._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"match_all": {"boost": 0}}}
+  - match: { hits.total.value: 6 }
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k3" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k4" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k5" }
+  - match: { hits.hits.4._score: 0.0 }
+  - match: { hits.hits.5._id: "k6" }
+  - match: { hits.hits.5._score: 0.0 }
+  # a bool whose one should has boost 0: stock gives k1 0.0, k2 0.0, k4 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": {"query": "disk error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": {"query": "disk error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": {"query": "disk error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k1" }
+  - match: { hits.hits.0._score: 0.0 }
+  - match: { hits.hits.1._id: "k2" }
+  - match: { hits.hits.1._score: 0.0 }
+  - match: { hits.hits.2._id: "k4" }
+  - match: { hits.hits.2._score: 0.0 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  # a should with boost 0 beside a ranked must: stock gives k3 0.7549663, k1 0.46670175, k4 0.2705388.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"bool": {"must": [{"match": {"body": "disk error"}}], "should": [{"match": {"title": {"query": "error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"bool": {"must": [{"match": {"body": "disk error"}}], "should": [{"match": {"title": {"query": "error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"bool": {"must": [{"match": {"body": "disk error"}}], "should": [{"match": {"title": {"query": "error", "boost": 0}}}]}}}
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  # ti* over title and title.keyword, best_fields: stock gives k2 1.0, k6 1.0, k1 0.3648143, k4 0.2772589.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k6" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k6" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"]}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k6" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  # ti* over title and title.keyword, most_fields: stock gives k2 1.5545177, k6 1.5545177, k1 0.3648143, k4 0.2772589.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - gt: { hits.hits.0._score: 1.5535 }
+  - lt: { hits.hits.0._score: 1.5555 }
+  - match: { hits.hits.1._id: "k6" }
+  - gt: { hits.hits.1._score: 1.5535 }
+  - lt: { hits.hits.1._score: 1.5555 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - gt: { hits.hits.0._score: 1.5535 }
+  - lt: { hits.hits.0._score: 1.5555 }
+  - match: { hits.hits.1._id: "k6" }
+  - gt: { hits.hits.1._score: 1.5535 }
+  - lt: { hits.hits.1._score: 1.5555 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*"], "type": "most_fields"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - gt: { hits.hits.0._score: 1.5535 }
+  - lt: { hits.hits.0._score: 1.5555 }
+  - match: { hits.hits.1._id: "k6" }
+  - gt: { hits.hits.1._score: 1.5535 }
+  - lt: { hits.hits.1._score: 1.5555 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.3638 }
+  - lt: { hits.hits.2._score: 0.3658 }
+  - match: { hits.hits.3._id: "k4" }
+  - gt: { hits.hits.3._score: 0.2763 }
+  - lt: { hits.hits.3._score: 0.2783 }
+  # ti*^0 beside body: stock gives k3 0.7549663, k1 0.46670175, k4 0.2705388, k2 0.0, k6 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "fields": ["ti*^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k2" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k6" }
+  - match: { hits.hits.4._score: 0.0 }
+  # no fields, cross_fields, operator and: stock gives k2 1.0, k6 1.0, k1 0.5426558, k3 0.40283605.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields", "operator": "and"}}}
+  - match: { hits.total.value: 4 }
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._id: "k2" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k6" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.5417 }
+  - lt: { hits.hits.2._score: 0.5437 }
+  - match: { hits.hits.3._id: "k3" }
+  - gt: { hits.hits.3._score: 0.4018 }
+  - lt: { hits.hits.3._score: 0.4038 }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields", "operator": "and"}}}
+  - match: { error.root_cause.0.reason: "/.*multi_match.of.type..cross_fields..on..body,.note,.title..is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields", "operator": "and"}}}
+  - match: { error.root_cause.0.reason: "/.*multi_match.of.type..cross_fields..on..body,.note,.title..is.not.served.*/" }
+  # no fields, cross_fields: stock gives k2 1.0, k6 1.0, k1 0.5426558, k3 0.40283605, k4 0.2772589.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields"}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k2" }
+  - match: { hits.hits.0._score: 1.0 }
+  - match: { hits.hits.1._id: "k6" }
+  - match: { hits.hits.1._score: 1.0 }
+  - match: { hits.hits.2._id: "k1" }
+  - gt: { hits.hits.2._score: 0.5417 }
+  - lt: { hits.hits.2._score: 0.5437 }
+  - match: { hits.hits.3._id: "k3" }
+  - gt: { hits.hits.3._score: 0.4018 }
+  - lt: { hits.hits.3._score: 0.4038 }
+  - match: { hits.hits.4._id: "k4" }
+  - gt: { hits.hits.4._score: 0.2763 }
+  - lt: { hits.hits.4._score: 0.2783 }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields"}}}
+  - match: { error.root_cause.0.reason: "/.*multi_match.of.type..cross_fields..on..body,.note,.title..is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_default
+        body: {"size": 10, "query": {"multi_match": {"query": "disk error", "type": "cross_fields"}}}
+  - match: { error.root_cause.0.reason: "/.*multi_match.of.type..cross_fields..on..body,.note,.title..is.not.served.*/" }
+  # title^0 beside body sorted by _score then tag: stock gives k3 0.7549663, k1 0.46670175, k4 0.2705388, k6 0.0, k2 0.0.
+  - do:
+      search:
+        index: mmk_luc
+        body: {"size": 10, "sort": ["_score", "tag"], "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { hits.total.value: 5 }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: "k3" }
+  - gt: { hits.hits.0._score: 0.7540 }
+  - lt: { hits.hits.0._score: 0.7560 }
+  - match: { hits.hits.1._id: "k1" }
+  - gt: { hits.hits.1._score: 0.4657 }
+  - lt: { hits.hits.1._score: 0.4677 }
+  - match: { hits.hits.2._id: "k4" }
+  - gt: { hits.hits.2._score: 0.2695 }
+  - lt: { hits.hits.2._score: 0.2715 }
+  - match: { hits.hits.3._id: "k6" }
+  - match: { hits.hits.3._score: 0.0 }
+  - match: { hits.hits.4._id: "k2" }
+  - match: { hits.hits.4._score: 0.0 }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_proxy
+        body: {"size": 10, "sort": ["_score", "tag"], "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { error.root_cause.0.reason: "/.*a.sort.mixing._score.with.a.field.is.not.served.for.a.query.ranked.across.several.text.fields.*/" }
+  - do:
+      catch: bad_request
+      search:
+        index: mmk_default
+        body: {"size": 10, "sort": ["_score", "tag"], "query": {"multi_match": {"query": "disk error", "fields": ["title^0", "body"]}}}
+  - match: { error.root_cause.0.reason: "/.*a.sort.mixing._score.with.a.field.is.not.served.for.a.query.ranked.across.several.text.fields.*/" }
