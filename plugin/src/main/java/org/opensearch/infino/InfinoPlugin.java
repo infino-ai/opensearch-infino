@@ -593,7 +593,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 long start = System.nanoTime();
                 int rc = InfinoNative.optimize(table, indexSettings);
                 long millis = (System.nanoTime() - start) / 1_000_000L;
-                if (rc != 0) {
+                if (rc == InfinoNative.OPTIMIZE_FENCED) {
+                    log.debug("[infino] optimize of {} skipped: another node writes the table and compacts it", table);
+                } else if (rc != 0) {
                     log.warn("[infino] optimize of {} returned {} after {} ms", table, rc, millis);
                 } else {
                     log.info("[infino] optimized {} in {} ms", table, millis);

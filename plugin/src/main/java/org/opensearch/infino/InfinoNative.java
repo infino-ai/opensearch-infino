@@ -480,6 +480,7 @@ public final class InfinoNative {
     public static final class InfinoException extends OpenSearchException {
         private final RestStatus status;
         private final boolean unavailable;
+        private final boolean fenced;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -490,18 +491,44 @@ public final class InfinoNative {
         }
 
         InfinoException(String message, RestStatus status, boolean unavailable) {
+            this(message, status, unavailable, false);
+        }
+
+        private InfinoException(String message, RestStatus status, boolean unavailable, boolean fenced) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
+            this.fenced = fenced;
         }
 
         /**
          * {@code message} with the status of the bridge's error object
          * {@code error}, else {@code fallback}, and its {@code unavailable}
-         * mark.
+         * and {@code fenced} marks. A fenced commit is answered 503.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
-            return new InfinoException(message, statusOf(error, fallback), Boolean.TRUE.equals(error.get("unavailable")));
+            boolean fenced = Boolean.TRUE.equals(error.get("fenced"));
+            return new InfinoException(
+                message,
+                fenced ? RestStatus.SERVICE_UNAVAILABLE : statusOf(error, fallback),
+                Boolean.TRUE.equals(error.get("unavailable")),
+                fenced
+            );
+        }
+
+        /** A write the table refused because another node has taken over its writes ({@link InfinoFence}). */
+        static InfinoException fenced(String message) {
+            return new InfinoException(message, RestStatus.SERVICE_UNAVAILABLE, false, true);
+        }
+
+        /**
+         * Whether the table refused the call because another node has taken
+         * over its writes ({@link InfinoFence}): this node no longer writes
+         * the table, and nothing of the call was committed. Not retried
+         * here: every later try is refused the same way.
+         */
+        public boolean fenced() {
+            return fenced;
         }
 
         /**
@@ -1565,6 +1592,41 @@ public final class InfinoNative {
         }
     }
 
+    /** What {@link #optimize} returns when another node took over the table's writes ({@link InfinoFence}), and compacts it. */
+    static final int OPTIMIZE_FENCED = -3;
+
+    /**
+     * Take over {@code table}'s writes as the writer of {@code epoch} under
+     * {@code scope} ({@link InfinoFence}): the bridge commits no rows under
+     * this writer's first sequence number, past every number of the writers
+     * before it, and every later write of this node to the table carries the
+     * next number. From that commit on the table refuses every commit of an
+     * earlier writer, whatever it had in flight. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when a
+     * writer of a later epoch took the table over: this node is not its
+     * writer any more. A table the engine keeps no sequence for (in memory,
+     * or hosted) is taken over with nothing written.
+     */
+    public static void takeOver(String table, String scope, long epoch) {
+        init();
+        takeOrThrow(lib.infino_take_over(conn, table, scope, epoch));
+    }
+
+    /**
+     * Make sure this node still writes {@code table}: no later writer has
+     * committed to it since this node took it over. Asked before writes this
+     * node did not commit are answered (deletes of absent documents,
+     * conflicts): a node that was paused, or cut off, answers them from what
+     * it read of the table, which a later writer may have changed. Reads the
+     * table's latest commit and writes nothing. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when
+     * another node has taken the table over.
+     */
+    public static void checkWriter(String table) {
+        init();
+        takeOrThrow(lib.infino_check_writer(conn, table));
+    }
+
     // ---- documents ----
 
     /**
@@ -1901,6 +1963,8 @@ public final class InfinoNative {
     static final int DELETE_RATE_LIMITED = -3;
     /** What {@link #deleteOsids} returns for a delete the hosted service could not be reached for, or did not answer. */
     static final int DELETE_UNAVAILABLE = -4;
+    /** What {@link #deleteOsids} returns for a delete the table refused because another node took over its writes. */
+    static final int DELETE_FENCED = -5;
 
     /**
      * Why a delete of {@code ids} ids from {@code table} failed with the code
@@ -1920,6 +1984,7 @@ public final class InfinoNative {
                 RestStatus.SERVICE_UNAVAILABLE,
                 true
             );
+            case DELETE_FENCED -> InfinoException.fenced(what + " was refused: another node has taken over the table's writes");
             default -> new IllegalStateException(what + " returned " + rc);
         };
     }
