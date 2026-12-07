@@ -562,7 +562,9 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             assertNotNull(first.getKey() + ": " + r.statements(), leaf);
             assertTrue(first.getKey() + ": " + leaf, leaf.contains("(\"tag\", "));
             Map<String, Map<String, List<Long>>> got = threeLevels(r);
-            assertEquals(first.getKey(), Set.of("a", "b"), got.keySet());
+            // A shard keeps more than size buckets (its shard size), so c stays but for the include.
+            assertTrue(first.getKey() + ": " + got.keySet(), got.keySet().containsAll(Set.of("a", "b")));
+            assertEquals(first.getKey(), !first.getKey().equals("include"), got.containsKey("c"));
             for (String p : List.of("a", "b")) {
                 assertEquals(first.getKey(), WIDE_TAGS, got.get(p).size());
                 assertEquals(first.getKey(), List.of(7L % 3), got.get(p).get("t7"));
