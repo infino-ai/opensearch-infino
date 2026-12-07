@@ -2,7 +2,7 @@
 
 ![Status: beta](https://img.shields.io/badge/status-beta-yellow) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-An OpenSearch plugin that stores your indices in [Infino](https://github.com/infino-ai/infino) tables instead of Lucene. Infino is an Apache-2.0 retrieval engine, written in Rust, that keeps its tables on object storage and runs SQL, full-text and vector search over them. The documents live on storage you choose (a local disk, an S3 or GCS bucket, or a hosted Infino account), and OpenSearch's REST API, Dashboards, security plugin and cluster management work unchanged.
+An OpenSearch plugin that stores your indices in [Infino](https://github.com/infino-ai/infino) tables instead of Lucene. Infino is an Apache-2.0 retrieval engine, written in Rust, that keeps its tables on object storage and runs SQL, full-text and vector search over them. The documents live on storage you choose (a local disk, an S3, GCS or Azure bucket, or a hosted Infino account), and OpenSearch's REST API, Dashboards, security plugin and cluster management work unchanged.
 
 - **The same APIs.** Clients and Dashboards talk to the node through OpenSearch's own REST API. An index keeps its name, mapping, settings and aliases.
 - **One engine for every query.** Full-text search (BM25), vector search (kNN and hybrid) and SQL run on the same tables.
@@ -122,7 +122,7 @@ bin/opensearch-plugin install -b file:///path/infino-engine.zip
 |---|---|---|
 | In memory | nothing to set | Lost on restart; for trying things out. A single-node cluster only. |
 | On local disk | `-Dinfino.uri=file:///abs/path` | A single-node cluster, or a directory every node mounts (the same share on every node). A directory on each node's own disk is two storages, not one. |
-| In your bucket | `-Dinfino.uri=s3://bucket/prefix` or `gs://bucket/prefix` | Every node pointed at it serves the same tables. The node uses the machine's own identity: an EC2 instance role for S3, with the bucket in `us-east-1`, or the GCE service account (or the node user's gcloud application-default credentials) for GCS. Keys in environment variables are not read, and `az://` is not supported by the plugin yet. |
+| In your bucket | `-Dinfino.uri=s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix` with `-Dinfino.azure.account=<storage account>` | Every node pointed at it serves the same tables. The node uses the machine's own identity: an EC2 instance role for S3, with the bucket in `us-east-1`, the GCE service account (or the node user's gcloud application-default credentials) for GCS, or the Azure VM's managed identity (system-assigned, or a single user-assigned one), which needs a data role such as Storage Blob Data Contributor on the container; Azure account keys, SAS tokens and service principals are not supported. Keys in environment variables are not read. |
 | On an Infino account | `infino.platform.url` in `opensearch.yml`, the key in the keystore | The hosted service runs the engine and manages the tables. See [Hosted account](#hosted-account-and-stateless-nodes). |
 
 When both a URI and an account are set, the account is used. A key belongs to one platform: set `infino.platform.url` to the one that issued it.

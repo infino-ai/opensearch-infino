@@ -14,6 +14,7 @@ import com.sun.jna.Pointer;
 
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -307,6 +308,20 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertFalse(message, message.contains("s3cret"));
         assertTrue(message, message.contains("s3://***@host/bucket"));
         assertEquals("file:///data", InfinoNative.scrubbed(s3, "file:///data"));
+    }
+
+    /** A set Azure account reaches the bridge trimmed; an unset or blank one makes no call. */
+    public void testTheAzureAccountIsSentOnlyWhenSet() {
+        List<Object> sent = new ArrayList<>();
+        InfinoLib bridge = (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            sent.add(m.getName() + "=" + a[0]);
+            return null;
+        });
+        InfinoNative.nameAzureAccount(bridge, null);
+        InfinoNative.nameAzureAccount(bridge, " ");
+        assertEquals(List.of(), sent);
+        InfinoNative.nameAzureAccount(bridge, " acct ");
+        assertEquals(List.of("infino_set_azure_account=acct"), sent);
     }
 
     /**

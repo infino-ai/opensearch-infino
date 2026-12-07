@@ -10,7 +10,8 @@
 #                        in local/memory, where a trial account is asked from
 #   INFINO_DATABASE      cloud: the account's database (default: the cluster name)
 #   INFINO_URI           local: catalog URI (default file:///usr/share/opensearch/infino/data;
-#                        s3:// or gs:// also work; az:// is not supported yet)
+#                        s3://, gs:// and az://container/prefix also work)
+#   INFINO_AZURE_ACCOUNT local, az:// only: the storage account the container is in
 #   INFINO_LOG_LEVEL     optional: logger level for org.opensearch.infino (e.g. DEBUG)
 set -euo pipefail
 
@@ -47,6 +48,9 @@ case "$INFINO_STORAGE" in
     unset INFINO_API_KEY
     uri="${INFINO_URI:-file://$INFINO_DATA}"
     java_opts="$java_opts -Dinfino.uri=$uri"
+    if [ -n "${INFINO_AZURE_ACCOUNT:-}" ]; then
+      java_opts="$java_opts -Dinfino.azure.account=$INFINO_AZURE_ACCOUNT"
+    fi
     if [[ "$uri" == file://* ]]; then
       # The plugin's security policy grants file access by this property.
       INFINO_DATA="${uri#file://}"
