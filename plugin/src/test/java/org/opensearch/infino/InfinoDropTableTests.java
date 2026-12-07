@@ -35,10 +35,24 @@ public class InfinoDropTableTests extends OpenSearchTestCase {
         InfinoRequestCache.changed(TABLE);
         long before = InfinoRequestCache.generation(TABLE);
         InfinoRequestCache.dropped(TABLE);
-        assertEquals(0, InfinoRequestCache.generation(TABLE));
+        long unwritten = InfinoRequestCache.generation(TABLE);
+        assertNotEquals(before, unwritten);
         InfinoRequestCache.changed(TABLE);
         long after = InfinoRequestCache.generation(TABLE);
         assertTrue(before + " then " + after, after > before);
+        assertNotEquals(unwritten, after);
         InfinoRequestCache.dropped(TABLE);
+    }
+
+    /**
+     * The same holds for a table this node never wrote, as on a node that
+     * holds only a replica: its generation before the drop does not come
+     * back after it, though the table is still unwritten here.
+     */
+    public void testAnUnwrittenTableReadsANewGenerationAfterItsDrop() {
+        InfinoRequestCache.dropped(TABLE);
+        long before = InfinoRequestCache.generation(TABLE);
+        InfinoRequestCache.dropped(TABLE);
+        assertNotEquals(before, InfinoRequestCache.generation(TABLE));
     }
 }

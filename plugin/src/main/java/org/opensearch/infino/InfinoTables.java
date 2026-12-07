@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 
 /**
  * The table behind each Infino-backed index, declared from the index
@@ -118,14 +119,23 @@ public final class InfinoTables {
     /** The connection {@link #declared} was filled over, as {@link InfinoNative#opens} counts them. */
     private volatile long declaredOver = -1;
 
+    /** How many locks {@link #declaring} holds. */
+    private static final int DECLARING_STRIPES = 64;
+
     /**
-     * One lock per table, held while the table is declared. A declaration
-     * can wait on the hosted service, so it holds its own table's lock and
-     * never one every table shares: a service that does not answer holds
-     * back the declarations of that table alone, each until its own call
-     * gives up, and not every shard starting on the node one after another.
+     * The locks a table is declared under, one picked by its name
+     * ({@link #declaringLock}). A declaration can wait on the hosted service,
+     * so it holds one of many locks and never one every table shares: a
+     * service that does not answer holds back the declarations of the
+     * tables of that lock alone, each until its own call gives up, and not
+     * every shard starting on the node one after another. The locks are
+     * fixed, not one kept per table, so a dropped table leaves none behind,
+     * and a lock is never replaced while a declaration holds it, which
+     * would let a second declaration of the same table run at once. A
+     * declaration declares no other table while it holds its lock, so two
+     * tables sharing a lock cannot wait on each other.
      */
-    private final Map<String, Object> declaring = new ConcurrentHashMap<>();
+    private final Object[] declaring = Stream.generate(Object::new).limit(DECLARING_STRIPES).toArray();
 
     /** The live Infino-backed indices naming each table, as one cluster metadata holds them. */
     private record Naming(Metadata metadata, Map<String, List<IndexMetadata>> byTable) {}
@@ -395,7 +405,7 @@ public final class InfinoTables {
         if (last != null && last.covers(md)) {
             return table;
         }
-        synchronized (declaring.computeIfAbsent(table, t -> new Object())) {
+        synchronized (declaringLock(table)) {
             // Declaring opens the connection if none is open, which counts as one more.
             InfinoNative.init();
             long over = InfinoNative.opens();
@@ -523,6 +533,11 @@ public final class InfinoTables {
         }
     }
 
+    /** The lock {@code table} is declared under ({@link #declaring}). */
+    private Object declaringLock(String table) {
+        return declaring[Math.floorMod(table.hashCode(), declaring.length)];
+    }
+
     /** Note the table as declared from mapping {@code version}, as {@link #ensure} does once it has declared it; for tests. */
     void declaredForTest(String table, long version) {
         declared.put(table, new Declared(null, version));
@@ -537,11 +552,10 @@ public final class InfinoTables {
     /** The table is gone; a later index under the same name declares afresh. */
     public void forget(String table) {
         declared.remove(table);
-        declaring.remove(table);
     }
 
     /** Whether anything is kept for {@code table}; for tests. */
     boolean keepsAnythingFor(String table) {
-        return declared.containsKey(table) || declaring.containsKey(table);
+        return declared.containsKey(table);
     }
 }

@@ -84,6 +84,16 @@ final class InfinoRequestCache {
     private static final Map<String, Long> GENERATIONS = new ConcurrentHashMap<>();
     /** The last generation handed out ({@link #GENERATIONS}). */
     private static final AtomicLong LAST_GENERATION = new AtomicLong();
+    /**
+     * The generation of a table without one of its own ({@link #GENERATIONS}),
+     * moved at every drop ({@link #dropped}). A fixed value would come back for
+     * a table dropped and made again under its name that this node has not
+     * written yet, as on a node that holds only a replica: that node would
+     * serve the dropped table's kept response under the same key. Moving it
+     * at a drop also stops serving what was kept for other tables this node
+     * has not written, which a drop, being rare, can afford.
+     */
+    private static volatile long unwritten = 0;
     /** Moves when the connection is reopened elsewhere, which changes every table at once. */
     private static final AtomicLong CONNECTION = new AtomicLong();
     /**
@@ -123,11 +133,11 @@ final class InfinoRequestCache {
     /**
      * {@code table} was dropped: nothing read from it before now is served
      * again, and nothing is kept for it. A table without a generation reads
-     * as never written, and each response read from the dropped table was
-     * read under a generation of its own, which no write hands out again.
+     * {@link #unwritten}, which moves here to a number no table has had
+     * before, so no response read from the dropped table is served again.
      */
     static void dropped(String table) {
-        changed(table);
+        unwritten = LAST_GENERATION.incrementAndGet();
         GENERATIONS.remove(table);
         UNSETTLED.remove(table);
     }
@@ -192,10 +202,10 @@ final class InfinoRequestCache {
         }
     }
 
-    /** {@code table}'s generation ({@link #GENERATIONS}); 0 for a table this node has not written. */
+    /** {@code table}'s generation ({@link #GENERATIONS}); {@link #unwritten} for a table this node has not written. */
     static long generation(String table) {
         Long g = GENERATIONS.get(table);
-        return g == null ? 0 : g;
+        return g == null ? unwritten : g;
     }
 
     /**

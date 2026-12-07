@@ -49,6 +49,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** How long a test waits for a step that should take moments. */
     private static final long WAIT_SECONDS = 5;
+    /** How many times a test runs a narrow race between two threads. */
+    private static final int RACE_ROUNDS = 2_000;
 
     /** A bulk with no rows to append: it stages without the native bridge. */
     private static InfinoWriter.Waiter emptyBulk(ActionListener<BulkResponse> listener) {
@@ -82,26 +84,90 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
-     * A bulk that arrives while an append is running and the batch behind it
-     * is past its bound is refused with 429 at once. Before, the calling
-     * thread (a transport worker) waited for the append, without a timeout, so
-     * an append that never returned left the node reading no requests at all.
+     * A dropped table's batch goes at once when nothing is staged or running
+     * for it, and one whose append still runs goes when that append ends,
+     * unless a write was staged for the table since.
      */
-    /** A dropped table's batch goes once nothing is staged or running for it; one whose append still runs stays. */
     public void testADroppedTableKeepsNoBatch() {
-        AtomicInteger appendsStarted = new AtomicInteger();
-        InfinoWriter writer = new InfinoWriter(() -> task -> appendsStarted.incrementAndGet(), 0, Long.MAX_VALUE);
+        List<Runnable> appends = new ArrayList<>();
+        InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE);
         writer.readingLatestAs("idle", "a1");
         assertTrue(writer.keeps("idle"));
         writer.forget("idle");
         assertFalse(writer.keeps("idle"));
 
-        writer.submit("busy", emptyBulk(ActionListener.wrap(r -> fail("the stalled append answered"), e -> fail(e.toString()))));
-        assertEquals(1, appendsStarted.get());
-        writer.forget("busy");
-        assertTrue("an append still running keeps its batch", writer.keeps("busy"));
+        InfinoNative.useLib(noRowsBridge());
+        try {
+            writer.submit("busy", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+            assertEquals(1, appends.size());
+            writer.forget("busy");
+            assertTrue("an append still running keeps its batch", writer.keeps("busy"));
+            appends.remove(0).run();
+            assertFalse("the batch goes once its append ends", writer.keeps("busy"));
+
+            writer.submit("again", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+            writer.forget("again");
+            writer.submit("again", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+            assertEquals(1, appends.size());
+            appends.remove(0).run();
+            assertTrue("a write staged since the drop keeps the batch", writer.keeps("again"));
+        } finally {
+            InfinoNative.useLib(null);
+        }
     }
 
+    /**
+     * A bulk submitted while its table is dropped stages into the one batch
+     * the table has: never into a batch the drop just removed, beside which
+     * the next bulk would make a second batch and start a second append, past
+     * the limit of one. The race is narrow, so it is run many times.
+     */
+    public void testABulkRacingADropStagesIntoTheTablesOneBatch() throws Exception {
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            for (int round = 0; round < RACE_ROUNDS; round++) {
+                AtomicInteger appendsStarted = new AtomicInteger();
+                InfinoWriter writer = new InfinoWriter(() -> task -> appendsStarted.incrementAndGet(), 10, Long.MAX_VALUE, 1);
+                writer.readingLatestAs("t", "a1");
+                AtomicInteger ready = new AtomicInteger();
+                Future<?> racing = caller.submit(() -> {
+                    awaitBoth(ready);
+                    writer.submit("t", emptyBulk(pending()));
+                });
+                awaitBoth(ready);
+                writer.forget("t");
+                racing.get(WAIT_SECONDS, TimeUnit.SECONDS);
+                writer.submit("t", emptyBulk(pending()));
+                assertEquals("round " + round + ": appends started", 1, appendsStarted.get());
+            }
+        } finally {
+            caller.shutdownNow();
+        }
+    }
+
+    /** Count this thread in and wait, spinning, until both racing threads are, so they go on together. */
+    private static void awaitBoth(AtomicInteger ready) {
+        ready.incrementAndGet();
+        while (ready.get() < 2) {
+            Thread.onSpinWait();
+        }
+    }
+
+    /** A bridge that opens and answers nothing else, for appends with no rows to write. */
+    private static InfinoLib noRowsBridge() {
+        return (InfinoLib) Proxy.newProxyInstance(
+            InfinoLib.class.getClassLoader(),
+            new Class<?>[] { InfinoLib.class },
+            (proxy, method, args) -> "infino_open_with".equals(method.getName()) ? new Memory(1) : null
+        );
+    }
+
+    /**
+     * A bulk that arrives while an append is running and the batch behind it
+     * is past its bound is refused with 429 at once. Before, the calling
+     * thread (a transport worker) waited for the append, without a timeout, so
+     * an append that never returned left the node reading no requests at all.
+     */
     public void testABulkPastTheBoundWhileAnAppendRunsIsRefusedWith429() throws Exception {
         // Appends are handed to an executor that never runs them: the first
         // bulk's append stays running for the rest of the test, as a stalled
@@ -139,14 +205,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
      */
     public void testAnAppendRunsOnTheAppendPoolNotTheWritePool() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.appendPool(Settings.EMPTY));
-        // A bridge that opens and answers nothing else: the append has no rows to write.
-        InfinoNative.useLib(
-            (InfinoLib) Proxy.newProxyInstance(
-                InfinoLib.class.getClassLoader(),
-                new Class<?>[] { InfinoLib.class },
-                (proxy, method, args) -> "infino_open_with".equals(method.getName()) ? new Memory(1) : null
-            )
-        );
+        // The append has no rows to write.
+        InfinoNative.useLib(noRowsBridge());
         try {
             InfinoWriter writer = new InfinoWriter(threadPool);
             CompletableFuture<String> answeredOn = new CompletableFuture<>();
