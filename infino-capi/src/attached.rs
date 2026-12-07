@@ -84,14 +84,7 @@ pub(crate) fn narrow_cell_json(col: &dyn Array, r: usize) -> Option<String> {
             }
         )*};
     }
-    number!(
-        Int32Array,
-        UInt32Array,
-        Int16Array,
-        UInt16Array,
-        Int8Array,
-        UInt8Array
-    );
+    number!(Int32Array, UInt32Array, Int16Array, UInt16Array, Int8Array, UInt8Array);
     if let Some(a) = any.downcast_ref::<StringViewArray>() {
         return Some(json_str(a.value(r)));
     }
@@ -621,9 +614,7 @@ mod tests {
     #[test]
     fn documents_asked_for_by_id_are_asked_of_the_table_by_row_id() {
         let rewritten = |sql: &str| rewrite(sql, &columns_of).unwrap();
-        let listed = rewritten(
-            r#"SELECT osid, source FROM "plain" WHERE osid IN ('12', '34', 'x') LIMIT 10"#,
-        );
+        let listed = rewritten(r#"SELECT osid, source FROM "plain" WHERE osid IN ('12', '34', 'x') LIMIT 10"#);
         assert!(listed.contains(r#""_id" IN (12, 34)"#), "{listed}");
         assert!(!listed.contains("'12'"), "{listed}");
         let one = rewritten(r#"SELECT osid FROM "plain" AS p WHERE p."osid" = '7' AND "hits" > 1"#);
@@ -636,9 +627,7 @@ mod tests {
         let all_but = rewritten(r#"SELECT osid FROM "plain" WHERE osid NOT IN ('5')"#);
         assert!(all_but.contains(r#""_id" NOT IN (5)"#), "{all_but}");
         // Beside a table the plugin owns, whose ids are its own, nothing is changed.
-        let mixed = rewritten(
-            r#"SELECT p.osid FROM "plain" AS p JOIN "owned" AS o ON p.title = o.title WHERE o.osid = '9'"#,
-        );
+        let mixed = rewritten(r#"SELECT p.osid FROM "plain" AS p JOIN "owned" AS o ON p.title = o.title WHERE o.osid = '9'"#);
         assert!(mixed.contains("'9'"), "{mixed}");
     }
 
@@ -666,23 +655,15 @@ mod tests {
             assert!(reads_view_columns(viewed), "{viewed}");
         }
         // A column that only holds one of the names inside its own is the table's.
-        assert!(!reads_view_columns(
-            r#"SELECT "resource", "sources_n" FROM "plain""#
-        ));
+        assert!(!reads_view_columns(r#"SELECT "resource", "sources_n" FROM "plain""#));
     }
 
     #[test]
     fn the_types_only_an_outside_table_holds_are_read_back() {
         // As a sort value or an aggregation key: a number, a string, a
         // date as milliseconds.
-        assert_eq!(
-            narrow_cell_json(&Int32Array::from(vec![-7]), 0).as_deref(),
-            Some("-7")
-        );
-        assert_eq!(
-            narrow_cell_json(&UInt8Array::from(vec![7u8]), 0).as_deref(),
-            Some("7")
-        );
+        assert_eq!(narrow_cell_json(&Int32Array::from(vec![-7]), 0).as_deref(), Some("-7"));
+        assert_eq!(narrow_cell_json(&UInt8Array::from(vec![7u8]), 0).as_deref(), Some("7"));
         assert_eq!(
             narrow_cell_json(&StringViewArray::from(vec!["a\"b"]), 0).as_deref(),
             Some(r#""a\"b""#)
@@ -706,10 +687,7 @@ mod tests {
             value_json(&Date64Array::from(vec![1_746_662_400_000i64]), 0).as_deref(),
             Some(r#""2025-05-08T00:00:00.000Z""#)
         );
-        assert_eq!(
-            value_json(&Int16Array::from(vec![3i16]), 0).as_deref(),
-            Some("3")
-        );
+        assert_eq!(value_json(&Int16Array::from(vec![3i16]), 0).as_deref(), Some("3"));
     }
 
     #[test]
