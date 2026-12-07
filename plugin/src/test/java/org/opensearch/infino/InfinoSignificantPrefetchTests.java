@@ -13,6 +13,8 @@ import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
@@ -21,16 +23,24 @@ import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.heuristic.JLHScore;
 import org.opensearch.search.aggregations.bucket.terms.heuristic.ScriptHeuristic;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.function.ToDoubleFunction;
 
 /**
  * significant_terms read through the engine. A bucket's terms are all
@@ -61,6 +71,8 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     }
 
     private static final String TABLE = "significant_prefetch";
+    /** The tags under each first-level bucket in the wide nesting test: 600 pairs over two buckets. */
+    private static final int WIDE_TAGS = 300;
 
     @Override
     public void setUp() throws Exception {
@@ -162,7 +174,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     /** The shard keeps r2 and r1, the best by score, though c and m are the most frequent. */
     public void testAQueryKeepsItsBestTermsByScore() {
         rareButSignificant();
-        Run r = run(sig(2, 2, 1), new SearchSourceBuilder().query(new org.opensearch.index.query.TermQueryBuilder("p", "a")));
+        Run r = run(sig(2, 2, 1), new SearchSourceBuilder().query(new TermQueryBuilder("p", "a")));
         assertEquals(new TreeSet<>(List.of("r1", "r2")), keys(r.result()));
         assertEquals(r.foregrounds().toString(), 1, r.foregrounds().size());
         assertFalse(r.foregrounds().get(0), r.foregrounds().get(0).contains("LIMIT"));
@@ -175,7 +187,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         Run r = run(parent, new SearchSourceBuilder());
         assertEquals(r.foregrounds().toString(), 1, r.foregrounds().size());
         assertTrue(r.foregrounds().get(0), r.foregrounds().get(0).contains("AS p0"));
-        Map<String, TreeSet<String>> byParent = new java.util.HashMap<>();
+        Map<String, TreeSet<String>> byParent = new HashMap<>();
         for (StringTerms.Bucket b : ((StringTerms) r.result()).getBuckets()) {
             byParent.put(b.getKeyAsString(), keys(b.getAggregations().get("sig")));
         }
@@ -186,7 +198,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     /** min_doc_count is left to the reduction: r2, with 1 document, still takes the shard's one slot. */
     public void testMinDocCountDoesNotNarrowTheShard() {
         rareButSignificant();
-        Run r = run(sig(1, 1, 2), new SearchSourceBuilder().query(new org.opensearch.index.query.TermQueryBuilder("p", "a")));
+        Run r = run(sig(1, 1, 2), new SearchSourceBuilder().query(new TermQueryBuilder("p", "a")));
         assertEquals(new TreeSet<>(List.of("r2")), keys(r.result()));
         assertFalse(r.foregrounds().get(0), r.foregrounds().get(0).contains("HAVING"));
     }
@@ -197,11 +209,11 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
      */
     public void testShardMinDocCountAppliesAfterTheCut() {
         rareButSignificant();
-        SearchSourceBuilder a = new SearchSourceBuilder().query(new org.opensearch.index.query.TermQueryBuilder("p", "a"));
+        SearchSourceBuilder a = new SearchSourceBuilder().query(new TermQueryBuilder("p", "a"));
         Run r = run(sig(1, 1, 2).shardMinDocCount(2), a);
         assertEquals(new TreeSet<>(), keys(r.result()));
         assertFalse(r.foregrounds().get(0), r.foregrounds().get(0).contains("HAVING"));
-        Run two = run(sig(2, 2, 1).shardMinDocCount(2), new SearchSourceBuilder().query(new org.opensearch.index.query.TermQueryBuilder("p", "a")));
+        Run two = run(sig(2, 2, 1).shardMinDocCount(2), new SearchSourceBuilder().query(new TermQueryBuilder("p", "a")));
         assertEquals(new TreeSet<>(List.of("r1")), keys(two.result()));
     }
 
@@ -268,7 +280,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertTrue(logged, logged.contains("ROW_NUMBER()"));
         String sql = logged.substring("[infino] sql: ".length(), logged.lastIndexOf(" -> "));
         assertEquals(7 * 51, InfinoNative.sqlRows(sql).size());
-        assertEquals(bruteBest(docs, 25, java.util.Set.of("p0", "p1", "p2", "p3", "p4", "p5", "p6")), shardBest(r));
+        assertEquals(bruteBest(docs, 25, Set.of("p0", "p1", "p2", "p3", "p4", "p5", "p6")), shardBest(r));
     }
 
     /**
@@ -296,7 +308,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertFalse(full, full.contains("ROW_NUMBER()"));
         assertTrue(full, full.contains("= 'a'"));
         assertFalse(full, full.contains("= 'b'"));
-        assertEquals(bruteBest(docs, 25, java.util.Set.of("a", "b")), shardBest(r));
+        assertEquals(bruteBest(docs, 25, Set.of("a", "b")), shardBest(r));
     }
 
     /** Three parents of 30, 20 and 10 documents, each with its own and shared tags. */
@@ -323,7 +335,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         String fg = significantForeground(r);
         assertTrue(fg, fg.contains("IS NOT NULL GROUP BY 1, 2"));
         assertFalse(fg, fg.contains("'a'"));
-        assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b", "c")), shardBest(r));
+        assertEquals(bruteBest(docs, 3, Set.of("a", "b", "c")), shardBest(r));
     }
 
     /** The parent level kept 2 of its 3 groups: the foreground names the 2. */
@@ -334,7 +346,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         // The kept keys are one list, however many there are.
         assertTrue(fg, fg.contains(" IN ('a', 'b')"));
         assertFalse(fg, fg.contains("'c'"));
-        assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
+        assertEquals(bruteBest(docs, 3, Set.of("a", "b")), shardBest(r));
     }
 
     /**
@@ -352,14 +364,14 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         Run r = run(parent, new SearchSourceBuilder());
         String fg = significantForeground(r);
         assertTrue(fg, fg.contains(" IN ('a', 'b')"));
-        assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
+        assertEquals(bruteBest(docs, 3, Set.of("a", "b")), shardBest(r));
     }
 
     /**
      * Two terms levels keep (a, x) and (b, y); the third level is read under
-     * those pairs. Each parent key gets its own list beside the pairs, so the
-     * engine can skip a file holding only (a, zz) and (b, zz): tag zz is in
-     * no kept pair, though a and b are.
+     * those pairs. Each parent key gets its own list beside the pairs, which
+     * the engine can skip files by: tag zz is in no kept pair, though a and b
+     * are, so it is in no list.
      */
     public void testEveryParentKeyIsListedBesideTheKeptPairs() {
         List<String> kept = new ArrayList<>();
@@ -381,82 +393,52 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                     .subAggregation(AggregationBuilders.terms("code").field("code").size(10).shardSize(10))
             );
         Run r = run(agg, new SearchSourceBuilder());
-        String leaf = null;
-        for (String s : r.statements()) {
-            if (s.contains(") IN ((")) {
-                leaf = s;
-            }
-        }
-        assertNotNull(r.statements().toString(), leaf);
+        String leaf = rowValueStatement(r);
         assertTrue(leaf, leaf.contains("\"p\" IN ('a', 'b')"));
         assertTrue(leaf, leaf.contains("\"tag\" IN ('x', 'y')"));
         assertTrue(leaf, leaf.contains("(\"p\", \"tag\") IN (('a', 'x'), ('b', 'y'))"));
         assertFalse(leaf, leaf.contains("'zz'"));
-        Map<String, Map<String, TreeSet<Long>>> got = new java.util.TreeMap<>();
-        for (StringTerms.Bucket pb : ((StringTerms) r.result()).getBuckets()) {
-            Map<String, TreeSet<Long>> byTag = new java.util.TreeMap<>();
-            for (StringTerms.Bucket tb : ((StringTerms) pb.getAggregations().get("tag")).getBuckets()) {
-                TreeSet<Long> codes = new TreeSet<>();
-                for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) tb
-                    .getAggregations()
-                    .get("code")).getBuckets()) {
-                    codes.add(cb.getKeyAsNumber().longValue());
-                }
-                byTag.put(tb.getKeyAsString(), codes);
-            }
-            got.put(pb.getKeyAsString(), byTag);
-        }
-        assertEquals(
-            Map.of("a", Map.of("x", new TreeSet<>(List.of(0L, 1L, 2L, 3L, 4L))), "b", Map.of("y", new TreeSet<>(List.of(10L, 11L, 12L, 13L, 14L)))),
-            got
-        );
+        assertEquals(Map.of("a", Map.of("x", List.of(0L, 1L, 2L, 3L, 4L)), "b", Map.of("y", List.of(10L, 11L, 12L, 13L, 14L))), threeLevels(r));
     }
 
     /**
-     * A parent level keyed by a computed expression, here the stand-in for a
-     * missing p: the engine's planner takes only columns and literals in a
-     * row value, so the kept pairs stay one equality chain per pair, and the
-     * buckets are those of the documents.
+     * A first level keyed by a computed expression, here the stand-in for a
+     * missing p: the planner takes only a column or a literal first in a row
+     * value, so the next level's column leads it, both sides reordered.
      */
-    public void testAComputedParentKeyKeepsItsPairsOutOfTheRowValueList() {
+    public void testAComputedFirstKeyIsLedByTheNextLevelsColumn() {
         indexSources(0, List.of("{\"p\":\"a\",\"tag\":\"x\",\"code\":1}", "{\"p\":\"b\",\"tag\":\"y\",\"code\":2}", "{\"tag\":\"z\",\"code\":4}"));
         AggregationBuilder agg = AggregationBuilders.terms("p")
             .field("p")
             .missing("missing")
             .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(AggregationBuilders.terms("code").field("code")));
         Run r = run(agg, new SearchSourceBuilder());
-        for (String s : r.statements()) {
-            assertFalse(s, s.contains(") IN (("));
-        }
+        String leaf = rowValueStatement(r);
+        assertTrue(leaf, leaf.contains("(\"tag\", COALESCE("));
+        assertTrue(leaf, leaf.contains("('x', 'a')"));
         assertEquals(Map.of("a", Map.of("x", List.of(1L)), "b", Map.of("y", List.of(2L)), "missing", Map.of("z", List.of(4L))), threeLevels(r));
     }
 
     /**
-     * A negative parent key is no literal to the engine's planner but a
-     * negation, so a pair it leads stays an equality chain; a pair led by a
-     * key that is a literal stays in the row-value list.
+     * A negative number is a negation to the planner, not a literal, so a
+     * long first level does not lead the row value: the keyword level under
+     * it does, and every pair, the negative one too, is in the list.
      */
-    public void testANegativeLeadingKeyKeepsItsPairOutOfTheRowValueList() {
+    public void testANegativeFirstKeyIsLedByAKeywordLevel() {
         indexSources(0, List.of("{\"p\":\"a\",\"tag\":\"x\",\"code\":-3}", "{\"p\":\"b\",\"tag\":\"y\",\"code\":2}", "{\"p\":\"c\",\"tag\":\"z\",\"code\":5}"));
         AggregationBuilder agg = AggregationBuilders.terms("code")
             .field("code")
             .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(AggregationBuilders.terms("p").field("p")));
         Run r = run(agg, new SearchSourceBuilder());
-        String leaf = null;
-        for (String s : r.statements()) {
-            if (s.contains(") IN ((")) {
-                leaf = s;
-            }
-        }
-        assertNotNull(r.statements().toString(), leaf);
-        assertTrue(leaf, leaf.contains("(\"code\", \"tag\") IN ((2, 'y'), (5, 'z'))"));
-        assertFalse(leaf, leaf.contains("(-3, 'x')"));
-        Map<String, Map<String, List<Object>>> got = new java.util.TreeMap<>();
-        for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) r.result())
-            .getBuckets()) {
-            Map<String, List<Object>> byTag = new java.util.TreeMap<>();
+        String leaf = rowValueStatement(r);
+        assertTrue(leaf, leaf.contains("(\"tag\", \"code\") IN (("));
+        assertTrue(leaf, leaf.contains("('x', -3)"));
+        assertFalse(leaf, leaf.contains("\"code\" = -3 AND"));
+        Map<String, Map<String, List<String>>> got = new TreeMap<>();
+        for (Terms.Bucket cb : ((Terms) r.result()).getBuckets()) {
+            Map<String, List<String>> byTag = new TreeMap<>();
             for (StringTerms.Bucket tb : ((StringTerms) cb.getAggregations().get("tag")).getBuckets()) {
-                List<Object> ps = new ArrayList<>();
+                List<String> ps = new ArrayList<>();
                 for (StringTerms.Bucket pb : ((StringTerms) tb.getAggregations().get("p")).getBuckets()) {
                     ps.add(pb.getKeyAsString());
                 }
@@ -469,7 +451,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
 
     /**
      * 600 tag buckets under one p, the tag level keyed by its stand-in for a
-     * missing tag: the planner reads a row value by its first element, so a
+     * missing tag: the first level's column leads the row value, so the
      * computed key after it keeps the pairs in the list, where 600 equality
      * chains would pass the engine's limit on connectives.
      */
@@ -491,16 +473,10 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                     .subAggregation(AggregationBuilders.terms("code").field("code"))
             );
         Run r = run(agg, new SearchSourceBuilder());
-        String leaf = null;
-        for (String s : r.statements()) {
-            if (s.contains(") IN ((")) {
-                leaf = s;
-            }
-        }
-        assertNotNull(r.statements().toString(), leaf);
+        String leaf = rowValueStatement(r);
         assertTrue(leaf, leaf.contains("('a', 'missing')"));
         assertFalse(leaf, leaf.contains("\"p\" = 'a' AND"));
-        Map<String, List<Long>> want = new java.util.TreeMap<>();
+        Map<String, List<Long>> want = new TreeMap<>();
         for (int i = 0; i < 599; i++) {
             want.put("t" + i, List.of(1L));
         }
@@ -509,9 +485,9 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     }
 
     /**
-     * 600 negative code buckets under one p: a negative key after the first
-     * is no first element for the planner to refuse, so the pairs stay in the
-     * list rather than 600 equality chains.
+     * 600 negative code buckets under one p: the keyword level leads the row
+     * value, so the negative keys after it stay in the list rather than in
+     * 600 equality chains.
      */
     public void testWideNegativeSecondKeysKeepTheirPairsInTheRowValueList() {
         List<String> sources = new ArrayList<>();
@@ -529,43 +505,79 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                     .subAggregation(AggregationBuilders.terms("tag").field("tag"))
             );
         Run r = run(agg, new SearchSourceBuilder());
-        String leaf = null;
-        for (String s : r.statements()) {
-            if (s.contains(") IN ((")) {
-                leaf = s;
-            }
-        }
-        assertNotNull(r.statements().toString(), leaf);
+        String leaf = rowValueStatement(r);
         assertTrue(leaf, leaf.contains("('a', -1)"));
         assertTrue(leaf, leaf.contains("('a', -600)"));
         assertFalse(leaf, leaf.contains("\"p\" = 'a' AND"));
-        Map<Long, String> got = new java.util.TreeMap<>();
+        Map<Long, String> got = new TreeMap<>();
         StringTerms.Bucket pb = ((StringTerms) r.result()).getBuckets().get(0);
         assertEquals("a", pb.getKeyAsString());
-        for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) pb
-            .getAggregations()
-            .get("code")).getBuckets()) {
+        for (Terms.Bucket cb : ((Terms) pb.getAggregations().get("code")).getBuckets()) {
             List<StringTerms.Bucket> tags = ((StringTerms) cb.getAggregations().get("tag")).getBuckets();
             assertEquals(1, tags.size());
             got.put(cb.getKeyAsNumber().longValue(), tags.get(0).getKeyAsString());
         }
-        Map<Long, String> want = new java.util.TreeMap<>();
+        Map<Long, String> want = new TreeMap<>();
         for (int i = 1; i <= 600; i++) {
             want.put((long) -i, "x" + (i % 2));
         }
         assertEquals(want, got);
     }
 
+    /**
+     * A computed first level (an include, a missing stand-in or a script)
+     * over two p values, with 300 tags under each and a code level under
+     * those: 600 kept pairs, which as equality chains pass the engine's limit
+     * of 1024 connectives. The tag column leads the row value, so the code
+     * level reads them as one list.
+     */
+    public void testAComputedFirstLevelWith300BucketsUnderItIsOneList() {
+        List<String> sources = new ArrayList<>();
+        for (String p : List.of("a", "b")) {
+            for (int t = 0; t < WIDE_TAGS; t++) {
+                sources.add("{\"p\":\"" + p + "\",\"tag\":\"t" + t + "\",\"code\":" + (t % 3) + "}");
+            }
+        }
+        sources.add("{\"p\":\"c\",\"tag\":\"t0\",\"code\":9}");
+        indexSources(0, sources);
+        Map<String, AggregationBuilder> firsts = Map.of(
+            "include",
+            AggregationBuilders.terms("p").field("p").includeExclude(new IncludeExclude(new String[] { "a", "b" }, null)),
+            "missing",
+            AggregationBuilders.terms("p").field("p").missing("none").size(2),
+            "script",
+            AggregationBuilders.terms("p").script(new Script("doc['p'].value")).size(2)
+        );
+        for (Map.Entry<String, AggregationBuilder> first : firsts.entrySet()) {
+            AggregationBuilder agg = first.getValue()
+                .subAggregation(
+                    AggregationBuilders.terms("tag")
+                        .field("tag")
+                        .size(WIDE_TAGS)
+                        .shardSize(WIDE_TAGS)
+                        .subAggregation(AggregationBuilders.terms("code").field("code"))
+                );
+            Run r = run(agg, new SearchSourceBuilder());
+            String leaf = rowValueStatement(r);
+            assertNotNull(first.getKey() + ": " + r.statements(), leaf);
+            assertTrue(first.getKey() + ": " + leaf, leaf.contains("(\"tag\", "));
+            Map<String, Map<String, List<Long>>> got = threeLevels(r);
+            assertEquals(first.getKey(), Set.of("a", "b"), got.keySet());
+            for (String p : List.of("a", "b")) {
+                assertEquals(first.getKey(), WIDE_TAGS, got.get(p).size());
+                assertEquals(first.getKey(), List.of(7L % 3), got.get(p).get("t7"));
+            }
+        }
+    }
+
     /** The p, tag and code buckets of a terms p, tag, code nesting, by key. */
     private static Map<String, Map<String, List<Long>>> threeLevels(Run r) {
-        Map<String, Map<String, List<Long>>> got = new java.util.TreeMap<>();
+        Map<String, Map<String, List<Long>>> got = new TreeMap<>();
         for (StringTerms.Bucket pb : ((StringTerms) r.result()).getBuckets()) {
-            Map<String, List<Long>> byTag = new java.util.TreeMap<>();
+            Map<String, List<Long>> byTag = new TreeMap<>();
             for (StringTerms.Bucket tb : ((StringTerms) pb.getAggregations().get("tag")).getBuckets()) {
                 List<Long> codes = new ArrayList<>();
-                for (org.opensearch.search.aggregations.bucket.terms.Terms.Bucket cb : ((org.opensearch.search.aggregations.bucket.terms.Terms) tb
-                    .getAggregations()
-                    .get("code")).getBuckets()) {
+                for (Terms.Bucket cb : ((Terms) tb.getAggregations().get("code")).getBuckets()) {
                     codes.add(cb.getKeyAsNumber().longValue());
                 }
                 byTag.put(tb.getKeyAsString(), codes);
@@ -573,6 +585,18 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             got.put(pb.getKeyAsString(), byTag);
         }
         return got;
+    }
+
+    /** The last statement a run read with its parents' kept tuples as a row-value list, {@code (k0, k1) IN ((..), ..)}. */
+    private static String rowValueStatement(Run r) {
+        String leaf = null;
+        for (String s : r.statements()) {
+            if (s.contains(") IN ((")) {
+                leaf = s;
+            }
+        }
+        assertNotNull(r.statements().toString(), leaf);
+        return leaf;
     }
 
     /** Index these sources in one batch, their ids counting from {@code first}. */
@@ -587,7 +611,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     /** A query every document matches, which is not the whole table to the planner. */
     private static SearchSourceBuilder everyDocument() {
         return new SearchSourceBuilder().query(
-            org.opensearch.index.query.QueryBuilders.boolQuery().mustNot(org.opensearch.index.query.QueryBuilders.termQuery("p", "none"))
+            QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("p", "none"))
         );
     }
 
@@ -622,7 +646,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertEquals(20, parents.getBuckets().get(1).getDocCount());
         // c, the bucket not kept, is what sum_other_doc_count counts.
         assertEquals(10, parents.getSumOfOtherDocCounts());
-        assertEquals(bruteBest(docs, 3, java.util.Set.of("a", "b")), shardBest(r));
+        assertEquals(bruteBest(docs, 3, Set.of("a", "b")), shardBest(r));
     }
 
     /**
@@ -652,7 +676,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         assertEquals(docs.size(), r.total());
         // 1,042 documents, less the kept buckets' 15 + 14 + 14.
         assertEquals(999, ((StringTerms) r.result()).getSumOfOtherDocCounts());
-        assertEquals(bruteBest(docs, 2, java.util.Set.of("q0", "q1", "q2")), shardBest(r));
+        assertEquals(bruteBest(docs, 2, Set.of("q0", "q1", "q2")), shardBest(r));
     }
 
     /**
@@ -671,7 +695,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             assertFalse(s, s.contains("DENSE_RANK()"));
         }
         assertEquals(docs.size(), r.total());
-        assertEquals(bruteBest(docs, 25, java.util.Set.of("a", "b", "c")), shardBest(r));
+        assertEquals(bruteBest(docs, 25, Set.of("a", "b", "c")), shardBest(r));
     }
 
     /** The bound-ordered foreground's statement, as built. */
@@ -777,18 +801,18 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             // A query that keeps every document: the parent's groups are then read with the foreground.
             SearchSourceBuilder source = randomBoolean()
                 ? new SearchSourceBuilder()
-                : new SearchSourceBuilder().query(org.opensearch.index.query.QueryBuilders.boolQuery().mustNot(org.opensearch.index.query.QueryBuilders.termQuery("p", "none")));
+                : new SearchSourceBuilder().query(QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("p", "none")));
             Run r = run(parentOver(strings ? "tag" : "code", parentSize, keep), source);
             assertEquals("round " + round, docs.size(), r.total());
             Map<String, List<String>> got = shardBest(r);
-            java.util.Set<String> withParent = new TreeSet<>();
+            Set<String> withParent = new TreeSet<>();
             for (Object[] d : docs) {
                 if (d[0] != null) {
                     withParent.add((String) d[0]);
                 }
             }
             assertEquals("round " + round, Math.min(parentSize, withParent.size()), got.size());
-            Map<String, Integer> parentCounts = new java.util.HashMap<>();
+            Map<String, Integer> parentCounts = new HashMap<>();
             for (Object[] d : docs) {
                 if (d[0] != null) {
                     parentCounts.merge((String) d[0], 1, Integer::sum);
@@ -844,7 +868,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
      * first: key, count in the bucket, count in the background.
      */
     private static Map<String, List<String>> shardBest(Run r) {
-        Map<String, List<String>> out = new java.util.TreeMap<>();
+        Map<String, List<String>> out = new TreeMap<>();
         for (StringTerms.Bucket b : ((StringTerms) r.result()).getBuckets()) {
             List<String> terms = new ArrayList<>();
             SignificantTerms sig = b.getAggregations().get("sig");
@@ -863,10 +887,10 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
      * JLH against the whole table, best first, ties by key (strings by
      * bytes, numbers by value), the first {@code keep}.
      */
-    private static Map<String, List<String>> bruteBest(List<Object[]> docs, int keep, java.util.Set<String> parents) {
-        Map<Object, Long> background = new java.util.HashMap<>();
-        Map<String, Long> sizes = new java.util.HashMap<>();
-        Map<String, Map<Object, Long>> counts = new java.util.HashMap<>();
+    private static Map<String, List<String>> bruteBest(List<Object[]> docs, int keep, Set<String> parents) {
+        Map<Object, Long> background = new HashMap<>();
+        Map<String, Long> sizes = new HashMap<>();
+        Map<String, Map<Object, Long>> counts = new HashMap<>();
         for (Object[] d : docs) {
             if (d[1] != null) {
                 background.merge(d[1], 1L, Long::sum);
@@ -874,19 +898,19 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
             if (d[0] != null) {
                 sizes.merge((String) d[0], 1L, Long::sum);
                 if (d[1] != null) {
-                    counts.computeIfAbsent((String) d[0], k -> new java.util.HashMap<>()).merge(d[1], 1L, Long::sum);
+                    counts.computeIfAbsent((String) d[0], k -> new HashMap<>()).merge(d[1], 1L, Long::sum);
                 }
             }
         }
         JLHScore jlh = new JLHScore();
-        Map<String, List<String>> out = new java.util.TreeMap<>();
+        Map<String, List<String>> out = new TreeMap<>();
         for (Map.Entry<String, Long> parent : sizes.entrySet()) {
             if (!parents.contains(parent.getKey())) {
                 continue;
             }
             List<Map.Entry<Object, Long>> terms = new ArrayList<>(counts.getOrDefault(parent.getKey(), Map.of()).entrySet());
             long size = parent.getValue();
-            java.util.function.ToDoubleFunction<Map.Entry<Object, Long>> score = e -> jlh.getScore(e.getValue(), size, background.get(e.getKey()), docs.size());
+            ToDoubleFunction<Map.Entry<Object, Long>> score = e -> jlh.getScore(e.getValue(), size, background.get(e.getKey()), docs.size());
             terms.sort((x, y) -> {
                 int byScore = Double.compare(score.applyAsDouble(y), score.applyAsDouble(x));
                 if (byScore != 0) {
@@ -911,7 +935,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
      * here from the counts: what the shard must keep.
      */
     private static Map<String, TreeSet<Long>> expectedBest(Map<String, Map<Long, Integer>> counts, List<String> parents, int keep) {
-        Map<Long, Long> background = new java.util.HashMap<>();
+        Map<Long, Long> background = new HashMap<>();
         long supersetSize = 0;
         for (Map<Long, Integer> byCode : counts.values()) {
             for (Map.Entry<Long, Integer> e : byCode.entrySet()) {
@@ -919,7 +943,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                 supersetSize += e.getValue();
             }
         }
-        Map<String, TreeSet<Long>> out = new java.util.HashMap<>();
+        Map<String, TreeSet<Long>> out = new HashMap<>();
         for (String p : parents) {
             long subsetSize = counts.get(p).values().stream().mapToLong(Integer::longValue).sum();
             List<InfinoAggregationProcessor.Significant.Candidate> all = new ArrayList<>();
@@ -963,7 +987,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     }
 
     private static Map<String, TreeSet<Long>> keptByParent(Run r) {
-        Map<String, TreeSet<Long>> out = new java.util.HashMap<>();
+        Map<String, TreeSet<Long>> out = new HashMap<>();
         for (StringTerms.Bucket b : ((StringTerms) r.result()).getBuckets()) {
             TreeSet<Long> codes = new TreeSet<>();
             for (SignificantTerms.Bucket c : ((SignificantTerms) b.getAggregations().get("sig")).getBuckets()) {
@@ -992,9 +1016,9 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
      * bound reaches a bucket's fifth best score are counted, in rounds, and each bucket keeps the same codes as when every code is scored.
      */
     public void testOnlyTermsThatCanBeKeptAreCounted() {
-        Map<String, Map<Long, Integer>> counts = new java.util.LinkedHashMap<>();
+        Map<String, Map<Long, Integer>> counts = new LinkedHashMap<>();
         for (String p : new String[] { "a", "b", "z" }) {
-            counts.put(p, new java.util.LinkedHashMap<>());
+            counts.put(p, new LinkedHashMap<>());
         }
         for (long t = 0; t < 200; t++) {
             counts.get("a").put(t, (int) (10 + t % 7));
@@ -1011,9 +1035,9 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
     public void testRandomCountsKeepTheBestByScore() {
         int codes = between(1, 120);
         int parents = between(1, 4);
-        Map<String, Map<Long, Integer>> counts = new java.util.LinkedHashMap<>();
+        Map<String, Map<Long, Integer>> counts = new LinkedHashMap<>();
         for (int p = 0; p < parents + 1; p++) {
-            Map<Long, Integer> byCode = new java.util.LinkedHashMap<>();
+            Map<Long, Integer> byCode = new LinkedHashMap<>();
             for (long t = 1; t < codes; t++) {
                 if (randomBoolean()) {
                     // The last parent, which the terms level does not keep, is smaller than every kept one.
@@ -1068,7 +1092,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                 long subsetDf = between(1, 5);
                 terms.add(term(strings ? (Object) ("k" + i) : (Object) (long) i, subsetDf, subsetDf + between(0, 5)));
             }
-            java.util.Collections.shuffle(terms, random());
+            Collections.shuffle(terms, random());
             int keep = between(0, 30);
             long shardMin = between(0, 3);
             List<InfinoAggregationProcessor.Significant.Candidate> sorted = new ArrayList<>(terms);

@@ -3231,14 +3231,13 @@ public class InfinoAggregationProcessor {
         }
 
         /**
-         * Whether this level's key may lead a row value, {@code (k0, k1) IN (..)}:
-         * the engine's planner takes only a column or a literal first there, so
-         * not a computed key such as a {@code missing} stand-in, a script or a
-         * filtered include.
+         * Whether this level's key is its field's column itself, so it may lead
+         * a row value, {@code (k0, k1) IN (..)}: the engine's planner takes only
+         * a column or a literal first there, so not a computed key such as a
+         * {@code missing} stand-in, a script or a filtered include.
          */
         boolean keyIsColumn() {
-            int n = keyExpr.length();
-            return n >= 2 && keyExpr.charAt(0) == '"' && keyExpr.charAt(n - 1) == '"' && keyExpr.substring(1, n - 1).replace("\"\"", "").indexOf('"') < 0;
+            return source.column() != null && keyExpr.equals(quoteIdent(source.column()));
         }
 
         /**
@@ -6016,15 +6015,25 @@ public class InfinoAggregationProcessor {
      * cannot read off the row-value list. A tuple with a missing key, or under a
      * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
      * OR beside the list. The engine's planner reads a row value by its first
-     * element alone, which must be a column or a literal: past one level a
-     * computed first key keeps every tuple out of the list, and a negative
-     * first key, a negation to the planner, keeps its own. A later key may be
-     * either, so a wide level under the first keeps its tuples in the list.
+     * element alone, which must be a column or a literal, so the row value is
+     * led by a level whose key is a column ({@link #leadLevel}), both sides in
+     * that order; only when no level's key is a column do the tuples stay out
+     * of the list. A negative number is a negation to the planner, not a
+     * literal, so a tuple whose leading key is one keeps its own predicate.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
-        boolean listed = kept.size() > 1 && (level == 1 || chain.get(0).keyIsColumn());
+        boolean listed = kept.size() > 1;
         for (int j = 0; j < level && listed; j++) {
             listed = chain.get(j).keyedByEquality(perValue);
+        }
+        int lead = level == 1 ? 0 : leadLevel(chain, level);
+        listed = listed && lead >= 0;
+        List<Integer> order = new ArrayList<>(level);
+        order.add(Math.max(lead, 0));
+        for (int j = 0; j < level; j++) {
+            if (j != lead) {
+                order.add(j);
+            }
         }
         List<String> ors = new ArrayList<>();
         List<Set<String>> perKey = new ArrayList<>(level);
@@ -6035,20 +6044,19 @@ public class InfinoAggregationProcessor {
         for (List<Object> tuple : kept) {
             List<Object> keys = tuple.subList(0, level);
             List<String> literals = null;
-            if (listed && !keys.contains(null)) {
+            if (listed && !keys.contains(null) && !negativeLead(chain, keys, lead, level)) {
                 literals = new ArrayList<>(level);
                 for (int j = 0; j < level; j++) {
                     literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
                 }
-                if (level > 1 && literals.get(0).startsWith("-")) {
-                    literals = null;
-                }
             }
             if (literals != null) {
-                for (int j = 0; j < level; j++) {
+                List<String> row = new ArrayList<>(level);
+                for (int j : order) {
                     perKey.get(j).add(literals.get(j));
+                    row.add(literals.get(j));
                 }
-                rows.add("(" + String.join(", ", literals) + ")");
+                rows.add("(" + String.join(", ", row) + ")");
                 continue;
             }
             List<String> ands = new ArrayList<>();
@@ -6061,7 +6069,7 @@ public class InfinoAggregationProcessor {
         if (!rows.isEmpty()) {
             List<String> lists = new ArrayList<>(level + 1);
             List<String> keyExprs = new ArrayList<>(level);
-            for (int j = 0; j < level; j++) {
+            for (int j : order) {
                 keyExprs.add(chain.get(j).keyExpr);
                 lists.add(chain.get(j).keyExpr + " IN (" + String.join(", ", perKey.get(j)) + ")");
             }
@@ -6073,6 +6081,32 @@ public class InfinoAggregationProcessor {
             }
         }
         return "(" + String.join(" OR ", ors) + ")";
+    }
+
+    /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */
+    private static boolean negativeLead(List<Grouped> chain, List<Object> keys, int lead, int level) {
+        return level > 1 && chain.get(lead).keyKind == KeyKind.LONG && asLong(keys.get(lead)) < 0;
+    }
+
+    /**
+     * The parent level, of the first {@code level}, whose key leads a row value
+     * of their keys: the first whose key is a column and never negative (not
+     * a long), else the first whose key is a column; -1 when none is.
+     */
+    private static int leadLevel(List<Grouped> chain, int level) {
+        int column = -1;
+        for (int j = 0; j < level; j++) {
+            Grouped g = chain.get(j);
+            if (g.keyIsColumn()) {
+                if (g.keyKind != KeyKind.LONG) {
+                    return j;
+                }
+                if (column < 0) {
+                    column = j;
+                }
+            }
+        }
+        return column;
     }
 
     /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}. */
