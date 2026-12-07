@@ -493,15 +493,25 @@ final class InfinoSearchChecks {
     }
 
     /**
+     * How many mappings' parsed {@code properties} are kept, the least
+     * recently read let go first. A parsed mapping of 5,000 fields as dynamic
+     * mapping writes strings holds about 4.4 MiB of heap, so this bounds the
+     * cache near 140 MiB however many indices a node serves, while the
+     * indices being searched stay parsed.
+     */
+    static final int MAX_KEPT_PROPERTIES = 32;
+
+    /**
      * Each mapping's {@code properties}, parsed once: a search reads them for
      * its checks, its token counts and its aggregations, and parsing a large
      * mapping's source again for each costs a selective search about as much
      * as the engine call that answers it. Keyed by the mapping, so a changed
-     * mapping is read afresh, and weakly, so a mapping the cluster state no
-     * longer holds is let go.
+     * mapping is read afresh; at most {@link #MAX_KEPT_PROPERTIES} are kept,
+     * so a mapping the cluster state no longer holds falls out in time.
      */
     private static final InfinoPerMapping<Map<String, Object>> PROPERTIES = new InfinoPerMapping<>(
-        mapping -> readOnly(mapping.sourceAsMap().get("properties"))
+        mapping -> readOnly(mapping.sourceAsMap().get("properties")),
+        MAX_KEPT_PROPERTIES
     );
 
     /**
