@@ -604,6 +604,12 @@ final class InfinoQueryTranslator {
     /** A required query string's ranking across its columns ({@link #across(QueryStringQueryBuilder)}), found while scoring. */
     private Across across;
     /**
+     * Why the query cannot be read by its score: a query string's clause list
+     * that a split word kept from being one ranked engine query
+     * ({@link #noteSplitScoring}), found while translating. Null otherwise.
+     */
+    private String splitScored;
+    /**
      * The refusals of the required multi_match clauses that would rank the
      * hits but whose score the table cannot give ({@link #unscorable}), found
      * while scoring.
@@ -801,6 +807,10 @@ final class InfinoQueryTranslator {
         }
         unscorable.clear();
         required(root, offset, bonuses, texts, summed, unscored, stray);
+        if (splitScored != null) {
+            // Its clauses are read one by one: no ranked read here scores the hits as stock sums them.
+            return new Scoring(null, offset[0], List.of(), false, true, false, null, false, splitScored);
+        }
         String refused = null;
         if (!unscorable.isEmpty()) {
             // Such a multi_match is refused only when it alone would rank the
@@ -2064,6 +2074,9 @@ final class InfinoQueryTranslator {
             if (c == null || !c.element().isString()) {
                 return c == null ? NONE : null;
             }
+            if (pattern(c)) {
+                return patternRegexp(c, re.value(), re.caseInsensitive());
+            }
             if (c.fts()) {
                 return termPattern(c, "(?:" + re.value() + ")", false);
             }
@@ -2111,10 +2124,15 @@ final class InfinoQueryTranslator {
             boolean asPhrase = mm.type() == MultiMatchQueryBuilder.Type.PHRASE;
             // No fields: the index's default ones (index.query.default_field), as stock reads it.
             List<String> named = mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet());
+            List<String> searched = searchedFields(named, mm.fields().isEmpty());
+            for (String f : searched) {
+                // Stock reads every field's words with the query's analyzer, a pattern one named by a wildcard too.
+                refuseOwnAnalyzer(f, mm.analyzer());
+            }
             boolean was = lenient;
             lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
             try {
-                return textOnFields(searchedFields(named, mm.fields().isEmpty()), String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                return textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
             } finally {
                 lenient = was;
             }
@@ -3191,14 +3209,21 @@ final class InfinoQueryTranslator {
         return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
     }
 
-    /** Whether field {@code field} is listed as indexed with the engine's {@code pattern} analyzer, read without resolving its column (which refuses some fields). */
+    /**
+     * Whether field {@code field}, or the field it is an alias of, is listed as indexed with the engine's
+     * {@code pattern} analyzer, read without resolving its column (which refuses some fields).
+     */
     private boolean patternField(String field) {
-        return field != null && InfinoNative.patternFields(table).contains(field);
+        return InfinoNative.patternField(table, field);
     }
 
-    /** Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}). */
+    /**
+     * Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}).
+     * The listed names are the mapping's fields, so a field named like a reserved column is looked up by its field
+     * name, not its column's ({@link #keyOf}).
+     */
     private boolean pattern(Column c) {
-        return c != null && c.fts() && InfinoNative.patternFields(table).contains(c.name());
+        return c != null && c.fts() && InfinoNative.patternFields(table).contains(keyOf(c.name()));
     }
 
     /**
@@ -4744,11 +4769,12 @@ final class InfinoQueryTranslator {
         }
         String count = atLeast(optional, required);
         // A composed engine query reads the text columns alone: beside another column it would drop that column's matches.
-        String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
+        String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
         }
+        noteSplitScoring(b, targets, positive, query, op);
         List<String> and = new ArrayList<>();
         for (Node m : b.must()) {
             String p = node(m, targets, positive, query, op);
@@ -4858,10 +4884,11 @@ final class InfinoQueryTranslator {
         if (n instanceof Bool b) {
             // A composed engine query reads the text columns alone; beside another
             // column each clause is its own predicate, which reaches that column too.
-            String engine = !valueTargets(targets, query) && composable(b, targets) ? engineQuery(b) : null;
+            String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
+            noteSplitScoring(b, targets, positive, query, op);
             // Optional clauses alone that are each one plain word on the same
             // text column (`message:a b c` over a single text column) are that
             // column matching any of the words: one text clause, which can be
@@ -4932,7 +4959,7 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
+                    c -> pattern(c) ? patternWildcard(c, w.pattern()) : termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
                     c -> like(c, wildcardToLike(w.pattern())),
                     "the wildcard [" + w.pattern() + "]",
                     () -> indexMatches(w.pattern(), false)
@@ -4945,6 +4972,9 @@ final class InfinoQueryTranslator {
             if (c == null) {
                 return NONE;
             }
+            if (pattern(c)) {
+                return patternWildcard(c, w.pattern());
+            }
             if (c.fts()) {
                 return termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*"));
             }
@@ -4955,7 +4985,7 @@ final class InfinoQueryTranslator {
             if (r.field() == null) {
                 return anyOf(
                     targets,
-                    c -> termPattern(c, "(?:" + r.pattern() + ")", false),
+                    c -> pattern(c) ? queryStringRegexp(c, r.pattern()) : termPattern(c, "(?:" + r.pattern() + ")", false),
                     c -> wholeValueMatches(c, r.pattern()),
                     "the regular expression [/" + r.pattern() + "/]",
                     null
@@ -4964,6 +4994,9 @@ final class InfinoQueryTranslator {
             Column c = column(r.field());
             if (c == null) {
                 return NONE;
+            }
+            if (pattern(c)) {
+                return queryStringRegexp(c, r.pattern());
             }
             if (c.fts()) {
                 return termPattern(c, "(?:" + r.pattern() + ")", false);
@@ -5007,9 +5040,9 @@ final class InfinoQueryTranslator {
      * stock reads the run as one value on {@code _index}, which names no
      * index ({@link InfinoLuceneQuery.Term#run}).
      */
-    private boolean composable(Bool b, List<String> targets) {
-        if (splitsAWord(b, targets)) {
-            // One engine clause per word cannot say "any of this word's tokens".
+    private boolean composable(Bool b, List<String> targets, Operator op) {
+        if (splitWord(b, targets, op) != null) {
+            // The engine reads that word's tokens under its sigil, not under the default operator.
             return false;
         }
         if (!targets.contains(InfinoIndexField.NAME)) {
@@ -5027,25 +5060,61 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether a plain word of {@code b} is several tokens on a {@code pattern}
-     * column among {@code targets}: stock reads such a word as any of its
-     * tokens under the clause's sigil, which one engine clause cannot say.
+     * column among {@code targets} that one engine clause would read otherwise
+     * than stock. Stock reads the word's tokens under the default operator
+     * {@code op}, all of them under AND and any under OR, and then the clause's
+     * sigil; the engine reads them under the sigil alone: a required word needs
+     * all its tokens, a prohibited one excludes any, and an optional one scores
+     * any. So over one text column a required word composes under AND, and
+     * an optional or a prohibited one under OR, ranked by every token's BM25
+     * as stock sums them. Over several, stock reads each clause across the
+     * fields, which one engine query per column does not, so there any such
+     * word keeps the clauses apart. The first such word, or null when there
+     * is none.
      */
-    private boolean splitsAWord(Bool b, List<String> targets) {
+    private String splitWord(Bool b, List<String> targets, Operator op) {
         boolean any = false;
         for (String f : targets) {
             any |= patternField(f) && pattern(column(f));
         }
         if (!any) {
-            return false;
+            return null;
         }
+        boolean oneColumn = onlyTextColumn(targets) != null;
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+            if (oneColumn && (group == b.must()) == (op == Operator.AND)) {
+                continue; // the engine's sigil reads the word's tokens as stock's default operator does
+            }
             for (Node n : group) {
                 if (n instanceof Term t && !t.quoted() && InfinoPatternAnalyzer.tokens(plainTerms(t.text())).size() > 1) {
-                    return true;
+                    return t.text();
                 }
             }
         }
-        return false;
+        return null;
+    }
+
+    /**
+     * Notes, in {@link #splitScored}, a scoring clause list {@code b} that a
+     * split word ({@link #splitWord}) kept from being one engine query, when
+     * its clauses no longer score as stock sums them: read one by one, only a
+     * required clause ranks the hits, alone, so an optional clause's BM25
+     * (and under OR a second required one's) is lost. Under AND the required
+     * clauses join one ranked clause, which scores them all.
+     */
+    private void noteSplitScoring(Bool b, List<String> targets, boolean positive, String query, Operator op) {
+        if (!positive || filtering > 0 || splitScored != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
+            return;
+        }
+        String word = !valueTargets(targets, query) && engineQuery(b) != null ? splitWord(b, targets, op) : null;
+        if (word != null) {
+            splitScored = "[infino] query_string ["
+                + query
+                + "] read by its score is not served: its word ["
+                + word
+                + "] is several tokens on a pattern field, so the table matches its clauses one by one and cannot score them as stock sums them;"
+                + " a request sorted by a field is served";
+        }
     }
 
     /**
@@ -5155,9 +5224,13 @@ final class InfinoQueryTranslator {
      * lowercase run of {@code [a-z0-9_]}. A character outside that run, or an
      * upper-case letter unless {@code caseInsensitive}, is in no token, so
      * nothing matches, as stock matches nothing against the lowercase terms.
+     * A token is never empty: a pattern of only {@code *}, or an empty
+     * prefix, matches a value holding at least one token, and an empty
+     * wildcard matches none, as no value indexes the empty term.
      */
     private static String patternTerm(Column c, String value, boolean wildcard, boolean caseInsensitive) {
         StringBuilder body = new StringBuilder();
+        boolean consumes = false;
         for (int i = 0; i < value.length(); i++) {
             char ch = value.charAt(i);
             if (wildcard && ch == '\\' && i + 1 < value.length()) {
@@ -5167,18 +5240,224 @@ final class InfinoQueryTranslator {
                 continue;
             } else if (wildcard && ch == '?') {
                 body.append(PATTERN_WORD);
+                consumes = true;
                 continue;
             }
             if (!InfinoPatternAnalyzer.word(ch) || (!caseInsensitive && ch >= 'A' && ch <= 'Z')) {
                 return NONE;
             }
             body.append(Character.toLowerCase(ch));
+            consumes = true;
         }
-        if (!wildcard) {
+        if (!consumes) {
+            if (wildcard && value.isEmpty()) {
+                return NONE;
+            }
+            body.setLength(0);
+            body.append(PATTERN_WORD).append('+');
+        } else if (!wildcard) {
             body.append(PATTERN_WORD).append('*');
         }
         String bounded = "(^|" + PATTERN_GAP + ")" + body + "($|" + PATTERN_GAP + ")";
         return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
+    }
+
+    /**
+     * A query string's wildcard on a {@code pattern} column: a match within
+     * one of its tokens ({@link #patternTerm}), without regard to case, as
+     * stock lowercases the pattern with the field's analyzer. The query
+     * string's own escapes are already read, so a backslash left in the
+     * pattern is a literal one, which no token holds.
+     */
+    private static String patternWildcard(Column c, String pattern) {
+        return pattern.indexOf('\\') >= 0 ? NONE : patternTerm(c, pattern, true, true);
+    }
+
+    /**
+     * A regexp on a {@code pattern} column: the rows where one of its tokens
+     * matches the whole expression, as stock matches it against each term.
+     * The value's tokens, lowercased, are joined by single spaces, and the
+     * expression reads token characters only ({@link #tokenRegex}), so a
+     * match bounded by spaces is one whole token and never runs over the
+     * characters between two. A value with no token joins to the empty
+     * string, which an expression matching the empty string would match, as
+     * no term does. The terms are lowercase: the expression reads them as
+     * written unless {@code caseInsensitive}.
+     */
+    private static String patternRegexp(Column c, String regex, boolean caseInsensitive) {
+        String tokens = "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
+        String bounded = "(^| )(?:" + tokenRegex(regex) + ")($| )";
+        return "(" + tokens + " <> '' AND regexp_like(" + tokens + ", " + literal(bounded) + (caseInsensitive ? ", 'i'" : "") + "))";
+    }
+
+    /**
+     * A query string's regexp on a {@code pattern} column. Stock first
+     * normalizes the whole expression with the field's analyzer, which
+     * lowercases it character by character, escapes included, so
+     * {@code \W} reads as {@code \w} and {@code FOO} as {@code foo}; it then
+     * matches what is left as written against the lowercase terms. An
+     * expression with an escape Lucene rejects ({@link #checkEscape}) matches
+     * nothing there, as stock's query string reads the clause it cannot
+     * build, the query's other clauses still matching.
+     */
+    private static String queryStringRegexp(Column c, String regex) {
+        StringBuilder lower = new StringBuilder(regex.length());
+        regex.codePoints().map(Character::toLowerCase).forEach(lower::appendCodePoint);
+        try {
+            return patternRegexp(c, lower.toString(), false);
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage().startsWith(INVALID_ESCAPE)) {
+                return NONE;
+            }
+            throw e;
+        }
+    }
+
+    /** A character class that holds no character. */
+    private static final String NO_CHAR = "[^\\x{0}-\\x{10FFFF}]";
+
+    /**
+     * A Lucene regular expression as one that reads the pattern analyzer's
+     * token characters only: {@code .}, each character class and each class
+     * escape ({@code \d}, {@code \w}, ...) narrowed to them, and a literal
+     * character outside them a class that holds none, since no term has
+     * it. Lucene's optional operators ({@code ~ & < > @ # "}), which the
+     * engine's expressions have no form of, are refused, as is an
+     * expression that is not well formed.
+     */
+    static String tokenRegex(String regex) {
+        StringBuilder out = new StringBuilder();
+        int n = regex.length();
+        int i = 0;
+        while (i < n) {
+            int ch = regex.codePointAt(i);
+            i += Character.charCount(ch);
+            switch (ch) {
+                case '\\' -> {
+                    if (i >= n) {
+                        throw refusedRegexp(regex, "ends in a backslash");
+                    }
+                    int esc = regex.codePointAt(i);
+                    i += Character.charCount(esc);
+                    checkEscape(esc);
+                    out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + PATTERN_WORD + "]" : tokenChar(esc));
+                }
+                case '.' -> out.append(PATTERN_WORD);
+                case '[' -> i = tokenClass(regex, i, out);
+                case '(' -> {
+                    if (i < n && regex.charAt(i) == '?') {
+                        throw refusedRegexp(regex, "has a group starting with ?");
+                    }
+                    out.append('(');
+                }
+                case ')', '|', '*', '+', '?' -> out.appendCodePoint(ch);
+                case '{' -> {
+                    int end = regex.indexOf('}', i);
+                    if (end < 0 || !REPEAT.matcher(regex.substring(i, end)).matches()) {
+                        throw refusedRegexp(regex, "has a repeat that is not {n}, {n,} or {n,m}");
+                    }
+                    out.append(regex, i - 1, end + 1);
+                    i = end + 1;
+                }
+                case '~', '&', '<', '>', '@', '#', '"' -> throw refusedRegexp(regex, "uses the operator [" + (char) ch + "], which a pattern field does not serve");
+                default -> out.append(tokenChar(ch));
+            }
+        }
+        return out.toString();
+    }
+
+    /** The class escapes a Lucene regular expression reads, which the engine's expressions read alike over token characters. */
+    private static final String CLASS_ESCAPES = "dDsSwW";
+
+    /** How Lucene starts its message for an escape it rejects, before the escaped character's code. */
+    private static final String INVALID_ESCAPE = "invalid character class \\";
+
+    /**
+     * Fails an escape of an ASCII letter that is not a class escape
+     * ({@link #CLASS_ESCAPES}), with stock's message: Lucene rejects such an
+     * expression, inside a character class or out of one. A backslash before
+     * any other character is that character.
+     */
+    private static void checkEscape(int esc) {
+        boolean letter = (esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z');
+        if (letter && CLASS_ESCAPES.indexOf(esc) < 0) {
+            throw new IllegalArgumentException(INVALID_ESCAPE + esc);
+        }
+    }
+
+    /** The bounds of a Lucene repeat, between its braces. */
+    private static final Pattern REPEAT = Pattern.compile("[0-9]+(,[0-9]*)?");
+
+    /** A literal character of a regexp over token characters: itself, or a class that holds none when no token has it. */
+    private static String tokenChar(int ch) {
+        return ch < 0x80 && InfinoPatternAnalyzer.word((char) ch) ? String.valueOf((char) ch) : NO_CHAR;
+    }
+
+    /**
+     * The character class of a Lucene regexp that starts after {@code [} at
+     * {@code start}, appended to {@code out} narrowed to token characters;
+     * the index after its {@code ]}.
+     */
+    private static int tokenClass(String regex, int start, StringBuilder out) {
+        int n = regex.length();
+        int i = start;
+        boolean negated = i < n && regex.charAt(i) == '^';
+        if (negated) {
+            i++;
+        }
+        StringBuilder items = new StringBuilder();
+        while (true) {
+            if (i >= n) {
+                throw refusedRegexp(regex, "has an unclosed character class");
+            }
+            if (regex.charAt(i) == ']') {
+                break;
+            }
+            int lo = regex.codePointAt(i);
+            i += Character.charCount(lo);
+            if (lo == '\\') {
+                if (i >= n) {
+                    throw refusedRegexp(regex, "ends in a backslash");
+                }
+                lo = regex.codePointAt(i);
+                i += Character.charCount(lo);
+                checkEscape(lo);
+                if (CLASS_ESCAPES.indexOf(lo) >= 0) {
+                    items.append('\\').append((char) lo);
+                    continue;
+                }
+            }
+            items.append(classChar(lo));
+            if (i + 1 < n && regex.charAt(i) == '-' && regex.charAt(i + 1) != ']') {
+                int hi = regex.codePointAt(i + 1);
+                i += 1 + Character.charCount(hi);
+                if (hi == '\\') {
+                    if (i >= n) {
+                        throw refusedRegexp(regex, "ends in a backslash");
+                    }
+                    hi = regex.codePointAt(i);
+                    i += Character.charCount(hi);
+                }
+                if (hi < lo) {
+                    throw refusedRegexp(regex, "has a character range whose end is before its start");
+                }
+                items.append('-').append(classChar(hi));
+            }
+        }
+        if (items.isEmpty()) {
+            throw refusedRegexp(regex, "has an empty character class");
+        }
+        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(PATTERN_WORD).append(']');
+        return i + 1;
+    }
+
+    /** One character of a character class, escaped so the engine reads it as itself. */
+    private static String classChar(int ch) {
+        return String.format(Locale.ROOT, "\\x{%X}", ch);
+    }
+
+    private static IllegalArgumentException refusedRegexp(String regex, String why) {
+        return new IllegalArgumentException("[infino] the regular expression [" + regex + "] on a pattern field is not served: it " + why);
     }
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */

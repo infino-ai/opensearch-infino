@@ -2453,6 +2453,42 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
     }
 
+    /**
+     * A regexp on a pattern field reads token characters only, so it matches
+     * a whole term and never the separators between two: {@code .}, a class
+     * and a class escape are narrowed to them, and a separator in the
+     * expression is a class that holds nothing.
+     */
+    public void testARegexpOnAPatternFieldReadsTokenCharactersOnly() {
+        Pattern crossing = Pattern.compile(InfinoQueryTranslator.tokenRegex("foo.*bar"));
+        assertTrue(crossing.matcher("foo_x9bar").matches());
+        assertFalse(crossing.matcher("foo.bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo[^a-z]bar")).matcher("foo.bar").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo[^a-z]bar")).matcher("foo1bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\Wbar")).matcher("foo.bar").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("bass").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("443").matches());
+        for (String operator : List.of("foo~bar", "foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(operator));
+            assertTrue(e.getMessage(), e.getMessage().contains("on a pattern field is not served"));
+        }
+    }
+
+    /**
+     * As in Lucene, a backslash before a letter that names no class escape
+     * fails the regexp, in a character class or out of one, while a
+     * backslash before any other character is that character.
+     */
+    public void testARegexpOnAPatternFieldFailsAnUnknownLetterEscape() {
+        for (String bad : List.of("\\f+oo", "\\Z", "fo[\\q]", "\\b")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(bad));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("invalid character class \\"));
+        }
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\1[\\_x]")).matcher("1_").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
+    }
+
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {
         assertEquals("1=0", translate(QueryBuilders.termQuery("nope", 1)).where());
         assertNull(translate(QueryBuilders.fuzzyQuery("message", "dsk")));
