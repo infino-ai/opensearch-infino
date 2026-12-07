@@ -657,6 +657,14 @@ pub struct Bridge {
 /// mark of the last drop ([`Bridge::forget_table`]). A drop moves that mark
 /// for every unmarked table, so a read of another table that began before it
 /// keeps nothing either; that table is read again on its next use.
+///
+/// Why marks per table plus a shared `unmarked`, and not one counter for
+/// all tables: forgets are frequent (a refresh of the attached tables
+/// forgets each of them, and a mapping that adds a field forgets its
+/// table), while drops are rare. With one counter, each of those forgets
+/// would also throw away every other table's handle being opened at that
+/// moment. Only a drop moves the shared mark, since only a drop takes a
+/// table's own mark away.
 #[derive(Default)]
 struct Forgets {
     marks: HashMap<String, u64>,
@@ -992,8 +1000,8 @@ impl Bridge {
         Ok(v)
     }
 
-    /// Keep `v` for `name` in `kept` if `name`'s count is still `seen`, the
-    /// count when the read that gave `v` began ([`Bridge::forgets`]).
+    /// Keep `v` for `name` in `kept` if `name`'s mark is still `seen`, the
+    /// mark when the read that gave `v` began ([`Bridge::forgets`]).
     fn keep_unless_moved<T: Clone>(
         &self,
         name: &str,
@@ -1031,7 +1039,7 @@ impl Bridge {
         mark
     }
 
-    /// Drop everything kept for `name`, a table being dropped: its handle,
+    /// Drop everything kept for `name`, a table just dropped: its handle,
     /// its schema document and columns, the rules its mapping declared, its
     /// writes' gate and its forget mark. A process that creates and drops
     /// tables all day would otherwise keep a little of each table it ever
@@ -1051,7 +1059,6 @@ impl Bridge {
         remove(&self.stamps, name);
         remove(&self.engine, name);
         remove(&self.indexed, name);
-        remove(&self.attached, name);
         self.gates
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -7172,12 +7179,20 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
             note!("[capi] drop_table: {refused}");
             return -2;
         }
-        conn.forget_table(name);
+        // Forget after the drop, not before: a read that begins before the
+        // forget is refused by its mark, and one that begins after it finds
+        // no table. Forgetting first would let a read that begins between the
+        // two open the table, which still exists, and keep its handle.
         let dropped = match conn.conn.drop_table(name, true) {
-            Ok(_) => 0,
-            Err(InfinoError::NotFound(_)) => 0,
+            Ok(_) | Err(InfinoError::NotFound(_)) => {
+                conn.forget_table(name);
+                0
+            }
             Err(e) => {
                 note!("[capi] drop_table: {e}");
+                // The table may be half gone: read it afresh on its next
+                // use, but keep its rules, since it still exists.
+                conn.forget(name);
                 -2
             }
         };
