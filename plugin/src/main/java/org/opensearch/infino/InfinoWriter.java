@@ -121,16 +121,16 @@ public final class InfinoWriter {
 
     private static final Logger log = InfinoLog.getLogger(InfinoWriter.class);
     /** Documents a batch may hold while an append runs; past this, arriving bulks are refused with 429 until the append takes them. */
-    private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 50_000);
-    /** Source bytes a batch may hold while an append runs. */
-    private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", 64L << 20);
+    private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 1_000_000);
+    /** Source bytes a batch may hold while an append runs; an eighth of the heap by default. */
+    private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", Runtime.getRuntime().maxMemory() / 8);
     /** The version of a row written without one. */
     private static final long VERSION = InfinoDocumentVersion.VERSION;
     /** Deleted ids a batch remembers before it forgets those past {@code index.gc_deletes} ({@link Batch#deletedVersions}). */
     private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
-    /** Appends to one table that may run at once; 0 or less means half the append pool ({@link InfinoPlugin#APPEND_POOL}). */
+    /** Appends to one table that may run at once; 0 or less means {@link #defaultAppends}. */
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
     private static final long UNREAD = -1L;
@@ -369,8 +369,22 @@ public final class InfinoWriter {
             () -> threadPool.executor(InfinoPlugin.APPEND_POOL),
             MAX_BATCH_DOCS,
             MAX_BATCH_BYTES,
-            MAX_CONCURRENT_APPENDS > 0 ? MAX_CONCURRENT_APPENDS : Math.max(1, threadPool.info(InfinoPlugin.APPEND_POOL).getMax() / 2)
+            MAX_CONCURRENT_APPENDS > 0
+                ? MAX_CONCURRENT_APPENDS
+                : defaultAppends(InfinoNative.hosted(), threadPool.info(InfinoPlugin.APPEND_POOL).getMax())
         );
+    }
+
+    /**
+     * How many appends to one table run at once unless set: half the append
+     * pool, and on the node's own storage at most two. Two let one batch
+     * build while the other publishes; more split the bulks into smaller
+     * commits, which load slower. A hosted append is a round trip to the
+     * service, so there more appends overlap.
+     */
+    static int defaultAppends(boolean hosted, int appendPoolSize) {
+        int half = Math.max(1, appendPoolSize / 2);
+        return hosted ? half : Math.min(2, half);
     }
 
     InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes) {
@@ -380,7 +394,7 @@ public final class InfinoWriter {
     /**
      * {@code maxAppends} appends to one table run at once. They run on the
      * append pool, apart from the write pool the bulks that feed them are
-     * prepared on, and are kept under its size, half of it by default, so
+     * prepared on, and are kept under its size ({@link #defaultAppends}), so
      * one table's stalled appends leave threads for another's. That holds
      * for one stalled table only: two stalled tables fill the pool, and a
      * healthy table's appends then queue behind theirs (on a node with two

@@ -227,6 +227,14 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /** On the node's own storage at most two appends run per table; with the hosted service, half the append pool. */
+    public void testAppendsRunTwoAtATimeUnlessHosted() {
+        assertEquals(2, InfinoWriter.defaultAppends(false, 32));
+        assertEquals("a two-thread pool keeps a thread for another table", 1, InfinoWriter.defaultAppends(false, 2));
+        assertEquals(16, InfinoWriter.defaultAppends(true, 32));
+        assertEquals("a one-thread pool still runs an append", 1, InfinoWriter.defaultAppends(true, 1));
+    }
+
     /** Under its bound, a bulk joins the batch behind a running append, and starts no second one. */
     public void testABulkUnderTheBoundJoinsTheRunningAppendsBatch() {
         AtomicInteger appendsStarted = new AtomicInteger();
