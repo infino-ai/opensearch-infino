@@ -2350,7 +2350,7 @@ final class InfinoQueryTranslator {
         if (qb instanceof ScriptQueryBuilder sq) {
             // The script as a column expression; it must yield a boolean to filter.
             // A script reads values themselves, so a user's sees no masked column.
-            Sql s = InfinoScriptTranslator.translate(sq.script(), trusted ? cols : InfinoAccess.scriptColumns(cols), null, nowMillis);
+            Sql s = InfinoScriptTranslator.translateFilter(sq.script(), trusted ? cols : InfinoAccess.scriptColumns(cols), nowMillis);
             if (s.type() != SqlType.BOOL && s.type() != SqlType.UNKNOWN) {
                 throw new InfinoScriptTranslator.Unsupported("[" + sq.script().getIdOrCode() + "] yields a " + s.type().name().toLowerCase(Locale.ROOT) + ", not the boolean a script query needs");
             }
