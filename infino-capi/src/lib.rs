@@ -2157,8 +2157,6 @@ fn no_timestamp(field: &str) -> String {
     format!("documents must contain a single-valued timestamp field '{field}' of date type")
 }
 
-/// The `properties` object of a mapping, whether the caller passed the
-/// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
 /// The fields a table mapping lists under [`PATTERN_FIELDS`].
 fn pattern_fields(mapping: &Value) -> HashSet<String> {
     mapping
@@ -2174,6 +2172,8 @@ fn pattern_fields(mapping: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// The `properties` object of a mapping, whether the caller passed the
+/// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
 fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
     let m = mapping.as_object()?;
     if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
@@ -2864,6 +2864,26 @@ fn declare_table(
                 if f.fts && present && !indexed {
                     conflicts.push(format!(
                         "[{}] is mapped as text but the table holds it without a text index",
+                        f.path
+                    ));
+                }
+                // The analyzer is part of the index too: a field the
+                // `pattern` analyzer now reads that the table indexed under
+                // another (as a build before pattern fields did) would match
+                // other terms than the query reads.
+                let split = table_schema.fields().iter().any(|c| {
+                    c.name == f.path
+                        && matches!(
+                            c.index,
+                            Some(ColumnIndex::Fts {
+                                analyzer: Analyzer::Pattern,
+                                ..
+                            })
+                        )
+                });
+                if present && pattern.contains(&f.path) && !split {
+                    conflicts.push(format!(
+                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer",
                         f.path
                     ));
                 }
@@ -10040,6 +10060,32 @@ mod tests {
         // `level` is a keyword column: mapping it as text cannot add the index.
         let out = ensure(h, r#"{"properties":{"level":{"type":"text"}}}"#);
         assert!(out.contains("without a text index"), "{out}");
+        close(h);
+    }
+
+    /// A text field the mapping lists under [`PATTERN_FIELDS`] is added with
+    /// the `pattern` analyzer, and declaring it again is accepted. A text
+    /// field the table already indexes with the standard analyzer, as a
+    /// build before pattern fields left it, is refused when the mapping
+    /// lists it: its terms are not those the pattern analyzer reads.
+    #[test]
+    fn a_pattern_field_the_table_indexes_otherwise_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        index(h, &[("p1", r#"{"host":"www.Example.com"}"#)]);
+        let hits = bm25(h, "host", "example");
+        assert!(hits.contains("\"p1\""), "{hits}");
+        let out = ensure(h, r#"{"properties":{"url":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer"),
+            "{out}"
+        );
         close(h);
     }
 
