@@ -604,11 +604,13 @@ final class InfinoQueryTranslator {
     /** A required query string's ranking across its columns ({@link #across(QueryStringQueryBuilder)}), found while scoring. */
     private Across across;
     /**
-     * Why the query cannot be read by its score: a query string's clause list
-     * that a split word kept from being one ranked engine query
-     * ({@link #noteSplitScoring}), found while translating. Null otherwise.
+     * Why the query cannot be read by its score, found while translating: a
+     * query string's clause list that a split word kept from being one ranked
+     * engine query ({@link #noteSplitScoring}), or a ranking phrase on a field
+     * some documents give several values ({@link #textClause}). Null
+     * otherwise.
      */
-    private String splitScored;
+    private String scoreRefused;
     /**
      * The refusals of the required multi_match clauses that would rank the
      * hits but whose score the table cannot give ({@link #unscorable}), found
@@ -807,9 +809,9 @@ final class InfinoQueryTranslator {
         }
         unscorable.clear();
         required(root, offset, bonuses, texts, summed, unscored, stray);
-        if (splitScored != null) {
-            // Its clauses are read one by one: no ranked read here scores the hits as stock sums them.
-            return new Scoring(null, offset[0], List.of(), false, true, false, null, false, splitScored);
+        if (scoreRefused != null) {
+            // No ranked read here scores the hits as stock does.
+            return new Scoring(null, offset[0], List.of(), false, true, false, null, false, scoreRefused);
         }
         String refused = null;
         if (!unscorable.isEmpty()) {
@@ -3253,6 +3255,14 @@ final class InfinoQueryTranslator {
             );
         }
         String inOneValue = phraseInOneValue(column, query);
+        if (inOneValue != null && positive && filtering == 0 && scoreRefused == null) {
+            // The engine counts the phrase over the values as one run of words, so a phrase
+            // that also runs from one value into the next counts once more than stock counts it.
+            scoreRefused = "[infino] a phrase on ["
+                + fieldOf(column)
+                + "] read by its score is not served: some documents give the field several values, and the table counts the phrase over all of them"
+                + " as one run of words, where stock counts it within each value; a request sorted by a field is served";
+        }
         String clause = textClauseOverValues(column, query, mode, positive);
         return inOneValue == null ? clause : "(" + clause + " AND " + inOneValue + ")";
     }
@@ -5095,7 +5105,7 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * Notes, in {@link #splitScored}, a scoring clause list {@code b} that a
+     * Notes, in {@link #scoreRefused}, a scoring clause list {@code b} that a
      * split word ({@link #splitWord}) kept from being one engine query, when
      * its clauses no longer score as stock sums them: read one by one, only a
      * required clause ranks the hits, alone, so an optional clause's BM25
@@ -5103,12 +5113,12 @@ final class InfinoQueryTranslator {
      * clauses join one ranked clause, which scores them all.
      */
     private void noteSplitScoring(Bool b, List<String> targets, boolean positive, String query, Operator op) {
-        if (!positive || filtering > 0 || splitScored != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
+        if (!positive || filtering > 0 || scoreRefused != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
             return;
         }
         String word = !valueTargets(targets, query) && engineQuery(b) != null ? splitWord(b, targets, op) : null;
         if (word != null) {
-            splitScored = "[infino] query_string ["
+            scoreRefused = "[infino] query_string ["
                 + query
                 + "] read by its score is not served: its word ["
                 + word
