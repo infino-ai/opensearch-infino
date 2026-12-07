@@ -51,7 +51,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.WeakHashMap;
 
 /**
  * The checks a shard makes of a search as written, made for the indices the
@@ -499,24 +498,19 @@ final class InfinoSearchChecks {
      * mapping's source again for each costs a selective search about as much
      * as the engine call that answers it. Keyed by the mapping, so a changed
      * mapping is read afresh, and weakly, so a mapping the cluster state no
-     * longer holds is let go (as {@link InfinoMappingSource} keeps its reads).
+     * longer holds is let go.
      */
-    private static final Map<MappingMetadata, Map<String, Object>> PROPERTIES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final InfinoPerMapping<Map<String, Object>> PROPERTIES = new InfinoPerMapping<>(
+        mapping -> readOnly(mapping.sourceAsMap().get("properties"))
+    );
 
     /**
      * The {@code properties} of {@code mapping}, read only: every caller
-     * shares one copy, so none may change it.
+     * shares one copy, so none may change it. A caller that needs to change
+     * it copies it first, for example {@code new HashMap<>(properties(m))}.
      */
     static Map<String, Object> properties(MappingMetadata mapping) {
-        if (mapping == null) {
-            return Map.of();
-        }
-        Map<String, Object> kept = PROPERTIES.get(mapping);
-        if (kept == null) {
-            kept = readOnly(mapping.sourceAsMap().get("properties"));
-            PROPERTIES.put(mapping, kept);
-        }
-        return kept;
+        return mapping == null ? Map.of() : PROPERTIES.get(mapping);
     }
 
     /** {@code node}, a mapping's parsed {@code properties}, as a map no caller can change, at any depth. */
