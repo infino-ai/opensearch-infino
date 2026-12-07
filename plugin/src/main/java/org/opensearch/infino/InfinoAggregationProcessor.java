@@ -2142,6 +2142,8 @@ public class InfinoAggregationProcessor {
         final InfinoAccess access;
         /** Each field's {@code copy_to} targets, by its path: the doc values a hit shows of a target hold the copies. */
         final Map<String, List<String>> copies;
+        /** Each keyword field's {@code ignore_above}, by its path: a copied value longer than its target's is not in its doc values. */
+        final Map<String, Integer> ignoreAbove;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -2151,7 +2153,8 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
             InfinoAccess access,
-            Map<String, List<String>> copies
+            Map<String, List<String>> copies,
+            Map<String, Integer> ignoreAbove
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -2163,6 +2166,7 @@ public class InfinoAggregationProcessor {
             this.cols = cols;
             this.access = access;
             this.copies = copies;
+            this.ignoreAbove = ignoreAbove;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -2191,7 +2195,8 @@ public class InfinoAggregationProcessor {
                 InfinoSearch.requestedFields(null, b.fetchFields()),
                 cols,
                 access,
-                InfinoNative.copies(table)
+                InfinoNative.copies(table),
+                InfinoNative.ignoreAbove(table)
             );
         }
 
@@ -2232,6 +2237,7 @@ public class InfinoAggregationProcessor {
                 cols,
                 access,
                 copies,
+                ignoreAbove,
                 rows,
                 bucketCount,
                 index

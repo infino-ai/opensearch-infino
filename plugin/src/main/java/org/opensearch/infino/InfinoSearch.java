@@ -1528,6 +1528,7 @@ public final class InfinoSearch {
                         plan.cols(),
                         ignoredFields,
                         InfinoNative.copies(plan.table()),
+                        InfinoNative.ignoreAbove(plan.table()),
                         raw,
                         plan.access()
                     );
@@ -2608,6 +2609,7 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         InfinoAccess access,
         Map<String, List<String>> copies,
+        Map<String, Integer> ignoreAbove,
         List<Map<String, Object>> rows,
         long bucketCount,
         Index index
@@ -2649,7 +2651,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, raw, access);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, ignoreAbove, raw, access);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2729,14 +2731,16 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), src, InfinoAccess.NONE);
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), Map.of(), src, InfinoAccess.NONE);
     }
 
     /**
      * {@link #fillRequested}, the doc values of each field a {@code copy_to}
      * fills ({@code copies}: each copying field's targets, by its path)
-     * holding the values copied to it after its own, as stock indexed them.
-     * The {@code fields} option reads the source, which holds none of them.
+     * holding the values copied to it after its own, as stock indexed them,
+     * a keyword target without those longer than its {@code ignore_above}
+     * ({@code ignoreAbove}, by the target's path). The {@code fields} option
+     * reads the source, which holds none of them.
      * {@code src} is the source as {@code access} shows it, {@code raw} as it
      * was sent: a copied value is read from {@code raw} and shown by the
      * target's own rules, as stock's field security and masking read the
@@ -2753,6 +2757,7 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored,
         Map<String, List<String>> copies,
+        Map<String, Integer> ignoreAbove,
         String raw,
         InfinoAccess access
     ) {
@@ -2761,10 +2766,8 @@ public final class InfinoSearch {
             flat = withoutIgnored(flat(src), ignored);
             Map<String, Object> docValues = flat;
             if (!copies.isEmpty()) {
-                // The source the access shows is the one sent when no field rule applies.
-                Map<String, Object> sent = access.restrictsFields() || access.masks() ? withoutIgnored(flat(raw), ignored) : flat;
                 // A copy of its own: the fields option below reads the source, which holds no copied value.
-                docValues = withCopies(new LinkedHashMap<>(flat), sent, copies, ignored, cols, access);
+                docValues = withCopies(new LinkedHashMap<>(flat), flat(raw), copies, ignoreAbove, cols, access);
             }
             fillFields(h, docValues, docValueFields, cols, true);
         }
@@ -2786,48 +2789,52 @@ public final class InfinoSearch {
     /**
      * {@code flat} with the values each field copies ({@code copies}) added
      * to its targets, as the bridge adds them to the row: a copy is never
-     * copied on, and a target the mapper ignored, or one with no column in
-     * {@code cols} (the index does not map it), keeps none. A target's
-     * values, its own and the copied ones, are read from {@code sent}, the
-     * source as it was sent, each read by the target's column ({@code cols},
-     * {@link #docValue}) as its mapping indexed it, put in the order its doc
-     * values keep them, as stock gives them (strings sorted with each once,
-     * numbers sorted), and then shown as {@code access} shows the target:
-     * none on a target hidden from the user, each value's hash on a masked
-     * one.
+     * copied on, and a target with no column in {@code cols} (the index does
+     * not map it) keeps none. A target's values, its own and the copied
+     * ones, are read from {@code sent}, the source as it was sent, as stock
+     * copies each value whatever the copying field made of it. Each is then
+     * read by the target's column ({@code cols}, {@link #docValue}) as its
+     * mapping indexed it, one value at a time: a value the target could not
+     * read (an ignored malformed one), or a keyword longer than the target's
+     * {@code ignore_above} ({@code ignoreAbove}), is left out and the others
+     * kept. They are put in the order its doc values keep them, as stock
+     * gives them (strings sorted with each once, numbers sorted, addresses by
+     * their bytes), and then shown as {@code access} shows the target: none
+     * on a target hidden from the user, each value's hash on a masked one.
      */
     private static Map<String, Object> withCopies(
         Map<String, Object> flat,
         Map<String, Object> sent,
         Map<String, List<String>> copies,
-        List<String> ignored,
+        Map<String, Integer> ignoreAbove,
         Map<String, Column> cols,
         InfinoAccess access
     ) {
         Map<String, List<Object>> added = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> e : copies.entrySet()) {
-            List<Object> values = sent.containsKey(e.getKey()) ? leaves(sent.get(e.getKey()), new ArrayList<>()) : List.of();
+            List<Object> values = valuesAt(sent, e.getKey());
             if (values.isEmpty()) {
                 continue;
             }
             for (String target : e.getValue()) {
                 // A target the index does not map has no doc values: stock and the bridge keep no copy of it.
-                if (!ignored.contains(target) && cols.containsKey(target)) {
-                    added.computeIfAbsent(target, t -> leaves(sent.get(t), new ArrayList<>())).addAll(values);
+                if (cols.containsKey(target)) {
+                    added.computeIfAbsent(target, t -> valuesAt(sent, t)).addAll(values);
                 }
             }
         }
         added.forEach((target, values) -> {
             Column c = cols.get(target);
+            Integer above = ignoreAbove.get(target);
             List<Object> typed = new ArrayList<>(values.size());
             for (Object v : values) {
                 Object d = docValue(c.element(), v);
-                if (d != null) {
+                if (d != null && !(above != null && d instanceof String text && text.length() > above)) {
                     typed.add(d);
                 }
             }
             List<Object> shown = new ArrayList<>(typed.size());
-            for (Object v : docValuesOrder(typed)) {
+            for (Object v : docValuesOrder(typed, isIp(c.element()))) {
                 Object s = access.value(target, v);
                 if (s != null) {
                     shown.add(s);
@@ -2843,11 +2850,52 @@ public final class InfinoSearch {
     }
 
     /**
+     * The values at the dotted {@code path} of a source read by
+     * {@link #flatten}, in a list of their own: the leaves there, or, where
+     * an array of objects is kept whole at a path above, the values each of
+     * its objects holds at the rest of the path, as OpenSearch's mapper reads
+     * every object of the array.
+     */
+    private static List<Object> valuesAt(Map<String, Object> flat, String path) {
+        if (flat.containsKey(path)) {
+            return leaves(flat.get(path), new ArrayList<>());
+        }
+        List<Object> out = new ArrayList<>();
+        for (int dot = path.lastIndexOf('.'); dot > 0; dot = path.lastIndexOf('.', dot - 1)) {
+            if (flat.get(path.substring(0, dot)) instanceof List<?> objects) {
+                within(objects, path.substring(dot + 1), out);
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** The values at the dotted {@code rest} of each object in {@code value}, an object or an array of them, into {@code out}. */
+    @SuppressWarnings("unchecked")
+    private static void within(Object value, String rest, List<Object> out) {
+        if (value instanceof List<?> list) {
+            for (Object item : list) {
+                within(item, rest, out);
+            }
+        } else if (value instanceof Map<?, ?> object) {
+            Map<String, Object> inner = new LinkedHashMap<>();
+            flatten("", (Map<String, Object>) object, inner);
+            out.addAll(valuesAt(inner, rest));
+        }
+    }
+
+    /** Whether column {@code c} is an {@code ip} field's. */
+    private static boolean isIp(Column c) {
+        return c.fieldType() != null && c.fieldType().isIp();
+    }
+
+    /**
      * A source value as a field of column {@code c} indexed it, which is what
      * its doc values give whatever field it was copied from: a number on a
      * numeric column (a long's whole part, a float's kept precision), a
-     * boolean on a boolean one, the value's text on a string one; anything
-     * else, a date or an ip, as it is. Null for a value the column could not
+     * boolean on a boolean one, an address in the spelling stock prints it
+     * in on an ip one ({@link InfinoIp#canonical}), the value's text on a
+     * string one; anything else, a date, as it is. Null for a value the column could not
      * read, which the target then holds none of, as the bridge refuses it
      * unless the target ignores it.
      */
@@ -2867,18 +2915,25 @@ public final class InfinoSearch {
         if (c.isBoolean()) {
             return v instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(v));
         }
-        if (c.isString() && (c.fieldType() == null || !c.fieldType().isIp())) {
+        if (isIp(c)) {
+            return InfinoIp.canonical(v);
+        }
+        if (c.isString()) {
             return String.valueOf(v);
         }
         return v;
     }
 
     /**
-     * {@code values} as doc values keep them: strings sorted, each once;
+     * {@code values} as doc values keep them: strings sorted, each once, or
+     * with {@code ip} addresses sorted by their bytes, each once;
      * numbers sorted, whole numbers as longs, since past 2^53 distinct longs
      * read as the same double; booleans false first; anything else as it is.
      */
-    private static List<Object> docValuesOrder(List<Object> values) {
+    private static List<Object> docValuesOrder(List<Object> values, boolean ip) {
+        if (ip) {
+            return values.stream().map(String.class::cast).sorted(Comparator.comparing(InfinoIp::encoded)).distinct().map(Object.class::cast).toList();
+        }
         if (values.stream().allMatch(v -> v instanceof String)) {
             return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
         }

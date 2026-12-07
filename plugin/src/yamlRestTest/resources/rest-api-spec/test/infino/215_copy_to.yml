@@ -649,6 +649,59 @@ teardown:
       indices.delete: { index: "ctt_luc,ctt_prx,ctt_def" }
 
 ---
+"docvalue_fields on a target reads each copied value by the target's own rules":
+  # A value under an array of objects is copied from each object; a long
+  # target that ignores malformed values keeps those it reads; a keyword
+  # target leaves out a value past its ignore_above; an ip target gives each
+  # address as stock prints it, ordered by its bytes.
+  - do:
+      indices.create:
+        index: ctr_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { o: { properties: { a: { type: keyword, copy_to: oall } } }, oall: { type: keyword }, s: { type: keyword, copy_to: [ lm, ka ] }, lm: { type: long, ignore_malformed: true }, ka: { type: keyword, ignore_above: 2 }, addr: { type: keyword, copy_to: ipt }, ipt: { type: ip } } }
+  - do:
+      indices.create:
+        index: ctr_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { o: { properties: { a: { type: keyword, copy_to: oall } } }, oall: { type: keyword }, s: { type: keyword, copy_to: [ lm, ka ] }, lm: { type: long, ignore_malformed: true }, ka: { type: keyword, ignore_above: 2 }, addr: { type: keyword, copy_to: ipt }, ipt: { type: ip } } }
+  - do:
+      indices.create:
+        index: ctr_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { o: { properties: { a: { type: keyword, copy_to: oall } } }, oall: { type: keyword }, s: { type: keyword, copy_to: [ lm, ka ] }, lm: { type: long, ignore_malformed: true }, ka: { type: keyword, ignore_above: 2 }, addr: { type: keyword, copy_to: ipt }, ipt: { type: ip } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: ctr_luc, _id: "1" }
+          - {"o": [{"a": "x"}, {"a": "y"}], "s": ["1", "bad"], "addr": ["::FFFF:10.0.0.2", "10.0.0.10", "10.0.0.9"]}
+          - index: { _index: ctr_prx, _id: "1" }
+          - {"o": [{"a": "x"}, {"a": "y"}], "s": ["1", "bad"], "addr": ["::FFFF:10.0.0.2", "10.0.0.10", "10.0.0.9"]}
+          - index: { _index: ctr_def, _id: "1" }
+          - {"o": [{"a": "x"}, {"a": "y"}], "s": ["1", "bad"], "addr": ["::FFFF:10.0.0.2", "10.0.0.10", "10.0.0.9"]}
+  - match: { errors: false }
+  - do: { search: { index: ctr_luc, body: {"docvalue_fields": ["oall", "lm", "ka", "ipt"], "_source": false} } }
+  - match: { hits.hits.0.fields.oall: [ "x", "y" ] }
+  - match: { hits.hits.0.fields.lm: [ 1 ] }
+  - match: { hits.hits.0.fields.ka: [ "1" ] }
+  - match: { hits.hits.0.fields.ipt: [ "10.0.0.2", "10.0.0.9", "10.0.0.10" ] }
+  - do: { search: { index: ctr_prx, body: {"docvalue_fields": ["oall", "lm", "ka", "ipt"], "_source": false} } }
+  - match: { hits.hits.0.fields.oall: [ "x", "y" ] }
+  - match: { hits.hits.0.fields.lm: [ 1 ] }
+  - match: { hits.hits.0.fields.ka: [ "1" ] }
+  - match: { hits.hits.0.fields.ipt: [ "10.0.0.2", "10.0.0.9", "10.0.0.10" ] }
+  - do: { search: { index: ctr_def, body: {"docvalue_fields": ["oall", "lm", "ka", "ipt"], "_source": false} } }
+  - match: { hits.hits.0.fields.oall: [ "x", "y" ] }
+  - match: { hits.hits.0.fields.lm: [ 1 ] }
+  - match: { hits.hits.0.fields.ka: [ "1" ] }
+  - match: { hits.hits.0.fields.ipt: [ "10.0.0.2", "10.0.0.9", "10.0.0.10" ] }
+  - do:
+      indices.delete: { index: "ctr_luc,ctr_prx,ctr_def" }
+
+---
 "docvalue_fields on a target the mapping does not hold gives nothing":
   - do:
       indices.create:

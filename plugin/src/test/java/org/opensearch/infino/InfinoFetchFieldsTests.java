@@ -228,6 +228,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             KEYWORDS,
             List.of(),
             Map.of("a", List.of("target")),
+            Map.of(),
             raw,
             access
         );
@@ -269,6 +270,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             c == null ? Map.of() : Map.of("target", c),
             List.of(),
             Map.of("a", List.of("target")),
+            Map.of(),
             raw,
             InfinoAccess.NONE
         );
@@ -307,6 +309,51 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertNull(copiedInto("{\"a\":[\"10\",\"2\"]}", null));
     }
 
+    /**
+     * The doc values a hit shows of {@code target}, of column {@code c},
+     * which the field at {@code from} copies into, with the mapper having
+     * ignored {@code ignored} and {@code target} ignoring keywords longer
+     * than {@code ignoreAbove} when it is not null.
+     */
+    private static List<Object> copiedFrom(String raw, String from, InfinoNative.Column c, List<String> ignored, Integer ignoreAbove) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(field("target")),
+            List.of(),
+            Map.of("target", c),
+            ignored,
+            Map.of(from, List.of("target")),
+            ignoreAbove == null ? Map.of() : Map.of("target", ignoreAbove),
+            raw,
+            InfinoAccess.NONE
+        );
+        return h.field("target") == null ? null : h.field("target").getValues();
+    }
+
+    public void testATargetReadsEachCopiedValueByItsOwnRules() {
+        InfinoNative.Column keyword = new InfinoNative.Column("target", "str", false, false);
+        // A field under an array of objects copies each object's value.
+        assertEquals(List.of("x", "y"), copiedFrom("{\"o\":[{\"a\":\"x\"},{\"a\":\"y\"}]}", "o.a", keyword, List.of(), null));
+        assertEquals(List.of("x", "y", "z"), copiedFrom("{\"o\":[{\"a\":[\"x\",\"z\"]},{\"p\":{\"a\":1}},{\"a\":\"y\"}]}", "o.a", keyword, List.of(), null));
+        // A long target that ignores malformed values keeps the ones it reads, its own and the copied, though the mapper ignored the target.
+        InfinoNative.Column number = new InfinoNative.Column("target", "i64", false, false);
+        assertEquals(List.of(1L), copiedFrom("{\"a\":[\"1\",\"bad\"]}", "a", number, List.of("target"), null));
+        assertEquals(List.of(1L, 2L), copiedFrom("{\"a\":\"1\",\"target\":[\"2\",\"bad\"]}", "a", number, List.of("target"), null));
+        // A keyword target leaves out the values longer than its ignore_above, a source's value it ignored itself copied all the same.
+        assertEquals(List.of("x"), copiedFrom("{\"a\":[\"x\",\"longvalue\"]}", "a", keyword, List.of(), 2));
+        assertEquals(List.of("longvalue", "x"), copiedFrom("{\"a\":[\"x\",\"longvalue\"]}", "a", keyword, List.of("a"), null));
+        // An ip target gives each address as stock prints it, ordered by its bytes, each once.
+        InfinoNative.Column ip = new InfinoNative.Column("target", "str", false, false).typed(new InfinoNative.FieldType(InfinoNative.FieldType.IP, 0));
+        assertEquals(
+            List.of("10.0.0.2", "10.0.0.9", "10.0.0.10"),
+            copiedFrom("{\"a\":[\"::FFFF:10.0.0.2\",\"10.0.0.10\",\"10.0.0.9\",\"10.0.0.2\"]}", "a", ip, List.of(), null)
+        );
+    }
+
     /** The fields a hit shows of a source holding {@code a} alone, which copies into {@code target}. */
     private static SearchHit copiedAndFetched(List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields) {
         String raw = "{\"a\":\"x\"}";
@@ -321,6 +368,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             KEYWORDS,
             List.of(),
             Map.of("a", List.of("target")),
+            Map.of(),
             raw,
             InfinoAccess.NONE
         );
@@ -352,6 +400,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             KEYWORDS,
             access,
             Map.of("a", List.of("target")),
+            Map.of(),
             List.of(Map.of(InfinoQueryTranslator.OSID, "d", InfinoQueryTranslator.SOURCE, raw)),
             1,
             null

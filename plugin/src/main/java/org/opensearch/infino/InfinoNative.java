@@ -161,6 +161,7 @@ public final class InfinoNative {
     private static final String POSITION_INCREMENT_GAP = "position_increment_gap";
     /** A field's mapping parameter naming the fields it copies its values to. */
     private static final String COPY_TO = "copy_to";
+    private static final String IGNORE_ABOVE = "ignore_above";
     /** An object's mapping parameter: false when nothing at or under it is indexed. */
     private static final String ENABLED = "enabled";
     /**
@@ -1230,7 +1231,8 @@ public final class InfinoNative {
      * never parses and so copies nothing from; and {@code types} each field's declared type by its path, which
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
-     * one of a document's values into the next.
+     * one of a document's values into the next. {@code ignoreAbove} is each
+     * field's {@code ignore_above}, by its path.
      */
     record Mapping(
         Set<String> paths,
@@ -1248,6 +1250,7 @@ public final class InfinoNative {
         Map<String, List<String>> copies,
         Map<String, String> types,
         Set<String> noValueGap,
+        Map<String, Integer> ignoreAbove,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1284,6 +1287,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new LinkedHashMap<>(),
                 new HashSet<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1318,6 +1322,13 @@ public final class InfinoNative {
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
+                }
+                if (field.get(IGNORE_ABOVE) != null) {
+                    try {
+                        ignoreAbove.put(path, Integer.parseInt(String.valueOf(field.get(IGNORE_ABOVE))));
+                    } catch (NumberFormatException e) {
+                        // OpenSearch refuses such a mapping before it gets here.
+                    }
                 }
                 // Stock never parses what an object with enabled: false holds,
                 // so a copy_to under one copies nothing.
@@ -1544,6 +1555,15 @@ public final class InfinoNative {
     static boolean noValueGap(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping != null && mapping.noValueGap().contains(field);
+    }
+
+    /**
+     * Each field of {@code table}'s mapping with an {@code ignore_above}, by
+     * its path; empty for a table no mapping has declared yet.
+     */
+    static Map<String, Integer> ignoreAbove(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Map.of() : mapping.ignoreAbove();
     }
 
     /**
