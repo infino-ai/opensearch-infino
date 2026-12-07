@@ -2419,6 +2419,20 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * As in Lucene, a backslash before a letter that names no class escape
+     * fails the regexp, in a character class or out of one, while a
+     * backslash before any other character is that character.
+     */
+    public void testARegexpOnAPatternFieldFailsAnUnknownLetterEscape() {
+        for (String bad : List.of("\\f+oo", "\\Z", "fo[\\q]", "\\b")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(bad));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("invalid character class \\"));
+        }
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\1[\\_x]")).matcher("1_").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
+    }
+
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {
         assertEquals("1=0", translate(QueryBuilders.termQuery("nope", 1)).where());
         assertNull(translate(QueryBuilders.fuzzyQuery("message", "dsk")));

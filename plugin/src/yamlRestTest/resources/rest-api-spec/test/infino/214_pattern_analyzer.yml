@@ -1966,3 +1966,115 @@ teardown:
   - do:
       indices.delete:
         index: pa_sc_luc,pa_sc_prx,pa_sc_def
+
+---
+"A regexp with an escape Lucene rejects fails as stock's does, and in a query string matches nothing":
+  # A backslash before a letter that names no class (\d, \s, \w and their
+  # capitals) fails a regexp query with a 400; a query string reads the
+  # clause as matching nothing, its other clauses still matching.
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_luc, body: {"query": {"regexp": {"p": "\\f+oo"}}} }
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_luc, body: {"query": {"regexp": {"p": "go[\\q]gle"}}} }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:/\\q/ OR p:google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:/goo\\gle/"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_prx, body: {"query": {"regexp": {"p": "\\f+oo"}}} }
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_prx, body: {"query": {"regexp": {"p": "go[\\q]gle"}}} }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:/\\q/ OR p:google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:/goo\\gle/"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_def, body: {"query": {"regexp": {"p": "\\f+oo"}}} }
+  - do:
+      catch: /invalid character class/
+      search: { index: pa_def, body: {"query": {"regexp": {"p": "go[\\q]gle"}}} }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:/\\q/ OR p:google"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:/goo\\gle/"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+
+---
+"A word split on a pattern field among several fields keeps each clause across them, as stock reads it":
+  # Over p and q stock reads each clause across both fields: foo.bar AND
+  # missing finds doc 1, which holds the word in p and missing in q, and
+  # missing -foo.bar leaves doc 1 out, as p holds foo.bar.
+  - do:
+      indices.create:
+        index: pa_two_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pat }, q: { type: text, analyzer: pat } } }
+  - do:
+      indices.create:
+        index: pa_two_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pat }, q: { type: text, analyzer: pat } } }
+  - do:
+      indices.create:
+        index: pa_two_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pat }, q: { type: text, analyzer: pat } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: pa_two_luc, _id: "1" }
+          - {"n": 1, "p": "foo.bar", "q": "missing"}
+          - index: { _index: pa_two_luc, _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _index: pa_two_luc, _id: "3" }
+          - {"n": 3, "q": "missing"}
+          - index: { _index: pa_two_prx, _id: "1" }
+          - {"n": 1, "p": "foo.bar", "q": "missing"}
+          - index: { _index: pa_two_prx, _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _index: pa_two_prx, _id: "3" }
+          - {"n": 3, "q": "missing"}
+          - index: { _index: pa_two_def, _id: "1" }
+          - {"n": 1, "p": "foo.bar", "q": "missing"}
+          - index: { _index: pa_two_def, _id: "2" }
+          - {"n": 2, "p": "foo.bar"}
+          - index: { _index: pa_two_def, _id: "3" }
+          - {"n": 3, "q": "missing"}
+  - match: { errors: false }
+  - do: { search: { index: pa_two_luc, body: {"query": {"query_string": {"query": "foo.bar AND missing", "fields": ["p", "q"], "default_operator": "AND"}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_two_luc, body: {"query": {"query_string": {"query": "missing -foo.bar", "fields": ["p", "q"]}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do: { search: { index: pa_two_prx, body: {"query": {"query_string": {"query": "foo.bar AND missing", "fields": ["p", "q"], "default_operator": "AND"}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_two_prx, body: {"query": {"query_string": {"query": "missing -foo.bar", "fields": ["p", "q"]}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do: { search: { index: pa_two_def, body: {"query": {"query_string": {"query": "foo.bar AND missing", "fields": ["p", "q"], "default_operator": "AND"}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_two_def, body: {"query": {"query_string": {"query": "missing -foo.bar", "fields": ["p", "q"]}}, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      indices.delete: { index: "pa_two_luc,pa_two_prx,pa_two_def" }

@@ -4946,9 +4946,12 @@ final class InfinoQueryTranslator {
      * {@code op}, all of them under AND and any under OR, and then the clause's
      * sigil; the engine reads them under the sigil alone: a required word needs
      * all its tokens, a prohibited one excludes any, and an optional one scores
-     * any. So a required word composes under AND, and an optional or a
-     * prohibited one under OR, ranked by every token's BM25 as stock sums them.
-     * The first such word, or null when there is none.
+     * any. So over one text column a required word composes under AND, and
+     * an optional or a prohibited one under OR, ranked by every token's BM25
+     * as stock sums them. Over several, stock reads each clause across the
+     * fields, which one engine query per column does not, so there any such
+     * word keeps the clauses apart. The first such word, or null when there
+     * is none.
      */
     private String splitWord(Bool b, List<String> targets, Operator op) {
         boolean any = false;
@@ -4958,8 +4961,9 @@ final class InfinoQueryTranslator {
         if (!any) {
             return null;
         }
+        boolean oneColumn = onlyTextColumn(targets) != null;
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
-            if ((group == b.must()) == (op == Operator.AND)) {
+            if (oneColumn && (group == b.must()) == (op == Operator.AND)) {
                 continue; // the engine's sigil reads the word's tokens as stock's default operator does
             }
             for (Node n : group) {
@@ -5172,12 +5176,22 @@ final class InfinoQueryTranslator {
      * normalizes the whole expression with the field's analyzer, which
      * lowercases it character by character, escapes included, so
      * {@code \W} reads as {@code \w} and {@code FOO} as {@code foo}; it then
-     * matches what is left as written against the lowercase terms.
+     * matches what is left as written against the lowercase terms. An
+     * expression with an escape Lucene rejects ({@link #checkEscape}) matches
+     * nothing there, as stock's query string reads the clause it cannot
+     * build, the query's other clauses still matching.
      */
     private static String queryStringRegexp(Column c, String regex) {
         StringBuilder lower = new StringBuilder(regex.length());
         regex.codePoints().map(Character::toLowerCase).forEach(lower::appendCodePoint);
-        return patternRegexp(c, lower.toString(), false);
+        try {
+            return patternRegexp(c, lower.toString(), false);
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage().startsWith(INVALID_ESCAPE)) {
+                return NONE;
+            }
+            throw e;
+        }
     }
 
     /** A character class that holds no character. */
@@ -5206,6 +5220,7 @@ final class InfinoQueryTranslator {
                     }
                     int esc = regex.codePointAt(i);
                     i += Character.charCount(esc);
+                    checkEscape(esc);
                     out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + PATTERN_WORD + "]" : tokenChar(esc));
                 }
                 case '.' -> out.append(PATTERN_WORD);
@@ -5234,6 +5249,22 @@ final class InfinoQueryTranslator {
 
     /** The class escapes a Lucene regular expression reads, which the engine's expressions read alike over token characters. */
     private static final String CLASS_ESCAPES = "dDsSwW";
+
+    /** How Lucene starts its message for an escape it rejects, before the escaped character's code. */
+    private static final String INVALID_ESCAPE = "invalid character class \\";
+
+    /**
+     * Fails an escape of an ASCII letter that is not a class escape
+     * ({@link #CLASS_ESCAPES}), with stock's message: Lucene rejects such an
+     * expression, inside a character class or out of one. A backslash before
+     * any other character is that character.
+     */
+    private static void checkEscape(int esc) {
+        boolean letter = (esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z');
+        if (letter && CLASS_ESCAPES.indexOf(esc) < 0) {
+            throw new IllegalArgumentException(INVALID_ESCAPE + esc);
+        }
+    }
 
     /** The bounds of a Lucene repeat, between its braces. */
     private static final Pattern REPEAT = Pattern.compile("[0-9]+(,[0-9]*)?");
@@ -5271,6 +5302,7 @@ final class InfinoQueryTranslator {
                 }
                 lo = regex.codePointAt(i);
                 i += Character.charCount(lo);
+                checkEscape(lo);
                 if (CLASS_ESCAPES.indexOf(lo) >= 0) {
                     items.append('\\').append((char) lo);
                     continue;
