@@ -1,0 +1,56 @@
+# A write to a closed proxy-mode index is refused as stock refuses it:
+# index_closed_exception (400) for each item, not a 500 from the table.
+# A plain Lucene twin answers the same.
+setup:
+  - do:
+      indices.create:
+        index: ci_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              n: { type: long }
+  - do:
+      indices.create:
+        index: ci_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              n: { type: long }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: ci_luc,ci_px
+        ignore_unavailable: true
+
+---
+"A bulk into a closed index answers index_closed_exception as stock does":
+  - do:
+      indices.close:
+        index: ci_luc,ci_px
+  - do:
+      bulk:
+        body:
+          - index: { _index: ci_luc, _id: a }
+          - { n: 1 }
+          - index: { _index: ci_px, _id: a }
+          - { n: 1 }
+  - match: { errors: true }
+  - match: { items.0.index.status: 400 }
+  - match: { items.0.index.error.type: index_closed_exception }
+  - match: { items.1.index.status: 400 }
+  - match: { items.1.index.error.type: index_closed_exception }
+  - do:
+      indices.open:
+        index: ci_luc,ci_px
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: ci_px, _id: a }
+          - { n: 1 }
+  - match: { errors: false }
+  - match: { items.0.index.result: created }

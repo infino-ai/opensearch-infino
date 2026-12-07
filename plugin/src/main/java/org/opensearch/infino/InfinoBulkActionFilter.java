@@ -26,6 +26,8 @@ import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateObserver;
+import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
@@ -54,6 +56,7 @@ import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.indices.IndexClosedException;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
@@ -894,6 +897,15 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             listener.onFailure(refused);
             return;
         }
+        // As the stock bulk: no write while the cluster refuses writes (no cluster
+        // manager), and none to a closed index or one whose writes are blocked. A node
+        // cut off from the cluster holds the block, so it answers no write it cannot
+        // commit as the cluster's writer.
+        ClusterBlockException blocked = state.blocks().globalBlockedException(ClusterBlockLevel.WRITE);
+        if (blocked != null) {
+            listener.onFailure(blocked);
+            return;
+        }
         String local = state.nodes().getLocalNodeId();
         long start = System.nanoTime();
         BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
@@ -917,6 +929,12 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             }
             if (noAlias != null) {
                 items[slot] = failure(slot, bulk.requests().get(slot), bulk.requests().get(slot).index(), noAlias);
+                anyAnswered = true;
+                continue;
+            }
+            Exception unwritable = unwritable(state, infino.get(index));
+            if (unwritable != null) {
+                items[slot] = failure(slot, bulk.requests().get(slot), index, unwritable);
                 anyAnswered = true;
                 continue;
             }
@@ -1010,6 +1028,22 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         String document = written instanceof IndexRequest index ? sourceAsJson(index.source(), index.getContentType()) : null;
         update.setGetResult(InfinoScriptedUpdate.writtenGetResult(request, w.getIndex(), w.getSeqNo(), w.getPrimaryTerm(), w.getVersion(), document));
         return new BulkItemResponse(slot, DocWriteRequest.OpType.UPDATE, update);
+    }
+
+    /**
+     * Why an item of {@code md} (null for an index Infino does not back,
+     * which the stock bulk checks) cannot be written, as the stock bulk
+     * answers it: a closed index is {@code index_closed_exception}, and an
+     * index whose writes are blocked answers its block; null when it can.
+     */
+    static Exception unwritable(ClusterState state, IndexMetadata md) {
+        if (md == null) {
+            return null;
+        }
+        if (md.getState() == IndexMetadata.State.CLOSE) {
+            return new IndexClosedException(md.getIndex());
+        }
+        return state.blocks().indexBlockedException(ClusterBlockLevel.WRITE, md.getIndex().getName());
     }
 
     /**
