@@ -13,7 +13,9 @@
 //! Four reserved columns are always present: `osid` (the OpenSearch `_id`),
 //! `source` (the raw `_source` JSON, served back on fetch), `osseq` (the
 //! sequence number the plugin wrote the row under) and `osver` (the
-//! document's `_version` in proxy mode).
+//! document's `_version` in proxy mode). A document's field named like one
+//! of them, or like `score` (which the engine's search functions add to
+//! every row), is kept in a column of its own ([`RESERVED`]).
 //!
 //! Documents are checked against the declared columns before they reach
 //! the engine, OpenSearch-style: a value a column cannot hold fails that
@@ -114,10 +116,15 @@ const IGNORED: &str = "osignored";
 /// What separates the paths of a document's ignored fields where the caller
 /// hands them over: no field name holds it.
 const IGNORED_SEPARATOR: char = '\n';
-/// The columns every table keeps for itself. A document's field of the same
-/// name is kept in a column of its own, named [`OWN_COLUMN_PREFIX`] and the
-/// field's name: no mapping can name a field so.
-const RESERVED: [&str; 5] = [OSID, SOURCE, SEQ, VER, IGNORED];
+/// The column the engine's search functions (`bm25_search`, `token_match`
+/// and the others) add to a table's own: each hit's score.
+const SCORE: &str = "score";
+/// The columns every table keeps for itself, and [`SCORE`], which every
+/// search over it adds: a search function's rows would name a column of
+/// that name twice, and no statement over one would plan. A document's
+/// field of the same name is kept in a column of its own, named
+/// [`OWN_COLUMN_PREFIX`] and the field's name: no mapping can name a field so.
+const RESERVED: [&str; 6] = [OSID, SOURCE, SEQ, VER, IGNORED, SCORE];
 const OWN_COLUMN_PREFIX: &str = ".";
 /// Where a table's mapping declares, as `properties` declares fields, the
 /// columns the plugin's engine writes beside a document's fields in default
@@ -6754,7 +6761,6 @@ pub unsafe extern "C" fn infino_delete_osids(
 /// or for an attached table every column it holds, which its hits are made
 /// of ([`attached::hits_json`]).
 fn ranked_columns(conn: &Bridge, name: &str) -> Vec<String> {
-    const SCORE: &str = "score";
     match conn.attached_columns(name) {
         Some(columns) => columns
             .iter()
@@ -7774,7 +7780,7 @@ pub unsafe extern "C" fn infino_sorted(
         let projection = if with_source != 0 { &with[..] } else { &with[..3] };
         match table.sorted_search(column, descending != 0, k.max(0) as usize, Some(projection)) {
             // The engine fixes every row's `score` at zero; a sorted hit has none.
-            Ok(b) => out_string(batches_to_json(&without_column(&b, "score"))),
+            Ok(b) => out_string(batches_to_json(&without_column(&b, SCORE))),
             Err(e) => err_json(&e.to_string()),
         }
     }))
@@ -11507,6 +11513,47 @@ mod tests {
         assert_eq!(out["failed"][0]["permanent"], true, "{out}");
         let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
         assert_eq!(rows, json!([{"osid":"a"}]), "{rows}");
+        close(h);
+    }
+
+    /// A field named `score`, the column the engine's search functions add
+    /// to a table's own, gets a column of its own (#392). Before, a search
+    /// function over the table named `score` twice, so every statement over
+    /// one failed to plan (each proxy write probes the table so), and a
+    /// ranked hit's score was the document's field, not its BM25 score.
+    #[test]
+    fn a_field_named_score_gets_its_own_column() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"properties":{"body":{"type":"text"},"score":{"type":"float"}}}"#,
+        );
+        assert!(out.contains("\"created\":true"), "{out}");
+        // The field ranks the documents the other way from BM25.
+        let out = index(
+            h,
+            &[
+                ("1", r#"{"body":"solar panels","score":0.75}"#),
+                ("2", r#"{"body":"solar solar solar","score":0.25}"#),
+            ],
+        );
+        assert_eq!(out["ok"], 2, "{out}");
+        let rows = sql(
+            h,
+            r#"SELECT osid FROM token_match('logs', 'body', 'solar', 'or') ORDER BY osid"#,
+        );
+        assert_eq!(rows, json!([{"osid":"1"},{"osid":"2"}]), "{rows}");
+        let rows = sql(h, r#"SELECT osid, ".score" FROM logs ORDER BY osid"#);
+        assert_eq!(rows[0][".score"], 0.75, "{rows}");
+        assert_eq!(rows[1][".score"], 0.25, "{rows}");
+        let hits: Value = serde_json::from_str(&bm25(h, "body", "solar")).unwrap();
+        let hits = hits.as_array().expect("hits");
+        assert_eq!(hits[0]["osid"], "2", "{hits:?}");
+        assert_eq!(hits[1]["osid"], "1", "{hits:?}");
+        for hit in hits {
+            let score = hit["score"].as_f64().expect("score");
+            assert!(score != 0.75 && score != 0.25, "{hits:?}");
+        }
         close(h);
     }
 
