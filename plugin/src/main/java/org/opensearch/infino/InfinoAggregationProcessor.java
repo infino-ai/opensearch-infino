@@ -4699,16 +4699,24 @@ public class InfinoAggregationProcessor {
     /**
      * Buckets {@link #rangeCountedHistogram} counts in one call whatever
      * rows they hold; past it, only buckets dense enough to be worth
-     * counting ({@link #MIN_ROWS_PER_COUNTED_BUCKET}).
+     * counting ({@link #MIN_ROWS_PER_COUNTED_BUCKET}). On the 100M-row big5
+     * table a grouped statement costs at least about 5 ms however few rows
+     * it reads, and counting 1,000 buckets costs about the same, so up to
+     * here counting won at every density measured, one row a bucket included.
      */
     static final int MAX_RANGE_COUNTED_BUCKETS = 1024;
 
     /**
      * Most buckets {@link #rangeCountedHistogram} counts in one call; past it
      * the grouped statement reads them. A cap on one call's size, not a
-     * measured break-even: a power of two that holds a minute histogram over
-     * 45 days while one call's intervals stay a few megabytes. Below it,
-     * the density check ({@link #MIN_ROWS_PER_COUNTED_BUCKET}) decides.
+     * break-even: counting costs the same for each bucket however many there
+     * are (measured to 524,288 buckets on the 100M-row big5 table, with no
+     * step), so below it the density check
+     * ({@link #MIN_ROWS_PER_COUNTED_BUCKET}) decides, and past it counting
+     * would win only over about 3,000 rows a bucket or more, some 200M rows
+     * in the range. It is one more than stock's default
+     * {@code search.max_buckets}, so by default a histogram past it fails
+     * stock's bucket limit unless empty buckets at its ends are dropped.
      */
     static final int MAX_DENSE_COUNTED_BUCKETS = 65_536;
 
@@ -4721,15 +4729,25 @@ public class InfinoAggregationProcessor {
 
     /**
      * Rows a bucket past {@link #MAX_RANGE_COUNTED_BUCKETS} holds on average
-     * for the histogram to be counted rather than grouped: the engine counts
-     * a bucket in about the time the grouped statement reads a thousand rows,
-     * so a histogram of many nearly empty buckets is cheaper to group. That
-     * ratio is a rough one from the big5 timings this was written with (a
-     * minute histogram over one or two days, 1,440 to 2,880 buckets of
-     * thousands of rows each, is counted), not a sweep of densities: check it
-     * again when the engine's interval count or its grouping changes speed.
+     * for the histogram to be counted rather than grouped. Counting costs
+     * about the same for each bucket whatever it holds, while grouping costs
+     * by the row, so a histogram of many sparse buckets is cheaper to group.
+     *
+     * <p>Measured on the 100M-row big5 table, each request sent down both
+     * paths alternately (warm, p50): counting cost about 4.8 microseconds a
+     * bucket; grouping about 1.5 nanoseconds a row plus 1 microsecond a
+     * bucket. The rows a bucket must hold for counting to win grow with the
+     * bucket count, as grouping's fixed cost is shared by more buckets:
+     * under 1,100 at 2,000 buckets, about 1,700 at 5,000, 2,400 at 10,000 and
+     * 3,000 at 20,000. 2,048 sits inside that band: over the measured histograms
+     * its wrong choices are at most 1.22 times slower than the right one,
+     * where 1,024 picked counting for histograms grouped 1.9 times faster.
+     * It leans to counting rather than grouping because these timings are
+     * from a warm cache: grouping reads the column's pages, counting only
+     * its range index, so a cold read moves the break-even toward counting.
+     * Measure again when the engine's interval count or grouping changes speed.
      */
-    static final long MIN_ROWS_PER_COUNTED_BUCKET = 1024;
+    static final long MIN_ROWS_PER_COUNTED_BUCKET = 2048;
 
     /**
      * A date histogram's buckets as one interval of the date column each,
