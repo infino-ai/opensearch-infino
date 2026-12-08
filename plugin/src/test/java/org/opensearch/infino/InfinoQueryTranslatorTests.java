@@ -12,6 +12,7 @@ import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
+import org.opensearch.index.query.SimpleQueryStringFlag;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoQueryTranslator.Translation;
@@ -2670,6 +2671,27 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("-")).where());
         // Under OR, a -term beside a word leaves no ranked clause: the hits are not ranked (README).
         assertNull(translate(simple("disk -full")).principal());
+    }
+
+    /**
+     * In simple_query_string syntax brackets, braces, a colon and a caret
+     * are text, never a range, a field or a boost (#367), and {@code flags}
+     * turns its operators on and off. Each is checked against the
+     * query_string that escapes the same text.
+     */
+    public void testSimpleQueryStringReadsBracketsAsText() {
+        assertSameTranslation(QueryBuilders.queryStringQuery("\\[Logs\\] Web*").defaultField("message"), simple("[Logs] Web*"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("\\{Logs\\} title\\:web\\^2").defaultField("message"), simple("{Logs} title:web^2"));
+        // Without NOT a dash is text; without PREFIX a star is.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk \\-full").defaultField("message"),
+            simple("disk -full").flags(SimpleQueryStringFlag.OR, SimpleQueryStringFlag.AND, SimpleQueryStringFlag.WHITESPACE)
+        );
+        String star = String.valueOf(translate(simple("dis*").flags(SimpleQueryStringFlag.OR, SimpleQueryStringFlag.WHITESPACE)));
+        assertFalse(star, star.contains("regexp_like"));
+        assertTrue(String.valueOf(translate(simple("dis*"))).contains("regexp_like"));
+        // With no WHITESPACE the whole text is one clause.
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk\\ full").defaultField("message"), simple("disk full").flags(SimpleQueryStringFlag.OR));
     }
 
     private static SimpleQueryStringBuilder simple(String q) {

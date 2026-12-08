@@ -1,0 +1,255 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: sqstxt_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "title": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: sqstxt_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "title": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: sqstxt_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "title": {"type": "text"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: sqstxt_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "title": "[Logs] Web Traffic"}
+          - index: { _id: "2" }
+          - {"n": 2, "title": "[eCommerce] Sales by Category"}
+          - index: { _id: "3" }
+          - {"n": 3, "title": "Web dashboard"}
+          - index: { _id: "4" }
+          - {"n": 4, "title": "[Logs] overview"}
+          - index: { _id: "5" }
+          - {"n": 5, "title": "Sales report"}
+  - do:
+      bulk:
+        refresh: true
+        index: sqstxt_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "title": "[Logs] Web Traffic"}
+          - index: { _id: "2" }
+          - {"n": 2, "title": "[eCommerce] Sales by Category"}
+          - index: { _id: "3" }
+          - {"n": 3, "title": "Web dashboard"}
+          - index: { _id: "4" }
+          - {"n": 4, "title": "[Logs] overview"}
+          - index: { _id: "5" }
+          - {"n": 5, "title": "Sales report"}
+  - do:
+      bulk:
+        refresh: true
+        index: sqstxt_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "title": "[Logs] Web Traffic"}
+          - index: { _id: "2" }
+          - {"n": 2, "title": "[eCommerce] Sales by Category"}
+          - index: { _id: "3" }
+          - {"n": 3, "title": "Web dashboard"}
+          - index: { _id: "4" }
+          - {"n": 4, "title": "[Logs] overview"}
+          - index: { _id: "5" }
+          - {"n": 5, "title": "Sales report"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: sqstxt_luc,sqstxt_def,sqstxt_prx
+        ignore_unavailable: true
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: brackets are text, as Saved objects search sends them":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: brackets are text, second sample":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "[eCommerce] Sales by*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "[eCommerce] Sales by*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "[eCommerce] Sales by*", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: Saved objects search under AND":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "[Logs] Web*", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: braces, a caret and a range's words are text":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "{Logs} TO web^2", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "{Logs} TO web^2", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "{Logs} TO web^2", "fields": ["title"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: a caret and braces alone":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "{Logs}^", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "{Logs}^", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "{Logs}^", "fields": ["title"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: flags without NOT read - as text":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "nothing -web", "fields": ["title"], "flags": "OR|AND|PREFIX"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "nothing -web", "fields": ["title"], "flags": "OR|AND|PREFIX"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "nothing -web", "fields": ["title"], "flags": "OR|AND|PREFIX"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: flags without PREFIX read * as text":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "Sal*", "fields": ["title"], "flags": "OR|AND|NOT"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "Sal*", "fields": ["title"], "flags": "OR|AND|NOT"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "Sal*", "fields": ["title"], "flags": "OR|AND|NOT"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string reads brackets and field names as text as on a Lucene twin: flags NONE: the whole text is one clause":
+  - do:
+      search:
+        index: sqstxt_luc
+        body: {"query": {"simple_query_string": {"query": "report -web", "fields": ["title"], "flags": "NONE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "5" }
+  - do:
+      search:
+        index: sqstxt_def
+        body: {"query": {"simple_query_string": {"query": "report -web", "fields": ["title"], "flags": "NONE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "5" }
+  - do:
+      search:
+        index: sqstxt_prx
+        body: {"query": {"simple_query_string": {"query": "report -web", "fields": ["title"], "flags": "NONE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "5" }
