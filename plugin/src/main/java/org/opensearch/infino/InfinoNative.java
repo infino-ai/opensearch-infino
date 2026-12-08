@@ -139,6 +139,8 @@ public final class InfinoNative {
     private static volatile InfinoLib lib;
     /** Where the engine caches what it reads from the node's own storage (see {@link InfinoPlugin#CACHE_DIR}); null for none. */
     private static volatile String cacheDir;
+    /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
+    private static volatile long cacheBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -597,6 +599,7 @@ public final class InfinoNative {
                 return;
             }
             InfinoLib loaded = lib();
+            loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
             Pointer p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : cacheDir);
             if (p == null) {
                 throw openFailure(loaded, target);
@@ -661,6 +664,11 @@ public final class InfinoNative {
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
     static void cacheDir(String dir) {
         cacheDir = dir;
+    }
+
+    /** Take {@code bytes} as the most each table's disk cache keeps, at boot, before the first open; 0 for the engine's default. */
+    static void cacheBudgetBytes(long bytes) {
+        cacheBudgetBytes = bytes;
     }
 
     /** The target the node is configured for. */
