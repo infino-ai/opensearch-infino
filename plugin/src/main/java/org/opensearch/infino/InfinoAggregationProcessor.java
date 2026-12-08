@@ -4682,7 +4682,7 @@ public class InfinoAggregationProcessor {
             starts.add(start);
             start = next;
         }
-        long[] counts = countIntervals(span.column(), los, his, i -> column + " >= " + timestampLiteral(los.get(i)) + " AND " + column + " < " + timestampLiteral(his.get(i)));
+        long[] counts = bucketCounts(span.column(), los, his, i -> column + " >= " + timestampLiteral(los.get(i)) + " AND " + column + " < " + timestampLiteral(his.get(i)));
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             if (counts[i] > 0) {
@@ -4802,7 +4802,7 @@ public class InfinoAggregationProcessor {
         // One engine call with no statement planned: the engine counts every
         // bucket, an interval of the column, in one pass over each superfile's
         // range index.
-        long[] counts = countIntervals(level.source.column(), los, his, i -> {
+        long[] counts = bucketCounts(level.source.column(), los, his, i -> {
             String bucket = column + " >= " + timestampLiteral(starts.get(i)) + " AND " + column + " < " + timestampLiteral(ends.get(i));
             return unfiltered ? bucket : "(" + where + ") AND " + bucket;
         });
@@ -4836,7 +4836,7 @@ public class InfinoAggregationProcessor {
      * the engine leaves them to predicates, as {@code predicate.apply(i)}
      * each, written out only then.
      */
-    private long[] countIntervals(String dateColumn, List<Long> los, List<Long> his, IntFunction<String> predicate) {
+    private long[] bucketCounts(String dateColumn, List<Long> los, List<Long> his, IntFunction<String> predicate) {
         long[] counts = InfinoNative.countIntervals(
             table,
             dateColumn,
