@@ -22,25 +22,12 @@ Come here when you want to:
 | `index.infino.search.window.field` | none | The date field a search's span of time is read from, for `index.infino.search.window.max`. Dynamic. |
 | `index.infino.search.window.max` | none | The widest span of that field one search may list documents or break them into groups over, such as `1d`. A wider search, or one that names no range with both ends, is refused at once with a 400, and the table is not sent it. A count, and a sum, average, minimum, maximum or value count with no hits beside them, are answered over any span, unless the query compares words with keyword, number or date fields it does not name one by one (see [Very large tables](#very-large-tables)). The span is measured as the statement reads it: each end in the range's format or the field's, an inclusive upper end to the last instant of what it names (`now/y` to `now/y` is a year). `_delete_by_query`, `_update_by_query` and `_reindex` search first, so on such an index they need the same range. The SQL routes are not held to it. For a table too large to read whole on a visitor's request, where such a search would run for minutes and hold a search thread of the node until it ends. Dynamic. |
 | `index.infino.search.phrases` | `true` | Whether a search may ask for a phrase on a text field (`match_phrase`, a `multi_match` of type `phrase`, a quoted run of a query string), in its query, its post filter, a filter aggregation or a rescore. Words reach the table as a filter beside the search's other clauses; a phrase reaches it as a lookup of its own over every row, which no range narrows, and on a very large table that lookup does not finish. Set to `false`, such a search is refused at once with a 400, a count included. A phrase query on a keyword, number or date is a comparison and is always served. Independent of the window settings. Dynamic. |
-| `index.infino.optimize_interval` | `60s` | How often the table is compacted (5 seconds at least; off for a hosted account, which compacts its own tables). It also moves newly written vectors into the vector index, so k-NN recall is low until the first run after a load: see [Vector recall right after ingest](#vector-recall-right-after-ingest). |
+| `index.infino.optimize_interval` | `60s` | How often the table is compacted (5 seconds at least; off for a hosted account, which compacts its own tables). It also moves new vectors into the vector index, so k-NN recall stays low for up to one interval after a bulk load (see #407). |
 | `index.infino.edges` | `false` | The index holds a graph's edges, for `graph_walk` and `graph_rank` in [SQL](../README.md#sql). Fixed at creation. |
 
 Two more index settings belong to the plugin, and no request sets them: `index.infino.rebuilt` marks an index a node recreated from the registry over a table that already held rows (see [Stateless nodes](../README.md#hosted-account-and-stateless-nodes)), whose documents are rebuilt from the table, as any primary's are that starts empty over a table holding rows (one allocated empty after its copies were lost, say); and the private `index.infino.table_claimed` records whether the index was given its table when it was created (see the next paragraph).
 
 A table backs one live index. If two indices name the same table (explicitly, or by names that map to one table, such as `logs.app` and `logs_app`), the older one is served from it and the other is refused, even after the older one is deleted. With the security plugin, setting `index.infino.table` in a create, resize, rollover or template request needs the right to manage the cluster.
-
-### Vector recall right after ingest
-
-Newly written vectors are searchable at once, but they reach the vector index only when the table is next compacted (`index.infino.optimize_interval`, 60 seconds by default). Until then a k-NN search reads them through the coarse grid trained at the table's first commit, which checks 1 cell for `l2` and at most 8 for `cosinesimil`, so recall is low for up to one interval after a load. A refresh does not change this. After the background run, recall is as usual.
-
-Measured on one node (recall@10, right after the refresh / after the first background run):
-
-| Data | Proxy mode | Default mode |
-|---|---|---|
-| 100,000 real 768-dimension embeddings, `cosinesimil` | 0.875 / 0.997 | 0.998 / 0.997 |
-| 50,000 random 128-dimension vectors, `l2` | 0.226 / 0.674 (0.922 after the second run) | 0.224 / 1.000 |
-
-Random vectors are the worst case, since they form no clusters; real embeddings do much better even before the first run. To get full recall sooner after a bulk load, lower `index.infino.optimize_interval` for the load, or wait one interval before searching. In default mode a force merge also runs the compaction; in proxy mode it does not.
 
 ## Node settings (`opensearch.yml`)
 
