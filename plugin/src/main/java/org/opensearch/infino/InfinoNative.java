@@ -2339,17 +2339,7 @@ public final class InfinoNative {
      */
     public static long[] countWhere(String n, List<String> predicates) {
         init();
-        String out = takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates)));
-        try (XContentParser parser = parser(out)) {
-            List<Object> list = parser.list();
-            long[] counts = new long[list.size()];
-            for (int i = 0; i < counts.length; i++) {
-                counts[i] = ((Number) list.get(i)).longValue();
-            }
-            return counts;
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return longs(takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates))));
     }
 
     /**
@@ -2369,9 +2359,11 @@ public final class InfinoNative {
             intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
         }
         String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
-        if ("null".equals(out)) {
-            return null;
-        }
+        return "null".equals(out) ? null : longs(out);
+    }
+
+    /** {@code out}, a JSON array of whole numbers, as longs. */
+    private static long[] longs(String out) {
         try (XContentParser parser = parser(out)) {
             List<Object> list = parser.list();
             long[] counts = new long[list.size()];
