@@ -4651,8 +4651,11 @@ public class InfinoAggregationProcessor {
      * histogram source over the column the request's one range bounds (the
      * range gives the buckets to count), no missing bucket, no after key, and
      * nothing in a bucket but its count. Each bucket is one interval of the
-     * column ({@link #bucketCounts}), so the engine counts it from the index. Null when the composite is not of that shape, or spans more
-     * than {@link #MAX_COUNTED_DATE_BUCKETS} buckets.
+     * column ({@link #bucketCounts}), so the engine counts it from the index.
+     * Null when the composite is not of that shape, spans more than
+     * {@link #MAX_COUNTED_DATE_BUCKETS} buckets, or on the hosted service
+     * its counts would take more AND/OR connectives than one statement may
+     * hold.
      */
     private List<Map<String, Object>> countedDateBuckets(Composite c, String from, String where) {
         Translation q = plan.query();
