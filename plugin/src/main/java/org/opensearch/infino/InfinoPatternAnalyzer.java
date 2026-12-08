@@ -119,10 +119,12 @@ final class InfinoPatternAnalyzer {
 
     /**
      * Why a mapping cannot be served under {@code settings}, the index's
-     * settings: the first text field, multi-field or dynamic template that
-     * names a pattern analyzer other than the default one, or that is indexed
-     * and searched with different analyzers where one of them is a pattern
-     * analyzer. Null when nothing is refused.
+     * settings: the first text field or dynamic template that names a
+     * pattern analyzer other than the default one, or that is indexed and
+     * searched with different analyzers where one of them is a pattern
+     * analyzer. Null when nothing is refused. A multi-field is never
+     * refused here: the table keeps no column of a text multi-field, so a
+     * query on one is refused instead, whatever its analyzer.
      */
     @SuppressWarnings("unchecked")
     static String refusal(Map<String, Object> mapping, Settings settings) {
@@ -188,20 +190,6 @@ final class InfinoPatternAnalyzer {
                     refused.add("[infino] field [" + path + "] " + why);
                     return;
                 }
-                if (field.get("fields") instanceof Map<?, ?> multi) {
-                    for (Map.Entry<?, ?> m : multi.entrySet()) {
-                        if (m.getValue() instanceof Map<?, ?> sub && text(sub.get("type")) && anyPattern((Map<String, Object>) sub, settings)) {
-                            refused.add(
-                                "[infino] multi-field ["
-                                    + path
-                                    + "."
-                                    + m.getKey()
-                                    + "] uses a pattern analyzer, which is served only on a field of its own: a multi-field reads its parent's column"
-                            );
-                            return;
-                        }
-                    }
-                }
             } else if (text(field.get("type")) && served(field, settings)) {
                 out.add(path);
             }
@@ -243,15 +231,6 @@ final class InfinoPatternAnalyzer {
             }
         }
         return true;
-    }
-
-    private static boolean anyPattern(Map<String, Object> field, Settings settings) {
-        for (String a : analyzers(field, settings)) {
-            if (kind(a, settings).name != null) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -301,6 +280,11 @@ final class InfinoPatternAnalyzer {
 
     private static boolean defined(Settings settings, String analyzer) {
         return !settings.getByPrefix(ANALYZERS + analyzer + ".").isEmpty();
+    }
+
+    /** Whether the analyzer named {@code name} is the default pattern analyzer under {@code settings}, the index's. */
+    static boolean servedPattern(String name, Settings settings) {
+        return name != null && kind(name, settings).name != null;
     }
 
     /** What the analyzer named {@code name} is under {@code settings}. */

@@ -139,6 +139,8 @@ public final class InfinoNative {
     private static volatile InfinoLib lib;
     /** Where the engine caches what it reads from the node's own storage (see {@link InfinoPlugin#CACHE_DIR}); null for none. */
     private static volatile String cacheDir;
+    /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
+    private static volatile long cacheBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -621,6 +623,7 @@ public final class InfinoNative {
                 return;
             }
             InfinoLib loaded = lib();
+            loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
             Pointer p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : cacheDir);
             if (p == null) {
                 throw openFailure(loaded, target);
@@ -685,6 +688,11 @@ public final class InfinoNative {
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
     static void cacheDir(String dir) {
         cacheDir = dir;
+    }
+
+    /** Take {@code bytes} as the most each table's disk cache keeps, at boot, before the first open; 0 for the engine's default. */
+    static void cacheBudgetBytes(long bytes) {
+        cacheBudgetBytes = bytes;
     }
 
     /** The target the node is configured for. */
@@ -1727,13 +1735,35 @@ public final class InfinoNative {
         init();
         COLUMNS.remove(name);
         InfinoRequestCache.changed(name);
+        boolean gone = false;
         try {
-            return lib.infino_drop(conn, name);
+            int dropped = lib.infino_drop(conn, name);
+            gone = dropped == 0;
+            return dropped;
         } finally {
-            InfinoRequestCache.changed(name);
             WRITTEN.remove(name); // nothing of it is left to see
             InfinoReadWindow.dropped(name);
+            COLUMNS.remove(name);
+            if (gone) {
+                // Nothing of the table is kept past its drop: a node that creates and drops
+                // indices all day would otherwise keep every mapping it ever declared. Only
+                // once it is gone (dropped, or not found), as the bridge forgets it: a table
+                // the drop failed on still exists, and is still written and read.
+                InfinoRequestCache.dropped(name);
+                MAPPINGS.remove(name);
+                InfinoWriter writer = InfinoServices.writer();
+                if (writer != null) {
+                    writer.forget(name);
+                }
+            } else {
+                InfinoRequestCache.changed(name);
+            }
         }
+    }
+
+    /** Whether a mapping is kept for {@code table} ({@link #keepMapping}); for tests. */
+    static boolean keepsMapping(String table) {
+        return MAPPINGS.containsKey(table);
     }
 
     /**
@@ -2551,7 +2581,31 @@ public final class InfinoNative {
      */
     public static long[] countWhere(String n, List<String> predicates) {
         init();
-        String out = takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates)));
+        return longs(takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates))));
+    }
+
+    /**
+     * The rows each interval of the date column {@code column} holds, in
+     * order: {@code from[i]} (inclusive) to {@code until[i]} (exclusive), in
+     * epoch milliseconds, each counted as {@link #countWhere} counts
+     * {@code column >= from AND column < until}. A date histogram's buckets,
+     * counted from the column's range index with no predicate written out
+     * and parsed, which costs more than the count. Null when the engine
+     * leaves them to {@link #countWhere}: the column is not a date in
+     * milliseconds, or the table is attached.
+     */
+    public static long[] countIntervals(String n, String column, long[] from, long[] until) {
+        init();
+        StringBuilder intervals = new StringBuilder("[");
+        for (int i = 0; i < from.length; i++) {
+            intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
+        }
+        String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
+        return "null".equals(out) ? null : longs(out);
+    }
+
+    /** {@code out}, a JSON array of whole numbers, as longs. */
+    private static long[] longs(String out) {
         try (XContentParser parser = parser(out)) {
             List<Object> list = parser.list();
             long[] counts = new long[list.size()];
@@ -2562,6 +2616,19 @@ public final class InfinoNative {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The rows {@code predicate} (SQL over the table's columns) holds, when
+     * the engine counts them from a range index without reading a row: one
+     * interval of one range-indexed column. Null otherwise (any other
+     * predicate, or an attached table), as the engine's count of it would
+     * read every row it holds.
+     */
+    public static Long countFromIndex(String n, String predicate) {
+        init();
+        String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
+        return "null".equals(out) ? null : Long.parseLong(out);
     }
 
     /** {@code values} as a JSON array of strings. */

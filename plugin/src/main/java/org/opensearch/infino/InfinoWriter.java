@@ -267,6 +267,14 @@ public final class InfinoWriter {
         String runningIndex;
         /** The ids the running appends name, with how many of them name each. */
         final Map<String, Integer> busy = new HashMap<>();
+        /**
+         * Set when the table was dropped while a write was staged or running
+         * for it ({@link InfinoWriter#forget}): the batch goes once nothing
+         * is ({@link InfinoWriter#removeIfForgotten}). A write staged since,
+         * as to a table made again under the name, clears it. Under
+         * {@link #lock}.
+         */
+        boolean forgotten;
         /** Guards {@link #nextSeq} and changes to {@link #reads}: appends running at once take numbers in turn. */
         final Object seqLock = new Object();
         /**
@@ -523,11 +531,10 @@ public final class InfinoWriter {
         }
         Staged staged = new Staged(waiter, prepared, ids, ids.size() + updates, bytes, named);
 
-        Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+        Batch batch = lockedBatch(table);
         boolean admitted;
         List<List<Staged>> starts = new ArrayList<>();
         int pending;
-        batch.lock.lock();
         try {
             // A batch past its bound refuses more until a running append
             // takes it. It never waits here: this is a write-pool thread, and
@@ -536,6 +543,7 @@ public final class InfinoWriter {
             pending = batch.docs;
             admitted = !refuse(batch.running > 0, batch.docs, batch.bytes);
             if (admitted) {
+                batch.forgotten = false;
                 batch.staged.add(staged);
                 batch.docs += staged.docs();
                 batch.bytes += bytes;
@@ -571,6 +579,36 @@ public final class InfinoWriter {
     }
 
     /**
+     * {@code table}'s batch, made if it has none, with its lock held. A batch
+     * a drop removed ({@link #forget}) between finding it and taking its lock
+     * is not used: what is staged in it would run beside the table's new
+     * batch, without the exclusion of the ids the other's appends write.
+     */
+    private Batch lockedBatch(String table) {
+        while (true) {
+            Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+            batch.lock.lock();
+            if (batches.get(table) == batch) {
+                return batch;
+            }
+            batch.lock.unlock();
+        }
+    }
+
+    /**
+     * Remove {@code batch} if its table was dropped ({@link Batch#forgotten})
+     * and nothing is staged or running for it; under the batch's lock.
+     * Returns whether it was removed.
+     */
+    private boolean removeIfForgotten(String table, Batch batch) {
+        if (!batch.forgotten || batch.running > 0 || !batch.staged.isEmpty()) {
+            return false;
+        }
+        batches.remove(table, batch);
+        return true;
+    }
+
+    /**
      * Hand appends taken under the batch's lock to the append pool. An append
      * the pool refuses (its queue is full, or the node is closing) answers
      * its bulks with the refusal, a 429 for a full queue, and nothing of them
@@ -594,6 +632,7 @@ public final class InfinoWriter {
                     s.waiter().listener().onFailure(e);
                 }
             }
+            boolean removed;
             batch.lock.lock();
             try {
                 release(batch, next);
@@ -606,8 +645,12 @@ public final class InfinoWriter {
                     batch.running++;
                     pending.add(more);
                 }
+                removed = removeIfForgotten(table, batch);
             } finally {
                 batch.lock.unlock();
+            }
+            if (removed) {
+                releaseReads(batch);
             }
         }
     }
@@ -705,6 +748,7 @@ public final class InfinoWriter {
                 }
             }
             List<List<Staged>> more = new ArrayList<>();
+            boolean removed;
             batch.lock.lock();
             try {
                 release(batch, staged);
@@ -722,8 +766,12 @@ public final class InfinoWriter {
                     batch.running++;
                     more.add(next);
                 }
+                removed = removeIfForgotten(table, batch);
             } finally {
                 batch.lock.unlock();
+            }
+            if (removed) {
+                releaseReads(batch);
             }
             start(table, batch, more);
             if (staged.isEmpty()) {
@@ -1171,10 +1219,49 @@ public final class InfinoWriter {
      * commit again, as a copy that starts writing does.
      */
     void stopReadingLatest(String table) {
+        stopReadingLatestOf(table);
+    }
+
+    /**
+     * Forget {@code table}, which was dropped: its batch goes now, or once no
+     * write is staged or running for it ({@link Batch#forgotten}), so a node
+     * that creates and drops indices all day does not keep one for every
+     * table it wrote. A table made again under the name reads its highest
+     * sequence number afresh.
+     */
+    void forget(String table) {
+        stopReadingLatestOf(table);
         Batch batch = batches.get(table);
         if (batch == null) {
             return;
         }
+        batch.lock.lock();
+        try {
+            batch.forgotten = true;
+            removeIfForgotten(table, batch);
+        } finally {
+            batch.lock.unlock();
+        }
+    }
+
+    /** Whether a batch is kept for {@code table}; for tests. */
+    boolean keeps(String table) {
+        return batches.containsKey(table);
+    }
+
+    private void stopReadingLatestOf(String table) {
+        Batch batch = batches.get(table);
+        if (batch != null) {
+            releaseReads(batch);
+        }
+    }
+
+    /**
+     * Stop {@code batch}'s reads reading the latest commit, and let go of the
+     * connection they hold for it. Not under the batch's lock: an append holds
+     * {@link Batch#seqLock} through its base reads.
+     */
+    private static void releaseReads(Batch batch) {
         synchronized (batch.seqLock) {
             boolean held = batch.reads.latest();
             batch.reads = Reads.NONE;

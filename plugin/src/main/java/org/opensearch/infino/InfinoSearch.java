@@ -774,8 +774,10 @@ public final class InfinoSearch {
             throw new IllegalArgumentException(what + " is not served for a query whose score the table does not rank");
         }
         if (scoring.across() != null) {
-            // The summed BM25 ranks only an unsorted page, so the hits would score apart from the max_score.
-            throw new IllegalArgumentException(what + " is not served for a query whose text clauses' scores are summed");
+            // The engine's multi-field search ranks only an unsorted page, so the hits would score apart from the max_score.
+            throw new IllegalArgumentException(
+                what + " is not served for a query ranked across several text fields (a multi_match or query_string over them, or a bool's match clauses)"
+            );
         }
         if (source.collapse() != null) {
             throw new IllegalArgumentException(what + " is not served with collapse on a scored query");
@@ -2256,14 +2258,24 @@ public final class InfinoSearch {
      * (dis_max) and the sum over the clauses a document matches. The
      * engine's top-k is exact for any number of clauses and matches, and
      * ties go in the order the documents were written. The sources are read
-     * by id after.
+     * by id after. Where a field weighing 0 matches rows the clauses do not
+     * score ({@link InfinoQueryTranslator.Across#ranks}), those score 0 and
+     * follow the ranked ones in the order they were written, as stock's.
      */
     static String acrossStatement(Plan plan, int fetch, boolean withSeq) {
         Translation q = plan.query();
+        InfinoQueryTranslator.Across across = q.scoring().across();
         String filter = acrossFilter(plan);
-        return "SELECT " + InfinoQueryTranslator.OSID + ", score, " + InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " AS infino_row"
-            + (withSeq ? ", " + numberColumns(plan) : "") + " FROM " + q.rankedFrom(q.scoring().across(), fetch)
-            + (InfinoQueryTranslator.ALL.equals(filter) ? "" : " WHERE " + filter) + " ORDER BY score DESC, infino_row ASC LIMIT " + fetch;
+        String rowColumns = InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " AS infino_row" + (withSeq ? ", " + numberColumns(plan) : "");
+        String order = " ORDER BY score DESC, infino_row ASC LIMIT " + fetch;
+        String ranked = "SELECT " + InfinoQueryTranslator.OSID + ", score, " + rowColumns + " FROM " + q.rankedFrom(across, fetch)
+            + (InfinoQueryTranslator.ALL.equals(filter) ? "" : " WHERE " + filter) + order;
+        if (across.ranks() == null) {
+            return ranked;
+        }
+        String unranked = "SELECT " + InfinoQueryTranslator.OSID + ", 0.0 AS score, " + rowColumns + " FROM " + q.from() + " WHERE (" + plan.hitWhere() + ") AND "
+            + InfinoQueryTranslator.not(across.ranks()) + " ORDER BY infino_row ASC LIMIT " + fetch;
+        return "SELECT * FROM (SELECT * FROM (" + ranked + ") AS infino_ranked UNION ALL SELECT * FROM (" + unranked + ") AS infino_unranked) AS infino_hits" + order;
     }
 
     /**
@@ -3246,19 +3258,28 @@ public final class InfinoSearch {
      * least that many. A predicate that reads the token index is counted under
      * a LIMIT, so the scan stops at the cap instead of matching every row: from
      * the token index itself when it is filters and one OR of plain-words text
-     * clauses ({@link InfinoQueryTranslator#textCountStatement}). Any other
-     * keeps the engine's count, which a range answers from its index.
+     * clauses ({@link InfinoQueryTranslator#textCountStatement}). A condition
+     * on the table's columns keeps the engine's count when the engine answers
+     * it from a range index ({@link InfinoNative#countFromIndex}); under a cap,
+     * any other is counted under the same LIMIT.
      */
     static long count(String table, Translation q, long cap) {
-        if (cap != Long.MAX_VALUE && q.principal() == null && InfinoQueryTranslator.readsTextIndex(q.where())) {
-            String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), q.where(), cap);
-            List<Map<String, Object>> rows = InfinoNative.sqlRows(
-                fromIndex != null
-                    ? fromIndex
-                    : "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + q.where() + " LIMIT " + cap + ") capped"
+        if (cap != Long.MAX_VALUE && q.principal() == null) {
+            if (InfinoQueryTranslator.readsTextIndex(q.where())) {
+                String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), q.where(), cap);
+                if (fromIndex != null) {
+                    return firstCount(InfinoNative.sqlRows(fromIndex));
+                }
+            } else {
+                // One interval of a range-indexed column: the engine counts it from the index, with no statement.
+                Long indexed = InfinoNative.countFromIndex(table, q.where());
+                if (indexed != null) {
+                    return indexed;
+                }
+            }
+            return firstCount(
+                InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + q.where() + " LIMIT " + cap + ") capped")
             );
-            Object c = rows.isEmpty() ? null : rows.get(0).get("c");
-            return c instanceof Number n ? n.longValue() : 0;
         }
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
             // A bare text query: the engine counts its matches without materializing them.
@@ -3268,11 +3289,12 @@ public final class InfinoSearch {
             // A condition on the table's columns: the engine counts a range from its range index, with no statement.
             return InfinoNative.countWhere(table, List.of(q.where()))[0];
         }
-        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + q.where());
-        if (rows.isEmpty()) {
-            return 0;
-        }
-        Object c = rows.get(0).get("c");
+        return firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + q.where()));
+    }
+
+    /** The count {@code c} of a {@code SELECT COUNT(*) AS c} statement's rows; 0 for none. */
+    private static long firstCount(List<Map<String, Object>> rows) {
+        Object c = rows.isEmpty() ? null : rows.get(0).get("c");
         return c instanceof Number n ? n.longValue() : 0;
     }
 

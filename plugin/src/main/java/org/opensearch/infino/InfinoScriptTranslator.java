@@ -13,7 +13,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
+import static org.opensearch.infino.InfinoQueryTranslator.isIp;
 import static org.opensearch.infino.InfinoQueryTranslator.listOf;
 import static org.opensearch.infino.InfinoQueryTranslator.literal;
 import static org.opensearch.infino.InfinoQueryTranslator.oneValue;
@@ -26,7 +28,8 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  * expression instead of a per-document interpreter.
  *
  * <p>Read: literals; {@code doc['f'].value}, {@code .size()}, {@code .empty},
- * {@code .length}; {@code params.x} and {@code params['x']} as literals;
+ * {@code .length}, the key a string literal or a string parameter
+ * ({@code doc[params.f]}); {@code params.x} and {@code params['x']} as literals;
  * {@code _value} (the field of a value script) and {@code _source.f};
  * arithmetic, comparison, equality (with {@code null}), logical and ternary
  * operators; casts; {@code Math.*}, {@code Integer.parseInt} and the other
@@ -43,11 +46,20 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  * emits for a filter on a scripted field ({@code boolean compare(Supplier s,
  * def v) {return s.get() == v;} compare(() -> { ... }, params.value)}).
  *
- * <p>Anything else — loops, assignments after a declaration, lists and maps,
- * methods outside that set, stored scripts, other languages — is refused
- * with the script named, never run elsewhere. A missing value is SQL NULL,
- * which the comparisons and CASE arms read as false; Painless would throw
- * unless the script guards with {@code size()}, which reads the same here.
+ * <p>A list literal is read only as what a terms script returns: each
+ * entry is a value of its own ({@link #translateValues}). In a list of
+ * strings an entry that is null itself (a {@code null} literal, a missing
+ * {@code params} entry, a missing {@code _source} value, an ip doc value a
+ * document lacks, which stock reads as null, or a variable holding one of
+ * those) keys the empty string, as stock keys it.
+ *
+ * <p>Anything else — loops, assignments after a declaration, a list read as
+ * one value, maps, methods outside that set, stored scripts, other
+ * languages — is refused with the script named, never run elsewhere. A
+ * missing doc value is SQL NULL, which the comparisons and CASE arms read as
+ * false, and which leaves the document out of a terms script's buckets, in a
+ * list or not; Painless would throw unless the script guards with
+ * {@code size()}, which reads the same here.
  */
 final class InfinoScriptTranslator {
 
@@ -58,6 +70,8 @@ final class InfinoScriptTranslator {
         STRING,
         BOOL,
         DATE,
+        /** A list of values, each of the type {@link Sql#element} names: what a terms script may return. */
+        LIST,
         UNKNOWN;
 
         boolean isNumeric() {
@@ -65,8 +79,31 @@ final class InfinoScriptTranslator {
         }
     }
 
-    /** One SQL expression and its type. */
-    record Sql(String expr, SqlType type) {
+    /**
+     * One SQL expression and its type; for a {@link SqlType#LIST},
+     * {@code element} is its values' type. {@code ownNull}, when given, is a
+     * SQL condition that holds where {@code expr} is NULL because the value
+     * itself is null in Painless (a {@code null} literal, a missing
+     * {@code params} entry, a missing {@code _source} value, an ip doc value
+     * a document lacks) rather than because a document has no doc value of
+     * another type, where Painless throws. Only such
+     * a null keys {@code ''} in a list or reads {@code "null"} when joined
+     * to a string; null when the expression has no such null.
+     */
+    record Sql(String expr, SqlType type, SqlType element, String ownNull) {
+        Sql(String expr, SqlType type) {
+            this(expr, type, null, null);
+        }
+
+        Sql(String expr, SqlType type, SqlType element) {
+            this(expr, type, element, null);
+        }
+
+        /** A value that is null itself where {@code expr} is NULL. */
+        static Sql nullable(String expr, SqlType type) {
+            return new Sql(expr, type, null, TRUE);
+        }
+
         static Sql of(Column c) {
             return new Sql(quoteIdent(c.name()), typeOf(c));
         }
@@ -96,6 +133,13 @@ final class InfinoScriptTranslator {
         }
     }
 
+    /** The SQL condition that always holds. */
+    private static final String TRUE = "TRUE";
+    /** What a null that is the value itself keys as in a list of strings, as stock keys it. */
+    private static final String NULL_KEY = "''";
+    /** What a null that is the value itself reads as when joined to a string, as Painless writes it. */
+    private static final String NULL_TEXT = "'null'";
+
     /** Milliseconds in a day, hour, minute and second, for ChronoUnit arithmetic. */
     private static final long DAY_MS = 86_400_000L;
     private static final long HOUR_MS = 3_600_000L;
@@ -103,16 +147,33 @@ final class InfinoScriptTranslator {
     private static final long SECOND_MS = 1_000L;
     /** What Painless puts before a member's name to call it as a getter ({@code .hour} is {@code getHour()}). */
     private static final String GETTER_PREFIX = "get";
+    /**
+     * The {@code params} entries stock binds when the script runs, over any
+     * the request gives: the document, its source and its fields. Every
+     * context but a script query's puts them there; a filter script keeps the
+     * request's map as it is.
+     */
+    private static final Set<String> RUNTIME_PARAMS = Set.of("doc", "_doc", "_source", "_fields");
 
     private final Map<String, Column> cols;
     private final Map<String, Object> params;
+    /** Whether stock binds {@link #RUNTIME_PARAMS} in {@code params} over the request's entries. */
+    private final boolean bindsLookup;
     private final Column valueColumn;
     private final long nowMillis;
     private final String source;
 
-    private InfinoScriptTranslator(Map<String, Column> cols, Map<String, Object> params, Column valueColumn, long nowMillis, String source) {
+    private InfinoScriptTranslator(
+        Map<String, Column> cols,
+        Map<String, Object> params,
+        boolean bindsLookup,
+        Column valueColumn,
+        long nowMillis,
+        String source
+    ) {
         this.cols = cols;
         this.params = params == null ? Map.of() : params;
+        this.bindsLookup = bindsLookup;
         this.valueColumn = valueColumn;
         this.nowMillis = nowMillis;
         this.source = source;
@@ -124,6 +185,37 @@ final class InfinoScriptTranslator {
      * otherwise. Throws {@link Unsupported} naming what cannot be read.
      */
     static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
+        return one(script, translateValues(script, cols, valueColumn, nowMillis));
+    }
+
+    /**
+     * As {@link #translate}, for a script whose value may be a list of values,
+     * as a terms aggregation's script may return: {@code [a, b]}, or
+     * {@code []} for none. Such a script is a {@link SqlType#LIST} expression,
+     * {@code make_array(a, b)}, its values typed {@link Sql#element}.
+     */
+    static Sql translateValues(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
+        return translate(script, cols, valueColumn, nowMillis, true);
+    }
+
+    /**
+     * The SQL expression of a script query's {@code script}: stock's filter
+     * script keeps the request's {@code params} as given, so a parameter named
+     * {@code _source} or {@code doc} is the request's value there.
+     */
+    static Sql translateFilter(Script script, Map<String, Column> cols, long nowMillis) {
+        return one(script, translate(script, cols, null, nowMillis, false));
+    }
+
+    /** {@code out}, refused when it is a list where one value is read. */
+    private static Sql one(Script script, Sql out) {
+        if (out.type() == SqlType.LIST) {
+            throw new Unsupported("[" + script.getIdOrCode() + "] returns a list where one value is read");
+        }
+        return out;
+    }
+
+    private static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis, boolean bindsLookup) {
         if (script.getType() != ScriptType.INLINE) {
             throw new Unsupported("[" + script.getIdOrCode() + "] is a stored script; only inline scripts are served");
         }
@@ -132,7 +224,7 @@ final class InfinoScriptTranslator {
             throw new Unsupported("language [" + lang + "] is not served; painless is");
         }
         String code = script.getIdOrCode();
-        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), valueColumn, nowMillis, code);
+        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), bindsLookup, valueColumn, nowMillis, code);
         List<Stmt> statements = new Parser(code, t).program();
         Sql out = t.block(statements, new Scope(null), null);
         if (out == null) {
@@ -147,7 +239,7 @@ final class InfinoScriptTranslator {
 
     // ---- syntax tree ----
 
-    private sealed interface Expr permits Num, Str, Bool, Null, Ident, Access, Index, Call, Unary, Binary, Ternary, Cast, New, Lambda {}
+    private sealed interface Expr permits Num, Str, Bool, Null, Ident, Access, Index, Call, Unary, Binary, Ternary, Cast, New, Lambda, ListOf {}
 
     private record Num(String text, boolean integral) implements Expr {}
 
@@ -180,6 +272,9 @@ final class InfinoScriptTranslator {
 
     /** {@code () -> expr} or {@code () -> { statements }}. */
     private record Lambda(List<Stmt> body) implements Expr {}
+
+    /** {@code [a, b]}: a list literal, read only as what a script returns. */
+    private record ListOf(List<Expr> items) implements Expr {}
 
     private sealed interface Stmt permits VarDecl, Return, If, ExprStmt, FuncDef {}
 
@@ -676,6 +771,17 @@ final class InfinoScriptTranslator {
                         expect(")");
                         return e;
                     }
+                    if (at("[")) {
+                        pos++;
+                        List<Expr> items = new ArrayList<>();
+                        if (!accept("]")) {
+                            do {
+                                items.add(expression());
+                            } while (accept(","));
+                            expect("]");
+                        }
+                        return new ListOf(items);
+                    }
                     throw t.refuse("reads [" + tk.text() + "] where a value should be");
                 }
                 default -> throw t.refuse("ends where a value should be");
@@ -732,10 +838,10 @@ final class InfinoScriptTranslator {
             } else if (s instanceof FuncDef f) {
                 scope.funcs.put(f.name(), f);
             } else if (s instanceof Return r) {
-                return emit(r.value(), scope);
+                return emitValue(r.value(), scope);
             } else if (s instanceof ExprStmt e) {
                 if (i == statements.size() - 1) {
-                    return emit(e.value(), scope);
+                    return emitValue(e.value(), scope);
                 }
                 throw refuse("has an expression statement whose value is dropped: that is not read");
             } else if (s instanceof If cond) {
@@ -752,12 +858,109 @@ final class InfinoScriptTranslator {
         return fallThrough;
     }
 
-    private static Sql caseWhen(Sql condition, Sql a, Sql b) {
-        SqlType type = a.type() == SqlType.UNKNOWN ? b.type() : a.type();
-        if (a.type().isNumeric() && b.type().isNumeric() && a.type() != b.type()) {
-            type = SqlType.FLOAT;
+    private Sql caseWhen(Sql condition, Sql a, Sql b) {
+        String expr = "CASE WHEN " + condition.expr() + " THEN " + a.expr() + " ELSE " + b.expr() + " END";
+        if (a.type() == SqlType.LIST || b.type() == SqlType.LIST) {
+            if (a.type() != b.type()) {
+                throw refuse("returns a list on one path and one value on another");
+            }
+            return new Sql(expr, SqlType.LIST, listElement(a.element(), b.element()));
         }
-        return new Sql("CASE WHEN " + condition.expr() + " THEN " + a.expr() + " ELSE " + b.expr() + " END", type);
+        String own = null;
+        if (a.ownNull() != null || b.ownNull() != null) {
+            String ownA = a.ownNull() == null ? "FALSE" : a.ownNull();
+            String ownB = b.ownNull() == null ? "FALSE" : b.ownNull();
+            own = ownA.equals(TRUE) && ownB.equals(TRUE) ? TRUE : "CASE WHEN " + condition.expr() + " THEN " + ownA + " ELSE " + ownB + " END";
+        }
+        return new Sql(expr, common(a.type(), b.type()), null, own);
+    }
+
+    /**
+     * {@code v}'s expression with a null that is the value itself read as
+     * {@code replacement}; a NULL from a missing doc value stays NULL.
+     */
+    private static String orOwnNull(String expr, String ownNull, String replacement) {
+        if (ownNull == null) {
+            return expr;
+        }
+        if (ownNull.equals(TRUE)) {
+            return expr.equals("NULL") ? replacement : "COALESCE(" + expr + ", " + replacement + ")";
+        }
+        return "COALESCE(" + expr + ", CASE WHEN " + ownNull + " THEN " + replacement + " END)";
+    }
+
+    /**
+     * The type of a list's entries where entries of types {@code a} and
+     * {@code b} meet, in one list or in the lists on two paths of a branch:
+     * two kinds of number take a float, and any other two known types are
+     * refused, as one list type is read for both: a list of strings on one
+     * path would be read as dates where the other path returns dates.
+     */
+    private SqlType listElement(SqlType a, SqlType b) {
+        boolean mixed = a != b && a != SqlType.UNKNOWN && b != SqlType.UNKNOWN;
+        if (mixed && !(a.isNumeric() && b.isNumeric())) {
+            throw refuse("returns a list of " + a.name().toLowerCase(Locale.ROOT) + " and " + b.name().toLowerCase(Locale.ROOT) + " values");
+        }
+        return common(a, b);
+    }
+
+    /** The type two values of types {@code a} and {@code b} take together: the known one, a float for two kinds of number. */
+    private static SqlType common(SqlType a, SqlType b) {
+        if (a.isNumeric() && b.isNumeric() && a != b) {
+            return SqlType.FLOAT;
+        }
+        return a == SqlType.UNKNOWN ? b : a;
+    }
+
+    /**
+     * What a script returns, a list literal included: {@code [a, b]} is the
+     * list of the values, as {@code make_array}, and {@code []} is no value;
+     * a list is read only here, so it never reaches an operator. In a list
+     * of strings an entry that is null itself is the empty string, as stock
+     * keys it: its terms script's values copy each entry's text, a null
+     * one's as empty. An entry NULL because a document has no doc value
+     * stays NULL, which keys nothing, as one such value keys nothing.
+     */
+    private Sql emitValue(Expr e, Scope scope) {
+        if (e instanceof ListOf l) {
+            List<Sql> values = new ArrayList<>();
+            SqlType element = SqlType.UNKNOWN;
+            for (Expr item : l.items()) {
+                Sql v = emit(item, scope);
+                element = listElement(element, v.type());
+                values.add(v);
+            }
+            List<String> items = new ArrayList<>();
+            boolean strings = element == SqlType.STRING || element == SqlType.UNKNOWN;
+            for (int i = 0; i < values.size(); i++) {
+                Sql v = values.get(i);
+                if (strings && v.type() == SqlType.STRING) {
+                    items.add(orOwnNull(v.expr(), v.ownNull(), NULL_KEY));
+                } else if (strings && v.type() == SqlType.UNKNOWN) {
+                    // A value of no known type: a null literal, a missing parameter,
+                    // _source value or field, or an expression of them, such as a CASE
+                    // between two nulls. Cast, so a NULL that stays reads as a string.
+                    String own = orOwnNull(v.expr(), v.ownNull(), NULL_KEY);
+                    items.add(own.equals(NULL_KEY) ? own : "CAST(" + own + " AS VARCHAR)");
+                    element = SqlType.STRING;
+                } else {
+                    items.add(v.expr());
+                }
+            }
+            return new Sql("make_array(" + String.join(", ", items) + ")", SqlType.LIST, element);
+        }
+        if (e instanceof Ternary t) {
+            return caseWhen(bool(emit(t.condition(), scope)), emitValue(t.ifTrue(), scope), emitValue(t.ifFalse(), scope));
+        }
+        return emit(e, scope);
+    }
+
+    /** {@code v}, which an operator or a call reads as one value: a list is refused there. */
+    private Sql single(Sql v) {
+        if (v.type() == SqlType.LIST) {
+            throw refuse("reads a list where one value should be");
+        }
+        return v;
     }
 
     private Sql emit(Expr e, Scope scope) {
@@ -771,7 +974,7 @@ final class InfinoScriptTranslator {
             return new Sql(b.value() ? "TRUE" : "FALSE", SqlType.BOOL);
         }
         if (e instanceof Null) {
-            return new Sql("NULL", SqlType.UNKNOWN);
+            return Sql.nullable("NULL", SqlType.UNKNOWN);
         }
         if (e instanceof Ident id) {
             return identifier(id.name(), scope);
@@ -799,7 +1002,12 @@ final class InfinoScriptTranslator {
             return caseWhen(bool(emit(t.condition(), scope)), emit(t.ifTrue(), scope), emit(t.ifFalse(), scope));
         }
         if (e instanceof Cast c) {
-            return cast(c.type(), emit(c.operand(), scope));
+            Sql v = emit(c.operand(), scope);
+            Sql result = cast(c.type(), v);
+            // A null cast to a String is still null itself; to a number or a boolean Painless throws.
+            return c.type().equals("String") && result != v && v.ownNull() != null
+                ? new Sql(result.expr(), result.type(), result.element(), v.ownNull())
+                : result;
         }
         if (e instanceof New n) {
             return construct(n, scope);
@@ -809,7 +1017,10 @@ final class InfinoScriptTranslator {
             if (v == null) {
                 throw refuse("has a lambda that yields nothing");
             }
-            return v;
+            return single(v);
+        }
+        if (e instanceof ListOf) {
+            throw refuse("reads a list where one value should be");
         }
         throw refuse("has a form the reader does not know");
     }
@@ -840,7 +1051,7 @@ final class InfinoScriptTranslator {
                     return docField(key, null);
                 }
                 case "params" -> {
-                    return param(key);
+                    return param(paramKey(ix.index(), key));
                 }
                 case "_source" -> {
                     return columnValue(key);
@@ -852,12 +1063,59 @@ final class InfinoScriptTranslator {
         throw refuse("indexes [" + describe(ix.target()) + "], which is not read");
     }
 
+    /**
+     * A key read where Painless takes a string: a string literal, or a
+     * parameter the script's {@code params} give as a string
+     * ({@code params.f}, {@code params['f']}, {@code params.get('f')}), which
+     * Painless reads as that string when the script runs, so
+     * {@code doc[params.f]} reads the field the request names.
+     */
     private String constantString(Expr e, Scope scope) {
         if (e instanceof Str s) {
             return s.value();
         }
+        String param = paramName(e, scope);
+        // A name stock binds when the script runs reads that binding, not the request's string.
+        if (param != null && (bindsLookup == false || RUNTIME_PARAMS.contains(param) == false) && params.get(param) instanceof String s) {
+            return s;
+        }
         Sql v = emit(e, scope);
         throw refuse("uses [" + v.expr() + "] as a key where a string literal is read");
+    }
+
+    /**
+     * {@code key}, read from {@code e}, as a key into the script's
+     * {@code params}. Where stock binds {@link #RUNTIME_PARAMS} when the
+     * script runs, a key taken from another parameter that names one of them
+     * reads that binding, not the request's entry: refused.
+     */
+    private String paramKey(Expr e, String key) {
+        if (bindsLookup && e instanceof Str == false && RUNTIME_PARAMS.contains(key)) {
+            throw refuse("reads params['" + key + "'] by a key taken from a parameter; stock binds that entry when the script runs");
+        }
+        return key;
+    }
+
+    /** The name {@code e} reads from the script's {@code params}, written {@code params.f}, {@code params['f']} or {@code params.get('f')}; null for anything else. */
+    private static String paramName(Expr e, Scope scope) {
+        if (scope.var("params") != null) {
+            return null;
+        }
+        if (e instanceof Access a && a.target() instanceof Ident id && id.name().equals("params")) {
+            return a.name();
+        }
+        if (e instanceof Index ix && ix.target() instanceof Ident id && id.name().equals("params") && ix.index() instanceof Str key) {
+            return key.value();
+        }
+        if (e instanceof Call c
+            && c.target() instanceof Ident id
+            && id.name().equals("params")
+            && c.name().equals("get")
+            && c.args().size() == 1
+            && c.args().get(0) instanceof Str key) {
+            return key.value();
+        }
+        return null;
     }
 
     /** {@code doc['f']} itself, or one of its properties when {@code property} is given. */
@@ -875,7 +1133,9 @@ final class InfinoScriptTranslator {
                 return new Sql("NULL", SqlType.UNKNOWN);
             }
             // As stock's: the first of the document's values in doc-values order, its least.
-            return list == null ? Sql.of(c) : new Sql(oneValue(c, list, false), typeOf(c.element()));
+            Sql value = list == null ? Sql.of(c) : new Sql(oneValue(c, list, false), typeOf(c.element()));
+            // Stock reads an ip field a document lacks as null, where it throws for other types.
+            return isIp(c) ? Sql.nullable(value.expr(), value.type()) : value;
         }
         String col = c == null ? "NULL" : quoteIdent(c.name());
         // Every value counts, as stock counts each. The count is cast to a
@@ -905,16 +1165,17 @@ final class InfinoScriptTranslator {
         return c;
     }
 
+    /** {@code _source.f}: a document without the value reads null itself, as Painless reads the source. */
     private Sql columnValue(String field) {
         Column c = column(field);
-        return c == null ? new Sql("NULL", SqlType.UNKNOWN) : Sql.of(c);
+        return c == null ? Sql.nullable("NULL", SqlType.UNKNOWN) : Sql.nullable(quoteIdent(c.name()), typeOf(c));
     }
 
     /** A parameter as a literal of its JSON type; a missing one is NULL. */
     private Sql param(String name) {
         Object v = params.get(name);
         if (v == null) {
-            return new Sql("NULL", SqlType.UNKNOWN);
+            return Sql.nullable("NULL", SqlType.UNKNOWN);
         }
         if (v instanceof Boolean b) {
             return new Sql(b ? "TRUE" : "FALSE", SqlType.BOOL);
@@ -1003,10 +1264,11 @@ final class InfinoScriptTranslator {
                 }
                 case "params" -> {
                     if (c.name().equals("get") && c.args().size() == 1) {
-                        return param(constantString(c.args().get(0), scope));
+                        return param(paramKey(c.args().get(0), constantString(c.args().get(0), scope)));
                     }
                     if (c.name().equals("containsKey") && c.args().size() == 1) {
-                        return new Sql(params.containsKey(constantString(c.args().get(0), scope)) ? "TRUE" : "FALSE", SqlType.BOOL);
+                        String key = paramKey(c.args().get(0), constantString(c.args().get(0), scope));
+                        return new Sql(params.containsKey(key) ? "TRUE" : "FALSE", SqlType.BOOL);
                     }
                     throw refuse("calls params." + c.name() + ", which is not served");
                 }
@@ -1119,7 +1381,7 @@ final class InfinoScriptTranslator {
             if (out == null) {
                 throw refuse("calls " + name + ", which returns nothing");
             }
-            return out;
+            return single(out);
         }
         return switch (name) {
             case "abs", "sqrt", "log", "log10", "log1p", "pow", "min", "max", "round", "floor", "ceil", "exp" -> math(name, args, scope);
@@ -1356,7 +1618,7 @@ final class InfinoScriptTranslator {
             }
             case "+" -> {
                 if (l.type() == SqlType.STRING || r.type() == SqlType.STRING) {
-                    return new Sql("(" + cast("String", l).expr() + " || " + cast("String", r).expr() + ")", SqlType.STRING);
+                    return new Sql("(" + text(l) + " || " + text(r) + ")", SqlType.STRING);
                 }
                 return arithmetic("+", l, r);
             }
@@ -1365,6 +1627,11 @@ final class InfinoScriptTranslator {
             }
             default -> throw refuse("uses the operator " + b.op() + ", which is not read");
         }
+    }
+
+    /** {@code v} as a string joined to another: a null that is the value itself reads "null", as Painless joins it. */
+    private String text(Sql v) {
+        return orOwnNull(cast("String", v).expr(), v.ownNull(), NULL_TEXT);
     }
 
     /** Two sides of a comparison in one type: a date beside a number is read as milliseconds. */

@@ -105,6 +105,7 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
@@ -125,6 +126,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -132,6 +134,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -240,6 +243,14 @@ public class InfinoAggregationProcessor {
     static final String SHARD_COLUMN = "_infino_shard";
     /** The column of {@link #unionOf} holding the name of the index a row's table backs: its {@code _index}. */
     private static final String INDEX_COLUMN = "_infino_index";
+    /** What a terms script's values are named when read one per row ({@link Source#ofList}), before a number of their own. */
+    private static final String SCRIPT_VALUES = "_infino_script_values_";
+    /**
+     * The number the next {@link Source#ofList} names its values by: each
+     * level its own, so a level under another on the same script reads every
+     * value of the document again rather than its parent's one.
+     */
+    private static final AtomicLong SCRIPT_VALUES_NAMES = new AtomicLong();
     /** The alias of {@link #unionOf}'s relation. */
     private static final String UNION_ALIAS = "_infino_shards";
     /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
@@ -1165,11 +1176,16 @@ public class InfinoAggregationProcessor {
                 continue;
             }
             InfinoRangeField.Samples samples = s.values().samples();
-            relation = samples != null
+            if (samples != null) {
                 // A range field has no column of its own: its values are read beside the row's columns.
-                ? samples.relation(relation, s.expr(), VALUE_LAYER + done.size())
-                : "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER
-                    + done.size() + ")";
+                relation = samples.relation(relation, s.expr(), VALUE_LAYER + done.size());
+            } else if (s.values().derived()) {
+                // A script's values have no column to stand in for: they are read beside the row's columns.
+                relation = "(SELECT *, unnest(" + s.values().list() + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER + done.size() + ")";
+            } else {
+                relation = "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " "
+                    + VALUE_LAYER + done.size() + ")";
+            }
             done.add(s.expr());
         }
         return relation;
@@ -1389,13 +1405,31 @@ public class InfinoAggregationProcessor {
             if (b.script() != null) {
                 // A script reads values themselves, so it sees no masked column, the value script's included.
                 Column valueColumn = c != null && c.masked() ? null : c;
+                String label = "script [" + b.script().getIdOrCode() + "]";
+                if (b instanceof TermsAggregationBuilder) {
+                    // A terms script may return a list of values, each a key of its own.
+                    Sql sql = InfinoScriptTranslator.translateValues(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
+                    if (sql.type() == SqlType.LIST && b.field() != null) {
+                        // Stock keys a value script's list as its text, one key per field value, not each entry.
+                        throw new Unsupported(label + " beside [" + b.field() + "] returns a list; a value script's list is not served");
+                    }
+                    ValueType hint = b.userValueTypeHint();
+                    if (sql.type() == SqlType.LIST && hint != null && hint != ValueType.STRING) {
+                        // Stock reads the values as the value_type names (a number for long), not as text.
+                        throw new Unsupported(
+                            label + " returns a list read as value_type [" + hint.getPreferredName() + "]; a list is served as strings only"
+                        );
+                    }
+                    Source source = sql.type() == SqlType.LIST ? Source.ofList(sql, label, cols, table) : new Source(sql.expr(), sql.type(), label, null);
+                    return withMissing(b, source, now);
+                }
                 Sql sql = InfinoScriptTranslator.translate(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
-                return withMissing(b, new Source(sql.expr(), sql.type(), "script [" + b.script().getIdOrCode() + "]", null), now);
+                return withMissing(b, new Source(sql.expr(), sql.type(), label, null), now);
             }
             if (c == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
             }
-            return withMissing(b, Source.of(c, cols, table), now);
+            return withMissing(b, Source.of(c, cols, table), InfinoQueryTranslator.isIp(c), now);
         }
 
         /**
@@ -1423,6 +1457,17 @@ public class InfinoAggregationProcessor {
          * gives several values, or one masked for the user, is refused with it.
          */
         static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, long now) {
+            return withMissing(b, source, false, now);
+        }
+
+        /**
+         * {@link #withMissing(ValuesSourceAggregationBuilder, Source, long)}, where {@code ip}
+         * says {@code source} is an ip field's column: the stand-in is then written in the one
+         * spelling the column keeps an address in ({@link InfinoIp#canonical}), so a comparison
+         * of spellings (an include or exclude list) reads it as the address it is; one that is
+         * not an address is refused with stock's message.
+         */
+        static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, boolean ip, long now) {
             if (b.missing() == null) {
                 return source;
             }
@@ -1434,6 +1479,7 @@ public class InfinoAggregationProcessor {
             }
             String literal = source.type() == SqlType.DATE
                 ? missingDate(b, source, now)
+                : ip ? literal(InfinoIp.shown(InfinoIp.keyOf(b.missing())))
                 : InfinoQueryTranslator.literalForType(source.type(), b.missing(), now);
             if (literal == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] has [missing: " + b.missing() + "], which " + source.label() + " cannot hold");
@@ -1511,6 +1557,43 @@ public class InfinoAggregationProcessor {
             );
         }
 
+        /**
+         * A script's values, {@code list} a list expression over each row
+         * (a {@link SqlType#LIST}): read as a field some document gives
+         * several values, under a name of its own ({@link Values#derived}),
+         * which no other level shares, even on the same script.
+         * Its values are strings, as stock keys a script's values when no
+         * value_type, or {@code string}, is given; a list of anything else is
+         * refused, as is one read with another value_type
+         * ({@code sourceOf}). A script that only ever returns no value
+         * reads as strings.
+         */
+        static Source ofList(Sql list, String label, Map<String, Column> cols, String table) {
+            String name = scriptValuesName(cols);
+            String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
+            SqlType type = list.element() == SqlType.UNKNOWN ? SqlType.STRING : list.element();
+            if (type != SqlType.STRING) {
+                // Stock keys a script's values as their text; a number or date would key here as itself.
+                throw new Unsupported(label + " returns a list of " + type.name().toLowerCase(Locale.ROOT) + " values; a list of strings is served");
+            }
+            Values values = new Values(name, list.expr(), true, valuesTable, null, true);
+            return new Source(quoteIdent(name), type, label, null, null, null, values, null);
+        }
+
+        /**
+         * A name for a script's values that no column of {@code cols} has:
+         * read beside the row's columns, one named alike would make the
+         * relation's column ambiguous.
+         */
+        private static String scriptValuesName(Map<String, Column> cols) {
+            while (true) {
+                String name = SCRIPT_VALUES + SCRIPT_VALUES_NAMES.incrementAndGet();
+                if (!cols.containsKey(name) && cols.values().stream().noneMatch(c -> c.name().equals(name))) {
+                    return name;
+                }
+            }
+        }
+
         /** Whether some document gives the field several values. */
         boolean multi() {
             return values != null;
@@ -1519,9 +1602,20 @@ public class InfinoAggregationProcessor {
         /**
          * Where any value of this source passes {@code test}, a predicate over
          * an expression of its type: the column's own value, or, for a document
-         * that gives the field several, any of them.
+         * that gives the field several, any of them. For a source no script's
+         * values make ({@link #anyValue(Function, String, String)} reads those).
          */
         String anyValue(Function<String, String> test) {
+            return anyValue(test, null, null);
+        }
+
+        /**
+         * {@link #anyValue(Function)} over the documents of {@code from} that
+         * {@code where} keeps, the documents the request reads: a script's
+         * values are evaluated on those alone, as stock runs the script on the
+         * documents the query matches.
+         */
+        String anyValue(Function<String, String> test, String from, String where) {
             if (values == null) {
                 return test.apply(expr);
             }
@@ -1530,6 +1624,13 @@ public class InfinoAggregationProcessor {
                 throw new Unsupported(
                     "a bucket over " + label + ", which documents give several values, read per document over several indices read as one is not served"
                 );
+            }
+            if (values.derived()) {
+                if (from == null) {
+                    throw new IllegalStateException("the values of " + label + " are read over the request's documents, which were not given");
+                }
+                // A script's values are an expression of the row's own columns, not a list column of the table.
+                return InfinoQueryTranslator.anyDerivedValue(from, where, values.list(), test);
             }
             return InfinoQueryTranslator.anyValue(values.table(), values.listOnly() ? null : expr, values.list(), test);
         }
@@ -1617,18 +1718,19 @@ public class InfinoAggregationProcessor {
      * mapping does not name, which the engine made a list), and the
      * {@code table} a subquery over the list reads (null over several
      * tables read as one, {@link #unionOf}, whose rows are read in place of
-     * it). A metric reads such a
+     * it). {@code derived} says the values are no column of the table but an
+     * expression's ({@code list}, a script's), read under {@code field}. A metric reads such a
      * field from each document's own figures over its values, which
      * {@link #perDocument} joins in under {@link #figure}.
      */
-    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples) {
+    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples, boolean derived) {
         Values(String field, String list, boolean listOnly, String table) {
-            this(field, list, listOnly, table, null);
+            this(field, list, listOnly, table, null, false);
         }
 
         /** A range field's values as a histogram reads them ({@link InfinoRangeField#samples}): no list of its own. */
         static Values ofRanges(InfinoRangeField.Samples samples) {
-            return new Values(samples.range().field, null, false, samples.range().table, samples);
+            return new Values(samples.range().field, null, false, samples.range().table, samples, false);
         }
 
         /** A document's figure over its values, as the column {@link #perDocument} names it. */
@@ -2427,6 +2529,18 @@ public class InfinoAggregationProcessor {
             if (source.multi() && !leaves.hits().isEmpty()) {
                 throw new Unsupported("top hits under aggregation [" + b.getName() + "], which buckets " + source.label() + ", a field documents give several values, are not served");
             }
+            // A nested level's top hits are partitioned by this level's key too,
+            // over the documents themselves, where a script's values have no column.
+            if (source.multi() && source.values().derived()) {
+                for (BucketSpec c = child; c instanceof Grouped g; c = g.child) {
+                    if (!g.hits.isEmpty()) {
+                        throw new Unsupported(
+                            "top hits under aggregation [" + g.name() + "], nested under [" + b.getName() + "], which buckets each value " + source.label()
+                                + " returns, are not served"
+                        );
+                    }
+                }
+            }
         }
 
         /**
@@ -2607,6 +2721,9 @@ public class InfinoAggregationProcessor {
                 Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
+            if (dh.order() != null && !byCountOrKey(dh.order())) {
+                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count or key");
+            }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
             return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
@@ -2635,8 +2752,8 @@ public class InfinoAggregationProcessor {
                 throw masked(h, c);
             }
             String keyExpr = histExpr(h.getName(), c, h.interval(), h.offset());
-            if (h.order() != null && !InternalOrder.isKeyOrder(h.order())) {
-                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by key");
+            if (h.order() != null && !byCountOrKey(h.order())) {
+                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count or key");
             }
             String within = null;
             if (hardBounds != null) {
@@ -2645,9 +2762,17 @@ public class InfinoAggregationProcessor {
                 boolean ranged = c.values() != null && c.values().samples() != null;
                 within = ranged ? null : hardBoundsWhere(c, h.interval(), h.offset(), hardBounds);
             }
-            String order = h.order() != null && InternalOrder.isKeyDesc(h.order()) ? "{key} DESC" : "{key} ASC";
+            // As a stock shard sends them: by key, ascending. The reduce fills the empty buckets
+            // between the keys, then sorts every bucket by the requested order.
+            String order = "{key} ASC";
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), histFormat(h, c, cols, table), h.minBound(), h.maxBound());
             return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, within);
+        }
+
+        /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
+        static boolean byCountOrKey(BucketOrder order) {
+            // With no metrics to sort by, the terms order accepts exactly the count and key orders.
+            return orderClause(order, List.of()) != null;
         }
 
         /**
@@ -3231,13 +3356,36 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * Whether a bucket of this level is the rows whose key equals the
+         * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
+         * {@link #docPredicate} for a field each document gives one value), so
+         * a list of keys may stand for a list of buckets: not a date bucket,
+         * which is a range of dates, nor a double or date key, which a list
+         * of keys would compare as another type.
+         */
+        boolean keyedByEquality(boolean perValue) {
+            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE && (perValue || !source.multi());
+        }
+
+        /**
+         * Whether this level's key is its field's column itself, so it may lead
+         * a row value, {@code (k0, k1) IN (..)}: the engine's planner takes only
+         * a column or a literal first there, so not a computed key such as a
+         * {@code missing} stand-in, a script or a filtered include.
+         */
+        boolean keyIsColumn() {
+            return source.column() != null && keyExpr.equals(quoteIdent(source.column()));
+        }
+
+        /**
          * The documents in this level's bucket keyed {@code key}: as
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
          * some give several; for the aggregations nested under the bucket,
-         * which read the documents themselves.
+         * which read the documents themselves: those of {@code from} that
+         * {@code where} keeps, over which a script's values are read.
          */
-        String docPredicate(Object key) {
+        String docPredicate(Object key, String from, String where) {
             if (!source.multi()) {
                 return rowPredicate(key);
             }
@@ -3259,17 +3407,17 @@ public class InfinoAggregationProcessor {
             }
             if (date != null) {
                 long start = asLong(key);
-                return source.anyValue(value -> dateBucket(start, value));
+                return source.anyValue(value -> dateBucket(start, value), from, where);
             }
             if (hist != null) {
                 double low = asDouble(key, 0.0);
                 return source.anyValue(value -> {
                     String number = histNumber(source, value);
                     return "(" + number + " >= " + low + " AND " + number + " < " + (low + hist.interval()) + ")";
-                });
+                }, from, where);
             }
             String literal = keyLiteral(keyKind, key);
-            return source.anyValue(value -> value + " = " + literal);
+            return source.anyValue(value -> value + " = " + literal, from, where);
         }
 
         /** A date bucket from {@code start} to the rounding's next value, over the date {@code at}. */
@@ -3374,6 +3522,7 @@ public class InfinoAggregationProcessor {
             return InfinoAggregationWire.dateHistogram(
                 builder.getName(),
                 metadataOf(builder),
+                ((DateHistogramAggregationBuilder) builder).order(),
                 buckets,
                 minDocCount,
                 date.offset(),
@@ -4212,9 +4361,17 @@ public class InfinoAggregationProcessor {
             }
             List<String> cols = new ArrayList<>(keyCols);
             cols.add(m.hdrBucket() + " AS " + bucket);
-            String sql = groupStatement(cols, "", from, "(" + where + ") AND " + m.hdrValue() + " IS NOT NULL", multi, "");
+            // The value is read only in the GROUP BY, over the rows the WHERE
+            // keeps, and a row without one is a group with no histogram bucket,
+            // skipped here. A condition on the value would run a metric script
+            // on every row of the table, as the engine evaluates both sides of
+            // an AND, and stock never runs it on a row in no bucket.
+            String sql = groupStatement(cols, "", from, where, multi, "");
             Map<String, DoubleHistogram> byKeys = new HashMap<>();
             for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
+                if (r.get(bucket) == null) {
+                    continue;
+                }
                 byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
                     .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
             }
@@ -4656,9 +4813,11 @@ public class InfinoAggregationProcessor {
      * histogram source over the column the request's one range bounds (the
      * range gives the buckets to count), no missing bucket, no after key, and
      * nothing in a bucket but its count. Each bucket is one interval of the
-     * column ({@link InfinoNative#countWhere}), so the engine counts it from
-     * the index. Null when the composite is not of that shape, or spans more
-     * than {@link #MAX_COUNTED_DATE_BUCKETS} buckets.
+     * column ({@link #bucketCounts}), so the engine counts it from the index.
+     * Null when the composite is not of that shape, spans more than
+     * {@link #MAX_COUNTED_DATE_BUCKETS} buckets, or on the hosted service
+     * its counts would take more AND/OR connectives than one statement may
+     * hold.
      */
     private List<Map<String, Object>> countedDateBuckets(Composite c, String from, String where) {
         Translation q = plan.query();
@@ -4679,26 +4838,18 @@ public class InfinoAggregationProcessor {
         if (s.rounding() == null || s.missingBucket() || !s.source().expr().equals(column)) {
             return null;
         }
-        Rounding.Prepared rounding = s.rounding().prepareForUnknown();
-        List<Long> starts = new ArrayList<>();
-        List<String> predicates = new ArrayList<>();
-        long start = rounding.round(span.fromMillis());
-        while (start < span.untilMillis()) {
-            long next = rounding.nextRoundingValue(start);
-            if (next <= start || starts.size() == MAX_COUNTED_DATE_BUCKETS) {
-                return null;
-            }
-            long lo = Math.max(start, span.fromMillis());
-            long hi = Math.min(next, span.untilMillis());
-            predicates.add(column + " >= " + timestampLiteral(lo) + " AND " + column + " < " + timestampLiteral(hi));
-            starts.add(start);
-            start = next;
+        DateBuckets buckets = DateBuckets.of(s.rounding().prepareForUnknown(), span.fromMillis(), span.untilMillis(), MAX_COUNTED_DATE_BUCKETS);
+        if (buckets == null) {
+            return null;
         }
-        long[] counts = InfinoNative.countWhere(table, predicates);
+        long[] counts = bucketCounts(span.column(), buckets, where);
+        if (counts == null) {
+            return null;
+        }
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             if (counts[i] > 0) {
-                rows.add(Map.of("k0", starts.get(i), "doc_count", counts[i]));
+                rows.add(Map.of("k0", buckets.starts().get(i), "doc_count", counts[i]));
             }
         }
         if (s.desc()) {
@@ -4707,13 +4858,63 @@ public class InfinoAggregationProcessor {
         return rows.size() > c.size ? rows.subList(0, c.size) : rows;
     }
 
-    /** Most buckets {@link #rangeCountedHistogram} counts in one call; past it the grouped statement reads them. */
+    /**
+     * Buckets {@link #rangeCountedHistogram} counts in one call whatever
+     * rows they hold; past it, only buckets dense enough to be worth
+     * counting ({@link #MIN_ROWS_PER_COUNTED_BUCKET}). On the 100M-row big5
+     * table a grouped statement costs at least about 5 ms however few rows
+     * it reads, and counting 1,000 buckets costs about the same, so up to
+     * here counting won at every density measured, one row a bucket included.
+     */
     static final int MAX_RANGE_COUNTED_BUCKETS = 1024;
+
+    /**
+     * Most buckets {@link #rangeCountedHistogram} counts in one call; past it
+     * the grouped statement reads them. A cap on one call's size, not a
+     * break-even: counting costs the same for each bucket however many there
+     * are (measured to 524,288 buckets on the 100M-row big5 table, with no
+     * step), so below it the density check
+     * ({@link #MIN_ROWS_PER_COUNTED_BUCKET}) decides, and past it counting
+     * would win only over about 3,000 rows a bucket or more, some 200M rows
+     * in the range. It is one more than stock's default
+     * {@code search.max_buckets}, so by default a histogram past it fails
+     * stock's bucket limit unless empty buckets at its ends are dropped.
+     */
+    static final int MAX_DENSE_COUNTED_BUCKETS = 65_536;
+
+    /**
+     * AND / OR connectives in each interval the engine counts
+     * ({@link InfinoNative#countIntervals}): the one AND between its bounds,
+     * as the hosted service receives it.
+     */
+    static final int INTERVAL_CONNECTIVES = 1;
+
+    /**
+     * Rows a bucket past {@link #MAX_RANGE_COUNTED_BUCKETS} holds on average
+     * for the histogram to be counted rather than grouped. Counting costs
+     * about the same for each bucket whatever it holds, while grouping costs
+     * by the row, so a histogram of many sparse buckets is cheaper to group.
+     *
+     * <p>Measured on the 100M-row big5 table, each request sent down both
+     * paths alternately (warm, p50): counting cost about 4.8 microseconds a
+     * bucket; grouping about 1.5 nanoseconds a row plus 1 microsecond a
+     * bucket. The rows a bucket must hold for counting to win grow with the
+     * bucket count, as grouping's fixed cost is shared by more buckets:
+     * under 1,100 at 2,000 buckets, about 1,700 at 5,000, 2,400 at 10,000 and
+     * 3,000 at 20,000. 2,048 sits inside that band: over the measured histograms
+     * its wrong choices are at most 1.22 times slower than the right one,
+     * where 1,024 picked counting for histograms grouped 1.9 times faster.
+     * It leans to counting rather than grouping because these timings are
+     * from a warm cache: grouping reads the column's pages, counting only
+     * its range index, so a cold read moves the break-even toward counting.
+     * Measure again when the engine's interval count or grouping changes speed.
+     */
+    static final long MIN_ROWS_PER_COUNTED_BUCKET = 2048;
 
     /**
      * A date histogram's buckets as one interval of the date column each,
      * counted in one engine call with no statement planned
-     * ({@link InfinoNative#countWhere}), which counts them from the column's
+     * ({@link #bucketCounts}), which counts them from the column's
      * range index, every bucket in one pass over each superfile, with no row
      * read: a histogram whose buckets hold nothing but their count, over a
      * field that is the column itself, with no missing value and no hard
@@ -4722,8 +4923,12 @@ public class InfinoAggregationProcessor {
      * the range's start to its end, or with no range from the column's
      * least value to its greatest. Rows only for the buckets that hold a
      * row, keyed as the grouped statement keys them. Null when the
-     * histogram is not of that shape, the table holds no value, or it spans
-     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets.
+     * histogram is not of that shape, the table holds no value, it spans
+     * more than {@link #MAX_DENSE_COUNTED_BUCKETS} buckets, or more than
+     * {@link #MAX_RANGE_COUNTED_BUCKETS} that hold fewer than
+     * {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average, or on the
+     * hosted service its counts would take more AND/OR connectives than one
+     * statement may hold ({@link InfinoNative#MAX_CONNECTIVES}).
      */
     private List<Map<String, Object>> rangeCountedHistogram(Grouped level, String from, String where) {
         if (level.date == null
@@ -4762,29 +4967,32 @@ public class InfinoAggregationProcessor {
             lo = span.fromMillis();
             until = span.untilMillis();
         }
-        Rounding.Prepared rounding = level.date.rounding().prepareForUnknown();
-        List<Long> starts = new ArrayList<>();
-        List<String> predicates = new ArrayList<>();
-        long start = rounding.round(lo);
-        while (start < until) {
-            long next = rounding.nextRoundingValue(start);
-            if (next <= start || starts.size() == MAX_RANGE_COUNTED_BUCKETS) {
-                return null;
-            }
-            String bucket = column + " >= " + timestampLiteral(start) + " AND " + column + " < " + timestampLiteral(next);
-            predicates.add(unfiltered ? bucket : "(" + where + ") AND " + bucket);
-            starts.add(start);
-            start = next;
+        DateBuckets buckets = DateBuckets.of(level.date.rounding().prepareForUnknown(), lo, until, MAX_DENSE_COUNTED_BUCKETS);
+        if (buckets == null) {
+            return null;
         }
+        List<Long> starts = buckets.starts();
         if (starts.isEmpty()) {
             return List.of();
+        }
+        // The hosted service takes the counts as one statement, and refuses one
+        // past its limit of connectives: here those of the engine's intervals,
+        // and bucketCounts checks the predicates it writes when there are none.
+        if (InfinoNative.hosted() && (long) starts.size() * INTERVAL_CONNECTIVES > InfinoNative.MAX_CONNECTIVES) {
+            return null;
+        }
+        if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
+            return null;
         }
         // One engine call with no statement planned: the engine counts every
         // bucket, an interval of the column, in one pass over each superfile's
         // range index.
-        long[] counts = InfinoNative.countWhere(table, predicates);
+        long[] counts = bucketCounts(level.source.column(), buckets, where);
+        if (counts == null) {
+            return null;
+        }
         if (counts.length != starts.size()) {
-            throw new IllegalStateException("[infino] count_where gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
+            throw new IllegalStateException("[infino] bucket counts gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
         }
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < starts.size(); i++) {
@@ -4794,6 +5002,111 @@ public class InfinoAggregationProcessor {
             }
         }
         return rows;
+    }
+
+    /**
+     * Whether {@code buckets} buckets over {@code [from, until)} of the date
+     * column hold {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average,
+     * counted in one interval; false when the engine does not count
+     * intervals of the column.
+     */
+    private boolean denseEnough(String dateColumn, long from, long until, int buckets) {
+        long[] rows = InfinoNative.countIntervals(table, dateColumn, new long[] { from }, new long[] { until });
+        return rows != null && rows[0] / buckets >= MIN_ROWS_PER_COUNTED_BUCKET;
+    }
+
+    /**
+     * A date histogram's buckets over the rows from {@code from} to
+     * {@code until} (exclusive), in order: each bucket's key, which starts
+     * its interval, the interval's end, and the interval cut to those rows
+     * ({@code los}, {@code his}).
+     */
+    record DateBuckets(List<Long> starts, List<Long> ends, List<Long> los, List<Long> his) {
+        /** The buckets {@code rounding} makes; null when it does not advance, or past {@code max} buckets. */
+        static DateBuckets of(Rounding.Prepared rounding, long from, long until, int max) {
+            DateBuckets b = new DateBuckets(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+            long start = rounding.round(from);
+            while (start < until) {
+                long next = rounding.nextRoundingValue(start);
+                if (next <= start || b.starts.size() == max) {
+                    return null;
+                }
+                b.starts.add(start);
+                b.ends.add(next);
+                b.los.add(Math.max(start, from));
+                b.his.add(Math.min(next, until));
+                start = next;
+            }
+            return b;
+        }
+    }
+
+    /**
+     * The rows of each of {@code buckets} of the date column, in order, under
+     * {@code where}, which keeps every row or exactly the buckets' rows (the
+     * request's one range on the column). Counted as the cut intervals
+     * ({@link InfinoNative#countIntervals}) when the engine counts intervals
+     * of the column, a date in milliseconds, which the cut intervals hold
+     * exactly. Otherwise each bucket is its whole interval under
+     * {@code where}, written out only then: on a column finer than a
+     * millisecond (an attached table's nanoseconds, say) the cut interval,
+     * whose ends are milliseconds, may gain or lose a row at the range's
+     * ends. Null on the hosted service when those predicates hold more AND/OR
+     * connectives than it takes in one statement
+     * ({@link InfinoNative#MAX_CONNECTIVES}): the caller groups the rows.
+     */
+    private long[] bucketCounts(String dateColumn, DateBuckets buckets, String where) {
+        long[] counts = InfinoNative.countIntervals(
+            table,
+            dateColumn,
+            buckets.los().stream().mapToLong(Long::longValue).toArray(),
+            buckets.his().stream().mapToLong(Long::longValue).toArray()
+        );
+        if (counts != null) {
+            return counts;
+        }
+        String column = InfinoQueryTranslator.quoteIdent(dateColumn);
+        List<String> predicates = new ArrayList<>(buckets.starts().size());
+        for (int i = 0; i < buckets.starts().size(); i++) {
+            String bucket = column + " >= " + timestampLiteral(buckets.starts().get(i)) + " AND " + column + " < " + timestampLiteral(buckets.ends().get(i));
+            predicates.add(InfinoQueryTranslator.ALL.equals(where) ? bucket : "(" + where + ") AND " + bucket);
+        }
+        if (InfinoNative.hosted() && predicates.stream().mapToLong(InfinoAggregationProcessor::connectives).sum() > InfinoNative.MAX_CONNECTIVES) {
+            return null;
+        }
+        return InfinoNative.countWhere(table, predicates);
+    }
+
+    /**
+     * The AND / OR connectives in {@code sql}, as the engine counts them
+     * against {@link InfinoNative#MAX_CONNECTIVES}, or more: each word AND or
+     * OR outside a quoted literal or identifier. The AND of a BETWEEN counts
+     * too, which only errs high.
+     */
+    static int connectives(String sql) {
+        int n = 0;
+        int i = 0;
+        while (i < sql.length()) {
+            char ch = sql.charAt(i);
+            if (ch == '\'' || ch == '"') {
+                // A doubled quote inside closes and opens again, which skips the same text.
+                int close = sql.indexOf(ch, i + 1);
+                i = close < 0 ? sql.length() : close + 1;
+            } else if (Character.isLetterOrDigit(ch) || ch == '_') {
+                int end = i;
+                while (end < sql.length() && (Character.isLetterOrDigit(sql.charAt(end)) || sql.charAt(end) == '_')) {
+                    end++;
+                }
+                String word = sql.substring(i, end);
+                if (word.equalsIgnoreCase("AND") || word.equalsIgnoreCase("OR")) {
+                    n++;
+                }
+                i = end;
+            } else {
+                i++;
+            }
+        }
+        return n;
     }
 
     /**
@@ -4885,10 +5198,12 @@ public class InfinoAggregationProcessor {
                 aliases.add("k" + j);
             }
             // Over a value per row, a parent's bucket is the row's value in it.
-            String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true);
+            String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
-            String inner = levelInner(chain, i, from, where, restriction, level.terms);
+            // A histogram's metrics are read only over rows in a bucket: a script
+            // stock never runs on a row missing the key may fail on it.
+            String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
             List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
@@ -4917,8 +5232,12 @@ public class InfinoAggregationProcessor {
             }
             hitsByLevel.add(levelHits(chain, i, kept, from, where));
             // The histograms of the level's HDR metrics, for its own buckets when
-            // they are few enough to name, else under the parents' it was read under.
-            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES ? " AND " + tupleRestriction(chain, kept, i + 1, true) : restriction;
+            // they are few enough to name, else under the parents' it was read under
+            // and over the rows with the level's key: a metric script stock never
+            // runs on a row in no bucket may fail on it.
+            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
+                ? " AND " + tupleRestriction(chain, kept, i + 1, true, null, null)
+                : restriction + " AND " + presence(level.keyExpr, level.source);
             readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + histogramsOf, levelMultiKeys(chain, i));
             if (rows.isEmpty()) {
                 break;
@@ -4948,23 +5267,46 @@ public class InfinoAggregationProcessor {
      * stock's bucket counter, as stock's reduce raises it: for every bucket
      * of the level at once, so the groups are counted in the engine first,
      * one count and no rows.
+     *
+     * <p>The groups are read with no condition on their keys, and those
+     * missing one dropped here: a condition on a grouped statement's keys is
+     * moved under its GROUP BY, where each row's key is computed a second
+     * time, and a date key costs more than the grouping itself (a minute
+     * histogram over 19M rows read in 87 ms rather than 57). The groups
+     * missing a key sort after every bucket instead, which costs a sort of
+     * the groups, not of the rows. So one read answers: when it is full and
+     * holds a group missing a key, every bucket sorted before that group and
+     * is in it; when every group it holds has its keys, there are more
+     * buckets than the limit. A level with metrics leaves out the rows
+     * missing its key in {@code inner} itself, by a check on the value
+     * ({@link #presence}), so its metrics never run on a row stock puts in
+     * no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
+        List<String> missing = new ArrayList<>();
         List<String> present = new ArrayList<>();
         for (String alias : aliases) {
+            missing.add(alias + " IS NULL");
             present.add(alias + " IS NOT NULL");
         }
-        String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
-            "SELECT * " + buckets + " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1)
-        );
-        if (rows.size() > maxBuckets) {
+        // Each key's own NULLS LAST is not enough under a parent: (0, NULL)
+        // sorts before (1, 0). The flag puts every group missing a key last.
+        String order = " ORDER BY (" + String.join(" OR ", missing) + "), " + String.join(", ", aliases);
+        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
+        List<Map<String, Object>> keyed = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
+                keyed.add(row);
+            }
+        }
+        if (keyed.size() > maxBuckets) {
+            String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
             long groups = asLong(InfinoNative.sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
-                (int) Math.min(Integer.MAX_VALUE, Math.max(groups, rows.size()))
+                (int) Math.min(Integer.MAX_VALUE, Math.max(groups, keyed.size()))
             );
         }
-        return rows;
+        return keyed;
     }
 
     /**
@@ -5010,7 +5352,7 @@ public class InfinoAggregationProcessor {
             if (!(leaf instanceof Significant s) || !s.metrics.isEmpty()) {
                 continue;
             }
-            String restriction = keptBuckets(chain, kept, leafRows);
+            String restriction = keptBuckets(chain, kept, leafRows, from, where);
             if (fencedForeground(s, chain, kept, leafRows, from, where, restriction)) {
                 continue;
             }
@@ -5031,7 +5373,7 @@ public class InfinoAggregationProcessor {
                     // differently is not taken for an empty bucket.
                     continue;
                 }
-                String bucketWhere = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false);
+                String bucketWhere = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false, from, where);
                 byWhere.put(bucketWhere, fg);
                 buckets.add(new ForegroundBucket(fg, asLong(leafRows.get(t).get("doc_count"))));
             }
@@ -5057,14 +5399,15 @@ public class InfinoAggregationProcessor {
      * terms level that kept every group it has ({@link #keptEveryGroup}),
      * the rows with its key. A document is then in a kept bucket exactly
      * when it has a key, and the engine checks one null rather than the key
-     * against every bucket's.
+     * against every bucket's. The documents are those of {@code from} that
+     * {@code where} keeps.
      */
-    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows) {
+    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows, String from, String where) {
         if (chain.size() == 1 && keptEveryGroup(chain.get(0), leafRows)) {
             Grouped level = chain.get(0);
             return presence(level.keyExpr, level.source);
         }
-        return tupleRestriction(chain, kept, chain.size(), false);
+        return tupleRestriction(chain, kept, chain.size(), false, from, where);
     }
 
     /**
@@ -5356,7 +5699,7 @@ public class InfinoAggregationProcessor {
             if (b.size != asLong(leafRows.get(t).get("doc_count"))) {
                 return false;
             }
-            b.where = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false);
+            b.where = "(" + where + ") AND " + tupleRestriction(chain, List.of(tuple), n, false, from, where);
             read.add(b);
         }
         Map<String, List<Map<String, Object>>> byWhere = new HashMap<>();
@@ -5422,7 +5765,7 @@ public class InfinoAggregationProcessor {
         for (FencedBucket b : unproven) {
             tuples.add(b.tuple);
         }
-        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, tupleRestriction(chain, tuples, chain.size(), false));
+        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, tupleRestriction(chain, tuples, chain.size(), false, from, where));
         List<ForegroundBucket> buckets = new ArrayList<>();
         Map<String, Long> sums = new HashMap<>();
         for (FencedBucket b : unproven) {
@@ -5966,7 +6309,7 @@ public class InfinoAggregationProcessor {
             keyCols.add(chain.get(j).keyExpr + " AS k" + j);
             aliases.add("k" + j);
         }
-        String restriction = tupleRestriction(chain, kept, i + 1, true);
+        String restriction = tupleRestriction(chain, kept, i + 1, true, null, null);
         for (int h = 0; h < level.hits.size(); h++) {
             TopHits th = level.hits.get(h);
             List<String> cols = new ArrayList<>(aliases);
@@ -5992,22 +6335,112 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code ((k0 = a AND k1 = b) OR ...)} over the parent levels' buckets,
-     * for the tuples they kept: over rows that each hold one value of a
-     * field ({@code perValue}, {@link Grouped#rowPredicate}), else over the
-     * documents ({@link Grouped#docPredicate}).
+     * The rows in the parent levels' buckets, for the tuples they kept: over
+     * rows that each hold one value of a field ({@code perValue},
+     * {@link Grouped#rowPredicate}), else over the documents
+     * ({@link Grouped#docPredicate}) of {@code from} that {@code where}
+     * keeps (null over rows). Where every level's bucket is its key
+     * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
+     * {@code k0 IN (a, ..) AND k1 IN (b, ..) AND (k0, k1) IN ((a, b), ..)},
+     * whose connectives grow with the depth, not with how many buckets the
+     * levels keep: a deep nesting keeps many, and the engine refuses a
+     * statement past a fixed count of connectives. Each key's own list lets
+     * the engine skip the files that hold none of that key's values, which it
+     * cannot read off the row-value list. A tuple with a missing key, or under a
+     * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
+     * OR beside the list. The engine's planner reads a row value by its first
+     * element alone, which must be a column or a literal, so the row value is
+     * led by a level whose key is a column ({@link #leadLevel}), both sides in
+     * that order; only when no level's key is a column do the tuples stay out
+     * of the list. A negative number is a negation to the planner, not a
+     * literal, so a tuple whose leading key is one keeps its own predicate.
      */
-    private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue) {
+    private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue, String from, String where) {
+        boolean listed = kept.size() > 1;
+        for (int j = 0; j < level && listed; j++) {
+            listed = chain.get(j).keyedByEquality(perValue);
+        }
+        int lead = level == 1 ? 0 : leadLevel(chain, level);
+        listed = listed && lead >= 0;
+        List<Integer> order = new ArrayList<>(level);
+        order.add(Math.max(lead, 0));
+        for (int j = 0; j < level; j++) {
+            if (j != lead) {
+                order.add(j);
+            }
+        }
         List<String> ors = new ArrayList<>();
+        List<Set<String>> perKey = new ArrayList<>(level);
+        for (int j = 0; j < level; j++) {
+            perKey.add(new LinkedHashSet<>());
+        }
+        Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
+            List<Object> keys = tuple.subList(0, level);
+            List<String> literals = null;
+            if (listed && !keys.contains(null) && !negativeLead(chain, keys, lead, level)) {
+                literals = new ArrayList<>(level);
+                for (int j = 0; j < level; j++) {
+                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                }
+            }
+            if (literals != null) {
+                List<String> row = new ArrayList<>(level);
+                for (int j : order) {
+                    perKey.get(j).add(literals.get(j));
+                    row.add(literals.get(j));
+                }
+                rows.add("(" + String.join(", ", row) + ")");
+                continue;
+            }
             List<String> ands = new ArrayList<>();
             for (int j = 0; j < level; j++) {
                 Grouped g = chain.get(j);
-                ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j)));
+                ands.add(perValue ? g.rowPredicate(tuple.get(j)) : g.docPredicate(tuple.get(j), from, where));
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
         }
+        if (!rows.isEmpty()) {
+            List<String> lists = new ArrayList<>(level + 1);
+            List<String> keyExprs = new ArrayList<>(level);
+            for (int j : order) {
+                keyExprs.add(chain.get(j).keyExpr);
+                lists.add(chain.get(j).keyExpr + " IN (" + String.join(", ", perKey.get(j)) + ")");
+            }
+            if (level == 1) {
+                ors.add(0, lists.get(0));
+            } else {
+                lists.add("(" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + ")");
+                ors.add(0, "(" + String.join(" AND ", lists) + ")");
+            }
+        }
         return "(" + String.join(" OR ", ors) + ")";
+    }
+
+    /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */
+    private static boolean negativeLead(List<Grouped> chain, List<Object> keys, int lead, int level) {
+        return level > 1 && chain.get(lead).keyKind == KeyKind.LONG && asLong(keys.get(lead)) < 0;
+    }
+
+    /**
+     * The parent level, of the first {@code level}, whose key leads a row value
+     * of their keys: the first whose key is a column and never negative (not
+     * a long), else the first whose key is a column; -1 when none is.
+     */
+    private static int leadLevel(List<Grouped> chain, int level) {
+        int column = -1;
+        for (int j = 0; j < level; j++) {
+            Grouped g = chain.get(j);
+            if (g.keyIsColumn()) {
+                if (g.keyKind != KeyKind.LONG) {
+                    return j;
+                }
+                if (column < 0) {
+                    column = j;
+                }
+            }
+        }
+        return column;
     }
 
     /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}. */
@@ -6047,7 +6480,7 @@ public class InfinoAggregationProcessor {
                 ? List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, docCount, leafChild, from, where))
                 : leafChild == null
                     ? List.of()
-                    : evalChildren(leafChild, from, "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false), docCount);
+                    : evalChildren(leafChild, from, "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, where), docCount);
             return level.subs(row, topHits, nested);
         }, parentTotal);
     }
