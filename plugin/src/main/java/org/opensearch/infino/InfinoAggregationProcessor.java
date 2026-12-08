@@ -4700,7 +4700,13 @@ public class InfinoAggregationProcessor {
      */
     static final int MAX_RANGE_COUNTED_BUCKETS = 1024;
 
-    /** Most buckets {@link #rangeCountedHistogram} counts in one call; past it the grouped statement reads them. */
+    /**
+     * Most buckets {@link #rangeCountedHistogram} counts in one call; past it
+     * the grouped statement reads them. A cap on one call's size, not a
+     * measured break-even: a power of two that holds a minute histogram over
+     * 45 days while one call's intervals stay a few megabytes. Below it,
+     * the density check ({@link #MIN_ROWS_PER_COUNTED_BUCKET}) decides.
+     */
     static final int MAX_DENSE_COUNTED_BUCKETS = 65_536;
 
     /**
@@ -4714,7 +4720,11 @@ public class InfinoAggregationProcessor {
      * Rows a bucket past {@link #MAX_RANGE_COUNTED_BUCKETS} holds on average
      * for the histogram to be counted rather than grouped: the engine counts
      * a bucket in about the time the grouped statement reads a thousand rows,
-     * so a histogram of many nearly empty buckets is cheaper to group.
+     * so a histogram of many nearly empty buckets is cheaper to group. That
+     * ratio is a rough one from the big5 timings this was written with (a
+     * minute histogram over one or two days, 1,440 to 2,880 buckets of
+     * thousands of rows each, is counted), not a sweep of densities: check it
+     * again when the engine's interval count or its grouping changes speed.
      */
     static final long MIN_ROWS_PER_COUNTED_BUCKET = 1024;
 
