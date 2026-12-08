@@ -1098,24 +1098,30 @@ teardown:
         body: { properties: { k3: { type: keyword, copy_to: [ std, gp ] } } }
 
 ---
-"a phrase on a target read by its score is refused, and served sorted by a field":
-  # Stock counts a phrase within each value: doc 1 holds "brown fox" once in
+"a phrase on a target read by its score gives stock's hits":
+  # Stock counts a phrase within each value: doc 9 holds "brown fox" once in
   # a ("brown fox brown") and fox alone in b. The table reads the values as
-  # one run, where brown, the end of a, then fox, from b, is one more, so it
-  # cannot give stock's score: read by score it is refused; sorted by a
-  # field it is served, with stock's hits.
+  # one run, where brown, the end of a, then fox, from b, is one more, so its
+  # score can be higher than stock's (see the README); the score is not
+  # compared here. The hits are stock's, read by score or sorted by a field.
   - do: { index: { index: ct_luc, id: "9", refresh: true, body: {"n": 9, "a": "brown fox brown", "b": "fox"} } }
   - do: { index: { index: ct_prx, id: "9", refresh: true, body: {"n": 9, "a": "brown fox brown", "b": "fox"} } }
   - do: { index: { index: ct_def, id: "9", refresh: true, body: {"n": 9, "a": "brown fox brown", "b": "fox"} } }
   - do: { search: { index: ct_luc, body: {"query": {"bool": {"must": [{"match_phrase": {"all": "brown fox"}}], "filter": [{"term": {"n": 9}}]}}} } }
   - match: { hits.total.value: 1 }
-  - is_true: hits.hits.0._score
-  - do:
-      catch: /a phrase on \[all\] read by its score is not served/
-      search: { index: ct_prx, body: {"query": {"bool": {"must": [{"match_phrase": {"all": "brown fox"}}], "filter": [{"term": {"n": 9}}]}}} }
-  - do:
-      catch: /a phrase on \[all\] read by its score is not served/
-      search: { index: ct_def, body: {"query": {"bool": {"must": [{"match_phrase": {"all": "brown fox"}}], "filter": [{"term": {"n": 9}}]}}} }
+  - match: { hits.hits.0._id: "9" }
+  - do: { search: { index: ct_prx, body: {"query": {"bool": {"must": [{"match_phrase": {"all": "brown fox"}}], "filter": [{"term": {"n": 9}}]}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "9" }
+  - do: { search: { index: ct_def, body: {"query": {"bool": {"must": [{"match_phrase": {"all": "brown fox"}}], "filter": [{"term": {"n": 9}}]}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "9" }
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - set: { hits.total.value: luc_scored }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: $luc_scored }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: $luc_scored }
   - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
   - set: { hits.total.value: luc_total }
   - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
