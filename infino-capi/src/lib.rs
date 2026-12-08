@@ -4590,6 +4590,26 @@ impl Gate {
         }
     }
 
+    /// `e`, the failure of a write this node made, or the table's
+    /// [`InfinoError::Fenced`] when a later writer has committed under this
+    /// node's scope ([`Self::check`]). A write that loses a race to the node
+    /// that took the table over need not fail as fenced: a delete whose
+    /// plan document the new writer's recovery took over while this node
+    /// was paused loses that document's compare-and-set and fails as a
+    /// conflict. The node must still learn it was replaced, so the plugin
+    /// answers 503 and stops writing the table rather than answering 500
+    /// and writing on. A failure the check does not confirm as fenced (no
+    /// later writer, or the check itself fails) is returned as it was.
+    fn fenced_or(&self, table: &Supertable, e: InfinoError) -> InfinoError {
+        if matches!(e, InfinoError::Fenced(_)) {
+            return e;
+        }
+        match self.check(table) {
+            Err(fenced @ InfinoError::Fenced(_)) => fenced,
+            _ => e,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -5276,7 +5296,8 @@ fn rewrite_rows(
         let deleted = {
             let _pass = gate.whole();
             gate.tokened(|t| waiting(|| table.delete(pred.clone(), t)))
-        };
+        }
+        .map_err(|e| gate.fenced_or(table, e));
         match deleted {
             Ok(_) => append_checked(table, typed_by, gate, group, failed),
             Err(e) if ends_the_write(&e) || matches!(e, InfinoError::Fenced(_)) => {
@@ -6668,7 +6689,9 @@ fn delete_code(e: &InfinoError) -> c_int {
 /// upsert path (translog replay, updates): delete the ids of a batch, then
 /// append the batch. Returns 0, or a negative code: -1 for a null argument,
 /// [`DELETE_RATE_LIMITED`] or [`DELETE_UNAVAILABLE`] for a delete the
-/// caller tries again later, and [`DELETE_FAILED`] for any other failure.
+/// caller tries again later, [`DELETE_FENCED`] when another node has taken
+/// over the table's writes, whatever the engine failed the delete with
+/// ([`Gate::fenced_or`]), and [`DELETE_FAILED`] for any other failure.
 #[no_mangle]
 pub unsafe extern "C" fn infino_delete_osids(
     h: *mut Bridge,
@@ -6711,7 +6734,7 @@ pub unsafe extern "C" fn infino_delete_osids(
             };
             if let Err(e) = deleted {
                 note!("[capi] delete_osids: {}", short_reason(&e));
-                return delete_code(&e);
+                return delete_code(&gate.fenced_or(&table, e));
             }
         }
         0
@@ -8702,6 +8725,52 @@ mod tests {
             json!([{"osid": "a", "level": "three"}]),
             "only the writer's rows: none of the old writer's late ones"
         );
+        close(old);
+        close(new);
+        close(reader);
+    }
+
+    /// A delete of a node that was paused mid-delete while another node took
+    /// the table over can fail as a conflict rather than as fenced: the new
+    /// writer's recovery took over the delete's plan document, and the old
+    /// node's next step on it lost the compare-and-set. Such a failure is
+    /// still reported as fenced once a later writer has committed under the
+    /// scope, so the plugin answers 503 and stops writing the table; before,
+    /// it was [`DELETE_FAILED`], answered 500, and the node wrote on. The
+    /// same conflict on the node that still writes the table, or on one that
+    /// never took the writes over, stays a plain failure.
+    #[test]
+    fn a_delete_that_fails_after_another_node_took_over_is_fenced() {
+        /// The epoch of the node paused mid-delete, and of the node that took over from it.
+        const OLD_EPOCH: u64 = 7;
+        const NEW_EPOCH: u64 = 8;
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-fenced-delete-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null() && !reader.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+        assert_eq!(take_over(old, scope, OLD_EPOCH)["seq"], json!(OLD_EPOCH << COUNTER_BITS));
+        assert_eq!(append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"], 1);
+        assert_eq!(take_over(new, scope, NEW_EPOCH)["seq"], json!(NEW_EPOCH << COUNTER_BITS));
+
+        // What the engine answered the paused node's delete with.
+        let lost_cas = || InfinoError::Conflict("WAL store error: CAS failed: storage etag has advanced past expected".into());
+        let code = |h: *mut Bridge| {
+            let conn = bridge_ref(h).expect("an open bridge");
+            let table = conn.table("logs").expect("the table opens");
+            delete_code(&conn.gate("logs").fenced_or(&table, lost_cas()))
+        };
+        assert_eq!(code(old), DELETE_FENCED, "the replaced node's conflict is fenced");
+        assert_eq!(code(new), DELETE_FAILED, "the writer's own conflict stays a failure");
+        assert_eq!(code(reader), DELETE_FAILED, "a node that never took the writes over has nothing to check");
         close(old);
         close(new);
         close(reader);
