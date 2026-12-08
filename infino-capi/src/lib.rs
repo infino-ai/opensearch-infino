@@ -65,8 +65,8 @@ use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
     LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt64Array,
 };
 use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use infino::serde_json::{self, json, Map, Value};
@@ -15774,11 +15774,30 @@ mod tests {
         let source = r#"{"day": "2024-05-06", "dall": "garbage"}"#;
         for (format, doc) in [
             ("strict_date_optional_time", source.to_string()),
-            ("yyyy-MM-dd||epoch_millis", format!(r#"{source}{MAPPED_VALUES}{{"dall": [1714953600000]}}"#)),
+            (
+                "yyyy-MM-dd||epoch_millis",
+                format!(r#"{source}{MAPPED_VALUES}{{"dall": [1714953600000]}}"#),
+            ),
         ] {
-            let kept = HashMap::from([("dall".to_string(), Kept::Date(DateFormat::parse_all(format)))]);
-            let flat = conform_doc(&doc, &Columns::of(&schema), &kept, &[], None, &["dall"], &indexed).unwrap();
-            assert_eq!(flat.get("dall"), Some(&json!(1_714_953_600_000i64)), "{format}: {flat:?}");
+            let kept = HashMap::from([(
+                "dall".to_string(),
+                Kept::Date(DateFormat::parse_all(format)),
+            )]);
+            let flat = conform_doc(
+                &doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                &["dall"],
+                &indexed,
+            )
+            .unwrap();
+            assert_eq!(
+                flat.get("dall"),
+                Some(&json!(1_714_953_600_000i64)),
+                "{format}: {flat:?}"
+            );
         }
     }
 
