@@ -3163,7 +3163,8 @@ public class InfinoAggregationProcessor {
                 if (at == null) {
                     continue;
                 }
-                long moved = Math.abs(stretches.get(i + 1).offsetMillis() - stretches.get(i).offsetMillis());
+                long change = stretches.get(i + 1).offsetMillis() - stretches.get(i).offsetMillis();
+                long moved = change < 0 ? -change : change;
                 long lo = at - 2 * ms - shift;
                 long hi = at + 2 * ms + shift + moved;
                 Rounding.Prepared r = rounding.prepare(lo, hi);

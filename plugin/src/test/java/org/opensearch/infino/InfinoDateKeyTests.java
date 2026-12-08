@@ -226,7 +226,8 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
                 for (int i = 1; i < exact.size(); i++) {
                     assertEquals("the runs follow one another", exact.get(i - 1).to() + 1, exact.get(i).from());
                 }
-                for (long u = at - HOUR - Math.abs(offset); u <= at + 2 * HOUR + Math.abs(offset); u += 60_000L) {
+                long shift = offset < 0 ? -offset : offset;
+                for (long u = at - HOUR - shift; u <= at + 2 * HOUR + shift; u += 60_000L) {
                     String what = change[0] + " " + Instant.ofEpochMilli(u) + " offset " + offset;
                     InfinoAggregationProcessor.Grouped.Exact in = null;
                     for (InfinoAggregationProcessor.Grouped.Exact e : exact) {
