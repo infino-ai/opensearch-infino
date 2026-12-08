@@ -33,7 +33,6 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -186,8 +185,12 @@ final class InfinoRegistry {
      * a client must not create a fresh index of that name over one.
      */
     private static final Map<String, String> unrestored = new ConcurrentHashMap<>();
-    /** The create requests a restore sent, which pass {@link #admission} as they are its own. */
-    private static final Set<CreateIndexRequest> ownCreates = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    /**
+     * The cause a restore's create carries, which {@link #admission} lets
+     * through: it travels with the request to the elected manager, whichever
+     * node runs the restore, and names the restore in the manager's log.
+     */
+    static final String RESTORE_CAUSE = "infino registry restore";
     /** How a restore creates an index: {@link InfinoClient#createIndex}, but in a unit test. */
     private static volatile BiConsumer<CreateIndexRequest, ActionListener<Void>> creator = InfinoClient::createIndex;
 
@@ -784,7 +787,7 @@ final class InfinoRegistry {
      * create always passes.
      */
     static Admission admission(CreateIndexRequest request) {
-        if (ownCreates.contains(request)) {
+        if (RESTORE_CAUSE.equals(request.cause())) {
             return Admission.PASS;
         }
         if (!restoreRead.get()) {
@@ -902,9 +905,7 @@ final class InfinoRegistry {
         }
         CreateIndexRequest request = pending.get(at).request();
         List<String> leftOut = pending.get(at).leftOut();
-        ownCreates.add(request);
         ActionListener<Void> answered = ActionListener.wrap(created -> {
-            ownCreates.remove(request);
             unrestored.remove(request.index());
             doneRestoring(request);
             String note = leftOut.isEmpty() ? null : "created without the settings this cluster does not know: " + String.join(", ", leftOut);
@@ -914,7 +915,6 @@ final class InfinoRegistry {
             restored.add(new Restored(request.index(), Outcome.CREATED, note));
             createNext(pending, at + 1, restored, done);
         }, e -> {
-            ownCreates.remove(request);
             log.warn("[infino] index {} could not be rebuilt", request.index(), e);
             // Noted before its names are let go, so a client's create never finds it neither restoring nor refused.
             unrestoredIfManager(request.index(), e.getMessage());
@@ -993,7 +993,6 @@ final class InfinoRegistry {
         restoreRead.set(false);
         restoring.clear();
         unrestored.clear();
-        ownCreates.clear();
     }
 
     /** For tests: the next call declares the registry table again, as on a node that has just started. */
@@ -1058,7 +1057,7 @@ final class InfinoRegistry {
      */
     @SuppressWarnings("unchecked")
     static CreateIndexRequest requestOf(String name, Map<String, Object> row, IndexScopedSettings known, List<String> leftOut) {
-        CreateIndexRequest request = new CreateIndexRequest(name);
+        CreateIndexRequest request = new CreateIndexRequest(name).cause(RESTORE_CAUSE);
         Object settings = row.get("settings");
         if (settings instanceof Map<?, ?> s) {
             request.settings(knownSettings(Settings.builder().loadFromMap((Map<String, ?>) s).build(), known, leftOut));
