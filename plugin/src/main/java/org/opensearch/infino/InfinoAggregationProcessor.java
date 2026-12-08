@@ -4751,10 +4751,6 @@ public class InfinoAggregationProcessor {
      * statement may hold ({@link InfinoNative#MAX_CONNECTIVES}).
      */
     private List<Map<String, Object>> rangeCountedHistogram(Grouped level, String from, String where) {
-        String forced = forcedHistogramPath(level.builder.getName());
-        if ("grouped".equals(forced)) {
-            return null;
-        }
         if (level.date == null
             || table == null
             || !level.metrics.isEmpty()
@@ -4791,12 +4787,7 @@ public class InfinoAggregationProcessor {
             lo = span.fromMillis();
             until = span.untilMillis();
         }
-        DateBuckets buckets = DateBuckets.of(
-            level.date.rounding().prepareForUnknown(),
-            lo,
-            until,
-            "counted".equals(forced) ? FORCED_COUNTED_MAX_BUCKETS : MAX_DENSE_COUNTED_BUCKETS
-        );
+        DateBuckets buckets = DateBuckets.of(level.date.rounding().prepareForUnknown(), lo, until, MAX_DENSE_COUNTED_BUCKETS);
         if (buckets == null) {
             return null;
         }
@@ -4810,7 +4801,7 @@ public class InfinoAggregationProcessor {
         if (InfinoNative.hosted() && (long) starts.size() * INTERVAL_CONNECTIVES > InfinoNative.MAX_CONNECTIVES) {
             return null;
         }
-        if (!"counted".equals(forced) && starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
+        if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
             return null;
         }
         // One engine call with no statement planned: the engine counts every
@@ -4831,27 +4822,6 @@ public class InfinoAggregationProcessor {
             }
         }
         return rows;
-    }
-
-    /**
-     * Test only, for measuring the two paths against each other: the system
-     * property {@code infino.histogram.path} read once. {@code counted} or
-     * {@code grouped} forces every histogram {@link #rangeCountedHistogram}
-     * sees down that path; {@code byname} forces one whose aggregation name
-     * starts with {@code counted} or {@code grouped}; anything else, or
-     * unset, lets the limits decide.
-     */
-    private static final String HISTOGRAM_PATH = System.getProperty("infino.histogram.path", "auto");
-
-    /** Most buckets a forced counted histogram counts in one call, so a runaway interval still stops. */
-    private static final int FORCED_COUNTED_MAX_BUCKETS = 4 * 1024 * 1024;
-
-    /** The path {@link #HISTOGRAM_PATH} forces on the histogram named {@code name}; null for none. */
-    static String forcedHistogramPath(String name) {
-        if (!"byname".equals(HISTOGRAM_PATH)) {
-            return "counted".equals(HISTOGRAM_PATH) || "grouped".equals(HISTOGRAM_PATH) ? HISTOGRAM_PATH : null;
-        }
-        return name.startsWith("counted") ? "counted" : name.startsWith("grouped") ? "grouped" : null;
     }
 
     /**
