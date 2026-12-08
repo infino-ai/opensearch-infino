@@ -493,9 +493,56 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(java.util.List.of("CAST(NULL AS BIGINT) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort("boolean", null))));
         // A missing value stands in for every row.
         assertEquals("COALESCE(CAST(NULL AS BIGINT), 7)", unmappedSort("long", 7).expr());
-        // A type with no mapper is refused as stock refuses it.
+        // A type the table does not serve is refused, and the refusal does not call it unknown.
         IllegalArgumentException bogus = expectThrows(IllegalArgumentException.class, () -> unmappedSort("bogus", null));
-        assertEquals("No mapper found for type [bogus]", bogus.getMessage());
+        assertEquals("[infino] a sort on [region] with unmapped_type [bogus] is not served", bogus.getMessage());
+    }
+
+    /**
+     * The unmapped types stock serves with a null sort value, those it
+     * refuses, and unsigned_long, whose stand-in is past every long, as
+     * stock 3.9 answers each.
+     */
+    public void testASortWithAnUnmappedTypeServesAndRefusesAsStock() {
+        for (String type : java.util.List.of("integer_range", "long_range", "float_range", "double_range", "date_range", "ip_range", "join")) {
+            assertNull(type, unmappedSort(type, null).orStandIn(null));
+            assertEquals(type, java.util.List.of("CAST(NULL AS VARCHAR) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort(type, null))));
+        }
+        for (String type : java.util.List.of("text", "match_only_text")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> unmappedSort(type, null));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Text fields are not optimised for operations that require per-document field data"));
+            assertTrue(e.getMessage(), e.getMessage().contains("set fielddata=true on [__anonymous_" + type + "]"));
+        }
+        assertEquals("Field [scaling_factor] is required", expectThrows(IllegalArgumentException.class, () -> unmappedSort("scaled_float", null)).getMessage());
+        assertEquals(
+            "Field [__anonymous_constant_keyword] is missing required parameter [value]",
+            expectThrows(org.opensearch.OpenSearchParseException.class, () -> unmappedSort("constant_keyword", null)).getMessage()
+        );
+        assertEquals(
+            "[infino] a sort on [region] with unmapped_type [unsigned_long] is not served",
+            expectThrows(IllegalArgumentException.class, () -> unmappedSort("unsigned_long", null)).getMessage()
+        );
+    }
+
+    /**
+     * A field the index maps but the table keeps no column of is not
+     * unmapped: stock sorts by its values, so the sort is refused rather
+     * than read as the unmapped type.
+     */
+    public void testASortWithAnUnmappedTypeOnAMappedFieldWithNoColumnIsRefused() {
+        String table = "os_unmapped_sort_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"region\":{\"type\":\"integer_range\"}}}", true);
+        org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType("boolean");
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("which the table has no column for"));
+        org.opensearch.search.sort.FieldSortBuilder other = org.opensearch.search.sort.SortBuilders.fieldSort("nowhere").unmappedType("boolean");
+        assertEquals(
+            (long) Integer.MAX_VALUE,
+            InfinoSearch.sorts(java.util.List.of(other), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+        );
     }
 
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {

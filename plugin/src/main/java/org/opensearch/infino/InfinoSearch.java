@@ -13,6 +13,7 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchParseException;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
@@ -630,7 +631,7 @@ public final class InfinoSearch {
             query = query.withWhere(where);
         }
         log.debug("[infino] query {} -> FROM {} WHERE {}", qb, query.from(), query.where());
-        List<SortSpec> sorts = sorts(source.sorts(), cols, InfinoNative.floatFields(table), InfinoNative.intFields(table), nowMillis, true);
+        List<SortSpec> sorts = sorts(source.sorts(), cols, InfinoNative.floatFields(table), InfinoNative.intFields(table), nowMillis, true, table);
         checkScoreRead(source, sorts, query);
         if (sorts.stream().anyMatch(SortSpec::isScore)) {
             checkScoreSort(source, sorts, query, vector != null);
@@ -899,6 +900,25 @@ public final class InfinoSearch {
         long nowMillis,
         boolean withScore
     ) {
+        return sorts(sorts, cols, floatFields, intFields, nowMillis, withScore, null);
+    }
+
+    /**
+     * {@link #sorts(List, Map, Set, Set, long, boolean)} over the table
+     * {@code table}: a sort with {@code unmapped_type} on a field it has no
+     * column for is read as unmapped only where the index does not map the
+     * field ({@link InfinoNative#maps}); null reads every such field as
+     * unmapped.
+     */
+    static List<SortSpec> sorts(
+        List<SortBuilder<?>> sorts,
+        Map<String, Column> cols,
+        Set<String> floatFields,
+        Set<String> intFields,
+        long nowMillis,
+        boolean withScore,
+        String table
+    ) {
         List<SortSpec> out = new ArrayList<>();
         if (sorts == null) {
             return out;
@@ -928,7 +948,9 @@ public final class InfinoSearch {
                 continue;
             }
             Column c = columnFor(cols, fs.getFieldName());
-            if (c == null && fs.unmappedType() != null) {
+            // A field the index maps but the table keeps no column of has values
+            // stock sorts by: it is not unmapped, and is refused below.
+            if (c == null && fs.unmappedType() != null && (table == null || !InfinoNative.maps(table, fs.getFieldName()))) {
                 out.add(unmappedSort(fs, "sort" + out.size(), nowMillis));
                 continue;
             }
@@ -960,31 +982,41 @@ public final class InfinoSearch {
     }
 
     /**
-     * A sort on a field the table has no column for, under the sort's
+     * A sort on a field the index does not map, under the sort's
      * {@code unmapped_type}, as stock reads it: a field of that type that no
      * row has a value in. Every row sorts as missing ({@code _last},
      * {@code _first} or the {@code missing} value) and carries the type's
      * stand-in, as a row missing a mapped field's value does: a boolean,
      * integer, short or byte field's as a 32-bit int, a long or date
-     * field's as a long, a floating-point field's as a double, any other
-     * type's as null. A type with no mapper is refused as stock refuses it.
-     * {@code name} is what the sort value is selected under.
+     * field's as a long, a floating-point field's as a double, a string,
+     * range or join field's as null. A text field, and a type stock cannot
+     * make a field of with no parameters (a scaled_float needs its
+     * scaling_factor, a constant_keyword its value), are refused with
+     * stock's reason. An unsigned_long, whose stand-in is past every long,
+     * and any other type are refused as not served. {@code name} is what
+     * the sort value is selected under.
      */
     static SortSpec unmappedSort(FieldSortBuilder fs, String name, long nowMillis) {
         String type = fs.unmappedType();
         boolean desc = fs.order() == SortOrder.DESC;
         SortSpec spec = switch (type) {
             case "boolean", "integer", "short", "byte" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc).asInt(true);
-            case "long", "unsigned_long" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc);
+            case "long" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc);
             case "date", "date_nanos" -> new SortSpec("arrow_cast(NULL, 'Timestamp(Millisecond, Some(\"UTC\"))')", name, SqlType.DATE, desc);
-            case "double", "float", "half_float", "scaled_float" -> new SortSpec("CAST(NULL AS DOUBLE)", name, SqlType.FLOAT, desc);
-            case "keyword", "text", "match_only_text", "wildcard", "constant_keyword", "ip", "version" -> new SortSpec(
-                "CAST(NULL AS VARCHAR)",
-                name,
-                SqlType.STRING,
-                desc
+            case "double", "float", "half_float" -> new SortSpec("CAST(NULL AS DOUBLE)", name, SqlType.FLOAT, desc);
+            case "keyword", "wildcard", "ip", "version", "integer_range", "long_range", "float_range", "double_range", "date_range", "ip_range",
+                "join" -> new SortSpec("CAST(NULL AS VARCHAR)", name, SqlType.STRING, desc);
+            case "text", "match_only_text" -> throw new IllegalArgumentException(
+                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
+                    + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [__anonymous_"
+                    + type
+                    + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
             );
-            default -> throw new IllegalArgumentException("No mapper found for type [" + type + "]");
+            case "scaled_float" -> throw new IllegalArgumentException("Field [scaling_factor] is required");
+            case "constant_keyword" -> throw new OpenSearchParseException("Field [__anonymous_constant_keyword] is missing required parameter [value]");
+            default -> throw new IllegalArgumentException(
+                "[infino] a sort on [" + fs.getFieldName() + "] with unmapped_type [" + type + "] is not served"
+            );
         };
         boolean asFloat = "float".equals(type) || "half_float".equals(type);
         return spec.withMissing(fs.missing(), asFloat, nowMillis);

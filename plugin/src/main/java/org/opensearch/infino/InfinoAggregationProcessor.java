@@ -2187,7 +2187,7 @@ public class InfinoAggregationProcessor {
             List<SortSpec> sorts;
             try {
                 // An integer, short or byte field's missing value stands in as a 32-bit int, as on the page.
-                sorts = InfinoSearch.sorts(b.sorts(), cols, Set.of(), InfinoNative.intFields(table), now, false);
+                sorts = InfinoSearch.sorts(b.sorts(), cols, Set.of(), InfinoNative.intFields(table), now, false, table);
             } catch (IllegalArgumentException e) {
                 throw new Unsupported("aggregation [" + b.getName() + "] " + e.getMessage());
             }
