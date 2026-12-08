@@ -11,6 +11,7 @@ import org.opensearch.index.query.Operator;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
+import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoQueryTranslator.Translation;
@@ -2641,6 +2642,42 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
         assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
         assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+    }
+
+    /**
+     * simple_query_string reads its own syntax, as Lucene's simple parser
+     * does (#425): {@code -x} under OR is an optional clause, the documents
+     * without x, and {@code +} and {@code |} join the clauses on either side.
+     * Each is checked against the query_string that means the same.
+     */
+    public void testSimpleQueryStringReadsItsOwnOperators() {
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk (-full)").defaultField("message"), simple("disk -full"));
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk OR (-full)").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk | -full").defaultOperator(Operator.AND)
+        );
+        assertSameTranslation(QueryBuilders.queryStringQuery("+disk -full").defaultField("message"), simple("disk -full").defaultOperator(Operator.AND));
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk AND full").defaultField("message"), simple("disk +full"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("-full").defaultField("message"), simple("-full"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("full").defaultField("message"), simple("--full"));
+        // Operators take over the clauses before them: (disk AND full) OR cache.
+        assertSameTranslation(QueryBuilders.queryStringQuery("(disk AND full) OR cache").defaultField("message"), simple("disk +full | cache"));
+        // A clause the analyzer makes no word of is dropped, as stock drops it; nothing left matches nothing.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk + !!!").defaultOperator(Operator.AND)
+        );
+        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("-")).where());
+        // Under OR, a -term beside a word leaves no ranked clause: the hits are not ranked (README).
+        assertNull(translate(simple("disk -full")).principal());
+    }
+
+    private static SimpleQueryStringBuilder simple(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("message");
+    }
+
+    private static void assertSameTranslation(org.opensearch.index.query.QueryBuilder expected, org.opensearch.index.query.QueryBuilder actual) {
+        assertEquals(actual.toString(), String.valueOf(translate(expected)), String.valueOf(translate(actual)));
     }
 
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {

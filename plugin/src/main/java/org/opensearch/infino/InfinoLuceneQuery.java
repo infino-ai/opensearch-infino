@@ -4,10 +4,23 @@
 
 package org.opensearch.infino;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.queryparser.simple.SimpleQueryParser;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.opensearch.index.query.Operator;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Reads the Lucene query-string syntax into a boolean tree: terms and
@@ -143,6 +156,141 @@ final class InfinoLuceneQuery {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
         }
         return new Parsed(n, p.requiredAlone);
+    }
+
+    /**
+     * The tree of a simple_query_string, read in its own syntax by Lucene's
+     * {@link SimpleQueryParser}, as stock reads it, with the operators
+     * {@code flags} turns on (stock's {@code flags} bits; -1 for all). Only
+     * {@code + | - " * ( ) ~}, a backslash and white space are operators:
+     * {@code [ ] { } : ^} and the words AND, OR and NOT are plain text, and
+     * there are no field prefixes or ranges. {@code +} and {@code |} join
+     * the clauses on either side (the default operator joins the rest), each
+     * operator taking over the clauses before it, and {@code -x} is the
+     * documents without x: under OR, {@code a -b} is a, or not b. A clause
+     * whose text the standard analyzer makes no word of adds nothing, as
+     * stock drops it; a query with no clause left matches nothing.
+     */
+    static Parsed parseSimple(String query, Operator op, int flags) {
+        return new Parsed(simpleNode(new SimpleTree(flags, op).parse(query)), false);
+    }
+
+    /** The field name the simple parser is given; the leaves it makes name no field of their own. */
+    private static final String SIMPLE_FIELD = "f";
+
+    /** The analyzer that decides whether a simple clause has any word, as the table's text columns read it. */
+    private static final Analyzer STANDARD = new StandardAnalyzer();
+
+    /** Matches nothing: no clause is required or optional, and every row is prohibited. */
+    private static final Node NOTHING = new Bool(List.of(), List.of(), List.of(new All()));
+
+    /** Lucene's simple parser, its leaves made into this tree's nodes rather than Lucene queries. */
+    private static final class SimpleTree extends SimpleQueryParser {
+        SimpleTree(int flags, Operator op) {
+            super(STANDARD, Map.of(SIMPLE_FIELD, 1f), flags);
+            setDefaultOperator(op == Operator.AND ? BooleanClause.Occur.MUST : BooleanClause.Occur.SHOULD);
+        }
+
+        @Override
+        protected Query newDefaultQuery(String text) {
+            return hasWord(text) ? new Leaf(new Term(null, text, false, 0, 0)) : null;
+        }
+
+        @Override
+        protected Query newFuzzyQuery(String text, int fuzziness) {
+            return hasWord(text) ? new Leaf(new Term(null, text, false, 0, fuzziness)) : null;
+        }
+
+        @Override
+        protected Query newPhraseQuery(String text, int slop) {
+            return hasWord(text) ? new Leaf(new Term(null, text, true, slop, 0)) : null;
+        }
+
+        @Override
+        protected Query newPrefixQuery(String text) {
+            return new Leaf(new Wildcard(null, text + "*"));
+        }
+    }
+
+    /** Whether the standard analyzer makes a word of {@code text}. */
+    private static boolean hasWord(String text) {
+        try (TokenStream ts = STANDARD.tokenStream(SIMPLE_FIELD, text)) {
+            ts.reset();
+            boolean any = ts.incrementToken();
+            ts.end();
+            return any;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** A leaf of the simple parser's tree, carrying its node. */
+    private static final class Leaf extends Query {
+        final Node node;
+
+        Leaf(Node node) {
+            this.node = node;
+        }
+
+        @Override
+        public String toString(String field) {
+            return node.toString();
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {}
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Leaf l && l.node.equals(node);
+        }
+
+        @Override
+        public int hashCode() {
+            return node.hashCode();
+        }
+    }
+
+    /**
+     * The simple parser's query as a tree. Its {@code -x} is x prohibited
+     * beside an optional match-all; that is the prohibited x alone, and
+     * among required clauses it is x prohibited there, as the query_string
+     * tree writes it.
+     */
+    private static Node simpleNode(Query q) {
+        if (q instanceof Leaf l) {
+            return l.node;
+        }
+        if (q instanceof MatchAllDocsQuery) {
+            return new All();
+        }
+        if (q instanceof MatchNoDocsQuery) {
+            return NOTHING;
+        }
+        if (!(q instanceof BooleanQuery b)) {
+            throw new IllegalStateException("simple_query_string parsed to an unexpected [" + q.getClass().getSimpleName() + "]");
+        }
+        List<Node> must = new ArrayList<>();
+        List<Node> should = new ArrayList<>();
+        List<Node> mustNot = new ArrayList<>();
+        for (BooleanClause c : b.clauses()) {
+            Node n = simpleNode(c.query());
+            switch (c.occur()) {
+                case MUST, FILTER -> {
+                    if (n instanceof Bool not && not.must().isEmpty() && not.should().isEmpty()) {
+                        mustNot.addAll(not.mustNot());
+                    } else {
+                        must.add(n);
+                    }
+                }
+                case SHOULD -> should.add(n);
+                case MUST_NOT -> mustNot.add(n);
+            }
+        }
+        if (must.isEmpty() && should.size() == 1 && should.get(0) instanceof All && !mustNot.isEmpty()) {
+            return new Bool(List.of(), List.of(), mustNot);
+        }
+        return new Bool(must, should, mustNot);
     }
 
     /**

@@ -45,6 +45,7 @@ import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.RegexpQueryBuilder;
 import org.opensearch.index.query.ScriptQueryBuilder;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
+import org.opensearch.index.query.SimpleQueryStringFlag;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
@@ -85,6 +86,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -191,6 +193,11 @@ final class InfinoQueryTranslator {
      * field (unset is lenient there).
      */
     private static final Pattern LENIENT_SET = Pattern.compile("\"lenient\"\\s*:");
+    /**
+     * A simple_query_string's {@code flags} as its JSON writes them: the
+     * builder has no public getter for the bits.
+     */
+    private static final Pattern SIMPLE_FLAGS = Pattern.compile("\"flags\"\\s*:\\s*(-?\\d+)");
     /**
      * How a clause joins the relation by id, through a subquery: a text
      * clause other than the ranked one over its token index, or a field's
@@ -605,6 +612,8 @@ final class InfinoQueryTranslator {
      * stock reads the word through the field's term query, in UTC.
      */
     private ZoneId wordZone;
+    /** The operators the simple_query_string being translated turns on: its {@code flags} bits, all (-1) by default. */
+    private int simpleFlags = SimpleQueryStringFlag.ALL.value();
     /**
      * Whether a text clause in filter context is a predicate rather than the
      * principal: so when another text clause scores the hits, which must
@@ -2340,7 +2349,14 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof SimpleQueryStringBuilder sqs) {
             Boolean asked = LENIENT_SET.matcher(sqs.toString()).find() ? sqs.lenient() : null;
-            return queryString(sqs.value(), null, new ArrayList<>(sqs.fields().keySet()), sqs.defaultOperator(), sqs.minimumShouldMatch(), true, asked, positive, null);
+            int wasFlags = simpleFlags;
+            Matcher flags = SIMPLE_FLAGS.matcher(sqs.toString());
+            simpleFlags = flags.find() ? Integer.parseInt(flags.group(1)) : SimpleQueryStringFlag.ALL.value();
+            try {
+                return queryString(sqs.value(), null, new ArrayList<>(sqs.fields().keySet()), sqs.defaultOperator(), sqs.minimumShouldMatch(), true, asked, positive, null);
+            } finally {
+                simpleFlags = wasFlags;
+            }
         }
         if (qb instanceof BoolQueryBuilder b) {
             return bool(b, positive);
@@ -4180,13 +4196,13 @@ final class InfinoQueryTranslator {
         // Only where the hits rank, and not under minimum_should_match: stock
         // counts a run over several fields as one clause, matching fields or not.
         List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
-            ? liveTargets(InfinoLuceneQuery.parseTop(q, op, runs).node(), fields, q, op)
+            ? liveTargets(parsed(q, op, runs, simple).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
             runs = !simple && joinsRuns(q, op, targets);
         }
         searched = targets;
-        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
+        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
@@ -4222,6 +4238,16 @@ final class InfinoQueryTranslator {
             return atLeastOptional(b, required, targets, positive, q, op);
         }
         return node(parsed, targets, positive, q, op);
+    }
+
+    /**
+     * The tree of query string {@code q}: a simple_query_string's in its own
+     * syntax, with the operators {@link #simpleFlags} turns on; a
+     * query_string's in Lucene's classic syntax, each run one term with
+     * {@code runs}.
+     */
+    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple) {
+        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags) : InfinoLuceneQuery.parseTop(q, op, runs);
     }
 
     /**
@@ -4618,10 +4644,10 @@ final class InfinoQueryTranslator {
      * fields with dis_max, and a lone word that analyzes to several words
      * ({@code foo-bar}) is itself the clause list. The plugin's tree has a
      * clause per word as written and does not run the analyzer, so where
-     * those differ it cannot count as stock does. simple_query_string is
-     * read here in the query_string syntax, which differs from the simple
-     * one wherever the string holds an operator ({@code -gamma} there is an
-     * optional clause matching the documents without gamma).
+     * those differ it cannot count as stock does. A simple_query_string
+     * with an operator is refused too: its clauses ({@code -gamma} is an
+     * optional clause matching the documents without gamma) are not
+     * counted here as stock counts them.
      */
     private void refuseUncountedClauses(InfinoLuceneQuery.Parsed top, String q, String spec, boolean simple, boolean oneField, List<String> targets) {
         Node parsed = top.node();
@@ -4634,7 +4660,7 @@ final class InfinoQueryTranslator {
                         + asked
                         + " and the operator in ["
                         + operator
-                        + "], which the plugin reads in the query_string syntax: stock's simple syntax makes other clauses of it, so the count would not be stock's"
+                        + "], whose clauses the plugin does not count as stock counts them"
                 );
             }
             if (parsed instanceof Term t && (!oneField || (!t.quoted() && maybeSeveralWords(t.text())))) {
