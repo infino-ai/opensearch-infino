@@ -324,6 +324,7 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
         }));
         InfinoNative.readWindow(TimeValue.ZERO);
         // A date histogram's result is built through the wire format, which needs the registry.
+        NamedWriteableRegistry registry = InfinoServices.namedWriteableRegistry();
         InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
         try {
             // Over the node's own storage, one past the limit is counted.
@@ -348,6 +349,7 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
             InfinoNative.configure(InfinoNative.Target.node());
             InfinoNative.useLib(null);
             InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+            InfinoServices.namedWriteableRegistry(registry);
         }
     }
 
