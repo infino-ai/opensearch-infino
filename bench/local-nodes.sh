@@ -72,6 +72,7 @@ YML
     "$home/bin/opensearch-plugin" remove opensearch-neural-search >/dev/null
     "$home/bin/opensearch-plugin" install --batch "file://$(realpath "$ZIP")" >/dev/null
     printf -- '-Dinfino.lib=%s\n-Dinfino.uri=file://%s\n' "$(realpath "$LIB")" "$NODES/$name/catalog" >> "$home/config/jvm.options"
+    [ "$name" = shard ] && echo "infino.index.mode: shard" >> "$home/config/opensearch.yml"
     [ "$name" = proxy ] && echo "infino.shard_mode.enabled: false" >> "$home/config/opensearch.yml"
   fi
   column_cache "$home"

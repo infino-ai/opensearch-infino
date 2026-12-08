@@ -270,6 +270,15 @@ def ruleFrameworkModule = tasks.register('ruleFrameworkModule', Zip) {
 }
 
 testClusters.all {
+    // New indices are in proxy mode unless the node says otherwise. The
+    // plugin's own suites were written with shard mode as every index's
+    // mode and name proxy mode where they want it, so their clusters create
+    // shard-mode indices; the proxy core suite's cluster keeps the default,
+    // so the default itself is what that suite runs on. The lucene baseline
+    // runs without the plugin, which owns the setting.
+    if (it.name != coreProxyTask && it.name != coreLuceneTask) {
+        setting 'infino.index.mode', 'shard'
+    }
     // Installed as a plugin, ahead of the security plugin: the test cluster
     // lays its modules down only after the plugin installer has run, and the
     // installer checks the security plugin's dependencies against what is
@@ -388,9 +397,6 @@ testClusters.matching { it.name == unsharedTask }.all {
         // minute: the stock suites send such writes, and a stalled refresh should
         // fail its test rather than spend the suite's timeout.
         systemProperty 'infino.engine.copies.wait.ms', '3000'
-        if (mode == 'proxy') {
-            setting 'infino.shard_mode.enabled', 'false'
-        }
     }
     tasks.register(name, RestIntegTestTask) {
         description = mode == 'lucene'

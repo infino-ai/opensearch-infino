@@ -16,7 +16,7 @@ Come here when you want to:
 | Setting | Default | |
 |---|---|---|
 | `index.infino.enabled` | on (`infino.index.default_enabled`) | Whether the index is Infino-backed. |
-| `index.infino.mode` | `default` | `default` or `proxy`; fixed at creation. See [How it works](../README.md#how-it-works). |
+| `index.infino.mode` | `proxy` (`infino.index.mode`) | `proxy` or `shard`; fixed at creation. `default`, shard mode's former name, is read as `shard`. See [How it works](../README.md#how-it-works). |
 | `index.infino.table` | derived from the index's name | The table behind the index, named explicitly, to reattach a recreated index to its rows. A named table is kept when its index is deleted. |
 | `index.infino.attached` | `false` | The table named in `index.infino.table` was made outside the plugin: it is read as it is and never changed. Fixed at creation. See [Attaching to an existing table](#attaching-to-an-existing-table). |
 | `index.infino.search.window.field` | none | The date field a search's span of time is read from, for `index.infino.search.window.max`. Dynamic. |
@@ -34,7 +34,8 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | Setting | Default | |
 |---|---|---|
 | `infino.index.default_enabled` | `true` | Whether new indices are Infino-backed unless their settings say otherwise. |
-| `infino.shard_mode.enabled` | `true` (`false` when neural search is installed) | Whether this node serves shard-mode indices. Off: its indices are created in proxy mode. |
+| `infino.index.mode` | `proxy` | The mode a new Infino-backed index is created in when its settings and templates name none: `proxy` or `shard`. `shard` needs `infino.shard_mode.enabled` on. An existing index keeps its mode. |
+| `infino.shard_mode.enabled` | `true` (`false` when neural search is installed) | Whether this node serves shard-mode indices. Off: it serves proxy mode only. Its former name, `infino.default_mode.enabled`, is still read when it is unset. |
 | `infino.platform.url` | none | The hosted service the tables live on. |
 | `infino.platform.database` | the cluster's name | The account's database. |
 | `infino.platform.api_key` | none | The account's key, in the keystore. `INFINO_API_KEY` in the environment is read when it is unset. |

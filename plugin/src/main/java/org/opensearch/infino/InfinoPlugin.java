@@ -62,10 +62,14 @@ import java.util.function.Supplier;
  * {@code index.infino.enabled} unless its request or template sets it (node
  * setting {@code infino.index.default_enabled}, on by default).
  *
- * <p>In shard mode ({@code index.infino.mode: shard}, the setting's
- * default) an index is served through its shards: OpenSearch's own write
- * path through {@link InfinoEngine}, over a Lucene index holding each
- * document's identity only, and each shard's query and fetch phases
+ * <p>A new Infino-backed index is in proxy mode unless its request, a
+ * template or the node ({@link #INFINO_INDEX_MODE}) names shard mode; the
+ * mode is fixed when the index is created (see {@link #INFINO_MODE}).
+ *
+ * <p>In shard mode ({@code index.infino.mode: shard}) an index is served
+ * through its shards: OpenSearch's own write path through
+ * {@link InfinoEngine}, over a Lucene index holding each document's
+ * identity only, and each shard's query and fetch phases
  * answered from its table by the same planner
  * ({@link InfinoQueryPhaseSearcher}).
  *
@@ -88,9 +92,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
 
     public static final Setting<Boolean> INFINO_ENABLED = Setting.boolSetting("index.infino.enabled", false, Setting.Property.IndexScope);
 
-    /** {@link #INFINO_MODE}: served before any shard, from the table; no Lucene. */
+    /** {@link #INFINO_MODE}: served before any shard, from the table; no Lucene. The mode a new index gets (see {@link #INFINO_INDEX_MODE}). */
     public static final String MODE_PROXY = "proxy";
-    /** {@link #INFINO_MODE}: served through the shard's engine and query phase, over a Lucene skeleton. The setting's default. */
+    /** {@link #INFINO_MODE}: served through the shard's engine and query phase, over a Lucene skeleton. */
     public static final String MODE_SHARD = "shard";
     /**
      * The name shard mode had before it was called shard mode. Indices,
@@ -100,13 +104,21 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     static final String MODE_SHARD_FORMER_NAME = "default";
 
     /**
-     * Where an Infino-backed index is served. {@code shard} (the setting's
-     * default) keeps OpenSearch's own write path through {@link InfinoEngine},
-     * whose Lucene index holds each document's identity only, and answers the
-     * shard's query phase from the table ({@link InfinoQueryPhaseSearcher}),
-     * a table per shard; it needs {@link #SHARD_MODE_ENABLED} on the node.
+     * Where an Infino-backed index is served. {@code shard} keeps
+     * OpenSearch's own write path through {@link InfinoEngine}, whose Lucene
+     * index holds each document's identity only, and answers the shard's
+     * query phase from the table ({@link InfinoQueryPhaseSearcher}), a table
+     * per shard; it needs {@link #SHARD_MODE_ENABLED} on the node.
      * {@code proxy} answers bulk, search and get before the request reaches a
      * shard, and nothing is written to Lucene.
+     *
+     * <p>Every Infino-backed index is created with its mode set (see
+     * {@link #getAdditionalIndexSettingProviders}): a new one is in proxy mode
+     * unless its request, a template or {@link #INFINO_INDEX_MODE} says
+     * otherwise. The setting's own default, what an index without the
+     * setting is read as, stays shard mode: before proxy mode became the
+     * default for new indices, an index without a mode was in shard mode,
+     * and the mode of an index must never change under it.
      */
     public static final Setting<String> INFINO_MODE = new Setting<>(
         "index.infino.mode",
@@ -114,6 +126,19 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         mode -> parseMode("index.infino.mode", mode),
         Setting.Property.IndexScope,
         Setting.Property.Final
+    );
+
+    /**
+     * The mode an Infino-backed index is created in when neither its request
+     * nor a template names one: proxy unless the node says shard. An index
+     * attached to a table made outside the plugin is in proxy mode whatever
+     * this says.
+     */
+    public static final Setting<String> INFINO_INDEX_MODE = new Setting<>(
+        "infino.index.mode",
+        MODE_PROXY,
+        mode -> parseMode("infino.index.mode", mode),
+        Setting.Property.NodeScope
     );
 
     /**
@@ -139,11 +164,11 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     );
 
     /**
-     * Whether this node serves shard-mode indices. On by default, as
-     * shard mode is every index's default. A node turns it off where
-     * another search plugin needs the node's one query-phase searcher
-     * (neural search's hybrid query, for one); its indices are then created
-     * in proxy mode. Unset on a node with neural search installed, it is off
+     * Whether this node serves shard-mode indices. On by default, so an
+     * index created in shard mode is served on every node. A node turns it
+     * off where another search plugin needs the node's one query-phase
+     * searcher (neural search's hybrid query, for one); it then serves proxy
+     * mode only. Unset on a node with neural search installed, it is off
      * (see {@link #servesShardMode}). Read under its former name,
      * {@code infino.default_mode.enabled}, when unset.
      */
@@ -328,16 +353,18 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     );
     private final boolean defaultEnabled;
     private final boolean shardModeEnabled;
+    private final String newIndexMode;
     private final InfinoAccount account;
 
     public InfinoPlugin(Settings settings) {
         InfinoAccess.securityIndex(settings.get(SECURITY_INDEX_SETTING));
         this.defaultEnabled = INFINO_DEFAULT_ENABLED.get(settings);
         this.shardModeEnabled = servesShardMode(settings);
+        this.newIndexMode = newIndexMode(settings);
         if (!shardModeEnabled && !SHARD_MODE_ENABLED.existsOrFallbackExists(settings)) {
             log.warn(
-                "[infino] [{}] is installed and takes the node's query-phase searcher, so this node serves its Infino-backed indices in "
-                    + "proxy mode; remove it ({}) to serve them in shard mode",
+                "[infino] [{}] is installed and takes the node's query-phase searcher, so this node serves proxy mode only, "
+                    + "not shard mode; remove it ({}) to serve shard-mode indices",
                 NEURAL_SEARCH_PLUGIN,
                 "bin/opensearch-plugin remove " + NEURAL_SEARCH_PLUGIN
             );
@@ -386,9 +413,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * Whether a node with these settings serves shard-mode indices:
      * {@link #SHARD_MODE_ENABLED} where the node sets it, else on unless
      * neural search is installed, which takes the node's one query-phase
-     * searcher (the node then serves its indices in proxy mode, over the
-     * same storage). Set on beside neural search, the node cannot start:
-     * the two searchers would refuse each other.
+     * searcher (the node then serves proxy mode only, over the same
+     * storage). Set on beside neural search, the node cannot start: the two
+     * searchers would refuse each other.
      */
     static boolean servesShardMode(Settings settings) {
         boolean neural = neuralSearchInstalled(settings);
@@ -406,10 +433,37 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                     + NEURAL_SEARCH_PLUGIN
                     + "), or set ["
                     + SHARD_MODE_ENABLED.getKey()
-                    + ": false] to serve this node's indices in proxy mode"
+                    + ": false] to serve proxy mode only on this node"
             );
         }
         return on;
+    }
+
+    /**
+     * The mode a node with these settings creates an Infino-backed index in
+     * when its request and templates name none: {@link #INFINO_INDEX_MODE},
+     * proxy unless the node says shard. A node asked for shard mode that does
+     * not serve it (see {@link #servesShardMode}) cannot start: every index
+     * it created would be one it cannot serve.
+     */
+    static String newIndexMode(Settings settings) {
+        String mode = INFINO_INDEX_MODE.get(settings);
+        if (MODE_SHARD.equals(mode) && !servesShardMode(settings)) {
+            throw new IllegalArgumentException(
+                "[infino] ["
+                    + INFINO_INDEX_MODE.getKey()
+                    + ": "
+                    + MODE_SHARD
+                    + "] creates indices in shard mode, which this node does not serve: set ["
+                    + SHARD_MODE_ENABLED.getKey()
+                    + ": true] and remove ["
+                    + NEURAL_SEARCH_PLUGIN
+                    + "] if it is installed, or leave ["
+                    + INFINO_INDEX_MODE.getKey()
+                    + "] unset to create them in proxy mode"
+            );
+        }
+        return mode;
     }
 
     /**
@@ -663,9 +717,11 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * which is the state the plugin exists to keep off the node.
      *
      * <p>An Infino-backed index created without a mode is stamped with the
-     * one the creating node serves: shard mode, or proxy mode where
-     * {@link #SHARD_MODE_ENABLED} is off. The mode is final, so the index
-     * keeps it on every node.
+     * creating node's {@link #INFINO_INDEX_MODE}: proxy mode unless the node
+     * says shard. An index attached to a table made outside the plugin is
+     * stamped proxy mode. The mode is final, so the index keeps it on every
+     * node and across upgrades, whatever a later release creates new indices
+     * in.
      *
      * <p>Every Infino-backed index is also stamped with whether it was free
      * to take its table ({@link #INFINO_TABLE_CLAIMED}), from the indices the
@@ -692,7 +748,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 if (enabled && !templateAndRequestSettings.hasValue(INFINO_MODE.getKey())) {
                     // An attached index has no shard writes to keep a Lucene skeleton of: it is served before any shard.
                     boolean attached = templateAndRequestSettings.getAsBoolean(INFINO_ATTACHED.getKey(), false);
-                    out.put(INFINO_MODE.getKey(), shardModeEnabled && !attached ? MODE_SHARD : MODE_PROXY);
+                    out.put(INFINO_MODE.getKey(), attached ? MODE_PROXY : newIndexMode);
                 }
                 if (enabled) {
                     // The index's tables as it will hold them: the request and its templates over the defaults above.
@@ -749,6 +805,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             INFINO_DEFAULT_ENABLED,
             INFINO_ENABLED,
             INFINO_MODE,
+            INFINO_INDEX_MODE,
             SHARD_MODE_ENABLED,
             SHARD_MODE_ENABLED_FORMER_NAME,
             INFINO_REBUILT,

@@ -49,7 +49,7 @@ plugins.security.disabled: true
 
 To keep security on, run `$DISTRO/opensearch-tar-install.sh` once with `OPENSEARCH_INITIAL_ADMIN_PASSWORD` set. It installs demo certificates, and requests then need `-k -u admin:<password> https://localhost:9200/...`, as in the guide.
 
-The bundle also includes neural search, so the node creates its indices in proxy mode (see [Neural search](#neural-search)).
+The bundle also includes neural search, so the node serves proxy mode only (see [Neural search](#neural-search)).
 
 ```bash
 ./scripts/build.sh                                      # the native bridge and the plugin zip
@@ -85,13 +85,17 @@ A document that the declared columns cannot hold is refused as its own bulk item
 
 An index is served in one of two modes, fixed when it is created:
 
-| | **Shard mode** (`index.infino.mode: shard`, the default) | **Proxy mode** (`index.infino.mode: proxy`) |
+| | **Proxy mode** (`index.infino.mode: proxy`, the default) | **Shard mode** (`index.infino.mode: shard`) |
 |---|---|---|
-| Writes | OpenSearch's own write path: each primary shard writes its documents to its shard's table | Bulk requests are answered before they are routed to a shard |
-| Searches | Each shard's query phase is answered from its table | Search, `_count`, each request of an `_msearch`, and get are answered from the table before any shard |
-| Lucene | Holds each document's id only | Holds nothing; the index's one shard stays empty |
+| Writes | Bulk requests are answered before they are routed to a shard | OpenSearch's own write path: each primary shard writes its documents to its shard's table |
+| Searches | Search, `_count`, each request of an `_msearch`, and get are answered from the table before any shard | Each shard's query phase is answered from its table |
+| Lucene | Holds nothing; the index's one shard stays empty | Holds each document's id only |
 
-A node with `infino.shard_mode.enabled: false` creates its indices in proxy mode. A search plugin that needs the node's query phase for itself, such as neural search, needs this (see [below](#neural-search)).
+A new index is in proxy mode unless its settings or a template set `index.infino.mode: shard`. To create a node's new indices in shard mode instead, set `infino.index.mode: shard` in `opensearch.yml`.
+
+An index keeps the mode it was created in, across restarts and upgrades. An index created in shard mode by a release from before proxy mode became the default stays in shard mode. Such an index may hold `index.infino.mode: default`, shard mode's former name, which is still read as shard mode, in index settings, templates and requests alike.
+
+A node with `infino.shard_mode.enabled: false` serves proxy mode only. A search plugin that needs the node's query phase for itself, such as neural search, needs this (see [below](#neural-search)).
 
 Writes are group-committed, and each table is compacted every 60 seconds (`index.infino.optimize_interval`), so a steady stream of events doesn't leave it as thousands of small files.
 
@@ -143,7 +147,7 @@ When the node starts, it checks once that it can use its storage, and waits at m
 
 ### Neural search
 
-The standard OpenSearch bundle includes the neural search plugin, which takes the node's one query-phase searcher for its hybrid query; shard mode needs that searcher too. With neural search installed, the node creates its indices in proxy mode and says so in its log. To use shard mode, remove it:
+The standard OpenSearch bundle includes the neural search plugin, which takes the node's one query-phase searcher for its hybrid query; shard mode needs that searcher too. With neural search installed, the node serves proxy mode only and says so in its log. To use shard mode, remove it:
 
 ```bash
 bin/opensearch-plugin remove opensearch-neural-search

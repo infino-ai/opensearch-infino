@@ -4,13 +4,17 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.Version;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.index.shard.IndexSettingProvider;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 /** Whether a node serves shard-mode indices, beside neural search or not, and which mode an index is in. */
 public class InfinoShardModeTests extends OpenSearchTestCase {
@@ -118,6 +122,85 @@ public class InfinoShardModeTests extends OpenSearchTestCase {
     public void testAnUnknownModeIsRefused() {
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.INFINO_MODE.get(index("cloud")));
         assertTrue(e.getMessage(), e.getMessage().contains("must be [proxy] or [shard]"));
+    }
+
+    /** What the plugin stamps on an index created with {@code requested} as its request's and templates' settings, on a node with {@code node}. */
+    private static Settings stamped(Settings node, Settings requested) {
+        IndexSettingProvider provider = new InfinoPlugin(node).getAdditionalIndexSettingProviders().iterator().next();
+        return provider.getAdditionalIndexSettings("logs", false, requested);
+    }
+
+    /** The index as created: the request and its templates over what the plugin stamps. */
+    private static Settings created(Settings node, Settings requested) {
+        return Settings.builder().put(stamped(node, requested)).put(requested).build();
+    }
+
+    /** A new index that names no mode is created in proxy mode, and keeps it: the mode is stamped on it. */
+    public void testANewIndexThatNamesNoModeIsInProxyMode() {
+        Settings stamped = stamped(Settings.EMPTY, Settings.EMPTY);
+        assertEquals(InfinoPlugin.MODE_PROXY, stamped.get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inProxyMode(created(Settings.EMPTY, Settings.EMPTY)));
+        assertTrue(InfinoPlugin.inProxyMode(created(Settings.EMPTY, Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build())));
+    }
+
+    /** An index created as {@code shard}, or as {@code default}, its former name, is in shard mode: the plugin stamps no mode over it. */
+    public void testANewIndexThatAsksForShardModeIsInShardMode() {
+        for (String asked : List.of(InfinoPlugin.MODE_SHARD, "default")) {
+            Settings requested = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), asked).build();
+            assertNull(stamped(Settings.EMPTY, requested).get(InfinoPlugin.INFINO_MODE.getKey()));
+            assertTrue(asked, InfinoPlugin.inShardMode(created(Settings.EMPTY, requested)));
+        }
+    }
+
+    /** A node may still create its new indices in shard mode, with {@code infino.index.mode: shard}. */
+    public void testANodeAskedForShardModeCreatesNewIndicesInShardMode() {
+        Settings node = Settings.builder().put(InfinoPlugin.INFINO_INDEX_MODE.getKey(), InfinoPlugin.MODE_SHARD).build();
+        assertEquals(InfinoPlugin.MODE_SHARD, stamped(node, Settings.EMPTY).get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inShardMode(created(node, Settings.EMPTY)));
+        // An index's own setting still wins.
+        Settings proxy = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY).build();
+        assertTrue(InfinoPlugin.inProxyMode(created(node, proxy)));
+    }
+
+    /** A node asked to create shard-mode indices that does not serve shard mode refuses to start, naming the ways out. */
+    public void testANodeAskedForShardModeThatDoesNotServeItIsRefused() throws IOException {
+        Settings off = Settings.builder()
+            .put(InfinoPlugin.INFINO_INDEX_MODE.getKey(), InfinoPlugin.MODE_SHARD)
+            .put(InfinoPlugin.SHARD_MODE_ENABLED.getKey(), false)
+            .build();
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.newIndexMode(off));
+        assertTrue(e.getMessage(), e.getMessage().contains(InfinoPlugin.SHARD_MODE_ENABLED.getKey() + ": true"));
+        Settings besideNeural = Settings.builder()
+            .put("path.home", home(true).toString())
+            .put(InfinoPlugin.INFINO_INDEX_MODE.getKey(), InfinoPlugin.MODE_SHARD)
+            .build();
+        expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.newIndexMode(besideNeural));
+        // Beside neural search a node that sets nothing starts, creating proxy-mode indices as every node now does.
+        Settings neuralUnset = Settings.builder().put("path.home", home(true).toString()).build();
+        assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.newIndexMode(neuralUnset));
+    }
+
+    /**
+     * An index created before proxy mode became the default for new indices
+     * is in shard mode after the upgrade. Such an index holds the mode it was
+     * stamped with, {@code default} (shard mode's former name); one created
+     * before indices were stamped names none and was read as shard mode then
+     * too. Neither is created again, so the new default never reaches them.
+     */
+    public void testAnIndexCreatedBeforeProxyBecameTheDefaultStaysInShardMode() {
+        Settings stampedThen = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.V_3_0_0)
+            .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), "default")
+            .build();
+        assertTrue(InfinoPlugin.inShardMode(stampedThen));
+        assertFalse(InfinoPlugin.inProxyMode(stampedThen));
+        Settings unstamped = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.V_3_0_0)
+            .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+            .build();
+        assertTrue(InfinoPlugin.inShardMode(unstamped));
+        assertFalse(InfinoPlugin.inProxyMode(unstamped));
     }
 
     public void testWithoutAHomeNothingIsInstalled() {
