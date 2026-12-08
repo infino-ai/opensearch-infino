@@ -54,8 +54,6 @@ search/260_sort_mixed/*  # [bug] a sort across long, double and unsigned_long in
 update/12_result/Update result field  # [bug] an update that changes nothing answers updated, not noop, and takes a new _version (https://github.com/infino-ai/opensearch-infino/issues/229, https://github.com/infino-ai/opensearch-infino/issues/57)
 update/16_noop/Noop  # [bug] an update that changes nothing is not a noop: it writes and takes a new _seq_no (https://github.com/infino-ai/opensearch-infino/issues/229, https://github.com/infino-ai/opensearch-infino/issues/57)
 update/40_routing/Routing  # [bug] an update with routing returns no get._source (default) or no _routing (proxy) (https://github.com/infino-ai/opensearch-infino/issues/57, https://github.com/infino-ai/opensearch-infino/issues/203)
-update/80_source_filtering/Source filtering  # [bug] an update with _source filtering returns no get._source (https://github.com/infino-ai/opensearch-infino/issues/203)
-bulk/40_source/Source filtering  # [bug] an update with _source filtering returns no get._source (https://github.com/infino-ai/opensearch-infino/issues/203)
 
 # --- Search and get response fields
 search/190_index_prefix_search/search with index prefixes  # [bug] max_score differs from stock scoring (https://github.com/infino-ai/opensearch-infino/issues/212)
