@@ -23,6 +23,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.gateway.GatewayService;
@@ -168,7 +169,8 @@ final class InfinoRegistry {
     /**
      * Every state the elected manager applies: once the state is recovered,
      * rebuild what the registry names and the cluster lacks (once per node
-     * life), then record every Infino-backed index whose metadata moved.
+     * life), then record every Infino-backed index whose metadata moved,
+     * and remove the row of every one deleted ({@link #forgetDeleted}).
      * The engine is written on the generic pool, never on the applier.
      */
     static void onClusterChanged(ClusterChangedEvent event) {
@@ -180,6 +182,7 @@ final class InfinoRegistry {
         if (threadPool == null) {
             return;
         }
+        forgetDeleted(event, threadPool);
         boolean first = rebuilt.compareAndSet(false, true);
         if (first) {
             threadPool.generic().execute(() -> rebuild(state));
@@ -187,6 +190,32 @@ final class InfinoRegistry {
             return;
         }
         queueMoved(state.metadata(), threadPool);
+    }
+
+    /**
+     * Remove the row of every Infino-backed index the state deleted, on the
+     * generic pool. The node that deletes a shard of the index removes the
+     * row too, but only a shard that started has a store whose delete it
+     * sees: an index whose shard never started (its engine failed, or it was
+     * never allocated) is deleted with no such node, and its row would bring
+     * it back at the next boot or change of manager. An index created again
+     * under the name before the removal runs keeps its row.
+     */
+    static void forgetDeleted(ClusterChangedEvent event, ThreadPool threadPool) {
+        Metadata before = event.previousState().metadata();
+        for (Index index : event.indicesDeleted()) {
+            IndexMetadata md = before.index(index);
+            if (md == null || !md.getSettings().getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
+                continue;
+            }
+            String name = index.getName();
+            threadPool.generic().execute(() -> {
+                ClusterService clusterService = InfinoServices.clusterService();
+                if (clusterService == null || !clusterService.state().metadata().hasIndex(name)) {
+                    forget(name);
+                }
+            });
+        }
     }
 
     /**

@@ -22,6 +22,8 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
     private static final long RETRIED_WITHIN_SECONDS = 120;
     /** Allocation tries of the shard that must have failed before the last failure is read. */
     private static final int TRIES_BEFORE_CHECK = 2;
+    /** How long the registry may take to write or remove a row: its drain waits a second. */
+    private static final long REGISTRY_WITHIN_SECONDS = 30;
 
     /**
      * Each try to start the shard fails for the table, never for the shard's
@@ -44,6 +46,24 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         } finally {
             call("DELETE", "/" + index, null);
         }
+    }
+
+    /**
+     * Deleting an index whose shard never started removes its registry row,
+     * as for any index, so the index stays deleted through a restart or a
+     * change of cluster manager, as a stock one does.
+     */
+    public void testADeletedIndexWhoseShardNeverStartedLeavesNoRegistryRow() throws Exception {
+        String index = "ssf_deleted";
+        createUnstartable(index);
+        assertBusy(() -> assertEquals(true, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
+        call("DELETE", "/" + index, null);
+        assertBusy(() -> assertEquals(false, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** Whether the registry holds a row for {@code index}. */
+    private Object registered(String index) throws IOException {
+        return call("GET", "/_plugins/_infino/account/indices?name=" + index, null).get("registered");
     }
 
     /** Create {@code index} with a vector field the engine refuses, without waiting for its shard. */

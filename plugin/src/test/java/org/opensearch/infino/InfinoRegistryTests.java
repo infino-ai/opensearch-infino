@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
@@ -54,6 +55,8 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
     private static final long HUNG_WRITE_LIMIT_SECONDS = 30;
     /** Which of a drain's writes hangs, counting from one, in the test of a drain whose last group hangs. */
     private static final int HUNG_GROUP = 3;
+    /** How long a test lets a removal it expects not to happen have its chance to run. */
+    private static final long NO_REMOVAL_WAIT_MILLIS = 500;
 
     public void testSettingsTheClusterDoesNotKnowOrCannotTakeAreLeftOutAndNamed() {
         Settings given = Settings.builder()
@@ -155,6 +158,38 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
             InfinoRegistry.rows();
             assertEquals(1, bridge.appended.size());
             assertEquals("live", InfinoNative.object(bridge.appended.get(0)).get("name"));
+        } finally {
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    /**
+     * An Infino-backed index the cluster deleted loses its row on the
+     * manager, whether or not a shard of it ever started on a node (a shard
+     * that never started has no store whose delete a node sees). One created
+     * again under the name before the removal runs keeps its row, and an
+     * index not backed by Infino has none to remove.
+     */
+    public void testTheManagerRemovesTheRowOfEveryDeletedIndex() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            bind(clusterService, threadPool, bridge);
+            ClusterState before = withIndices(
+                clusterService.state(),
+                enabled("never_started", "never-uuid", 1),
+                enabled("again", "again-old-uuid", 1),
+                index("plain", "plain-uuid", 1)
+            );
+            Metadata.Builder remaining = Metadata.builder(before.metadata()).remove("never_started").remove("again").remove("plain");
+            ClusterState after = ClusterState.builder(before).metadata(remaining).build();
+            // "again" is created anew under its name before the removal runs.
+            ClusterServiceUtils.setState(clusterService, withIndices(after, enabled("again", "again-new-uuid", 1)));
+            InfinoRegistry.forgetDeleted(new ClusterChangedEvent("test", after, before), threadPool);
+            assertBusy(() -> assertTrue(bridge.deletedIds.toString(), bridge.deletedIds.contains(List.of("never_started"))), 10, TimeUnit.SECONDS);
+            Thread.sleep(NO_REMOVAL_WAIT_MILLIS);
+            assertEquals(List.of(List.of("never_started")), bridge.deletedIds);
         } finally {
             unbind(clusterService, threadPool);
         }
