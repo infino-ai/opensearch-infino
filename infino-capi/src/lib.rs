@@ -955,7 +955,7 @@ impl Bridge {
             options = options.with_api_key(key);
         }
         if let Some(dir) = &from.cache_dir {
-            options = options.with_cache_dir(dir);
+            options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
         }
         let conn = connect_with(&from.uri, options)?;
         *latest = Some(conn.clone());
@@ -1338,7 +1338,7 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
     }
     let hosted = is_hosted(uri);
     if let Some(dir) = cache_dir.filter(|_| !hosted) {
-        options = options.with_cache_dir(dir);
+        options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
     }
     let staleness = READ_STALENESS_MS.load(Ordering::SeqCst);
     if staleness > 0 && !hosted {
@@ -1376,6 +1376,29 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         latest: Mutex::new(None),
         latest_holds: AtomicUsize::new(0),
     })
+}
+
+/// Cache in `dir`, keeping at most `budget_bytes` per table; 0 leaves the
+/// engine's default of 90% of the disk `dir` is on.
+fn with_cache(options: ConnectOptions, dir: &str, budget_bytes: u64) -> ConnectOptions {
+    let options = options.with_cache_dir(dir);
+    if budget_bytes == 0 {
+        options
+    } else {
+        options.with_cache_budget_bytes(budget_bytes)
+    }
+}
+
+/// The most each table's disk cache keeps on the connections opened from
+/// here on, in bytes ([`infino_set_cache_budget_bytes`]); 0 for the engine's
+/// default.
+static CACHE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Keep at most `bytes` in each table's disk cache on the connections opened
+/// from here on; 0 restores the engine's default of 90% of the cache's disk.
+#[no_mangle]
+pub extern "C" fn infino_set_cache_budget_bytes(bytes: u64) {
+    CACHE_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -8221,6 +8244,14 @@ mod tests {
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
+
+    #[test]
+    fn a_cache_budget_of_zero_leaves_the_engines_default() {
+        let unset = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 0));
+        assert!(unset.contains("cache_budget_bytes: None"), "{unset}");
+        let set = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 1 << 30));
+        assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
+    }
 
     /// A directory its owner may read and enter but not write.
     const READ_ONLY_DIR: u32 = 0o555;

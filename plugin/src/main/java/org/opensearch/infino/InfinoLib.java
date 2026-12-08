@@ -175,6 +175,9 @@ public interface InfinoLib extends Library {
     /** Close the connection the latest reads go through, held or not, so the next opens it afresh without the table handles it held. */
     void infino_forget_latest(Pointer h);
 
+    /** Keep at most {@code bytes} in each table's disk cache on the connections opened from here on (0 for 90% of the cache's disk). */
+    void infino_set_cache_budget_bytes(long bytes);
+
     /** For tests: open the connections from here on under a read staleness window of {@code ms} milliseconds (0 for the engine's default). */
     void infino_set_read_staleness_ms(long ms);
 

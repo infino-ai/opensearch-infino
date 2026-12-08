@@ -41,6 +41,7 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | `infino.platform.default_url` | `https://api.platform.infino.ws` | The service a trial or a `PUT` of the account is sent to when the request names none. |
 | `infino.platform.read_window` | `1s` | How long a read on the hosted service may be answered from a snapshot taken before a write. A refresh waits this long after the last write it covers, so the search after it sees the writes. A get or multi-get never answers from before a write: in default mode a document written within this window is read from memory, so each shard keeps the writes it committed within the last window in memory, up to 64 MB of source (past that, a commit waits out the window before it is acknowledged), and drops them once the window has passed; in proxy mode, a get goes to the node that writes the table and waits for the rest of the window after that node last wrote the document. A get through a document rule waits that way in either mode, and so does a get in the first window after a node takes a shard over. `0` waits for nothing. Not used with the node's own storage. |
 | `infino.cache.dir` | `infino-cache` under the node's first data path | Where the engine keeps a local copy of what it reads from the node's storage. Not used with a hosted account. |
+| `infino.cache.size` | `0` | The most the engine's disk cache keeps for each index, such as `200gb`. `0` lets each index's cache grow to 90% of the disk `infino.cache.dir` is on, so set it when that disk holds anything else. Not used with a hosted account. |
 | `infino.sql.max_result_size` | `http.max_content_length` | The largest SQL result, as JSON; a statement whose result is larger is refused with a 400. |
 | `infino.storage.id` | set by the cluster | Persistent cluster setting (`PUT _cluster/settings`). The token of the storage the cluster's Infino indices live on, recorded from the data nodes' reports: the token more than half of them report, or, once all have reported, the one most report. A node whose storage has another token gets no Infino shards and answers 503 (see [Every node must see the same storage](../README.md#install-on-a-cluster)). Clear it when the cluster moved to other storage on purpose. |
 | `infino.skeleton_rebuild.paused` | `false` | Dynamic (`PUT _cluster/settings`). Holds the skeleton rebuild of an index recreated over a table that has rows, until it is cleared. Meanwhile a search of the index that returns hits answers 503 with a `Retry-After` header (a search over several shards fails whole), `_count`, `size: 0` searches and aggregations answer in full, and writes look ids up in the table. |
@@ -58,6 +59,18 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | `infino.batch.bytes` | 64 MiB | Proxy mode: the most bytes one write batch holds. |
 | `infino.batch.concurrency` | half the `write` pool | Proxy mode: the most appends to one table that run at once. Appends that name the same document id never run at once. |
 | `infino.nested.candidates.max` | `10000` | The most documents a `nested` query may leave to check entry by entry; past it the query is refused. |
+
+## Engine settings (`/etc/infino/config.yaml`)
+
+The engine reads its own tuning, such as the `vector:` block, from `/etc/infino/config.yaml` on each node, over its built-in defaults. A node reads the file once, when it starts, so a change needs a restart. Set the same file on every node.
+
+```yaml
+vector:
+  ivf_router: centroid_graph
+  global_fine_fanout: 1024
+```
+
+The plugin does not use the file's `storage:` block: where the tables live is `infino.uri` or the account, and the node's cache is `infino.cache.dir` and `infino.cache.size`.
 
 ## Attaching to an existing table
 
