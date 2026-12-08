@@ -1130,23 +1130,64 @@ teardown:
   - match: { hits.total.value: $luc_total }
 
 ---
-"a phrase the table cannot hold within one value is refused":
+"a phrase among other clauses on a field of several values is refused":
   - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "sort": [{"n": "asc"}], "_source": false} } }
   - match: { hits.total.value: 2 }
-  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} } }
-  - match: { hits.total.value: 0 }
   - do:
       catch: /a phrase among other clauses on \[all\] is not served/
       search: { index: ct_prx, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
   - do:
-      catch: /a phrase on \[all\] is not served for the word \[café\]/
-      search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} }
-  - do:
       catch: /a phrase among other clauses on \[all\] is not served/
       search: { index: ct_def, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
-  - do:
-      catch: /a phrase on \[all\] is not served for the word \[café\]/
-      search: { index: ct_def, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} }
+
+---
+"a phrase with words outside ASCII on a field of several values gives stock's hits":
+  # a is a plain text field: an array of two values gives it a list column
+  # too. A phrase of words past ASCII (café crème) or of Chinese letters,
+  # each a word of its own (東京), matches within one value only, as stock's
+  # does: 21 and 23 hold the words only across two values.
+  - do: { index: { index: ct_luc, id: "20", body: {"n": 20, "a": ["caf\u00e9 cr\u00e8me", "x"]} } }
+  - do: { index: { index: ct_luc, id: "21", body: {"n": 21, "a": ["caf\u00e9", "cr\u00e8me br\u00fbl\u00e9e"]} } }
+  - do: { index: { index: ct_luc, id: "22", body: {"n": 22, "a": ["\u6771\u4eac\u90fd", "y"]} } }
+  - do: { index: { index: ct_luc, id: "23", body: {"n": 23, "a": ["\u6771", "\u4eac\u90fd"]} } }
+  - do: { index: { index: ct_luc, id: "24", refresh: true, body: {"n": 24, "a": ["un CAF\u00c9, CR\u00c8ME glac\u00e9e", "z"]} } }
+  - do: { index: { index: ct_prx, id: "20", body: {"n": 20, "a": ["caf\u00e9 cr\u00e8me", "x"]} } }
+  - do: { index: { index: ct_prx, id: "21", body: {"n": 21, "a": ["caf\u00e9", "cr\u00e8me br\u00fbl\u00e9e"]} } }
+  - do: { index: { index: ct_prx, id: "22", body: {"n": 22, "a": ["\u6771\u4eac\u90fd", "y"]} } }
+  - do: { index: { index: ct_prx, id: "23", body: {"n": 23, "a": ["\u6771", "\u4eac\u90fd"]} } }
+  - do: { index: { index: ct_prx, id: "24", refresh: true, body: {"n": 24, "a": ["un CAF\u00c9, CR\u00c8ME glac\u00e9e", "z"]} } }
+  - do: { index: { index: ct_def, id: "20", body: {"n": 20, "a": ["caf\u00e9 cr\u00e8me", "x"]} } }
+  - do: { index: { index: ct_def, id: "21", body: {"n": 21, "a": ["caf\u00e9", "cr\u00e8me br\u00fbl\u00e9e"]} } }
+  - do: { index: { index: ct_def, id: "22", body: {"n": 22, "a": ["\u6771\u4eac\u90fd", "y"]} } }
+  - do: { index: { index: ct_def, id: "23", body: {"n": 23, "a": ["\u6771", "\u4eac\u90fd"]} } }
+  - do: { index: { index: ct_def, id: "24", refresh: true, body: {"n": 24, "a": ["un CAF\u00c9, CR\u00c8ME glac\u00e9e", "z"]} } }
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"a": "caf\u00e9 cr\u00e8me"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "20" }
+  - match: { hits.hits.1._id: "24" }
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"a": "\u6771\u4eac"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "22" }
+  - do: { search: { index: ct_luc, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"a": "caf\u00e9 cr\u00e8me"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "20" }
+  - match: { hits.hits.1._id: "24" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"a": "\u6771\u4eac"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "22" }
+  - do: { search: { index: ct_prx, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"a": "caf\u00e9 cr\u00e8me"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "20" }
+  - match: { hits.hits.1._id: "24" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"a": "\u6771\u4eac"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "22" }
+  - do: { search: { index: ct_def, body: {"query": {"match_phrase": {"all": "caf\u00e9 au"}}} } }
+  - match: { hits.total.value: 0 }
 
 ---
 "SQL reads no target of a copy":

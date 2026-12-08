@@ -746,17 +746,37 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // The same through a query string's quoted field term.
         String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
         assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
-        // A phrase among other clauses of one engine query, and a word the pattern cannot read as Lucene does: refused.
+        // A phrase among other clauses of one engine query: refused.
         IllegalArgumentException mixed = expectThrows(
             IllegalArgumentException.class,
             () -> InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"), cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches)
         );
         assertTrue(mixed.getMessage(), mixed.getMessage().contains("a phrase among other clauses on [message] is not served"));
-        IllegalArgumentException word = expectThrows(
-            IllegalArgumentException.class,
-            () -> InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "café full"), cols, TABLE, NOW)
+        // A word the exact pattern cannot read as Lucene does is served, held within one value by the loose pattern.
+        for (String text : List.of("café full", "東京")) {
+            String loose = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", text), cols, TABLE, NOW).where();
+            assertTrue(loose, loose.contains("regexp_like(list_rows.list_value, ") && loose.contains("(?i)"));
+        }
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseLooselyInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testTheLoosePatternOfAPhraseWithinOneValue() {
+        Pattern cafe = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(List.of("café", "crème")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
         );
-        assertTrue(word.getMessage(), word.getMessage().contains("is not served for the word [café]"));
+        assertTrue(cafe.matcher("café crème").find());
+        assertTrue(cafe.matcher("un CAFÉ, CRÈME glacée").find());
+        assertFalse(cafe.matcher("café au crème").find());
+        assertFalse(cafe.matcher("crème café").find());
+        // Chinese letters are words of their own, with no space between them.
+        Pattern tokyo = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(InfinoQueryTranslator.standardWords("東京")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(tokyo.matcher("東京都").find());
+        assertFalse(tokyo.matcher("東 大 京").find());
+        assertFalse(tokyo.matcher("京都").find());
     }
 
     /** The pattern {@link InfinoQueryTranslator#phraseInValuePattern} finds a phrase by, matched as the engine's regex does. */

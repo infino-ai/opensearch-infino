@@ -3275,8 +3275,10 @@ final class InfinoQueryTranslator {
      * analyzer reads them ({@link #phraseInValuePattern}).
      *
      * <p>Refused where that cannot be said: a phrase among other clauses of
-     * one engine query, whose rows are not the phrase's own, and a word the
-     * pattern cannot find as the analyzer finds it ({@link #phrasePrefixWord}).
+     * one engine query, whose rows are not the phrase's own. A phrase with a
+     * word the exact pattern cannot find as the analyzer finds it (one that is
+     * no {@link #phrasePrefixWord}, such as {@code café} or a Chinese letter)
+     * is held within one value by {@link #phraseLooselyInValuePattern}.
      */
     private String phraseInOneValue(String column, String query) {
         Column c = cols.get(fieldOf(column));
@@ -3305,20 +3307,8 @@ final class InfinoQueryTranslator {
                     + "] is not served: some documents give the field several values, and the table finds a phrase within one value only for a phrase on its own"
             );
         }
-        if (!pattern(c)) {
-            for (String w : phrase) {
-                if (!phrasePrefixWord(w)) {
-                    throw new IllegalArgumentException(
-                        "[infino] a phrase on ["
-                            + field
-                            + "] is not served for the word ["
-                            + w
-                            + "]: some documents give the field several values, and the table finds a phrase within one of them only for words of ASCII letters and digits, with _ . ' : , ; inside"
-                    );
-                }
-            }
-        }
-        String regex = phraseInValuePattern(phrase, pattern(c));
+        boolean exact = pattern(c) || phrase.stream().allMatch(InfinoQueryTranslator::phrasePrefixWord);
+        String regex = exact ? phraseInValuePattern(phrase, pattern(c)) : phraseLooselyInValuePattern(phrase);
         String each = anyValue(table, null, quoteIdent(list.name()), v -> regexpMatches(v, regex));
         return "(" + quoteIdent(list.name()) + " IS NULL OR " + each + ")";
     }
@@ -3348,6 +3338,28 @@ final class InfinoQueryTranslator {
             }
         }
         return out.append("(?:$|").append(PATTERN_GAP).append(')').toString();
+    }
+
+    /**
+     * A pattern that finds {@code words} in order in one value, without
+     * regard to case, with nothing but characters that are no letter or digit
+     * between them: for a phrase with a word the standard analyzer and
+     * {@link #phraseInValuePattern} may split otherwise, such as {@code café},
+     * or a Chinese or Japanese letter, which is a word of its own with no
+     * space around it. It finds every value that holds the phrase, as it
+     * reads no word's edges; so a document the engine matches across two
+     * values is also kept when one value holds the words inside longer ones
+     * ({@code xcafé crème}), which is rare.
+     */
+    static String phraseLooselyInValuePattern(List<String> words) {
+        StringBuilder out = new StringBuilder("(?i)");
+        for (int i = 0; i < words.size(); i++) {
+            if (i > 0) {
+                out.append("[^\\p{L}\\p{N}]*");
+            }
+            words.get(i).codePoints().forEach(cp -> out.append(cp < 0x80 && Character.isLetterOrDigit(cp) ? Character.toString(cp) : classChar(cp)));
+        }
+        return out.toString();
     }
 
     /**
