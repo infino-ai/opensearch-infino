@@ -2158,14 +2158,17 @@ public class InfinoEngine extends InternalEngine {
         // so it may be tried again. A document the columns refuse is checked
         // again with the values the mapper read from its date and integer
         // fields (a date in a format of the field's own, a fraction an integer
-        // field coerces), which its row then holds.
+        // field coerces), which its row then holds. So is one with an ignored
+        // field: of an ignored field's several values (its own malformed one
+        // beside one a copy_to added), the row keeps those the mapper read,
+        // which the columns alone may not read in the field's format.
         String mapped = null;
         if (source != null && !index.origin().isRecovery()) {
             String why;
             try {
                 InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
                 why = InfinoNative.checkDoc(table, source, ignored);
-                if (why != null) {
+                if (why != null || !ignored.isEmpty()) {
                     try {
                         mapped = InfinoMappedValues.of(index.parsedDoc(), config().getMapperService());
                     } catch (RuntimeException e) {
@@ -2173,7 +2176,13 @@ public class InfinoEngine extends InternalEngine {
                         mapped = null;
                     }
                     if (mapped != null) {
-                        why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                        String withValues = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                        if (why != null || withValues == null) {
+                            why = withValues;
+                        } else {
+                            // Taken without them: the values never cost a document the columns take.
+                            mapped = null;
+                        }
                     }
                 }
             } catch (InfinoNative.InfinoException e) {

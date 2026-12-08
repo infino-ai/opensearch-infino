@@ -746,12 +746,40 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // The same through a query string's quoted field term.
         String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
         assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
-        // A phrase among other clauses of one engine query: refused.
-        IllegalArgumentException mixed = expectThrows(
-            IllegalArgumentException.class,
-            () -> InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"), cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches)
+        // A phrase among other clauses: each clause read as its own predicate, the phrase held
+        // within one value; served sorted by a field, refused when read by its score.
+        for (String query : List.of("\"disk full\" OR error", "+\"disk full\" +error", "\"disk full\" -error")) {
+            Translation mixed = InfinoQueryTranslator.translate(
+                QueryBuilders.queryStringQuery(query).defaultField("message"),
+                cols,
+                TABLE,
+                NOW,
+                InfinoQueryTranslatorTests::aRowMatches
+            );
+            assertTrue(mixed.where(), mixed.where().contains("regexp_like(list_rows.list_value, "));
+            String refused = mixed.scoring().refused();
+            assertTrue(query + ": " + refused, refused != null && refused.contains("holds a phrase among other clauses"));
+        }
+        // Required clauses under AND are one ranked clause: served whether sorted or scored.
+        Translation required = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" error").defaultField("message").defaultOperator(Operator.AND),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
         );
-        assertTrue(mixed.getMessage(), mixed.getMessage().contains("a phrase among other clauses on [message] is not served"));
+        assertTrue(required.where(), required.where().contains("regexp_like(list_rows.list_value, "));
+        assertNull(required.scoring().refused());
+        // A field no document gives several values composes one engine query, as before.
+        Translation composed = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"),
+            columns(),
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertFalse(composed.where(), composed.where().contains("regexp_like"));
+        assertNull(composed.scoring().refused());
         // A word the exact pattern cannot read as Lucene does is served, held within one value by the loose pattern.
         for (String text : List.of("café full", "東京")) {
             String loose = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", text), cols, TABLE, NOW).where();

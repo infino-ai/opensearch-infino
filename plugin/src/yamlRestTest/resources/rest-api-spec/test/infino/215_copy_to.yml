@@ -4,10 +4,12 @@
 # on. Several sources fill one target, which a query, an aggregation and a
 # sort read as a field of several values; a phrase holds within one of them,
 # as stock keeps a gap of positions between two. The target is no part of the
-# document's source, so GET, the fields option and SQL hold none of it.
+# document's source, so GET and SQL hold none of it; the fields option reads
+# it from the source as stock does.
 # What the table cannot serve the way stock does is refused with a 400 that
 # names the field: a copy from or into a field it does not hold value by value,
-# and a phrase among other clauses on a field of several values.
+# a mapping update that drops a copy, and a phrase among other clauses on a
+# field of several values read by its score.
 setup:
   - do:
       indices.create:
@@ -567,13 +569,34 @@ teardown:
   - is_false: hits.hits.0.fields
 
 ---
+"the fields option reads a target from its own path and each source's, as stock does":
+  # Stock reads a target from the source at its own path and at each path
+  # that copies into it, and gives nothing when any of them is missing: doc 3
+  # has a, b and its own all; doc 1 has no all of its own; doc 2 has no k2.
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["3"]}}, "fields": ["all"], "_source": false} } }
+  - match: { hits.hits.0.fields.all: [ "own value", "quick brown", "fox jumps" ] }
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["all"], "_source": false} } }
+  - is_false: hits.hits.0.fields
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["3"]}}, "fields": ["all"], "_source": false} } }
+  - match: { hits.hits.0.fields.all: [ "own value", "quick brown", "fox jumps" ] }
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["all"], "_source": false} } }
+  - is_false: hits.hits.0.fields
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["3"]}}, "fields": ["all"], "_source": false} } }
+  - match: { hits.hits.0.fields.all: [ "own value", "quick brown", "fox jumps" ] }
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "fields": ["all"], "_source": false} } }
+  - is_false: hits.hits.0.fields
+
+---
 "docvalue_fields on a target gives the copied values":
-  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - do: { search: { index: ct_luc, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall", "dall"], "_source": false} } }
   - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
-  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
+  - do: { search: { index: ct_prx, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall", "dall"], "_source": false} } }
   - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
-  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall"], "_source": false} } }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
+  - do: { search: { index: ct_def, body: {"query": {"ids": {"values": ["1"]}}, "docvalue_fields": ["kall", "dall"], "_source": false} } }
   - match: { hits.hits.0.fields.kall: [ "42", "x", "y" ] }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
 
 ---
 "docvalue_fields on a target in a top_hits hit gives the copied values":
@@ -700,6 +723,148 @@ teardown:
   - match: { hits.hits.0.fields.ipt: [ "10.0.0.2", "10.0.0.9", "10.0.0.10" ] }
   - do:
       indices.delete: { index: "ctr_luc,ctr_prx,ctr_def" }
+
+---
+"docvalue_fields on a date or integer target reads what the target indexed":
+  # A date target reads each value by its format, leaves out one it cannot
+  # read, sorts them as instants and keeps both of two equal ones; an integer
+  # target leaves out a value past its range, as stock's doc values do.
+  - do:
+      indices.create:
+        index: ctd_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis", ignore_malformed: true }, s: { type: keyword, copy_to: iall }, iall: { type: integer, ignore_malformed: true } } }
+  - do:
+      indices.create:
+        index: ctd_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis", ignore_malformed: true }, s: { type: keyword, copy_to: iall }, iall: { type: integer, ignore_malformed: true } } }
+  - do:
+      indices.create:
+        index: ctd_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis", ignore_malformed: true }, s: { type: keyword, copy_to: iall }, iall: { type: integer, ignore_malformed: true } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: ctd_luc, _id: "1" }
+          - {"n": 1, "day": "2024-05-06", "dall": "garbage"}
+          - index: { _index: ctd_luc, _id: "2" }
+          - {"n": 2, "day": "garbage"}
+          - index: { _index: ctd_luc, _id: "3" }
+          - {"n": 3, "day": "2024-05-06", "dall": "2024-05-06"}
+          - index: { _index: ctd_luc, _id: "4" }
+          - {"n": 4, "day": "2024-05-07", "dall": 1715299200000}
+          - index: { _index: ctd_luc, _id: "5" }
+          - {"n": 5, "s": ["3000000000", "5"]}
+          - index: { _index: ctd_prx, _id: "1" }
+          - {"n": 1, "day": "2024-05-06", "dall": "garbage"}
+          - index: { _index: ctd_prx, _id: "2" }
+          - {"n": 2, "day": "garbage"}
+          - index: { _index: ctd_prx, _id: "3" }
+          - {"n": 3, "day": "2024-05-06", "dall": "2024-05-06"}
+          - index: { _index: ctd_prx, _id: "4" }
+          - {"n": 4, "day": "2024-05-07", "dall": 1715299200000}
+          - index: { _index: ctd_prx, _id: "5" }
+          - {"n": 5, "s": ["3000000000", "5"]}
+          - index: { _index: ctd_def, _id: "1" }
+          - {"n": 1, "day": "2024-05-06", "dall": "garbage"}
+          - index: { _index: ctd_def, _id: "2" }
+          - {"n": 2, "day": "garbage"}
+          - index: { _index: ctd_def, _id: "3" }
+          - {"n": 3, "day": "2024-05-06", "dall": "2024-05-06"}
+          - index: { _index: ctd_def, _id: "4" }
+          - {"n": 4, "day": "2024-05-07", "dall": 1715299200000}
+          - index: { _index: ctd_def, _id: "5" }
+          - {"n": 5, "s": ["3000000000", "5"]}
+  - match: { errors: false }
+  - do: { search: { index: ctd_luc, body: {"docvalue_fields": ["dall", "iall"], "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
+  - is_false: hits.hits.1.fields
+  - match: { hits.hits.2.fields.dall: [ "2024-05-06", "2024-05-06" ] }
+  - match: { hits.hits.3.fields.dall: [ "2024-05-07", "2024-05-10" ] }
+  - match: { hits.hits.4.fields.iall: [ 5 ] }
+  - do: { search: { index: ctd_prx, body: {"docvalue_fields": ["dall", "iall"], "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
+  - is_false: hits.hits.1.fields
+  - match: { hits.hits.2.fields.dall: [ "2024-05-06", "2024-05-06" ] }
+  - match: { hits.hits.3.fields.dall: [ "2024-05-07", "2024-05-10" ] }
+  - match: { hits.hits.4.fields.iall: [ 5 ] }
+  - do: { search: { index: ctd_def, body: {"docvalue_fields": ["dall", "iall"], "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.0.fields.dall: [ "2024-05-06" ] }
+  - is_false: hits.hits.1.fields
+  - match: { hits.hits.2.fields.dall: [ "2024-05-06", "2024-05-06" ] }
+  - match: { hits.hits.3.fields.dall: [ "2024-05-07", "2024-05-10" ] }
+  - match: { hits.hits.4.fields.iall: [ 5 ] }
+  - do:
+      indices.delete: { index: "ctd_luc,ctd_prx,ctd_def" }
+
+---
+"docvalue_fields on a target follows the copy_to its document was indexed under":
+  # A copy_to added by a later mapping update copies nothing into the
+  # documents indexed before it, as stock indexed them: doc 1 has no t, and
+  # a term on t finds only doc 2. Stock lets a later update drop the copy,
+  # keeping what it copied; the table refuses that update, as SQL would read
+  # the copied values as t's own.
+  - do:
+      indices.create:
+        index: ctm_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: keyword }, t: { type: keyword } } }
+  - do:
+      indices.create:
+        index: ctm_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: keyword }, t: { type: keyword } } }
+  - do:
+      indices.create:
+        index: ctm_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, a: { type: keyword }, t: { type: keyword } } }
+  - do: { index: { index: ctm_luc, id: "1", refresh: true, body: {"n": 1, "a": "x"} } }
+  - do: { indices.put_mapping: { index: ctm_luc, body: { properties: { a: { type: keyword, copy_to: t } } } } }
+  - do: { index: { index: ctm_luc, id: "2", refresh: true, body: {"n": 2, "a": "z"} } }
+  - do: { search: { index: ctm_luc, body: {"docvalue_fields": ["t"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields
+  - match: { hits.hits.1.fields.t: [ "z" ] }
+  - do: { search: { index: ctm_luc, body: {"query": {"term": {"t": "x"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { index: { index: ctm_prx, id: "1", refresh: true, body: {"n": 1, "a": "x"} } }
+  - do: { indices.put_mapping: { index: ctm_prx, body: { properties: { a: { type: keyword, copy_to: t } } } } }
+  - do: { index: { index: ctm_prx, id: "2", refresh: true, body: {"n": 2, "a": "z"} } }
+  - do: { search: { index: ctm_prx, body: {"docvalue_fields": ["t"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields
+  - match: { hits.hits.1.fields.t: [ "z" ] }
+  - do: { search: { index: ctm_prx, body: {"query": {"term": {"t": "x"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { index: { index: ctm_def, id: "1", refresh: true, body: {"n": 1, "a": "x"} } }
+  - do: { indices.put_mapping: { index: ctm_def, body: { properties: { a: { type: keyword, copy_to: t } } } } }
+  - do: { index: { index: ctm_def, id: "2", refresh: true, body: {"n": 2, "a": "z"} } }
+  - do: { search: { index: ctm_def, body: {"docvalue_fields": ["t"], "sort": [{"n": "asc"}], "_source": false} } }
+  - is_false: hits.hits.0.fields
+  - match: { hits.hits.1.fields.t: [ "z" ] }
+  - do: { search: { index: ctm_def, body: {"query": {"term": {"t": "x"}}, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { indices.put_mapping: { index: ctm_luc, body: { properties: { a: { type: keyword } } } } }
+  - do: { index: { index: ctm_luc, id: "3", refresh: true, body: {"n": 3, "a": "w"} } }
+  - do: { search: { index: ctm_luc, body: {"docvalue_fields": ["t"], "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.hits.1.fields.t: [ "z" ] }
+  - is_false: hits.hits.2.fields
+  - do:
+      catch: /a mapping update that drops \[t\] from the copy_to of field \[a\] is not served/
+      indices.put_mapping: { index: ctm_prx, body: { properties: { a: { type: keyword } } } }
+  - do:
+      catch: /a mapping update that drops \[t\] from the copy_to of field \[a\] is not served/
+      indices.put_mapping: { index: ctm_def, body: { properties: { a: { type: keyword } } } }
+  - do:
+      indices.delete: { index: "ctm_luc,ctm_prx,ctm_def" }
 
 ---
 "docvalue_fields on a target the mapping does not hold gives nothing":
@@ -1130,14 +1295,29 @@ teardown:
   - match: { hits.total.value: $luc_total }
 
 ---
-"a phrase among other clauses on a field of several values is refused":
+"a phrase among other clauses on a field of several values is served sorted, refused by its score":
+  # Each clause is read on its own, the phrase within one value: doc 2's b
+  # holds "brown fox", doc 1 hello; doc 3 has the words only across a and b.
+  # Read by its score the clauses would not score as stock sums them.
   - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "sort": [{"n": "asc"}], "_source": false} } }
   - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_prx, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_def, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "sort": [{"n": "asc"}], "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: ct_luc, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}, "_source": false} } }
+  - match: { hits.total.value: 2 }
   - do:
-      catch: /a phrase among other clauses on \[all\] is not served/
+      catch: /holds a phrase among other clauses on a field some documents give several values/
       search: { index: ct_prx, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
   - do:
-      catch: /a phrase among other clauses on \[all\] is not served/
+      catch: /holds a phrase among other clauses on a field some documents give several values/
       search: { index: ct_def, body: {"query": {"query_string": {"query": "\"brown fox\" OR hello", "default_field": "all"}}} }
 
 ---

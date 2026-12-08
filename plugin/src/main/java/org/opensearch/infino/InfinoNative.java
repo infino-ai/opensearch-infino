@@ -159,11 +159,11 @@ public final class InfinoNative {
     private static final String MULTI_FIELDS = "fields";
     /** A text field's mapping parameter: the positions between two of a document's values. */
     private static final String POSITION_INCREMENT_GAP = "position_increment_gap";
-    /** A field's mapping parameter naming the fields it copies its values to. */
-    private static final String COPY_TO = "copy_to";
-    private static final String IGNORE_ABOVE = "ignore_above";
     /** An object's mapping parameter: false when nothing at or under it is indexed. */
     private static final String ENABLED = "enabled";
+    /** A field's mapping parameter naming the fields it copies its values to. */
+    private static final String COPY_TO = "copy_to";
+
     /**
      * The field types no copy goes from or into ({@link Mapping#copyRefusal}):
      * those kept whole as one string, and vectors.
@@ -1231,8 +1231,7 @@ public final class InfinoNative {
      * never parses and so copies nothing from; and {@code types} each field's declared type by its path, which
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
-     * one of a document's values into the next. {@code ignoreAbove} is each
-     * field's {@code ignore_above}, by its path.
+     * one of a document's values into the next.
      */
     record Mapping(
         Set<String> paths,
@@ -1250,7 +1249,6 @@ public final class InfinoNative {
         Map<String, List<String>> copies,
         Map<String, String> types,
         Set<String> noValueGap,
-        Map<String, Integer> ignoreAbove,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1287,7 +1285,6 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new LinkedHashMap<>(),
                 new HashSet<>(),
-                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1322,13 +1319,6 @@ public final class InfinoNative {
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
-                }
-                if (field.get(IGNORE_ABOVE) != null) {
-                    try {
-                        ignoreAbove.put(path, Integer.parseInt(String.valueOf(field.get(IGNORE_ABOVE))));
-                    } catch (NumberFormatException e) {
-                        // OpenSearch refuses such a mapping before it gets here.
-                    }
                 }
                 // Stock never parses what an object with enabled: false holds,
                 // so a copy_to under one copies nothing.
@@ -1458,6 +1448,38 @@ public final class InfinoNative {
             return null;
         }
 
+        /**
+         * Why {@code update}, a mapping update to this mapping, cannot be
+         * served for a copy it drops, or null when it drops none: an update
+         * that declares a field again replaces its {@code copy_to}, so one
+         * that leaves out a target the field copied to stops the copy. Stock
+         * keeps the values it copied into the target's index, as the table
+         * keeps them in the target's column, but SQL reads no target only
+         * while the mapping names it one ({@link #copyTargets}): once none
+         * does, SQL would read the column, the copied values with the
+         * target's own, as the target's values.
+         */
+        String droppedCopyRefusal(Mapping update) {
+            for (Map.Entry<String, List<String>> e : copies.entrySet()) {
+                if (!update.types().containsKey(e.getKey())) {
+                    continue;
+                }
+                List<String> kept = update.copies().getOrDefault(e.getKey(), List.of());
+                for (String target : e.getValue()) {
+                    if (!kept.contains(target)) {
+                        return "[infino] a mapping update that drops ["
+                            + target
+                            + "] from the copy_to of field ["
+                            + e.getKey()
+                            + "] is not served: the table keeps the values already copied in ["
+                            + target
+                            + "]'s column, which SQL would then read as the field's own values";
+                    }
+                }
+            }
+            return null;
+        }
+
         /** Why field {@code path}, of the type {@code types} gives it, can be no source or target of a copy, or null. */
         private static String uncopiable(String path, Map<String, String> types) {
             String type = types.get(path);
@@ -1555,15 +1577,6 @@ public final class InfinoNative {
     static boolean noValueGap(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping != null && mapping.noValueGap().contains(field);
-    }
-
-    /**
-     * Each field of {@code table}'s mapping with an {@code ignore_above}, by
-     * its path; empty for a table no mapping has declared yet.
-     */
-    static Map<String, Integer> ignoreAbove(String table) {
-        Mapping mapping = MAPPINGS.get(table);
-        return mapping == null ? Map.of() : mapping.ignoreAbove();
     }
 
     /**
@@ -2797,9 +2810,42 @@ public final class InfinoNative {
         if (ids.isEmpty() || InfinoQueryTranslator.ignoredColumn(columns(name)) == null) {
             return Map.of();
         }
-        Set<String> wanted = new HashSet<>(ids);
-        String columns = InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.ignoredPaths();
         String held = InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.IGNORED) + " IS NOT NULL";
+        Map<String, List<String>> out = new HashMap<>();
+        rowsOf(name, ids, InfinoQueryTranslator.ignoredPaths(), held, latest).forEach((id, row) -> {
+            List<String> paths = InfinoIgnored.split(row.get(InfinoQueryTranslator.IGNORED));
+            if (!paths.isEmpty()) {
+                out.put(id, paths);
+            }
+        });
+        return out;
+    }
+
+    /**
+     * The values of the columns {@code columns} names (each quoted) in the
+     * rows of these ids, by id: what the table indexed for each, which a
+     * document's source may no longer say (a field a {@code copy_to} fills
+     * holds what the mapping copied when the document was written). None for
+     * no ids or no columns.
+     */
+    public static Map<String, Map<String, Object>> valuesOf(String name, Collection<String> ids, Collection<String> columns) {
+        if (ids.isEmpty() || columns.isEmpty()) {
+            return Map.of();
+        }
+        List<String> quoted = columns.stream().map(InfinoQueryTranslator::quoteIdent).toList();
+        return rowsOf(name, ids, String.join(", ", quoted), null, false);
+    }
+
+    /**
+     * The rows of these ids that hold {@code held} (any row when null), each
+     * with its id and {@code columns}, by id: through the id column's term
+     * index as {@link #existingOsids} finds ids, one statement per thousand,
+     * an id with no term compared by value. As of the table's latest commit
+     * when {@code latest} ({@link #latestRows}).
+     */
+    private static Map<String, Map<String, Object>> rowsOf(String name, Collection<String> ids, String columns, String held, boolean latest) {
+        Set<String> wanted = new HashSet<>(ids);
+        String selected = InfinoQueryTranslator.OSID + ", " + columns;
         List<String> termed = new ArrayList<>(wanted.size());
         List<String> bare = new ArrayList<>();
         for (String id : wanted) {
@@ -2809,20 +2855,19 @@ public final class InfinoNative {
         for (int from = 0; from < termed.size(); from += PROBE_IDS_PER_STATEMENT) {
             List<String> batch = termed.subList(from, Math.min(termed.size(), from + PROBE_IDS_PER_STATEMENT));
             statements.add(
-                "SELECT " + columns + " FROM token_match(" + InfinoQueryTranslator.literal(name) + ", '" + InfinoQueryTranslator.OSID + "', "
-                    + InfinoQueryTranslator.literal(idTerms(batch)) + ", 'or') WHERE " + held
+                "SELECT " + selected + " FROM token_match(" + InfinoQueryTranslator.literal(name) + ", '" + InfinoQueryTranslator.OSID + "', "
+                    + InfinoQueryTranslator.literal(idTerms(batch)) + ", 'or')" + (held == null ? "" : " WHERE " + held)
             );
         }
         if (!bare.isEmpty()) {
-            statements.add(byIds(name, columns, bare, held));
+            statements.add(byIds(name, selected, bare, held));
         }
-        Map<String, List<String>> out = new HashMap<>();
+        Map<String, Map<String, Object>> out = new HashMap<>();
         for (String sql : statements) {
             for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
-                List<String> paths = InfinoIgnored.split(row.get(InfinoQueryTranslator.IGNORED));
-                if (id != null && wanted.contains(id.toString()) && !paths.isEmpty()) {
-                    out.put(id.toString(), paths);
+                if (id != null && wanted.contains(id.toString())) {
+                    out.put(id.toString(), row);
                 }
             }
         }

@@ -118,6 +118,26 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertEquals(Set.of("target", "other"), m.copyTargets());
     }
 
+    /**
+     * A mapping update that declares a field again without one of the targets its copy_to
+     * named is refused: the target's column keeps the values copied before. One that keeps
+     * every target, adds one, or leaves the field out is served.
+     */
+    public void testAMappingUpdateThatDropsACopyIsRefused() {
+        Mapping m = Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["t","u"]},"b":{"type":"keyword","copy_to":"t"},"t":{"type":"keyword"},"u":{"type":"keyword"}}}""");
+        String dropped = m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"t"}}}"""));
+        assertNotNull(dropped);
+        assertTrue(dropped, dropped.contains("drops [u] from the copy_to of field [a] is not served"));
+        assertNotNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["u","t","v"]}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"c":{"type":"keyword"}}}""")));
+    }
+
     /** A mapping with enabled: false at its root copies nothing. */
     public void testACopyUnderADisabledRootCopiesNothing() {
         Mapping m = Mapping.of("""

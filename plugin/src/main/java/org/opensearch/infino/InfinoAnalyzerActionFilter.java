@@ -118,7 +118,8 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
     /**
      * {@link InfinoNative.Mapping#copyRefusal} of the mapping {@code md}'s
      * index has with {@code update} applied: a copy the update adds may name
-     * a field the index maps already, and the other way around.
+     * a field the index maps already, and the other way around. An update
+     * that drops a copy is refused too ({@link InfinoNative.Mapping#droppedCopyRefusal}).
      */
     private static String copyRefusal(IndexMetadata md, Map<String, Object> update) {
         InfinoNative.Mapping added = InfinoNative.Mapping.of(update, true);
@@ -127,6 +128,10 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
             return added.copyRefusal();
         }
         InfinoNative.Mapping existing = InfinoNative.Mapping.of(current.sourceAsMap(), true);
+        String dropped = existing.droppedCopyRefusal(added);
+        if (dropped != null) {
+            return dropped;
+        }
         Map<String, List<String>> copies = new LinkedHashMap<>(existing.copies());
         copies.putAll(added.copies());
         Map<String, String> types = new LinkedHashMap<>(existing.types());

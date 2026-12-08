@@ -2142,8 +2142,6 @@ public class InfinoAggregationProcessor {
         final InfinoAccess access;
         /** Each field's {@code copy_to} targets, by its path: the doc values a hit shows of a target hold the copies. */
         final Map<String, List<String>> copies;
-        /** Each keyword field's {@code ignore_above}, by its path: a copied value longer than its target's is not in its doc values. */
-        final Map<String, Integer> ignoreAbove;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -2153,8 +2151,7 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
             InfinoAccess access,
-            Map<String, List<String>> copies,
-            Map<String, Integer> ignoreAbove
+            Map<String, List<String>> copies
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -2166,7 +2163,6 @@ public class InfinoAggregationProcessor {
             this.cols = cols;
             this.access = access;
             this.copies = copies;
-            this.ignoreAbove = ignoreAbove;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -2195,12 +2191,15 @@ public class InfinoAggregationProcessor {
                 InfinoSearch.requestedFields(null, b.fetchFields()),
                 cols,
                 access,
-                InfinoNative.copies(table),
-                InfinoNative.ignoreAbove(table)
+                InfinoNative.copies(table)
             );
         }
 
-        /** The columns a hit row carries beyond the id and the source: its sort values and its ignored fields. */
+        /**
+         * The columns a hit row carries beyond the id and the source: its sort
+         * values, its ignored fields, and the columns of each {@code copy_to}
+         * target its docvalue_fields name (what the table indexed there).
+         */
         List<String> rowColumns() {
             List<String> out = new ArrayList<>();
             for (SortSpec s : sorts) {
@@ -2211,6 +2210,9 @@ public class InfinoAggregationProcessor {
             }
             if (InfinoQueryTranslator.ignoredColumn(cols) != null) {
                 out.add(InfinoQueryTranslator.ignoredPaths());
+            }
+            for (String c : InfinoSearch.targetColumns(InfinoSearch.requestedTargets(docValueFields, copies, cols), cols)) {
+                out.add(quoteIdent(c));
             }
             return out;
         }
@@ -2237,7 +2239,6 @@ public class InfinoAggregationProcessor {
                 cols,
                 access,
                 copies,
-                ignoreAbove,
                 rows,
                 bucketCount,
                 index

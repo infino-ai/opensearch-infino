@@ -4781,11 +4781,12 @@ final class InfinoQueryTranslator {
         }
         String count = atLeast(optional, required);
         // A composed engine query reads the text columns alone: beside another column it would drop that column's matches.
-        String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
+        String engine = !valueTargets(targets, query) && !phraseAmongValues(b, targets) && composable(b, targets, op) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
         }
+        notePhraseScoring(b, targets, positive, query, op);
         noteSplitScoring(b, targets, positive, query, op);
         List<String> and = new ArrayList<>();
         for (Node m : b.must()) {
@@ -4896,10 +4897,11 @@ final class InfinoQueryTranslator {
         if (n instanceof Bool b) {
             // A composed engine query reads the text columns alone; beside another
             // column each clause is its own predicate, which reaches that column too.
-            String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
+            String engine = !valueTargets(targets, query) && !phraseAmongValues(b, targets) && composable(b, targets, op) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
+            notePhraseScoring(b, targets, positive, query, op);
             noteSplitScoring(b, targets, positive, query, op);
             // Optional clauses alone that are each one plain word on the same
             // text column (`message:a b c` over a single text column) are that
@@ -5126,6 +5128,51 @@ final class InfinoQueryTranslator {
                 + word
                 + "] is several tokens on a pattern field, so the table matches its clauses one by one and cannot score them as stock sums them;"
                 + " a request sorted by a field is served";
+        }
+    }
+
+    /**
+     * Whether clause list {@code b} holds a phrase of two words or more and a
+     * text column among {@code targets} keeps a list column, where some
+     * documents give the field several values ({@link #phraseInOneValue}).
+     * One engine query of the clauses would read the phrase across those
+     * values, where stock's never matches across two, and its rows are not
+     * the phrase's own to hold within one value; so each clause is read as its
+     * own predicate, the phrase held within one value as it is alone.
+     */
+    private boolean phraseAmongValues(Bool b, List<String> targets) {
+        for (String f : targets) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || !c.fts() || listOf(cols, c) == null || InfinoNative.noValueGap(table, fieldOf(c.name()))) {
+                continue;
+            }
+            for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node n : group) {
+                    if (n instanceof Term t && t.quoted() && t.field() == null
+                        && (pattern(c) ? InfinoPatternAnalyzer.tokens(t.text()) : standardWords(t.text())).size() > 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Notes, in {@link #splitScored}, a scoring clause list {@code b} that a
+     * phrase on a field of several values ({@link #phraseAmongValues}) kept
+     * from being one engine query, when its clauses no longer score as stock
+     * sums them (see {@link #noteSplitScoring}).
+     */
+    private void notePhraseScoring(Bool b, List<String> targets, boolean positive, String query, Operator op) {
+        if (!positive || filtering > 0 || splitScored != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
+            return;
+        }
+        if (!valueTargets(targets, query) && engineQuery(b) != null && phraseAmongValues(b, targets)) {
+            splitScored = "[infino] query_string ["
+                + query
+                + "] read by its score is not served: it holds a phrase among other clauses on a field some documents give several values,"
+                + " so the table matches its clauses one by one and cannot score them as stock sums them; a request sorted by a field is served";
         }
     }
 

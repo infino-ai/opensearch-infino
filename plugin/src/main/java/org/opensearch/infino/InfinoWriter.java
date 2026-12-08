@@ -409,34 +409,45 @@ public final class InfinoWriter {
      * a format of the field's own mapping, or a fractional number an integer
      * field coerces. A write the mapper refuses too is answered with what the
      * mapper throws, as stock answers it (a fractional number in an integer
-     * field with {@code coerce: false}). Only refused rows pay for the parse.
-     * Whether any write changed, so the bulk must be prepared again.
+     * field with {@code coerce: false}). A write with a field the mapper
+     * ignored gets them too, so its row keeps the values the mapper read of
+     * that field. Only those rows pay for the parse. Whether any write
+     * changed, so the bulk must be prepared again.
      */
     private static boolean withMapperValues(Waiter waiter, Pointer prepared) {
-        List<InfinoNative.Failure> failed = InfinoNative.preparedFailed(prepared);
-        if (failed.isEmpty()) {
+        Map<Integer, InfinoNative.Failure> failed = new HashMap<>();
+        for (InfinoNative.Failure f : InfinoNative.preparedFailed(prepared)) {
+            failed.put(f.index(), f);
+        }
+        List<Outcome> outcomes = waiter.outcomes();
+        // Where each prepared row's write sits among the bulk's outcomes.
+        List<Integer> rows = new ArrayList<>();
+        boolean ignoring = false;
+        for (int at = 0; at < outcomes.size(); at++) {
+            if (carriesRow(outcomes.get(at))) {
+                rows.add(at);
+                ignoring |= !outcomes.get(at).write().ignored().isEmpty();
+            }
+        }
+        if (failed.isEmpty() && !ignoring) {
             return false;
         }
         MapperService mappers = InfinoMappedValues.mappers(waiter.shardId().getIndex());
         if (mappers == null) {
             return false;
         }
-        List<Outcome> outcomes = waiter.outcomes();
-        // Where each prepared row's write sits among the bulk's outcomes.
-        List<Integer> rows = new ArrayList<>();
-        for (int at = 0; at < outcomes.size(); at++) {
-            if (carriesRow(outcomes.get(at))) {
-                rows.add(at);
-            }
-        }
         boolean changed = false;
-        for (InfinoNative.Failure f : failed) {
-            if (InfinoNative.notMappedYet(f.reason())) {
-                continue; // its field is not mapped yet: no value the mapper reads makes a column for it
-            }
-            int at = rows.get(f.index());
+        for (int row = 0; row < rows.size(); row++) {
+            InfinoNative.Failure f = failed.get(row);
+            int at = rows.get(row);
             Outcome o = outcomes.get(at);
             Write w = o.write();
+            // A row taken with an ignored field gets them too: of the field's several values
+            // (its own malformed one beside one a copy_to added), it keeps those the mapper read,
+            // which the columns alone may not read in the field's format.
+            if (f == null ? w.ignored().isEmpty() : InfinoNative.notMappedYet(f.reason())) {
+                continue; // nothing refused or ignored; or its field is not mapped yet: no value the mapper reads makes a column for it
+            }
             if (w.values() != null) {
                 continue;
             }
@@ -444,6 +455,9 @@ public final class InfinoWriter {
             try {
                 values = InfinoMappedValues.parse(mappers, waiter.indexName(), w.id(), w.source(), o.item().routing());
             } catch (RuntimeException e) {
+                if (f == null) {
+                    continue; // the row is taken without them, as the shard took the document
+                }
                 BulkItemResponse.Failure refused = new BulkItemResponse.Failure(waiter.indexName(), o.item().id(), e);
                 outcomes.set(at, new Outcome(o.slot(), o.item(), null, new BulkItemResponse(o.slot(), o.item().opType(), refused)));
                 changed = true;

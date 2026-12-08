@@ -81,6 +81,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1440,6 +1441,12 @@ public final class InfinoSearch {
         boolean tracked = scoresBesideSort(plan, source);
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
+        Map<String, List<String>> copies = InfinoNative.copies(plan.table());
+        // What the table indexed of each copy_to target docvalue_fields names: read only when one is named.
+        List<String> targetColumns = targetColumns(requestedTargets(docValueFields, copies, plan.cols()), plan.cols());
+        Map<String, Map<String, Object>> indexed = targetColumns.isEmpty()
+            ? Map.of()
+            : InfinoNative.valuesOf(plan.query().table(), pageIds(rows, end), targetColumns);
         int unsourced = 0;
         for (int i = 0; i < end; i++) {
             Map<String, Object> row = rows.get(i);
@@ -1506,9 +1513,9 @@ public final class InfinoSearch {
                 h.setPrimaryTerm(InfinoDocumentVersion.PRIMARY_TERM);
             }
             if (i >= unsourcedRows && (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty())) {
-                String raw = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
+                String src = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
                 // The source as the user may see it: hidden fields gone, masked values hashed.
-                String src = plan.access().read(id.toString(), raw);
+                src = plan.access().read(id.toString(), src);
                 if (src != null && !src.isEmpty()) {
                     // A disabled source is refused on the hits a response carries,
                     // not here: the page holds every row up to the window's end.
@@ -1527,9 +1534,8 @@ public final class InfinoSearch {
                         fetchFields,
                         plan.cols(),
                         ignoredFields,
-                        InfinoNative.copies(plan.table()),
-                        InfinoNative.ignoreAbove(plan.table()),
-                        raw,
+                        copies,
+                        indexed.getOrDefault(id.toString(), Map.of()),
                         plan.access()
                     );
                     if (tokenCounts != null) {
@@ -2566,6 +2572,11 @@ public final class InfinoSearch {
         if (InfinoQueryTranslator.ignoredColumn(cols) == null) {
             return Map.of();
         }
+        return InfinoNative.ignoredOf(table, pageIds(rows, end));
+    }
+
+    /** The ids of the first {@code end} rows. */
+    private static List<String> pageIds(List<Map<String, Object>> rows, int end) {
         List<String> ids = new ArrayList<>();
         for (int i = 0; i < end; i++) {
             Object id = rows.get(i).get(InfinoQueryTranslator.OSID);
@@ -2573,7 +2584,7 @@ public final class InfinoSearch {
                 ids.add(id.toString());
             }
         }
-        return InfinoNative.ignoredOf(table, ids);
+        return ids;
     }
 
     /** A hit's metadata fields: {@code _ignored} when the mapper ignored any of its fields, as stock's hit carries it. */
@@ -2593,8 +2604,10 @@ public final class InfinoSearch {
 
     /**
      * A {@code top_hits} result from a bucket's first rows (in order, at most
-     * {@code from + size} of them, each with its id, source and sort values)
-     * and the bucket's row count. The final reduction pages the rows past
+     * {@code from + size} of them, each with its id, source and sort values,
+     * and the columns of each {@code copy_to} target ({@code copies}) its
+     * {@code docvalue_fields} name, see {@link #targetColumns}) and the
+     * bucket's row count. The final reduction pages the rows past
      * {@code from} itself, so all of them are handed over, in order: the
      * reduction merges by score then position, and every hit scores alike.
      */
@@ -2609,7 +2622,6 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         InfinoAccess access,
         Map<String, List<String>> copies,
-        Map<String, Integer> ignoreAbove,
         List<Map<String, Object>> rows,
         long bucketCount,
         Index index
@@ -2640,8 +2652,7 @@ public final class InfinoSearch {
             }
             h.score(score);
             if (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty()) {
-                String raw = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
-                String src = access.read(id.toString(), raw);
+                String src = access.read(id.toString(), String.valueOf(row.get(InfinoQueryTranslator.SOURCE)));
                 if (!src.isEmpty()) {
                     // Stock's top_hits fetches each of its from + size hits on the shard.
                     stored.refuse(index == null ? null : index.getName(), fetchSource, fetchFields);
@@ -2651,7 +2662,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, ignoreAbove, raw, access);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2731,21 +2742,23 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), Map.of(), src, InfinoAccess.NONE);
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), Map.of(), InfinoAccess.NONE);
     }
 
     /**
-     * {@link #fillRequested}, the doc values of each field a {@code copy_to}
-     * fills ({@code copies}: each copying field's targets, by its path)
-     * holding the values copied to it after its own, as stock indexed them,
-     * a keyword target without those longer than its {@code ignore_above}
-     * ({@code ignoreAbove}, by the target's path). The {@code fields} option
-     * reads the source, which holds none of them.
-     * {@code src} is the source as {@code access} shows it, {@code raw} as it
-     * was sent: a copied value is read from {@code raw} and shown by the
-     * target's own rules, as stock's field security and masking read the
-     * target's doc values by the target's name, whatever the copying field's
-     * rules are.
+     * {@link #fillRequested}, with the fields a {@code copy_to} fills
+     * ({@code copies}: each copying field's targets, by its path) read as
+     * stock reads them. A target's doc values are what the table indexed for
+     * the document ({@code indexed}: the row's values of the target columns
+     * {@link #targetColumns} names), its own values and the copied ones, as
+     * the mapping copied them when the document was written: a later mapping
+     * update that adds or drops a {@code copy_to} changes neither, as on
+     * stock. They are shown as {@code access} shows the target: none on a
+     * target hidden from the user, each value's hash on a masked one, as
+     * stock's field security and masking read a target's doc values by the
+     * target's name, whatever the copying field's rules are. The {@code fields}
+     * option reads a target from the source as stock does
+     * ({@link #withSourcePaths}).
      */
     static void fillRequested(
         SearchHit h,
@@ -2757,23 +2770,33 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored,
         Map<String, List<String>> copies,
-        Map<String, Integer> ignoreAbove,
-        String raw,
+        Map<String, Object> indexed,
         InfinoAccess access
     ) {
         Map<String, Object> flat = null;
         if (!docValueFields.isEmpty()) {
             flat = withoutIgnored(flat(src), ignored);
+            Set<String> targets = requestedTargets(docValueFields, copies, cols);
             Map<String, Object> docValues = flat;
-            if (!copies.isEmpty()) {
+            if (!targets.isEmpty()) {
                 // A copy of its own: the fields option below reads the source, which holds no copied value.
-                docValues = withCopies(new LinkedHashMap<>(flat), flat(raw), copies, ignoreAbove, cols, access);
+                docValues = new LinkedHashMap<>(flat);
+                for (String target : targets) {
+                    List<Object> values = indexedDocValues(target, cols, indexed, access);
+                    if (values.isEmpty()) {
+                        docValues.remove(target);
+                    } else {
+                        docValues.put(target, values);
+                    }
+                }
             }
             fillFields(h, docValues, docValueFields, cols, true);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
+            Set<String> fetchedTargets = requestedTargets(fetchFields, copies, cols);
             if (ranges.isEmpty()) {
-                fillFields(h, flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored), fetchFields, cols, false);
+                Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
+                fillFields(h, withSourcePaths(fetched, fetchedTargets, copies), fetchFields, cols, false);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -2781,72 +2804,145 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, fetched, fetchFields, cols, false);
+            fillFields(h, withSourcePaths(fetched, fetchedTargets, copies), fetchFields, cols, false);
             ranges.fill(h, kept, ignored);
         }
     }
 
     /**
-     * {@code flat} with the values each field copies ({@code copies}) added
-     * to its targets, as the bridge adds them to the row: a copy is never
-     * copied on, and a target with no column in {@code cols} (the index does
-     * not map it) keeps none. A target's values, its own and the copied
-     * ones, are read from {@code sent}, the source as it was sent, as stock
-     * copies each value whatever the copying field made of it. Each is then
-     * read by the target's column ({@code cols}, {@link #docValue}) as its
-     * mapping indexed it, one value at a time: a value the target could not
-     * read (an ignored malformed one), or a keyword longer than the target's
-     * {@code ignore_above} ({@code ignoreAbove}), is left out and the others
-     * kept. They are put in the order its doc values keep them, as stock
-     * gives them (strings sorted with each once, numbers sorted, addresses by
-     * their bytes), and then shown as {@code access} shows the target: none
-     * on a target hidden from the user, each value's hash on a masked one.
+     * The fields a {@code copy_to} fills ({@code copies}) that some pattern of
+     * {@code requested} names, directly or through a field alias, and that
+     * have a column in {@code cols}: a target the index does not map has no
+     * values, on stock or here. Empty when nothing names one, so a request
+     * that asks for no target reads nothing more than its source.
      */
-    private static Map<String, Object> withCopies(
-        Map<String, Object> flat,
-        Map<String, Object> sent,
-        Map<String, List<String>> copies,
-        Map<String, Integer> ignoreAbove,
-        Map<String, Column> cols,
-        InfinoAccess access
-    ) {
-        Map<String, List<Object>> added = new LinkedHashMap<>();
-        for (Map.Entry<String, List<String>> e : copies.entrySet()) {
-            List<Object> values = valuesAt(sent, e.getKey());
-            if (values.isEmpty()) {
-                continue;
-            }
-            for (String target : e.getValue()) {
-                // A target the index does not map has no doc values: stock and the bridge keep no copy of it.
-                if (cols.containsKey(target)) {
-                    added.computeIfAbsent(target, t -> valuesAt(sent, t)).addAll(values);
+    static Set<String> requestedTargets(List<FieldAndFormat> requested, Map<String, List<String>> copies, Map<String, Column> cols) {
+        if (copies.isEmpty() || requested.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        for (List<String> targets : copies.values()) {
+            for (String target : targets) {
+                if (cols.containsKey(target) && names(requested, target, cols)) {
+                    out.add(target);
                 }
             }
         }
-        added.forEach((target, values) -> {
+        return out;
+    }
+
+    /** Whether a pattern of {@code requested} names {@code field}, or a field alias of it in {@code cols}. */
+    private static boolean names(List<FieldAndFormat> requested, String field, Map<String, Column> cols) {
+        for (FieldAndFormat f : requested) {
+            if (Regex.simpleMatch(f.field, field)) {
+                return true;
+            }
+            for (Map.Entry<String, Column> e : cols.entrySet()) {
+                if (InfinoNative.isAlias(e.getKey(), e.getValue())
+                    && field.equals(InfinoQueryTranslator.fieldOf(e.getValue().name()))
+                    && Regex.simpleMatch(f.field, e.getKey())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The columns of {@code cols} that hold the values of {@code targets}:
+     * each target's own column and its list column, where a document that
+     * gave it several values keeps them ({@link InfinoQueryTranslator#listOf}).
+     */
+    static List<String> targetColumns(Set<String> targets, Map<String, Column> cols) {
+        List<String> out = new ArrayList<>();
+        for (String target : targets) {
             Column c = cols.get(target);
-            Integer above = ignoreAbove.get(target);
-            List<Object> typed = new ArrayList<>(values.size());
-            for (Object v : values) {
-                Object d = docValue(c.element(), v);
-                if (d != null && !(above != null && d instanceof String text && text.length() > above)) {
-                    typed.add(d);
-                }
+            if (c == null) {
+                continue;
             }
-            List<Object> shown = new ArrayList<>(typed.size());
-            for (Object v : docValuesOrder(typed, isIp(c.element()))) {
-                Object s = access.value(target, v);
-                if (s != null) {
-                    shown.add(s);
-                }
+            out.add(c.name());
+            Column list = InfinoQueryTranslator.listOf(cols, c);
+            if (list != null) {
+                out.add(list.name());
             }
-            if (shown.isEmpty()) {
-                flat.remove(target);
+        }
+        return out;
+    }
+
+    /**
+     * The doc values of {@code target} in a row whose target columns hold
+     * {@code indexed}: its list column's values when the document gave it
+     * several, else its own column's, as the table indexed them (each read by
+     * the target's mapping: a date as an instant by its format, a number in
+     * its type's range, a keyword within its {@code ignore_above}; a value it
+     * ignored as malformed left out). They are read as values of the target's
+     * column ({@link #docValue}), put in the order its doc values keep them
+     * ({@link #docValuesOrder}), and shown as {@code access} shows the target.
+     */
+    private static List<Object> indexedDocValues(String target, Map<String, Column> cols, Map<String, Object> indexed, InfinoAccess access) {
+        Column c = cols.get(target);
+        Column list = c.isList() ? c : InfinoQueryTranslator.listOf(cols, c);
+        Object held = list == null ? null : indexed.get(list.name());
+        if (held == null) {
+            held = indexed.get(c.name());
+        }
+        List<Object> typed = new ArrayList<>();
+        for (Object v : leaves(held, new ArrayList<>())) {
+            // A date column holds epoch milliseconds: an instant, whatever the target's format reads.
+            Object d = c.element().isTimestamp() && v instanceof Number millis ? Instant.ofEpochMilli(millis.longValue()) : docValue(c.element(), v);
+            if (d != null) {
+                typed.add(d);
+            }
+        }
+        List<Object> shown = new ArrayList<>(typed.size());
+        for (Object v : docValuesOrder(typed, isIp(c.element()))) {
+            Object s = access.value(target, v);
+            if (s != null) {
+                shown.add(s);
+            }
+        }
+        return shown;
+    }
+
+    /**
+     * {@code flat} with each of {@code targets} read as stock's {@code fields}
+     * option reads a field a {@code copy_to} fills: from the source at its own
+     * path and at the path of each field that copies into it
+     * ({@code copies}), in the order stock's set of those paths gives them
+     * (a {@link HashSet} of the target then its sources). Stock reads nothing
+     * at all when any of those paths is missing from the source, not even the
+     * target's own value, and so neither does this.
+     */
+    static Map<String, Object> withSourcePaths(Map<String, Object> flat, Set<String> targets, Map<String, List<String>> copies) {
+        if (targets.isEmpty()) {
+            return flat;
+        }
+        Map<String, Object> out = new LinkedHashMap<>(flat);
+        for (String target : targets) {
+            // Built as stock builds it, so its paths come in the same order.
+            Set<String> paths = new HashSet<>();
+            paths.add(target);
+            copies.forEach((from, to) -> {
+                if (to.contains(target)) {
+                    paths.add(from);
+                }
+            });
+            List<Object> values = new ArrayList<>();
+            for (String path : paths) {
+                List<Object> at = valuesAt(flat, path);
+                if (at.isEmpty()) {
+                    values = null;
+                    break;
+                }
+                values.addAll(at);
+            }
+            if (values == null) {
+                out.remove(target);
             } else {
-                flat.put(target, shown);
+                out.put(target, values);
             }
-        });
-        return flat;
+        }
+        return out;
     }
 
     /**
@@ -2928,7 +3024,10 @@ public final class InfinoSearch {
      * {@code values} as doc values keep them: strings sorted, each once, or
      * with {@code ip} addresses sorted by their bytes, each once;
      * numbers sorted, whole numbers as longs, since past 2^53 distinct longs
-     * read as the same double; booleans false first; anything else as it is.
+     * read as the same double; booleans false first; instants in time order;
+     * anything else as it is. Only strings are kept once each, as a keyword's
+     * or an address's doc values keep them; numbers, booleans and dates keep
+     * every value.
      */
     private static List<Object> docValuesOrder(List<Object> values, boolean ip) {
         if (ip) {
@@ -2945,6 +3044,9 @@ public final class InfinoSearch {
         }
         if (values.stream().allMatch(v -> v instanceof Boolean)) {
             return values.stream().sorted(Comparator.comparing(v -> (Boolean) v)).toList();
+        }
+        if (values.stream().allMatch(v -> v instanceof Instant)) {
+            return values.stream().sorted(Comparator.comparing(v -> (Instant) v)).toList();
         }
         return values;
     }
@@ -3042,18 +3144,23 @@ public final class InfinoSearch {
      * patterned date format, or the mapping's own when the request names
      * none. The value is read as stock indexed it, with the mapping's format,
      * the parts it leaves out (a time, a zone) at their start; an unreadable
-     * value stays as it is.
+     * value stays as it is. An {@link Instant} is the value already read.
      */
     private static Object formatDate(Object v, String format, String mapped) {
         DateFormatter mapping = DateFormatter.forPattern(mapped == null ? DEFAULT_DATE_FORMAT : mapped);
         Instant at;
-        try {
-            at = DateFormatters.from(mapping.parse(v.toString())).toInstant();
-        } catch (RuntimeException e) {
-            if (!(v instanceof Number n)) {
-                return v;
+        if (v instanceof Instant instant) {
+            // Read already, as the table indexed it.
+            at = instant;
+        } else {
+            try {
+                at = DateFormatters.from(mapping.parse(v.toString())).toInstant();
+            } catch (RuntimeException e) {
+                if (!(v instanceof Number n)) {
+                    return v;
+                }
+                at = Instant.ofEpochMilli(n.longValue());
             }
-            at = Instant.ofEpochMilli(n.longValue());
         }
         if (EPOCH_MILLIS_FORMAT.equals(format)) {
             return Long.toString(at.toEpochMilli());

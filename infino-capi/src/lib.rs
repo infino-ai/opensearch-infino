@@ -62,7 +62,8 @@ use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
-    LargeStringArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
+    LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
 };
 use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -8341,11 +8342,26 @@ fn cell_json(col: &dyn Array, r: usize) -> String {
     if let Some(a) = any.downcast_ref::<Decimal128Array>() {
         return json_str(&a.value_as_string(r));
     }
+    // A list column ([`LIST_SUFFIX`]): the values a document gave a field,
+    // each as its element type is handed over.
+    if let Some(a) = any.downcast_ref::<ListArray>() {
+        return list_json(a.value(r).as_ref());
+    }
+    if let Some(a) = any.downcast_ref::<LargeListArray>() {
+        return list_json(a.value(r).as_ref());
+    }
     // The types only a table made outside the plugin holds.
     if let Some(value) = attached::narrow_cell_json(col, r) {
         return value;
     }
     "\"<unsupported>\"".into()
+}
+
+/// The values of one list cell as a JSON array, each as [`cell_json`] hands
+/// it over (a null value as `null`).
+fn list_json(values: &dyn Array) -> String {
+    let items: Vec<String> = (0..values.len()).map(|i| cell_json(values, i)).collect();
+    format!("[{}]", items.join(","))
 }
 
 #[cfg(test)]
@@ -8359,6 +8375,8 @@ mod tests {
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
+    use infino::arrow_array::builder::{LargeStringBuilder, ListBuilder};
+    use infino::arrow_array::types::Int64Type;
 
     /// A directory its owner may read and enter but not write.
     const READ_ONLY_DIR: u32 = 0o555;
@@ -8387,6 +8405,25 @@ mod tests {
 
     fn c(s: &str) -> CString {
         CString::new(s).unwrap()
+    }
+
+    /// A list column's cell is handed over as a JSON array of its values,
+    /// each as its element type is, so a reader gets every value a
+    /// document gave the field; a null cell is `null`.
+    #[test]
+    fn a_list_cell_is_a_json_array_of_its_values() {
+        let numbers = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(10), None, Some(2)]),
+            None,
+        ]);
+        assert_eq!(cell_json(&numbers, 0), "[10,null,2]");
+        assert_eq!(cell_json(&numbers, 1), "null");
+        let mut words = ListBuilder::new(LargeStringBuilder::new());
+        words.values().append_value("x \"y\"");
+        words.values().append_value("z");
+        words.append(true);
+        let words = words.finish();
+        assert_eq!(cell_json(&words, 0), r#"["x \"y\"","z"]"#);
     }
 
     #[test]
@@ -15207,6 +15244,36 @@ mod tests {
         // At a field not ignored, fewer values than the source gives stand in for none.
         let fewer = format!(r#"{{"n": [1, 2.5]}}{MAPPED_VALUES}{{"n": [1]}}"#);
         assert!(row(fewer, &[]).is_err());
+    }
+
+    /// A target that ignores malformed values keeps the values copied into
+    /// it that it reads, when its own value is malformed, as OpenSearch
+    /// indexes them: the copy leaves the field several values, and the
+    /// mapper ignored the field for its own. A format the columns read
+    /// themselves keeps them as they are; one they do not (`yyyy-MM-dd`)
+    /// keeps the values the mapper read, which the plugin sends for every
+    /// document with an ignored field.
+    #[test]
+    fn a_target_keeps_the_copied_values_it_reads_beside_its_own_malformed_one() {
+        let list = |dt: DataType| DataType::List(Arc::new(Field::new(LIST_ITEM, dt, true)));
+        let schema = Schema::new(vec![
+            Field::new("day", DataType::LargeUtf8, true),
+            Field::new("dall", date_type(), true),
+            Field::new(format!("dall{LIST_SUFFIX}"), list(date_type()), true),
+        ]);
+        let indexed = Indexed::of(&json!({"properties": {
+            "day": {"type": "keyword", "copy_to": "dall"},
+            "dall": {"type": "date", "format": "yyyy-MM-dd||epoch_millis", "ignore_malformed": true}
+        }}));
+        let source = r#"{"day": "2024-05-06", "dall": "garbage"}"#;
+        for (format, doc) in [
+            ("strict_date_optional_time", source.to_string()),
+            ("yyyy-MM-dd||epoch_millis", format!(r#"{source}{MAPPED_VALUES}{{"dall": [1714953600000]}}"#)),
+        ] {
+            let kept = HashMap::from([("dall".to_string(), Kept::Date(DateFormat::parse_all(format)))]);
+            let flat = conform_doc(&doc, &Columns::of(&schema), &kept, &[], None, &["dall"], &indexed).unwrap();
+            assert_eq!(flat.get("dall"), Some(&json!(1_714_953_600_000i64)), "{format}: {flat:?}");
+        }
     }
 
     /// What a mapping indexes ([`Indexed`]): nothing at or under an object
