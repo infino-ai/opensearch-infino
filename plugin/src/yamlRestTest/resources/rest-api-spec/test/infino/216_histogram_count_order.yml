@@ -1,6 +1,6 @@
 # A histogram or date_histogram ordered by _count, or by _key descending,
 # answers with stock's buckets in stock's order on a stock index, in proxy
-# mode and in default mode: buckets of equal count by key ascending, the
+# mode and in shard mode: buckets of equal count by key ascending, the
 # empty buckets min_doc_count 0 and extended_bounds add sorted with the rest.
 # An order by a sub-aggregation is refused rather than ignored.
 
@@ -22,13 +22,13 @@ setup:
       indices.create:
         index: hco_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { port: { type: long }, t: { type: date } } }
   - do:
       indices.create:
         index: hco_def2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { port: { type: long }, t: { type: date } } }
   - do:
       indices.create:

@@ -17,7 +17,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.util.List;
 
 /**
- * A default-mode search some shard refused is refused whole; any other shard
+ * A shard-mode search some shard refused is refused whole; any other shard
  * failure stays a partial result. A search refused because a shard is
  * rebuilding its skeleton answers 503 with a Retry-After header.
  */

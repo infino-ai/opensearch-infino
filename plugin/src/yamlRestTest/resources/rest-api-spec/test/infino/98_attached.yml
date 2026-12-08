@@ -61,7 +61,7 @@
       indices.create:
         index: at4
         body:
-          settings: { index.infino.table: at_missing, index.infino.attached: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.table: at_missing, index.infino.attached: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
 
 ---
 "A template may ask for an attached index and leave the table to the request":
@@ -83,14 +83,14 @@
       indices.exists:
         index: attpl1
   - is_false: ''
-  # A template that asks for default mode is refused when an index is made from it.
+  # A template that asks for shard mode is refused when an index is made from it.
   - do:
       indices.put_index_template:
         name: attached_template
         body:
           index_patterns: [ "attpl*" ]
           template:
-            settings: { index.infino.attached: true, index.infino.mode: default }
+            settings: { index.infino.attached: true, index.infino.mode: shard }
   - do:
       catch: /needs\s\[index\.infino\.mode\]\sto\sbe\s\[proxy\]/
       indices.create:

@@ -85,13 +85,13 @@ A document that the declared columns cannot hold is refused as its own bulk item
 
 An index is served in one of two modes, fixed when it is created:
 
-| | **Default mode** (`index.infino.mode: default`, the default) | **Proxy mode** (`index.infino.mode: proxy`) |
+| | **Shard mode** (`index.infino.mode: shard`, the default) | **Proxy mode** (`index.infino.mode: proxy`) |
 |---|---|---|
 | Writes | OpenSearch's own write path: each primary shard writes its documents to its shard's table | Bulk requests are answered before they are routed to a shard |
 | Searches | Each shard's query phase is answered from its table | Search, `_count`, each request of an `_msearch`, and get are answered from the table before any shard |
 | Lucene | Holds each document's id only | Holds nothing; the index's one shard stays empty |
 
-A node with `infino.default_mode.enabled: false` creates its indices in proxy mode. A search plugin that needs the node's query phase for itself, such as neural search, needs this (see [below](#neural-search)).
+A node with `infino.shard_mode.enabled: false` creates its indices in proxy mode. A search plugin that needs the node's query phase for itself, such as neural search, needs this (see [below](#neural-search)).
 
 Writes are group-committed, and each table is compacted every 60 seconds (`index.infino.optimize_interval`), so a steady stream of events doesn't leave it as thousands of small files.
 
@@ -143,13 +143,13 @@ When the node starts, it checks once that it can use its storage, and waits at m
 
 ### Neural search
 
-The standard OpenSearch bundle includes the neural search plugin, which takes the node's one query-phase searcher for its hybrid query; default mode needs that searcher too. With neural search installed, the node creates its indices in proxy mode and says so in its log. To use default mode, remove it:
+The standard OpenSearch bundle includes the neural search plugin, which takes the node's one query-phase searcher for its hybrid query; shard mode needs that searcher too. With neural search installed, the node creates its indices in proxy mode and says so in its log. To use shard mode, remove it:
 
 ```bash
 bin/opensearch-plugin remove opensearch-neural-search
 ```
 
-Setting `infino.default_mode.enabled: true` while neural search is installed stops the node, naming both ways out.
+Setting `infino.shard_mode.enabled: true` while neural search is installed stops the node, naming both ways out.
 
 Neural search's queries run on Lucene's vectors, which an Infino-backed index does not keep. Use `infino_knn`, `infino_hybrid` or the k-NN plugin's `knn` query instead. To embed documents as they are indexed, use ml-commons' `ml_inference` ingest processor in place of neural search's `text_embedding`. The model is the same; you map its input and output to your fields:
 
@@ -210,7 +210,7 @@ An account is created only when the request says `"accept": true`. The trial cre
 
 **Limits.** The service enforces the account's limits. At a ceiling or out of credit, it refuses a write with a message naming the console where billing is added, and the bulk fails with that status and message.
 
-**Stateless nodes.** Nothing a node needs lives only in the cluster. A registry kept beside the tables holds one row per index: its settings, mapping and aliases, written by the elected cluster manager as the index changes and deleted with it. A node with an empty data directory boots, reads the registry, and creates every index it names. The tables are named by the index, so the rows are there before the first request. Cluster state is a cache of the registry, rebuilt at boot. The same holds for a `file://` or bucket URI of the node's own. A recreated default-mode index then rebuilds its own record of each id from the table, which takes a few seconds per hundred thousand documents. Meanwhile a search of it that returns hits answers 503 with a `Retry-After` header, on every copy, and a search over several shards fails whole rather than answering from the shards that are done; `_count`, `size: 0` searches and aggregations read the table and answer in full throughout. A row the rebuild cannot recreate (a source the mapping now refuses, say) is logged as an error and does not hold searches back: it is missing from hits, a write of its id still replaces its row, and the index walks the table again each time its primary starts until no row is left out.
+**Stateless nodes.** Nothing a node needs lives only in the cluster. A registry kept beside the tables holds one row per index: its settings, mapping and aliases, written by the elected cluster manager as the index changes and deleted with it. A node with an empty data directory boots, reads the registry, and creates every index it names. The tables are named by the index, so the rows are there before the first request. Cluster state is a cache of the registry, rebuilt at boot. The same holds for a `file://` or bucket URI of the node's own. A recreated shard-mode index then rebuilds its own record of each id from the table, which takes a few seconds per hundred thousand documents. Meanwhile a search of it that returns hits answers 503 with a `Retry-After` header, on every copy, and a search over several shards fails whole rather than answering from the shards that are done; `_count`, `size: 0` searches and aggregations read the table and answer in full throughout. A row the rebuild cannot recreate (a source the mapping now refuses, say) is logged as an error and does not hold searches back: it is missing from hits, a write of its id still replaces its row, and the index walks the table again each time its primary starts until no row is left out.
 
 The security plugin's index is Infino-backed too, so its roles, users and password hashes live in a table under the same credentials as the data, and a fresh node reads them from there without a `securityadmin` run. To keep that index in Lucene instead, put an index template on `.opendistro_security` with `index.infino.enabled: false`; such a node then needs `securityadmin` (or the demo initialization) after a restart with an empty data directory. Dashboards' saved objects come back the same way.
 
@@ -229,7 +229,7 @@ curl -XPOST localhost:9200/_plugins/_infino/sql -H 'Content-Type: application/js
 
 `errors` is the index the [guide](docs/getting-started.md#sql) makes. The answer is `{"schema": [{"name", "type"}], "rows": [...]}`. A statement names indices (an index, an alias, or a pattern in quotes), never tables. The security plugin authorizes the caller for each index as it would for a search, and the statement sees each index as the caller does: hidden fields left out, masked fields masked, and only the rows the caller's document rules and filtering aliases allow. System indices are refused.
 
-An index with `index.infino.edges: true` holds a graph's edges: each document is one edge, `{src_table, src_id, dst_table, dst_id}`, naming two rows by the `_table` and `_id` a SQL read gives each row. `graph_walk` and `graph_rank` walk the edges; each compaction (and, in default mode, a force merge) builds the index they read.
+An index with `index.infino.edges: true` holds a graph's edges: each document is one edge, `{src_table, src_id, dst_table, dst_id}`, naming two rows by the `_table` and `_id` a SQL read gives each row. `graph_walk` and `graph_rank` walk the edges; each compaction (and, in shard mode, a force merge) builds the index they read.
 
 ## What is supported
 
@@ -253,7 +253,7 @@ A `nested` query (Dashboards' `has_reference` on saved objects' `references` is 
 - When the scoring clauses' scores can sum to more than 64 different values, or the query holds a clause the engine applies after ranking (on a field some document gives several values, or a text clause on a second field), the hits the text clause matches are chosen from its 10,000 best by BM25, so a hit past them that the other clauses lift can be missed.
 - Under `collapse`, `should` clauses and `nested` clauses add nothing to the score, and a text clause in `should` is not scored: with no text clause in `must`, every hit scores the same, 1.0 or what the `must` clauses above add.
 
-**Search:** sorting by fields, with `missing` as `_last` (the default), `_first` or a value; `from` and `size` up to `index.max_result_window`; `search_after`, `post_filter`, `collapse` and scroll; `_source` includes and excludes; exact `hits.total`. A hit, a `get` and an `mget` carry `_source` as the mapping's `_source` keeps it, as stock does: none when it is disabled, and only what its `includes` and `excludes` keep (the table still holds the document as it was indexed). A search that filters `_source` on an index whose mapping disables it is refused with a 400, as stock refuses it. The `fields` API reads the source as the mapping keeps it, so it leaves out what the mapping excludes, and asking for `fields` on an index whose mapping disables `_source` is refused with stock's 400; `docvalue_fields` read the document as it was indexed, as stock's doc values hold every field. As in stock, only a hit the response carries is refused, so a page past that index's hits is answered and the total counts them. When one index of a search over several refuses it this way, stock and default mode fail only that index's shards and answer from the rest; proxy mode answers the search as one, so the whole search fails with the 400 when the page carries a hit of that index. One difference from stock: a page that continues from a hit's sort values (`search_after` or a scroll) reads a numeric value equal to the one a missing row hands back on that side (the least or greatest long, or an infinity) as missing, so on a sort with no `missing` value it skips the remaining rows that really hold that value. Matching stock would mean ordering every numeric sort by its value or the stand-in, which gives up the engine's range-index top-k. A search over several Infino-backed indices merges their pages by sort values or score and reduces their aggregations together, under `search.max_buckets`. `get` and `mget` read the table too.
+**Search:** sorting by fields, with `missing` as `_last` (the default), `_first` or a value; `from` and `size` up to `index.max_result_window`; `search_after`, `post_filter`, `collapse` and scroll; `_source` includes and excludes; exact `hits.total`. A hit, a `get` and an `mget` carry `_source` as the mapping's `_source` keeps it, as stock does: none when it is disabled, and only what its `includes` and `excludes` keep (the table still holds the document as it was indexed). A search that filters `_source` on an index whose mapping disables it is refused with a 400, as stock refuses it. The `fields` API reads the source as the mapping keeps it, so it leaves out what the mapping excludes, and asking for `fields` on an index whose mapping disables `_source` is refused with stock's 400; `docvalue_fields` read the document as it was indexed, as stock's doc values hold every field. As in stock, only a hit the response carries is refused, so a page past that index's hits is answered and the total counts them. When one index of a search over several refuses it this way, stock and shard mode fail only that index's shards and answer from the rest; proxy mode answers the search as one, so the whole search fails with the 400 when the page carries a hit of that index. One difference from stock: a page that continues from a hit's sort values (`search_after` or a scroll) reads a numeric value equal to the one a missing row hands back on that side (the least or greatest long, or an infinity) as missing, so on a sort with no `missing` value it skips the remaining rows that really hold that value. Matching stock would mean ordering every numeric sort by its value or the stand-in, which gives up the engine's range-index top-k. A search over several Infino-backed indices merges their pages by sort values or score and reduces their aggregations together, under `search.max_buckets`. `get` and `mget` read the table too.
 
 **Aggregations:** `value_count`, `sum`, `avg`, `min`, `max`, `cardinality` (exact), `percentiles` and `percentile_ranks` (t-digest or HDR); `terms` over string, boolean, numeric and date columns, with `size`, `min_doc_count` and `include`/`exclude` (arrays of exact values, and regular expressions on keyword fields; not partitions), ordered by count, key or a sibling metric; `date_histogram` (fixed or calendar intervals, time zone, a fixed offset, `min_doc_count`, numeric `extended_bounds`); `histogram` (interval and offset); `filters` (with `other_bucket`); `range`; `date_range`; `composite`; `top_hits`; `significant_terms`; bucket aggregations nested to any depth; pipeline aggregations. One difference from stock: HDR percentiles over an index's shards are one histogram, so a negative value fails the whole search with the histogram's error, where stock fails only the shard that holds it and answers from the others. On a one-shard index the two are the same.
 
@@ -275,11 +275,11 @@ A `nested` query (Dashboards' `has_reference` on saved objects' `references` is 
 
 ## Writes
 
-**Default mode.** Writes take OpenSearch's own path: each primary shard indexes the document, writes it to the translog and replicates it as usual, and adds it to the shard's batch. The batch is committed to the table when the translog syncs, on a refresh or a flush, or when it reaches `infino.engine.batch.docs` or `infino.engine.batch.bytes`, after the shard's in-sync copies hold the operations it covers. Until a commit takes them, the translog keeps the writes, so a node that stops replays them.
+**Shard mode.** Writes take OpenSearch's own path: each primary shard indexes the document, writes it to the translog and replicates it as usual, and adds it to the shard's batch. The batch is committed to the table when the translog syncs, on a refresh or a flush, or when it reaches `infino.engine.batch.docs` or `infino.engine.batch.bytes`, after the shard's in-sync copies hold the operations it covers. Until a commit takes them, the translog keeps the writes, so a node that stops replays them.
 
 **Proxy mode.** Each engine append is a commit, and a bulk is acknowledged only after the append carrying its writes, so an acknowledged write is durable.
 
-- **Visibility.** Every acknowledged write is refreshed. `index.refresh_interval` does not delay it, and a get with `realtime=false` finds it as a search does; stock would wait for the next refresh. On the hosted service a read may trail a write by `infino.platform.read_window`; with `refresh=true` or `wait_for`, the write is acknowledged only after that window, so the next search sees it. A get or multi-get goes to the node that writes the table. In default mode that node keeps each shard's writes from the last window in memory (up to 64 MB of source a shard; past that a commit waits out the window) and answers a get from there; in proxy mode a get of a document that node wrote within the window waits for the rest of it, so it finds the write.
+- **Visibility.** Every acknowledged write is refreshed. `index.refresh_interval` does not delay it, and a get with `realtime=false` finds it as a search does; stock would wait for the next refresh. On the hosted service a read may trail a write by `infino.platform.read_window`; with `refresh=true` or `wait_for`, the write is acknowledged only after that window, so the next search sees it. A get or multi-get goes to the node that writes the table. In shard mode that node keeps each shard's writes from the last window in memory (up to 64 MB of source a shard; past that a commit waits out the window) and answers a get from there; in proxy mode a get of a document that node wrote within the window waits for the rest of it, so it finds the write.
 - **Grouped commits.** A bulk that arrives while no append is running starts one at once. Bulks that arrive during an append go into the next one.
 - **Replace, delete, update.** Indexing an existing id replaces it, and a delete removes it. An update merges into the document (partial `doc`, `doc_as_upsert`, `upsert`); update scripts are refused. Updates apply in order, including two updates of one document in the same bulk.
 - **No lookup for new ids.** Which ids exist is answered by the id column's term index, so a stream of new documents pays no lookup.
@@ -300,7 +300,7 @@ Send `X-Request-Id` or `X-Opaque-Id` with a request, and every line Infino logs 
 
 This covers the plugin's own lines and the native bridge's (on stderr). With both headers, the line carries both, `X-Request-Id` first. OpenSearch passes `X-Opaque-Id` on every release; `X-Request-Id` only on releases that copy it into the request context (3.9 does). An id is cut to 128 characters, and a character outside printable ASCII, or a bracket or `=`, is written as `_`, so an id cannot begin a log line of its own.
 
-In proxy mode, Infino answers a search, count, multi-search, get and bulk on the node that receives it, so nearly every line about such a request is Infino's and carries the id. In default mode, the lines OpenSearch itself writes around the shards (coordination, transport, slow logs) are in OpenSearch's own format, which shows `X-Opaque-Id` only where stock does.
+In proxy mode, Infino answers a search, count, multi-search, get and bulk on the node that receives it, so nearly every line about such a request is Infino's and carries the id. In shard mode, the lines OpenSearch itself writes around the shards (coordination, transport, slow logs) are in OpenSearch's own format, which shows `X-Opaque-Id` only where stock does.
 
 ## Build and test
 
@@ -316,14 +316,14 @@ OpenSearch's own YAML REST suites (index, get, bulk, update, delete, search, agg
 
 ```bash
 cd plugin
-gradle coreYamlRestTest         # every index in default mode
+gradle coreYamlRestTest         # every index in shard mode
 gradle coreYamlRestTestProxy    # every index in proxy mode
 gradle coreYamlRestTestLucene   # the same cluster without the plugin: the baseline
 ```
 
 A test that fails on the baseline fails because of the test cluster (the security plugin, the single node), not because of Infino.
 
-Tests known not to pass are skipped, so a run reports 0 failures and any failure is a regression. They are listed in `plugin/src/yamlRestTest/core-denylist.txt`, one per line, each tagged and with its reason: `[gap]` for a test that needs a feature Infino does not have yet, `[bug]` for any other failure (a wrong answer, a 500, or a refusal of what an existing feature should handle), `[by-design]` for a test that asserts stock behaviour Infino improves on purpose (the first three narrowed to one mode as `[gap:proxy]`, `[by-design:proxy]` or `[bug:default]`), and `[cluster]` for a test that fails on the baseline too. `-Dinfino.core.skip` chooses how much is skipped:
+Tests known not to pass are skipped, so a run reports 0 failures and any failure is a regression. They are listed in `plugin/src/yamlRestTest/core-denylist.txt`, one per line, each tagged and with its reason: `[gap]` for a test that needs a feature Infino does not have yet, `[bug]` for any other failure (a wrong answer, a 500, or a refusal of what an existing feature should handle), `[by-design]` for a test that asserts stock behaviour Infino improves on purpose (the first three narrowed to one mode as `[gap:proxy]`, `[by-design:proxy]` or `[bug:shard]`), and `[cluster]` for a test that fails on the baseline too. `-Dinfino.core.skip` chooses how much is skipped:
 
 ```bash
 gradle coreYamlRestTest -Dinfino.core.skip=all    # the default: every entry for the mode
@@ -331,7 +331,7 @@ gradle coreYamlRestTest -Dinfino.core.skip=gaps   # all but [bug]: the known bug
 gradle coreYamlRestTest -Dinfino.core.skip=none   # nothing: shows which entries pass now
 ```
 
-`scripts/core-denylist.py default|proxy|lucene` reads a run's results and prints the failures no entry covers, as lines to tag and add; the entries whose tests that ran all passed, which can go; and the `[bug]` entries a wider entry of another tag already skips, which `skip=gaps` cannot run. It exits 1 when a failure is not covered, including one outside any YAML test, such as a suite whose cluster failed during setup. It reads the XML the task left, so check the task itself ran.
+`scripts/core-denylist.py shard|proxy|lucene` reads a run's results and prints the failures no entry covers, as lines to tag and add; the entries whose tests that ran all passed, which can go; and the `[bug]` entries a wider entry of another tag already skips, which `skip=gaps` cannot run. It exits 1 when a failure is not covered, including one outside any YAML test, such as a suite whose cluster failed during setup. It reads the XML the task left, so check the task itself ran.
 
 No OpenSearch checkout is needed: the plugin builds against the release named by `OPENSEARCH_VERSION`, pulled from Maven. `gradle check` builds against one release. The security integration takes a different path on 2.x, on 3.0 to 3.5, and on 3.6 and later, so run `check-all.sh` before relying on any release but the default. Each release's build tools want their own Gradle:
 
@@ -345,10 +345,10 @@ No OpenSearch checkout is needed: the plugin builds against the release named by
 
 | Path | |
 |---|---|
-| `plugin/` | The OpenSearch plugin (`org.opensearch.infino`): the engine and query phase of default mode, the bulk, search and get filters of proxy mode, the query translator, aggregations, the batching writer, kNN and hybrid queries, and the SQL route. |
+| `plugin/` | The OpenSearch plugin (`org.opensearch.infino`): the engine and query phase of shard mode, the bulk, search and get filters of proxy mode, the query translator, aggregations, the batching writer, kNN and hybrid queries, and the SQL route. |
 | `infino-capi/` | The native bridge, a Rust `cdylib` over the `infino` crate: JSON in, JSON out, with every document checked against the declared columns. |
 | `scripts/` | `build.sh`, `run.sh` (install into a distribution and start a node) and `check-all.sh`. |
-| `bench/` | `bench.py`: indexing and query latency against stock Lucene. `local-nodes.sh` starts a stock, a default-mode and a proxy-mode node side by side, and `big5.py` loads big5 documents into them and times big5's searches against stock's answers (both Linux only). |
+| `bench/` | `bench.py`: indexing and query latency against stock Lucene. `local-nodes.sh` starts a stock, a shard-mode and a proxy-mode node side by side, and `big5.py` loads big5 documents into them and times big5's searches against stock's answers (both Linux only). |
 
 ## License
 

@@ -400,7 +400,7 @@ public final class InfinoSearch {
 
         /**
          * Whether {@code value}, a search_after value for this sort, is the
-         * stand-in a default-mode hit hands back for a row missing the value
+         * stand-in a shard-mode hit hands back for a row missing the value
          * (the least or greatest long, or an infinity, whichever sorts on the
          * missing rows' side): the client sends back what the hit gave it, and
          * the page continues among the missing rows, as stock compares them.
@@ -945,7 +945,7 @@ public final class InfinoSearch {
             if (mode != null && mode != SortMode.MIN && mode != SortMode.MAX) {
                 throw new IllegalArgumentException("[infino] sort mode [" + mode + "] on [" + fs.getFieldName() + "], which documents give several values, is not served");
             }
-            // Stock's default mode is the least value ascending and the greatest
+            // Stock's shard mode is the least value ascending and the greatest
             // descending; an explicit min or max picks that value either way.
             boolean greatest = mode == null ? desc : mode == SortMode.MAX;
             out.add(SortSpec.ofValues(c, values, greatest, desc).asInt(asInt).withMissing(fs.missing(), asFloat, nowMillis));
@@ -2871,7 +2871,7 @@ public final class InfinoSearch {
      * How far a total needs counting for the request's {@code track_total_hits}:
      * one past its limit (the stock default when it names none), since
      * {@link #reported} turns any count past the limit into the limit, as a
-     * lower bound. A default-mode shard's total reaches its coordinator the
+     * lower bound. A shard of a shard-mode index's total reaches its coordinator the
      * same way: one past the limit stays past it when shards' totals add up.
      * One past {@code terminate_after} when that is larger, to tell whether
      * more documents match than it names (see {@link #terminated}).
@@ -3129,7 +3129,7 @@ public final class InfinoSearch {
         // values, and two indices' results cannot be merged into the exact one
         // over both: over several indices such an aggregation is answered once,
         // over every index's rows read as one (overAll), as the coordinating
-        // node answers it over default-mode shards (InfinoExactAggregation).
+        // node answers it over shards of shard-mode indices (InfinoExactAggregation).
         // An index the search reads no row of (the security plugin's own index)
         // adds nothing to such an answer, so it takes no part in it: over one
         // index that reads rows, each index answers its own, as for any other
@@ -3258,7 +3258,7 @@ public final class InfinoSearch {
      * read as one ({@link InfinoAggregationProcessor#evaluateOver}), all in the
      * order {@code builders} names them. No other index holds a part of those
      * answers, so the reduce takes each as it is. {@code total} is the rows
-     * they match, as each index counted its own. Refused as over default-mode
+     * they match, as each index counted its own. Refused as over shard-mode
      * shards: with a top_hits under it, over an index read under a field or
      * masking rule, or with a significant_terms over an index read under a
      * document rule (see {@link InfinoExactAggregation#refuseRestrictedOverSeveral}).
@@ -3512,7 +3512,7 @@ public final class InfinoSearch {
      * The total as a coordinator reports it under the request's {@code track_total_hits}: none when
      * disabled, else the count up to the limit (the stock default when the request names none), and
      * the limit itself, as a lower bound, past it. The pages count exactly whenever tracking is on,
-     * so a default-mode shard's coordinator can apply the same rule.
+     * so a shard of a shard-mode index's coordinator can apply the same rule.
      *
      * <p>A request that tracks every hit carries the largest {@code int} as its limit, which is
      * how the request says there is none: no Lucene shard holds more documents than that, but a

@@ -48,8 +48,8 @@ RUN --mount=type=cache,target=/home/gradle/.gradle \
 FROM opensearchproject/opensearch:${OPENSEARCH_VERSION}
 ARG OPENSEARCH_VERSION
 # The bundle's neural-search plugin takes the node's query-phase searcher, which
-# forces every index into proxy mode (README "Neural search"). Removed by
-# default so default mode is what gets tested; set to false to keep it.
+# shard mode needs, so the node would serve proxy mode only (README "Neural
+# search"). Removed by default so shard mode can be tested; set to false to keep it.
 ARG REMOVE_NEURAL_SEARCH=true
 
 COPY --from=native --chown=1000:1000 /out/libinfino_capi.so /usr/share/opensearch/infino/lib/libinfino_capi.so

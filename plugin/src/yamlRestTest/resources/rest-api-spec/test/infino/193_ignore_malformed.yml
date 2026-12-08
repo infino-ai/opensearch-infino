@@ -1,7 +1,7 @@
 # A value a field cannot parse is left out of the index when the field, or
 # the index, sets ignore_malformed: the document is indexed without it, the
 # source keeps it, and _ignored lists the field. Each case runs the same
-# documents into a Lucene twin, a proxy-mode index and a default-mode index.
+# documents into a Lucene twin, a proxy-mode index and a shard-mode index.
 ---
 "Malformed date, ip, integer and geo_point values are left out of the index, kept in the source and listed under _ignored":
   - do:
@@ -20,7 +20,7 @@
       indices.create:
         index: im_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { d: { type: date, ignore_malformed: true }, ip: { type: ip, ignore_malformed: true }, n: { type: integer, ignore_malformed: true }, g: { type: geo_point, ignore_malformed: true }, tag: { type: keyword } } }
   - do: { bulk: { refresh: true, index: im_luc, body: [ {"index": {"_id": "g1"}}, {"d": "2024-01-01", "ip": "10.0.0.1", "n": 5, "g": {"lat": 1, "lon": 2}, "tag": "a"}, {"index": {"_id": "b1"}}, {"d": "nope", "ip": "10.0.0.2", "n": 7, "g": "40,-70", "tag": "b"}, {"index": {"_id": "b2"}}, {"d": "2024-02-02", "ip": "not-an-ip", "n": "seven", "g": {"lat": "north", "lon": 1}, "tag": "c"} ] } }
   - match: { errors: false }
@@ -188,7 +188,7 @@
       indices.create:
         index: ims_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, index.mapping.ignore_malformed: true }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, index.mapping.ignore_malformed: true }
           mappings: { properties: { d: { type: date, ignore_malformed: false }, n: { type: integer }, ip: { type: ip }, k: { type: keyword } } }
   - do: { index: { index: ims_luc, id: s1, refresh: true, body: { k: s1, n: "x", ip: "10.0.0.9" } } }
   - match: { result: created }
@@ -284,7 +284,7 @@
       indices.create:
         index: imu_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer, ignore_malformed: true }, tag: { type: keyword } } }
   - do: { index: { index: imu_luc, id: u1, refresh: true, body: { n: 1, tag: a } } }
   - do: { update: { index: imu_luc, id: u1, refresh: true, body: { doc: { n: "one" } } } }
@@ -364,7 +364,7 @@
       indices.create:
         index: ima_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer, ignore_malformed: true }, tag: { type: keyword } } }
   - do: { bulk: { refresh: true, index: ima_luc, body: [ {"index": {"_id": "m1"}}, {"n": [1, "x", 3], "tag": "a"}, {"index": {"_id": "m2"}}, {"n": 4, "tag": "b"} ] } }
   - match: { errors: false }
@@ -451,7 +451,7 @@
       indices.create:
         index: iak_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { k: { type: keyword, ignore_above: 5 }, w: { type: keyword } } }
   - do: { bulk: { refresh: true, index: iak_luc, body: [ {"index": {"_id": "k1"}}, {"k": "abc", "w": "a"}, {"index": {"_id": "k2"}}, {"k": "abcdefgh", "w": "b"}, {"index": {"_id": "k3"}}, {"k": ["ab", "abcdefgh"], "w": "c"} ] } }
   - match: { errors: false }
@@ -541,7 +541,7 @@
       indices.create:
         index: ink_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { nk: { type: keyword, normalizer: lowercase } } }
   - do: { bulk: { refresh: true, index: ink_luc, body: [ {"index": {"_id": "1"}}, {"nk": "Foo"}, {"index": {"_id": "2"}}, {"nk": "FOO"} ] } }
   - match: { errors: false }

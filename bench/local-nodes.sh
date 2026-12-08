@@ -2,7 +2,7 @@
 # Start three single-node OpenSearch clusters side by side, for comparing
 # answers, latency and memory on one machine:
 #   stock    Lucene, no plugin                         port BASE_PORT+1
-#   default  the plugin, default mode, tables on disk  port BASE_PORT
+#   shard    the plugin, shard mode, tables on disk    port BASE_PORT
 #   proxy    the plugin, proxy mode, tables on disk    port BASE_PORT+2
 #
 # Env:
@@ -10,11 +10,11 @@
 #   ZIP        the plugin zip built for that version (required)
 #   LIB        the native bridge, libinfino_capi.so (required)
 #   NODES      where the nodes live (default ./nodes); wiped per node
-#   BASE_PORT  http port of the default-mode node (default 9250)
+#   BASE_PORT  http port of the shard-mode node (default 9250)
 #   HEAP       JVM heap of each node (default 2g)
 #   COLUMN_CACHE  the engine's decoded-column cache per Infino node, bytes
 #              (default 4294967296, 4 GiB)
-#   ONLY       space-separated subset of "stock default proxy" to start
+#   ONLY       space-separated subset of "stock shard proxy" to start
 #   KEEP       1: keep each node's data and tables, only stop it, reinstall
 #              the plugin from ZIP and LIB, and start it again (to compare
 #              two builds over the same loaded index)
@@ -28,7 +28,7 @@ set -euo pipefail
 NODES=$(realpath -m "${NODES:-./nodes}")
 BASE_PORT=${BASE_PORT:-9250}
 HEAP=${HEAP:-2g}
-ONLY=${ONLY:-stock default proxy}
+ONLY=${ONLY:-stock shard proxy}
 V=$(basename "$TARBALL" | sed -E 's/^opensearch-([0-9.]+)-.*/\1/')
 
 column_cache() {  # home: the engine reads infino.yaml from the node's home
@@ -72,7 +72,7 @@ YML
     "$home/bin/opensearch-plugin" remove opensearch-neural-search >/dev/null
     "$home/bin/opensearch-plugin" install --batch "file://$(realpath "$ZIP")" >/dev/null
     printf -- '-Dinfino.lib=%s\n-Dinfino.uri=file://%s\n' "$(realpath "$LIB")" "$NODES/$name/catalog" >> "$home/config/jvm.options"
-    [ "$name" = proxy ] && echo "infino.default_mode.enabled: false" >> "$home/config/opensearch.yml"
+    [ "$name" = proxy ] && echo "infino.shard_mode.enabled: false" >> "$home/config/opensearch.yml"
   fi
   column_cache "$home"
   (cd "$home" && nohup bin/opensearch -d -p "$NODES/$name/pid" > "$NODES/$name/start.log" 2>&1)
@@ -80,13 +80,13 @@ YML
 
 for n in $ONLY; do
   case $n in
-    default) node default "$BASE_PORT" $((BASE_PORT + 100)) ;;
+    shard)   node shard "$BASE_PORT" $((BASE_PORT + 100)) ;;
     stock)   node stock $((BASE_PORT + 1)) $((BASE_PORT + 101)) ;;
     proxy)   node proxy $((BASE_PORT + 2)) $((BASE_PORT + 102)) ;;
   esac
 done
 for n in $ONLY; do
-  case $n in default) p=$BASE_PORT ;; stock) p=$((BASE_PORT + 1)) ;; proxy) p=$((BASE_PORT + 2)) ;; esac
+  case $n in shard) p=$BASE_PORT ;; stock) p=$((BASE_PORT + 1)) ;; proxy) p=$((BASE_PORT + 2)) ;; esac
   for _ in $(seq 1 90); do curl -s "localhost:$p" >/dev/null && break; sleep 2; done
   echo "$n :$p pid $(cat "$NODES/$n/pid") $(curl -s "localhost:$p/_cat/plugins?h=component" | grep -c infino) infino plugin(s)"
 done

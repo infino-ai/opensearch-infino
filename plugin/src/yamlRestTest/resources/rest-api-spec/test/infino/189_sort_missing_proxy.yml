@@ -1,5 +1,5 @@
 # A hit missing a long, integer, date or double sort value carries the value
-# stock's comparator stands in for it, in proxy mode as in default mode: the
+# stock's comparator stands in for it, in proxy mode as in shard mode: the
 # least long (int, on an integer field) or double where the missing rows'
 # side comes last in a descending sort or first in an ascending one, else the
 # greatest. Sent back as search_after, it resumes among the missing rows. A

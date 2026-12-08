@@ -34,7 +34,7 @@ public class InfinoScriptedUpdateIT extends InfinoRestTestCase {
         assertCounterReachesEveryUpdate("scripted_counter_luc", "\"index.infino.enabled\":false");
     }
 
-    public void testConcurrentScriptedUpdatesLoseNoUpdateInDefaultMode() throws Exception {
+    public void testConcurrentScriptedUpdatesLoseNoUpdateInShardMode() throws Exception {
         assertCounterReachesEveryUpdate("scripted_counter_def", "\"index.infino.enabled\":true");
     }
 

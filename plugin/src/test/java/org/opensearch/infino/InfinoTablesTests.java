@@ -118,7 +118,7 @@ public class InfinoTablesTests extends OpenSearchTestCase {
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .build();
-        for (String mode : List.of(InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_DEFAULT)) {
+        for (String mode : List.of(InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_SHARD)) {
             Settings settings = Settings.builder().put(oneShard).put(InfinoPlugin.INFINO_MODE.getKey(), mode).build();
             assertEquals(List.of("os_-index"), InfinoTables.tablesOf("index", settings));
             InfinoTables.refuseRegistryTable("index", settings);
@@ -130,10 +130,10 @@ public class InfinoTablesTests extends OpenSearchTestCase {
                 assertEquals(name, InfinoNative.tableFor(name), table);
             }
         }
-        // A default-mode index of several shards keeps the shard tables it always had: none is the registry's.
+        // A shard-mode index of several shards keeps the shard tables it always had: none is the registry's.
         Settings sharded = Settings.builder()
             .put(oneShard)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2)
             .build();
         assertEquals(List.of("os_index_shard0", "os_index_shard1"), InfinoTables.tablesOf("index", sharded));
@@ -151,7 +151,7 @@ public class InfinoTablesTests extends OpenSearchTestCase {
 
     public void testAnIndexWhoseTableWouldBeTheRegistrysIsRefusedAtCreate() {
         // Only a table named explicitly can be the registry's, as a template may name it.
-        for (String mode : List.of(InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_DEFAULT)) {
+        for (String mode : List.of(InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_SHARD)) {
             Settings settings = Settings.builder()
                 .put(InfinoPlugin.INFINO_MODE.getKey(), mode)
                 .put(InfinoPlugin.INFINO_TABLE.getKey(), InfinoRegistry.TABLE)
@@ -166,13 +166,13 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         InfinoTables.refuseRegistryTable("index", named);
     }
 
-    public void testADefaultModeShardTableIsTakenAgainstAnotherIndexsName() {
+    public void testAShardModeShardTableIsTakenAgainstAnotherIndexsName() {
         IndexMetadata sharded = index(
             "foo",
             "u1",
             1,
             Settings.builder()
-                .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+                .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
                 .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2)
                 .build()
         );
@@ -306,16 +306,16 @@ public class InfinoTablesTests extends OpenSearchTestCase {
 
     public void testAnAttachedIndexNamesItsTableAndIsServedInProxyMode() {
         Settings proxy = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY).build();
-        Settings inDefaultMode = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT).build();
+        Settings inShardMode = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD).build();
         assertNull(InfinoExplicitTableActionFilter.attachRefusal(attaching("pageviews", Settings.EMPTY), "pageviews"));
         assertNull(InfinoExplicitTableActionFilter.attachRefusal(attaching("pageviews", proxy), "pageviews"));
         String unnamed = InfinoExplicitTableActionFilter.attachRefusal(attaching(null, Settings.EMPTY), null);
         assertTrue(unnamed, unnamed.contains("needs [index.infino.table]"));
-        String shards = InfinoExplicitTableActionFilter.attachRefusal(attaching("pageviews", inDefaultMode), "pageviews");
+        String shards = InfinoExplicitTableActionFilter.attachRefusal(attaching("pageviews", inShardMode), "pageviews");
         assertTrue(shards, shards.contains("to be [proxy]"));
         // A request that asks for no attached index is none of this check's.
         assertNull(InfinoExplicitTableActionFilter.attachRefusal(Settings.EMPTY, null));
-        assertNull(InfinoExplicitTableActionFilter.attachRefusal(inDefaultMode, "os_logs"));
+        assertNull(InfinoExplicitTableActionFilter.attachRefusal(inShardMode, "os_logs"));
     }
 
     public void testEveryWriteToAnAttachedIndexIsRefusedAndNoneToAnyOther() {
@@ -362,12 +362,12 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         assertTrue(refused.getMessage(), refused.getMessage().contains("[pageviews-ui] is attached to a table it reads and never writes"));
     }
 
-    public void testATemplateCannotPutAnAttachedIndexInDefaultMode() {
+    public void testATemplateCannotPutAnAttachedIndexInShardMode() {
         // The settings the cluster creates the index with: the request asks to attach, and a
         // template that matches its name gave the mode. Neither alone is refused.
         Settings merged = Settings.builder()
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .put(attaching("pageviews", Settings.EMPTY))
             .build();
         IllegalArgumentException mode = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.checkAttach(merged));
@@ -377,7 +377,7 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         IllegalArgumentException table = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.checkAttach(unnamed));
         assertTrue(table.getMessage(), table.getMessage().contains("needs [index.infino.table]"));
         // Settings that attach nothing, or attach as they should, pass.
-        InfinoPlugin.checkAttach(Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT).build());
+        InfinoPlugin.checkAttach(Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD).build());
         InfinoPlugin.checkAttach(attaching("pageviews", Settings.EMPTY));
     }
 
@@ -497,13 +497,13 @@ public class InfinoTablesTests extends OpenSearchTestCase {
     }
 
     /**
-     * A default-mode index's table is declared from a mapping the plugin
+     * A shard-mode index's table is declared from a mapping the plugin
      * builds, which carries the root {@code dynamic} and {@code enabled}: the
      * bridge leaves out of the row a field they leave out of the index.
      */
-    public void testADefaultModeTableMappingCarriesWhatTheMappingIndexes() throws Exception {
-        Settings inDefaultMode = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT).build();
-        IndexMetadata loose = IndexMetadata.builder(index("loose", "u1", 1, inDefaultMode))
+    public void testAShardModeTableMappingCarriesWhatTheMappingIndexes() throws Exception {
+        Settings inShardMode = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD).build();
+        IndexMetadata loose = IndexMetadata.builder(index("loose", "u1", 1, inShardMode))
             .putMapping("{\"_doc\":{\"dynamic\":\"false\",\"properties\":{\"tag\":{\"type\":\"keyword\"}}}}")
             .build();
         Map<String, Object> declared = XContentHelper.convertToMap(JsonXContent.jsonXContent, InfinoTables.tableMapping(loose), false);
@@ -512,7 +512,7 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         assertNotNull(declared.get("_engine_columns"));
         assertFalse(declared.containsKey("enabled"));
 
-        IndexMetadata off = IndexMetadata.builder(index("off", "u2", 2, inDefaultMode)).putMapping("{\"_doc\":{\"enabled\":false}}").build();
+        IndexMetadata off = IndexMetadata.builder(index("off", "u2", 2, inShardMode)).putMapping("{\"_doc\":{\"enabled\":false}}").build();
         declared = XContentHelper.convertToMap(JsonXContent.jsonXContent, InfinoTables.tableMapping(off), false);
         assertEquals(false, declared.get("enabled"));
         assertFalse(declared.containsKey("dynamic"));

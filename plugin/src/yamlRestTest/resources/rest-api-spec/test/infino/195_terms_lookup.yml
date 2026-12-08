@@ -84,7 +84,7 @@ teardown:
   - match: { hits.total.value: 2 }
   - match: { hits.hits.0._id: "2" }
   - match: { hits.hits.1._id: "3" }
-  # The documents a query matches in the lookup index, and a lookup document in a default-mode index.
+  # The documents a query matches in the lookup index, and a lookup document in a shard-mode index.
   - do:
       search:
         index: tl_proxy

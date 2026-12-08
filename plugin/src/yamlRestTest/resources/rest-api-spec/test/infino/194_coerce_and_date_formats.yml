@@ -1,18 +1,18 @@
 # A fractional number in an integer field, and dates in the formats a
 # field's mapping names, as stock answers them (issues #132 and #218), in
-# default mode, proxy mode and on a Lucene index. With coerce on, the value
+# shard mode, proxy mode and on a Lucene index. With coerce on, the value
 # is truncated in the column and _source keeps what the client sent; with
 # coerce: false the write is refused. A date in any format its mapping
 # accepts, including the slash dates dynamic mapping detects, is stored as
 # its instant and found by get, search, sort, range and date_histogram.
 
 ---
-"Default mode: a fractional number in an integer field is truncated, and refused with coerce false":
+"Shard mode: a fractional number in an integer field is truncated, and refused with coerce false":
   - do:
       indices.create:
         index: co_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               status: { type: long }
@@ -211,12 +211,12 @@
   - match: { _source.strict: 4 }
 
 ---
-"Default mode: dates in custom formats and epoch_second are stored as their instants":
+"Shard mode: dates in custom formats and epoch_second are stored as their instants":
   - do:
       indices.create:
         index: fmt_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               t: { type: date, format: "yyyy-MM-dd HH:mm:ss" }
@@ -394,12 +394,12 @@
   - match: { aggregations.by_t3.buckets.1.key: 1795564800000 }
 
 ---
-"Default mode: a slash date dynamic mapping detects is stored as its instant":
+"Shard mode: a slash date dynamic mapping detects is stored as its instant":
   - do:
       indices.create:
         index: dyn_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       bulk:
         refresh: true

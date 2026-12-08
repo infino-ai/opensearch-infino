@@ -664,7 +664,7 @@ teardown:
   - match: { count: 4 }
   - match: { terminated_early: true }
   # Whether a shard holds more than three hangs on how the documents are routed:
-  # a default-mode shard holds the documents a stock shard does; a proxy-mode
+  # a shard of a shard-mode index holds the documents a stock shard does; a proxy-mode
   # index's table holds every shard's, so it cannot tell, and says it did not
   # stop early.
   - do:

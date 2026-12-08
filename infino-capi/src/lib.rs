@@ -87,13 +87,13 @@ const ROW_ID: &str = "_id";
 const ROUTING: &str = "osrouting";
 /// The sequence number of the write that put the row there: in proxy mode
 /// the one the plugin hands out, which a conditional write is checked
-/// against; in default mode the shard's own, stamped by its writer, and a
+/// against; in shard mode the shard's own, stamped by its writer, and a
 /// search over a reader that does not hold that write yet leaves the row
 /// out. Null for a row written without one (it reads as 0).
 const SEQ: &str = "osseq";
 /// The `_version` of the document the row holds, in proxy mode: the plugin
 /// counts each document's writes as stock does and stamps the count here.
-/// Null for a row written without one (a default-mode row, or one written
+/// Null for a row written without one (a shard-mode row, or one written
 /// before the plugin kept versions); it reads as 1.
 const VER: &str = "osver";
 /// The sequence number of the operation that wrote a row, when the writer
@@ -10255,7 +10255,7 @@ mod tests {
         close(h);
     }
 
-    /// A field named like a column the engine writes in default mode, which
+    /// A field named like a column the engine writes in shard mode, which
     /// the plugin declares apart from the fields ([`ENGINE_COLUMNS`]), gets
     /// a column of its own, declared or not: the engine's column holds only
     /// what the write gives it.
@@ -11689,7 +11689,7 @@ mod tests {
         let joined = (0..MANY_VALUES).map(value).collect::<Vec<_>>().join(MULTI_VALUE_SEPARATOR);
         assert!(joined.len() > MAX_TERM_BYTES, "premise: {}", joined.len());
         assert_eq!(check(h, &doc(MANY_VALUES)), "");
-        // The direct append (proxy mode's) and the prepared one (default mode's).
+        // The direct append (proxy mode's) and the prepared one (shard mode's).
         let out = index(h, &[("a1", &doc(MANY_VALUES))]);
         assert_eq!(out["ok"], 1, "{out}");
         let p = prepared(h, &[("a2", &doc(MANY_VALUES))]);

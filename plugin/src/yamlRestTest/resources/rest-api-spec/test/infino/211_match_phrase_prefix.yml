@@ -1,6 +1,6 @@
 ---
-"match_phrase_prefix matches as on a Lucene twin, in default and proxy mode":
-  # The same documents in a Lucene twin, a default-mode and a proxy-mode index.
+"match_phrase_prefix matches as on a Lucene twin, in shard and proxy mode":
+  # The same documents in a Lucene twin, a shard-mode and a proxy-mode index.
   - do:
       indices.create:
         index: mpp_luc
@@ -472,7 +472,7 @@
 
 ---
 "match_phrase_prefix is refused where stock refuses it or the table would read it otherwise":
-  # The same documents in a Lucene twin, a default-mode and a proxy-mode index.
+  # The same documents in a Lucene twin, a shard-mode and a proxy-mode index.
   - do:
       indices.create:
         index: mppr_luc

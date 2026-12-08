@@ -1,6 +1,6 @@
 ---
 # A proxy-mode index's shards hold no documents, so its stats are the table's; a
-# default-mode index's shards count their own, as a stock index's do.
+# shard-mode index's shards count their own, as a stock index's do.
 "Index stats and _cat/indices count the documents in the table":
   - do:
       indices.create:

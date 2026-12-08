@@ -117,7 +117,7 @@ import java.util.function.Supplier;
  * columns cannot hold comes back from that append as its own item with the
  * reason, as a mapping parse failure would be.
  *
- * <p>An update to an index in default mode is merged on the node that holds
+ * <p>An update to an index in shard mode is merged on the node that holds
  * its shard's primary, the one copy whose pending writes and table reads are
  * as new as the sequence numbers the shard hands out, and goes on to the
  * shard as a write of the whole document conditioned on the sequence number
@@ -203,9 +203,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
 
     /**
      * A bulk no item of which this node serves from a table, on to the shards:
-     * as it came, unless it carries updates to default-mode indices. The stock
+     * as it came, unless it carries updates to shard-mode indices. The stock
      * update reads the current document from Lucene, which keeps no source in
-     * default mode, so those updates are merged on the node holding their
+     * shard mode, so those updates are merged on the node holding their
      * shard's primary ({@link #toPrimaries}) and their responses turned back into
      * the ones the client's bulk expects.
      */
@@ -249,9 +249,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * For each item of a bulk over default-mode indices, the shard its update
+     * For each item of a bulk over shard-mode indices, the shard its update
      * is merged on when the item is one an update's merge must be ordered
-     * with: an item with an id, in a default-mode index, whose shard takes
+     * with: an item with an id, in a shard-mode index, whose shard takes
      * at least one update of this bulk. Null at every other slot, and null
      * in place of the whole when the bulk carries no such update (it goes to
      * the shards as it came). Every item of such a shard goes where its
@@ -266,7 +266,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         for (int slot = 0; slot < items.size(); slot++) {
             DocWriteRequest<?> item = items.get(slot);
             IndexMetadata md = concrete.get(slot) == null ? null : state.metadata().index(concrete.get(slot));
-            if (md == null || item.id() == null || !InfinoPlugin.inDefaultMode(md.getSettings())) {
+            if (md == null || item.id() == null || !InfinoPlugin.inShardMode(md.getSettings())) {
                 continue;
             }
             shards[slot] = new ShardId(md.getIndex(), OperationRouting.generateShardId(md, item.id(), item.routing()));
@@ -286,7 +286,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Send each item of a bulk over default-mode indices where its update is
+     * Send each item of a bulk over shard-mode indices where its update is
      * merged ({@link #mergedShards}), and answer the bulk with every item in
      * its own slot once all are. The items of a shard whose primary is on
      * another node go there as one bulk per node, marked forwarded, and that
@@ -398,7 +398,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
 
     /**
      * One round of a bulk whose updates merge on this node: each update to
-     * a default-mode index is merged into its document ({@link #mergedWrite})
+     * a shard-mode index is merged into its document ({@link #mergedWrite})
      * and the round's writes go to the shards together through
      * {@code proceed}, the bulk's other items as they came. An item waits for
      * the next round ({@link #afterRound}) when an earlier item of this round
@@ -438,7 +438,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             DocWriteRequest<?> item = requests.get(slot);
             String index = concrete.get(slot);
             IndexMetadata md = index == null ? null : state.metadata().index(index);
-            boolean merges = item instanceof UpdateRequest && md != null && item.id() != null && InfinoPlugin.inDefaultMode(md.getSettings());
+            boolean merges = item instanceof UpdateRequest && md != null && item.id() != null && InfinoPlugin.inShardMode(md.getSettings());
             String key = item.id() == null ? null : index + "\0" + item.id();
             if (key != null) {
                 Boolean updated = written.get(key);
@@ -1182,7 +1182,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     /**
      * Whether any item writes to an index served here, from its table, as
      * the bulk stands: one in proxy mode, or one that does not exist yet and
-     * that the cluster would create in proxy mode. An index in default mode
+     * that the cluster would create in proxy mode. An index in shard mode
      * is written by its shards, and its bulk goes on as it came.
      */
     static boolean infinoBound(ClusterService clusters, BulkRequest bulk) {
@@ -1202,7 +1202,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * Whether an index the cluster created under {@code name} now would be in
      * proxy mode: Infino-backed (the plugin stamps every new index unless the
      * node turns that off) and given proxy mode, by a template or, when none
-     * names a mode, by the node, whose new indices are in default mode unless
+     * names a mode, by the node, whose new indices are in shard mode unless
      * it turns that off; a template's own setting wins (see
      * {@link InfinoPlugin#getAdditionalIndexSettingProviders}), the template
      * found as index creation finds it: a composable one when one matches,
@@ -1218,7 +1218,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         if (!fromTemplates.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), InfinoPlugin.INFINO_DEFAULT_ENABLED.get(node))) {
             return false;
         }
-        String nodeMode = InfinoPlugin.servesDefaultMode(node) ? InfinoPlugin.MODE_DEFAULT : InfinoPlugin.MODE_PROXY;
+        String nodeMode = InfinoPlugin.servesShardMode(node) ? InfinoPlugin.MODE_SHARD : InfinoPlugin.MODE_PROXY;
         return InfinoPlugin.MODE_PROXY.equals(fromTemplates.get(InfinoPlugin.INFINO_MODE.getKey(), nodeMode));
     }
 
@@ -1581,7 +1581,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         Map<String, IndexMetadata> infino = new LinkedHashMap<>();
         for (String name : concrete) {
             IndexMetadata md = name == null ? null : clusters.state().metadata().index(name);
-            // An index in default mode takes its writes through its shard's engine, as any index does.
+            // An index in shard mode takes its writes through its shard's engine, as any index does.
             if (md != null && InfinoPlugin.inProxyMode(md.getSettings())) {
                 infino.put(name, md);
             }

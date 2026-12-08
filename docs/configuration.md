@@ -34,12 +34,12 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | Setting | Default | |
 |---|---|---|
 | `infino.index.default_enabled` | `true` | Whether new indices are Infino-backed unless their settings say otherwise. |
-| `infino.default_mode.enabled` | `true` (`false` when neural search is installed) | Whether this node serves default-mode indices. Off: its indices are created in proxy mode. |
+| `infino.shard_mode.enabled` | `true` (`false` when neural search is installed) | Whether this node serves shard-mode indices. Off: its indices are created in proxy mode. |
 | `infino.platform.url` | none | The hosted service the tables live on. |
 | `infino.platform.database` | the cluster's name | The account's database. |
 | `infino.platform.api_key` | none | The account's key, in the keystore. `INFINO_API_KEY` in the environment is read when it is unset. |
 | `infino.platform.default_url` | `https://api.platform.infino.ws` | The service a trial or a `PUT` of the account is sent to when the request names none. |
-| `infino.platform.read_window` | `1s` | How long a read on the hosted service may be answered from a snapshot taken before a write. A refresh waits this long after the last write it covers, so the search after it sees the writes. A get or multi-get never answers from before a write: in default mode a document written within this window is read from memory, so each shard keeps the writes it committed within the last window in memory, up to 64 MB of source (past that, a commit waits out the window before it is acknowledged), and drops them once the window has passed; in proxy mode, a get goes to the node that writes the table and waits for the rest of the window after that node last wrote the document. A get through a document rule waits that way in either mode, and so does a get in the first window after a node takes a shard over. `0` waits for nothing. Not used with the node's own storage. |
+| `infino.platform.read_window` | `1s` | How long a read on the hosted service may be answered from a snapshot taken before a write. A refresh waits this long after the last write it covers, so the search after it sees the writes. A get or multi-get never answers from before a write: in shard mode a document written within this window is read from memory, so each shard keeps the writes it committed within the last window in memory, up to 64 MB of source (past that, a commit waits out the window before it is acknowledged), and drops them once the window has passed; in proxy mode, a get goes to the node that writes the table and waits for the rest of the window after that node last wrote the document. A get through a document rule waits that way in either mode, and so does a get in the first window after a node takes a shard over. `0` waits for nothing. Not used with the node's own storage. |
 | `infino.cache.dir` | `infino-cache` under the node's first data path | Where the engine keeps a local copy of what it reads from the node's storage. Not used with a hosted account. |
 | `infino.sql.max_result_size` | `http.max_content_length` | The largest SQL result, as JSON; a statement whose result is larger is refused with a 400. |
 | `infino.storage.id` | set by the cluster | Persistent cluster setting (`PUT _cluster/settings`). The token of the storage the cluster's Infino indices live on, recorded from the data nodes' reports: the token more than half of them report, or, once all have reported, the one most report. A node whose storage has another token gets no Infino shards and answers 503 (see [Every node must see the same storage](../README.md#install-on-a-cluster)). Clear it when the cluster moved to other storage on purpose. |
@@ -51,9 +51,9 @@ A table backs one live index. If two indices name the same table (explicitly, or
 |---|---|---|
 | `infino.lib` | `libinfino_capi.so` on the library path | The native bridge. On macOS, name the `.dylib`. |
 | `infino.uri` | `memory://` | Where the tables live without an account: `file://`, `s3://` or `gs://`. |
-| `infino.engine.batch.docs` | `50000` | Default mode: the most documents a shard's batch holds before it commits on its own, between refreshes. |
-| `infino.engine.batch.bytes` | 64 MiB | Default mode: the most source bytes a shard's batch holds before it commits on its own. |
-| `infino.engine.copies.wait.ms` | `60000` | Default mode: how long a refresh, flush or hand-off waits for the shard's copies to hold the operations it covers. |
+| `infino.engine.batch.docs` | `50000` | Shard mode: the most documents a shard's batch holds before it commits on its own, between refreshes. |
+| `infino.engine.batch.bytes` | 64 MiB | Shard mode: the most source bytes a shard's batch holds before it commits on its own. |
+| `infino.engine.copies.wait.ms` | `60000` | Shard mode: how long a refresh, flush or hand-off waits for the shard's copies to hold the operations it covers. |
 | `infino.batch.docs` | `50000` | Proxy mode: the most documents one write batch holds. |
 | `infino.batch.bytes` | 64 MiB | Proxy mode: the most bytes one write batch holds. |
 | `infino.batch.concurrency` | half the `write` pool | Proxy mode: the most appends to one table that run at once. Appends that name the same document id never run at once. |
@@ -81,7 +81,7 @@ The mapping names the table's columns and the field type each is read as. It is 
 - **A template may set `index.infino.attached` and leave the table to the request** that creates the index. The two are checked together when the index is created.
 - **The mapping is fixed when the index is created.** A mapping update is refused with a 400. For a different mapping, delete the index and create it again: it holds no data of its own.
 - **A document is a row.** Its `_id` is the engine's row id, and its `_source` is the row's columns; a null column is left out, and so is a vector or list column, which is searched but not returned. A date column is read as the instant its day starts at.
-- **The index is served in proxy mode.** A request or a template that asks for default mode is refused. One table backs the whole index whatever its number of shards, so give it one shard.
+- **The index is served in proxy mode.** A request or a template that asks for shard mode is refused. One table backs the whole index whatever its number of shards, so give it one shard.
 - **A `text` field needs a full-text index on its column.** One without positions matches and ranks terms; a phrase query needs positions. A column with a full-text index is searched as text only when its field is mapped as `text`: mapped as `keyword`, or left out of the mapping, it is compared whole.
 - **A table with a column named `score`, `osid`, `source` or `osseq` is not attached to.** A search gives each row's score under the first, and the plugin reads a document through the others.
 - **A column the table's owner removes later** is noticed by a statement that fails on it, which then runs again over the columns the table holds now. A ranked search (`match`, k-NN, hybrid) does not: create the index again after such a change.

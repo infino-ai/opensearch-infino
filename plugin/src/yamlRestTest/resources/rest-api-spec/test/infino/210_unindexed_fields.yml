@@ -6,7 +6,7 @@
 # geo_point, which takes several shapes too, is kept whole in one column so
 # every shape lands, and so is a geo_shape. Each case
 # runs the same documents, one bulk each so each lands in its own commit,
-# into a Lucene twin, a proxy-mode index and a default-mode index.
+# into a Lucene twin, a proxy-mode index and a shard-mode index.
 ---
 "An object with enabled: false takes a value of any shape in each document and keeps it in _source":
   - do:
@@ -25,7 +25,7 @@
       indices.create:
         index: uf_obj_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: {"properties": {"tag": {"type": "keyword"}, "msg": {"type": "text"}, "body": {"type": "object", "enabled": false}, "meta": {"properties": {"raw": {"type": "object", "enabled": false}, "n": {"type": "long"}}}}}
   # luc
   - do: { index: { index: uf_obj_luc, id: d0, refresh: true, body: {"tag": "t0", "msg": "hello number 0", "body": {"a": 1}, "meta": {"raw": 7, "n": 0}} } }
@@ -132,7 +132,7 @@
       indices.create:
         index: uf_dyn_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: {"dynamic": false, "properties": {"tag": {"type": "keyword"}, "msg": {"type": "text"}}}
   # luc
   - do: { index: { index: uf_dyn_luc, id: d0, refresh: true, body: {"tag": "t0", "msg": "hello number 0", "data": {"a": 1}, "data2": 7} } }
@@ -245,7 +245,7 @@
       indices.create:
         index: uf_root_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: {"enabled": false}
   # luc
   - do: { index: { index: uf_root_luc, id: d0, refresh: true, body: {"tag": "t0", "msg": "hello number 0", "body": {"a": 1}} } }
@@ -340,7 +340,7 @@
       indices.create:
         index: uf_tpl_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: {"dynamic_templates": [{"blobs": {"match": "blob*", "match_mapping_type": "object", "mapping": {"type": "object", "enabled": false}}}], "properties": {"tag": {"type": "keyword"}, "msg": {"type": "text"}}}
   # luc
   - do: { index: { index: uf_tpl_luc, id: d0, refresh: true, body: {"tag": "t0", "msg": "hello number 0", "blob": {"a": 1}} } }
@@ -447,7 +447,7 @@
       indices.create:
         index: uf_deep_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: {"properties": {"tag": {"type": "keyword"}, "msg": {"type": "text"}, "outer": {"properties": {"n": {"type": "long"}, "raw": {"type": "object", "enabled": false}}}, "loose": {"type": "object", "dynamic": false, "properties": {"k": {"type": "keyword"}}}}}
   # luc
   - do: { index: { index: uf_deep_luc, id: d0, refresh: true, body: {"tag": "t0", "msg": "hello number 0", "outer": {"n": 0, "raw": {"a": 1}}, "loose": {"k": "t0", "free": 7}} } }
@@ -554,7 +554,7 @@
       indices.create:
         index: uf_put_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: false, properties: { tag: { type: keyword } } }
   - do: { index: { index: uf_put_luc, id: n1, refresh: true, body: {"tag": "a", "note": "left out"} } }
   - do: { indices.put_mapping: { index: uf_put_luc, body: { properties: { note: { type: keyword } } } } }
@@ -604,7 +604,7 @@
       indices.create:
         index: uf_geo_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { tag: { type: keyword }, loc: { type: geo_point } } }
   - do: { index: { index: uf_geo_luc, id: g0, refresh: true, body: {"tag": "a", "loc": [1.5, 2.5]} } }
   - match: { result: created }
@@ -687,7 +687,7 @@
       indices.create:
         index: uf_xy_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { tag: { type: keyword }, area: { type: geo_shape }, source: { properties: { geo: { properties: { location: { type: geo_point } } } } } } }
   - do: { index: { index: uf_xy_luc, id: x0, refresh: true, body: {"tag": "a", "area": "POINT (1 2)", "source": {"geo": {"location": "40,-70"}}} } }
   - match: { result: created }

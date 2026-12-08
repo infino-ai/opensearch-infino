@@ -1,12 +1,12 @@
 ---
-"Default mode: writes through the shard's engine, reads from the table":
+"Shard mode: writes through the shard's engine, reads from the table":
   - do:
       indices.create:
         index: em
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -160,14 +160,14 @@
   - match: { count: 2 }
 
 ---
-"Default mode: a scroll, and the requests built on it":
+"Shard mode: a scroll, and the requests built on it":
   - do:
       indices.create:
         index: ems
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -255,14 +255,14 @@
         scroll_id: $scroll
 
 ---
-"Default mode: a scroll sorted on a field no document holds pages on past its first batch":
+"Shard mode: a scroll sorted on a field no document holds pages on past its first batch":
   - do:
       indices.create:
         index: emn
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -307,7 +307,7 @@
         scroll_id: $scroll
 
 ---
-"Default mode: terms over two shards ranks from more than each shard's top":
+"Shard mode: terms over two shards ranks from more than each shard's top":
   # Routed so the overall top term is neither shard's top: shard 0 holds
   # a x3 and b x2, shard 1 holds c x3 and b x2, so b leads with 4. A shard
   # that returned only its own top for size 1 would leave b out.
@@ -317,7 +317,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -387,7 +387,7 @@
   - match: { aggregations.kinds.sum_other_doc_count: 6 }
 
 ---
-"Default mode: a search sees what the skeleton's reader sees, a get every acknowledged write":
+"Shard mode: a search sees what the skeleton's reader sees, a get every acknowledged write":
   # With refresh off, each write is in the table once acknowledged, which a
   # get reads; a search sees it after the refresh that follows, as on a stock
   # index, and its hits, total and aggregations agree before and after.
@@ -397,7 +397,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             index.refresh_interval: -1
             number_of_shards: 1
             number_of_replicas: 0
@@ -461,7 +461,7 @@
   - match: { count: 2 }
 
 ---
-"Default mode: cardinality and percentiles over two shards are the whole index's":
+"Shard mode: cardinality and percentiles over two shards are the whole index's":
   # Each shard's table holds five users, two of them in both: the index holds
   # eight. A shard that answered from its own table alone would report five,
   # and the coordinating node could not merge two exact counts into eight.
@@ -471,7 +471,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -535,7 +535,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -585,7 +585,7 @@
   - match: { aggregations.users.value: 5 }
 
 ---
-"Default mode: cardinality and percentiles over two indices are both indices' together":
+"Shard mode: cardinality and percentiles over two indices are both indices' together":
   # Each index holds four users, one of them in both: the two hold seven. Two
   # exact counts of four cannot be merged into seven, so the coordinating node
   # answers over both indices' tables at once.
@@ -593,13 +593,13 @@
       indices.create:
         index: emx1
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { user: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: emx2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { user: { type: keyword }, n: { type: long } } }
   - do:
       bulk:
@@ -640,7 +640,7 @@
       indices.create:
         index: emx3
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: long } } }
   - do:
       bulk:
@@ -679,7 +679,7 @@
   - match: { aggregations.users.value: 4 }
 
 ---
-"Default mode: delete by query scrolls the tables and deletes through the shards":
+"Shard mode: delete by query scrolls the tables and deletes through the shards":
   # The reindex module is in the test distributions from 3.6.
   - skip:
       version: " - 3.5.99"
@@ -690,7 +690,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -722,7 +722,7 @@
   - match: { count: 2 }
 
 ---
-"Default mode under the security plugin's document and masking rules":
+"Shard mode under the security plugin's document and masking rules":
   - skip:
       features: headers
   - do:
@@ -731,7 +731,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -783,12 +783,12 @@
       hits.hits.0._source.ip: /^[0-9a-f]{64}$/
 
 ---
-"Default mode: a repeated search is answered from the shard request cache, and a write is seen by the next one":
+"Shard mode: a repeated search is answered from the shard request cache, and a write is seen by the next one":
   - do:
       indices.create:
         index: rc_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { tag: { type: keyword }, n: { type: long }, at: { type: date } } }
   - do:
       bulk:
@@ -909,14 +909,14 @@
         index: rc_default
 
 ---
-"Default mode: a malformed value its field ignores is left out of the row, a document the table cannot hold is refused as its own item, and the writes after both land":
+"Shard mode: a malformed value its field ignores is left out of the row, a document the table cannot hold is refused as its own item, and the writes after both land":
   - do:
       indices.create:
         index: ep
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -984,7 +984,7 @@
         index: ep
 
 ---
-"Default mode: a write of an id the table already holds replaces its row":
+"Shard mode: a write of an id the table already holds replaces its row":
   # An index named onto a table that outlived another holds rows its new
   # skeleton does not know. Its primary rebuilds the skeleton from the table,
   # and until that is done a write looks its id up in the table, so the first
@@ -995,7 +995,7 @@
       indices.create:
         index: dup_old
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       index: { index: dup_old, id: x, refresh: true, body: { n: 1 } }
   - do:
@@ -1004,7 +1004,7 @@
       indices.create:
         index: dup
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       index: { index: dup, id: x, refresh: true, body: { n: 2 } }
   - do:
@@ -1039,14 +1039,14 @@
       indices.delete: { index: dup }
 
 ---
-"Default mode: a document the table cannot hold is refused when it is written, never acknowledged and lost":
+"Shard mode: a document the table cannot hold is refused when it is written, never acknowledged and lost":
   - do:
       indices.create:
         index: er
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1106,14 +1106,14 @@
         index: er
 
 ---
-"Default mode: an array of arrays in a flat_object is refused when it is written, and several points of a geo_point land":
+"Shard mode: an array of arrays in a flat_object is refused when it is written, and several points of a geo_point land":
   - do:
       indices.create:
         index: aa
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1179,14 +1179,14 @@
         index: aa
 
 ---
-"Default mode: a field mapped since the shard opened is checked by its column when it is written":
+"Shard mode: a field mapped since the shard opened is checked by its column when it is written":
   - do:
       indices.create:
         index: lm
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1276,14 +1276,14 @@
         index: lm
 
 ---
-"Default mode: a geo_shape whose coordinates are an array of arrays lands, kept whole":
+"Shard mode: a geo_shape whose coordinates are an array of arrays lands, kept whole":
   - do:
       indices.create:
         index: gs
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1334,14 +1334,14 @@
         index: gs
 
 ---
-"Default mode: an update writes on the document's sequence number, as stock does":
+"Shard mode: an update writes on the document's sequence number, as stock does":
   - do:
       indices.create:
         index: eu
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1478,3 +1478,32 @@
   - do:
       indices.delete:
         index: eu
+
+---
+"Shard mode under its former name: an index created with index.infino.mode: default is in shard mode":
+  - do:
+      indices.create:
+        index: em_former_name
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      index:
+        index: em_former_name
+        id: a
+        routing: r1
+        refresh: true
+        body: { level: info }
+  # Only shard mode keeps a document's routing; a proxy-mode get answers without it.
+  - do:
+      get:
+        index: em_former_name
+        id: a
+        routing: r1
+  - match: { _routing: r1 }
+  - match: { _source.level: info }
+  # The index keeps the value it was created with.
+  - do:
+      indices.get_settings:
+        index: em_former_name
+        name: index.infino.mode
+  - match: { em_former_name.settings.index.infino.mode: default }

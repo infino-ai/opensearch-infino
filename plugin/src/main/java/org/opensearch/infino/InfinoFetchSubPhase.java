@@ -21,7 +21,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The fetch phase of a default-mode shard: each hit gets what its query
+ * The fetch phase of a shard of a shard-mode index: each hit gets what its query
  * phase built for it from the table ({@link InfinoQueryPhaseSearcher}) —
  * its source, filtered and masked as proxy mode serves it, and the
  * requested fields, script fields and collapse value, and a field-sorted
@@ -34,7 +34,7 @@ public class InfinoFetchSubPhase implements FetchSubPhase {
 
     @Override
     public FetchSubPhaseProcessor getProcessor(FetchContext context) {
-        if (!InfinoPlugin.inDefaultMode(context.getIndexSettings().getSettings())) {
+        if (!InfinoPlugin.inShardMode(context.getIndexSettings().getSettings())) {
             return null;
         }
         if (!(context.getSearchExt(InfinoQueryExt.NAME) instanceof InfinoQueryExt carried)) {

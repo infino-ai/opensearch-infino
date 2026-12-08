@@ -2,7 +2,7 @@
 # IPv4 address as its IPv4-mapped IPv6 address), not as the text the table
 # holds: as text, 1.0.179.100 sorts before 1.0.6.192 and 100.0.0.0 lies
 # between 10.0.0.0 and 10.255.255.255. Each answer is checked against a
-# Lucene twin, in default and proxy mode.
+# Lucene twin, in shard and proxy mode.
 "An ip field is ordered by address in ranges, sorts and terms keys, as a Lucene twin orders it":
   - do:
       indices.create:
@@ -17,7 +17,7 @@
       indices.create:
         index: ipord_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               addr: { type: ip }
@@ -1306,7 +1306,7 @@
       indices.create:
         index: ipordm_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { addr: { type: ip } } }
   - do:
       bulk:
@@ -1473,7 +1473,7 @@
       indices.create:
         index: ipords_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 3, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 3, number_of_replicas: 0 }
           mappings: { properties: { addr: { type: ip }, n: { type: long } } }
   # One bulk per index: a bulk mixing an Infino-backed index with others is refused.
   - do:

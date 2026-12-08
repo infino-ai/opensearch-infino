@@ -1,4 +1,4 @@
-# A get and a multi-get of a default-mode document report the version,
+# A get and a multi-get of a shard-mode document report the version,
 # sequence number and primary term of its latest write, as stock does, so a
 # write conditioned on what the read reported is applied. Each step runs on
 # an Infino-backed index and on a plain Lucene twin, given the same writes,
@@ -8,7 +8,7 @@ setup:
       indices.create:
         index: gq_inf
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               n: { type: long }
@@ -31,7 +31,7 @@ teardown:
         ignore_unavailable: true
 
 ---
-"Default mode: a get after a replace reports the latest write's version and sequence number":
+"Shard mode: a get after a replace reports the latest write's version and sequence number":
   # The same writes to both: two documents, then d1 replaced, after a refresh.
   - do:
       bulk:
@@ -138,7 +138,7 @@ teardown:
   - match: { _seq_no: $inf_cas }
 
 ---
-"Default mode: a realtime get sees an update's version and sequence number before any refresh":
+"Shard mode: a realtime get sees an update's version and sequence number before any refresh":
   - do:
       indices.put_settings:
         index: gq_inf,gq_luc
@@ -217,7 +217,7 @@ teardown:
         body: { doc: { n: 5 } }
 
 ---
-"Default mode: each edit of a saved object reads what the edit before wrote":
+"Shard mode: each edit of a saved object reads what the edit before wrote":
   # As Dashboards saves an object: create it, then each edit is conditioned on
   # the sequence number and primary term its get reported.
   - do:
@@ -266,7 +266,7 @@ teardown:
   - match: { _version: 3 }
 
 ---
-"Default mode: a get that asks for a version is checked against the latest write's":
+"Shard mode: a get that asks for a version is checked against the latest write's":
   - do:
       index:
         index: gq_inf
@@ -313,7 +313,7 @@ teardown:
   - match: { docs.1.error.type: version_conflict_engine_exception }
 
 ---
-"Default mode: a deleted document is missing, realtime or not":
+"Shard mode: a deleted document is missing, realtime or not":
   - do:
       indices.put_settings:
         index: gq_inf,gq_luc
@@ -389,7 +389,7 @@ teardown:
   - is_false: docs.0.found
 
 ---
-"Default mode: a get that is not realtime reports the numbers of the row it reads":
+"Shard mode: a get that is not realtime reports the numbers of the row it reads":
   - do:
       indices.put_settings:
         index: gq_inf,gq_luc
@@ -457,14 +457,14 @@ teardown:
   - match: { result: updated }
 
 ---
-"Default mode: under a document rule, a get reads the latest write without refreshing the index":
+"Shard mode: under a document rule, a get reads the latest write without refreshing the index":
   - skip:
       features: headers
   - do:
       indices.create:
         index: sec_gq
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
           mappings:
             properties:
               n: { type: long }
@@ -525,7 +525,7 @@ teardown:
         realtime: false
 
 ---
-"Default mode: a scripted update, a delete and a re-create report the twin's numbers":
+"Shard mode: a scripted update, a delete and a re-create report the twin's numbers":
   - do:
       indices.put_settings:
         index: gq_inf,gq_luc
@@ -618,7 +618,7 @@ teardown:
   - match: { result: updated }
 
 ---
-"Default mode: a realtime get finds a document created moments before, with no refresh":
+"Shard mode: a realtime get finds a document created moments before, with no refresh":
   - do:
       indices.put_settings:
         index: gq_inf,gq_luc

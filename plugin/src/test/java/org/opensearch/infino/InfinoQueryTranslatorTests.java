@@ -601,7 +601,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     public void testAMissingStandInIsReadBackAsMissing() {
-        // A default-mode hit hands back the least long for a row missing a value
+        // A shard-mode hit hands back the least long for a row missing a value
         // sorted descending (missing last), the greatest ascending, and the
         // other way round under missing: _first; the client sends it back.
         InfinoSearch.SortSpec desc = InfinoSearch.SortSpec.of(columns().get("status"), true);
@@ -3460,7 +3460,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertSame(InfinoQueryTranslator.Scoring.NONE, t.scoring());
     }
 
-    /** Every document has an _id, _index, _seq_no and _version; _routing is the routed ones, kept by a default-mode table only. */
+    /** Every document has an _id, _index, _seq_no and _version; _routing is the routed ones, kept by a shard-mode table only. */
     public void testExistsOnAMetadataField() {
         for (String field : new String[] { "_id", "_index", "_seq_no", "_version" }) {
             assertEquals("1=1", translate(QueryBuilders.existsQuery(field)).where());

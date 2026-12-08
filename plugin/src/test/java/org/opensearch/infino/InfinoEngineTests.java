@@ -224,7 +224,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a commit the hosted service did not answer is not a
+     * In shard mode a commit the hosted service did not answer is not a
      * failure: the batch comes back to retry, so the write's sync is
      * acknowledged as before (a 503 there would have a client retry a write
      * the next commit takes anyway, storing an auto-id write twice). Here the
@@ -233,13 +233,13 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * rather than adding them again. A gateway's 502 or 504 is the same case
      * as a 503: the bridge marks each {@code unavailable}.
      */
-    public void testADefaultModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext() {
+    public void testAShardModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext() {
         for (int status : new int[] { 502, 503, 504 }) {
             retriedAndLandsOnceWithTheNext(status);
         }
     }
 
-    /** {@link #testADefaultModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext} for an unanswered append marked with {@code status}. */
+    /** {@link #testAShardModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext} for an unanswered append marked with {@code status}. */
     private void retriedAndLandsOnceWithTheNext(int status) {
         List<String> ids = List.of("a", "b");
         Set<String> inTable = new TreeSet<>();
@@ -425,14 +425,14 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a commit the hosted service turned away for the
+     * In shard mode a commit the hosted service turned away for the
      * account's request rate is not a failure either: turned away whole (a
      * lookup or a prepare answered 429), the batch comes back to retry; with
      * its documents turned away one by one, those come back, unchecked,
      * since the service refused nothing they carry. The next commit takes
      * them, once.
      */
-    public void testADefaultModeCommitTheServiceRateLimitsIsRetried() {
+    public void testAShardModeCommitTheServiceRateLimitsIsRetried() {
         String whole = "{\"error\":\"backend: append: server returned 429: rate limit exceeded\",\"status\":429}";
         String each = "{\"ok\":0,\"failed\":["
             + "{\"b\":0,\"i\":0,\"reason\":\"backend: append: server returned 429: rate limit exceeded\",\"permanent\":false,\"status\":429},"
@@ -467,7 +467,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a document the hosted service turned away for the
+     * In shard mode a document the hosted service turned away for the
      * account's request rate was not written, so it comes back with what the
      * commit found under its id, and the next commit writes it without
      * looking its row up again: one lookup across both commits. One whose
@@ -475,7 +475,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * up again. The commit says whether the service rate limited it, and
      * until the pause that follows ends, a commit makes no call at all.
      */
-    public void testADefaultModeRateLimitKeepsEachBaseAndPausesTheNextCall() {
+    public void testAShardModeRateLimitKeepsEachBaseAndPausesTheNextCall() {
         String limited = "backend: append: server returned 429: rate limit exceeded";
         String unanswered = "the hosted service could not be reached or did not answer in time; try again later: unavailable: append: timeout";
         for (int status : new int[] { 429, 503 }) {
@@ -577,13 +577,13 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * service still fails, a 503 the bridge did not mark {@code unavailable}
      * included.
      */
-    public void testADefaultModeCommitThatFailsOtherwiseIsThrown() {
+    public void testAShardModeCommitThatFailsOtherwiseIsThrown() {
         for (String error : new String[] { "{\"error\":\"append: storage failed\"}", "{\"error\":\"append: storage failed\",\"status\":503}" }) {
             thrown(error);
         }
     }
 
-    /** {@link #testADefaultModeCommitThatFailsOtherwiseIsThrown} for an append answered {@code error}. */
+    /** {@link #testAShardModeCommitThatFailsOtherwiseIsThrown} for an append answered {@code error}. */
     private void thrown(String error) {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);

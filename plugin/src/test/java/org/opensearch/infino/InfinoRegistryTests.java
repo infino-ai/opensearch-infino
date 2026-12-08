@@ -19,6 +19,7 @@ import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.set.Sets;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.MockLogAppender;
@@ -83,6 +84,29 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         assertEquals("tag_logs", request.settings().get("index.default_pipeline"));
         assertEquals("1", request.settings().get("index.number_of_shards"));
         assertTrue(leftOut.isEmpty());
+    }
+
+    /**
+     * A row recorded before shard mode was called shard mode names it by its
+     * former name, {@code default}. The cluster takes that value as given, so
+     * the index comes back in shard mode, marked rebuilt, rather than left
+     * without a mode and created in whatever mode new indices get now.
+     */
+    public void testARowNamingShardModeByItsFormerNameComesBackInShardMode() {
+        IndexScopedSettings known = new IndexScopedSettings(
+            Settings.EMPTY,
+            Sets.union(IndexScopedSettings.BUILT_IN_INDEX_SETTINGS, Set.of(InfinoPlugin.INFINO_ENABLED, InfinoPlugin.INFINO_MODE, InfinoPlugin.INFINO_REBUILT))
+        );
+        Map<String, Object> row = Map.of(
+            "settings",
+            Map.of("index.number_of_shards", "2", "index.infino.enabled", "true", "index.infino.mode", "default")
+        );
+        List<String> leftOut = new ArrayList<>();
+        CreateIndexRequest request = InfinoRegistry.requestOf("logs", row, known, leftOut);
+        assertTrue(leftOut.isEmpty());
+        assertEquals("default", request.settings().get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inShardMode(request.settings()));
+        assertTrue(InfinoPlugin.INFINO_REBUILT.get(request.settings()));
     }
 
     public void testOfTwoRowsUnderOneIdEveryReadTakesTheSameOne() {

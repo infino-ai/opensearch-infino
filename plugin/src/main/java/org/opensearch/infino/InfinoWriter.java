@@ -1365,7 +1365,7 @@ public final class InfinoWriter {
     }
 
     /**
-     * A document the table's columns refused at a shard's write (default mode), answered as stock
+     * A document the table's columns refused at a shard's write (shard mode), answered as stock
      * answers it: a keyword value too long for one term fails with Lucene's reason as it stands, any
      * other refusal as a document the mapper could not parse.
      */

@@ -87,7 +87,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
         if (SearchScrollAction.NAME.equals(action) && request instanceof SearchScrollRequest scroll) {
             Integer sortValues = InfinoScrolls.handedOut(scroll.scrollId());
             if (sortValues != null) {
-                // A page of a scroll OpenSearch serves over default-mode indices: its
+                // A page of a scroll OpenSearch serves over shard-mode indices: its
                 // hits hand the client the request's own sort values, as the first did.
                 TimeValue keepAlive = scroll.scroll() == null ? null : scroll.scroll().keepAlive();
                 chain.proceed(task, action, request, ActionListener.map(listener, response -> {

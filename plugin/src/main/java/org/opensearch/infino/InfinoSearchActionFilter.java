@@ -54,7 +54,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
 
     private static final Logger log = InfinoLog.getLogger(InfinoSearchActionFilter.class);
     /**
-     * The shard whose table a default-mode index's alias filters are checked
+     * The shard whose table a shard-mode index's alias filters are checked
      * against: every shard's table holds the index's mapped columns, and a
      * filter the engine cannot serve is refused whatever the shard.
      */
@@ -114,7 +114,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             if (InfinoPlugin.inProxyMode(md.getSettings())) {
                 infino.add(md.getIndex());
                 metadata.add(md);
-            } else if (InfinoPlugin.inDefaultMode(md.getSettings())) {
+            } else if (InfinoPlugin.inShardMode(md.getSettings())) {
                 engine++;
             } else {
                 continue;
@@ -128,7 +128,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             return;
         }
         if (engine > 0 && engine != concrete.length) {
-            listener.onFailure(new IllegalArgumentException("[infino] a search mixing default-mode indices with others is not served"));
+            listener.onFailure(new IllegalArgumentException("[infino] a search mixing shard-mode indices with others is not served"));
             return;
         }
         if (!infino.isEmpty() && infino.size() != concrete.length) {
@@ -284,7 +284,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Fails a default-mode search that some shard refused. A shard refuses
+     * Fails a shard-mode search that some shard refused. A shard refuses
      * what its table cannot answer, and some refusals turn on what that
      * shard holds: an aggregation or sort over a field some of its rows
      * give several values, or over a field one index maps and another does
@@ -368,7 +368,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Whether the shard request cache may keep a default-mode search's
+     * Whether the shard request cache may keep a shard-mode search's
      * shard results under a key a repeat of it shares: a search the cache
      * keeps for a Lucene index ({@code size: 0}, no scroll, not profiled,
      * not asked to skip it), with no hits to fetch, whose answer depends on

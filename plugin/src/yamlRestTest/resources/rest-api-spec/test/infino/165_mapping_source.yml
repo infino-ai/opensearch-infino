@@ -65,7 +65,7 @@
   - match: { hits.total.value: 1 }
   - length: { hits.hits: 0 }
   # Beside an index that keeps its source, stock fails only the disabled
-  # index's shard, and so does default mode. Proxy mode answers a search
+  # index's shard, and so does shard mode. Proxy mode answers a search
   # over several indices as one, so it fails the whole search (see the README).
   - do: { indices.create: { index: on_luc, body: { settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }, mappings: { properties: { rank: { type: long } } } } } }
   - do: { indices.create: { index: on_inf, body: { settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }, mappings: { properties: { rank: { type: long } } } } } }

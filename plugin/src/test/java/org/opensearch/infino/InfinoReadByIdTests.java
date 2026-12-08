@@ -93,14 +93,14 @@ public class InfinoReadByIdTests extends OpenSearchTestCase {
     }
 
     /**
-     * A realtime get in default mode on a node that may not have read the
+     * A realtime get in shard mode on a node that may not have read the
      * last commit reads the latest commit; when that read fails the get
      * fails with 503, never 404.
      */
     public void testAFailedLatestReadIsUnavailableNotMissing() {
         FakeBridge bridge = new FakeBridge(FAILED);
         InfinoNative.useLib(bridge.lib());
-        IndexMetadata md = index(InfinoPlugin.MODE_DEFAULT);
+        IndexMetadata md = index(InfinoPlugin.MODE_SHARD);
         InfinoNative.InfinoException e = expectThrows(
             InfinoNative.InfinoException.class,
             () -> InfinoGetActionFilter.docOf(md, "os_logs", "1", true)
@@ -143,10 +143,10 @@ public class InfinoReadByIdTests extends OpenSearchTestCase {
         }
     }
 
-    /** A get fails rather than answering found: false, in proxy mode and in default mode, realtime or not. */
+    /** A get fails rather than answering found: false, in proxy mode and in shard mode, realtime or not. */
     public void testAGetFailsRatherThanAnsweringMissing() {
         InfinoNative.useLib(new FakeBridge(FAILED).lib());
-        for (String mode : new String[] { InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_DEFAULT }) {
+        for (String mode : new String[] { InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_SHARD }) {
             IndexMetadata md = index(mode);
             for (boolean realtime : new boolean[] { true, false }) {
                 InfinoNative.InfinoException e = expectThrows(
@@ -159,7 +159,7 @@ public class InfinoReadByIdTests extends OpenSearchTestCase {
     }
 
     /**
-     * An update in default mode whose document cannot be read on the primary
+     * An update in shard mode whose document cannot be read on the primary
      * that merges it fails with 503 and writes nothing: neither a partial
      * document as the upsert ({@code doc_as_upsert}) nor the upsert body,
      * either of which would create the document or overwrite the one the

@@ -124,12 +124,12 @@
   - match: { registered: true }
   - match: { table: os_own_reg }
 
-  # The same in default mode, where the shard's engine writes the table.
+  # The same in shard mode, where the shard's engine writes the table.
   - do:
       indices.create:
         index: index
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       bulk:
         refresh: true
