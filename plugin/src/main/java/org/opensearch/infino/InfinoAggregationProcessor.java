@@ -116,6 +116,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2907,6 +2908,9 @@ public class InfinoAggregationProcessor {
                     keyExpr = utcBin(source, unitMillis, 0);
                 } else if (offset == 0) {
                     keyExpr = "date_trunc('" + unit + "', " + source + ")";
+                    if (zoned && HOUR.equals(unit) && partHourGaps(tz)) {
+                        keyExpr = outOfGap(keyExpr);
+                    }
                 } else {
                     // As stock's offset rounding: the unit's start, shifted by the offset, holds the date.
                     String shift = "INTERVAL '" + offset + " milliseconds'";
@@ -2920,6 +2924,59 @@ public class InfinoAggregationProcessor {
                 throw new Unsupported("aggregation [" + agg + "] names no interval");
             }
             return new DateExpr(keyExpr, wrapper.createRounding(tz, offset));
+        }
+
+        /** The calendar unit whose buckets a clock change of part of an hour can split ({@link #outOfGap}). */
+        private static final String HOUR = "hour";
+
+        /** The earliest clock change {@link #partHourGaps} reads: the zone changes before it are older than any date a log holds. */
+        private static final Instant GAPS_SINCE = Instant.EPOCH;
+
+        /** A year a zone's recurring rule is read in, to find the local time its clocks change at; any year gives the same. */
+        private static final int RULE_YEAR = 2026;
+
+        /** Seconds in an hour: a clock change of a whole number of them, at the start of an hour, skips whole hours only. */
+        private static final int HOUR_SECONDS = 3600;
+
+        /**
+         * Whether {@code tz} has, since {@link #GAPS_SINCE} or in a rule it
+         * still follows, moved its clocks forward over a stretch that is not
+         * whole local hours (Australia/Lord_Howe skips 02:00 to 02:30): there
+         * an hour truncated in local time can fall in the skipped stretch.
+         */
+        static boolean partHourGaps(ZoneId tz) {
+            ZoneRules rules = tz.getRules();
+            for (ZoneOffsetTransition t : rules.getTransitions()) {
+                if (!t.getInstant().isBefore(GAPS_SINCE) && partHourGap(t)) {
+                    return true;
+                }
+            }
+            for (ZoneOffsetTransitionRule r : rules.getTransitionRules()) {
+                if (partHourGap(r.createTransition(RULE_YEAR))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Whether {@code t} skips local time that does not start and end on the hour. */
+        private static boolean partHourGap(ZoneOffsetTransition t) {
+            return t.isGap() && (t.getDuration().getSeconds() % HOUR_SECONDS != 0 || t.getDateTimeBefore().toLocalTime().toSecondOfDay() % HOUR_SECONDS != 0);
+        }
+
+        /**
+         * A calendar hour's key, {@code key} (a local hour truncated in the
+         * request's zone), moved out of a stretch of local time the zone's
+         * clocks skipped, as stock's rounding moves it. A truncated hour that
+         * the clocks skipped (02:00 in Australia/Lord_Howe, where they jump
+         * from 02:00 to 02:30) comes back off the hour (02:30); stock gives
+         * such a date the bucket of the last local hour before the change,
+         * read in the offset before it: the hour of the instant just before
+         * the key, which is the instant the clocks moved.
+         */
+        static String outOfGap(String key) {
+            return "CASE WHEN date_part('minute', " + key + ") <> 0 OR date_part('second', " + key + ") <> 0 THEN date_trunc('hour', "
+                + key + " - INTERVAL '1 millisecond') ELSE " + key + " END";
         }
 
         /** The most stretches of a zone's time one key spells out; a date in none of them takes the zone's own reading. */

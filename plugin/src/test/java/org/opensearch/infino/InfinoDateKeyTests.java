@@ -164,6 +164,32 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * In a zone whose clocks skip part of an hour (Australia/Lord_Howe, 02:00
+     * to 02:30), a calendar hour truncated into the skipped stretch comes back
+     * off the hour; the key takes the hour before the change, as stock's
+     * rounding does. A zone whose clocks skip whole hours only keeps the plain
+     * truncation.
+     */
+    public void testAnHourSkippedInPartTakesTheHourBeforeTheChange() {
+        InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
+        assertTrue(InfinoAggregationProcessor.Grouped.partHourGaps(ZoneId.of("Australia/Lord_Howe")));
+        for (String whole : List.of("Europe/London", "America/New_York", "Asia/Kolkata", "UTC")) {
+            assertFalse(whole, InfinoAggregationProcessor.Grouped.partHourGaps(ZoneId.of(whole)));
+        }
+        String lordHowe = "'Timestamp(Millisecond, Some(\"Australia/Lord_Howe\"))'";
+        String trunc = "date_trunc('hour', arrow_cast(" + AS_UTC + ", " + lordHowe + "))";
+        String hour = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, ZoneId.of("Australia/Lord_Howe"), null, DateHistogramInterval.HOUR, 0)
+            .keyExpr();
+        assertEquals(InfinoAggregationProcessor.Grouped.outOfGap(trunc), hour);
+        assertTrue(hour, hour.contains("date_trunc('hour', " + trunc + " - INTERVAL '1 millisecond')"));
+        // A minute is never skipped in part, nor is a day truncated this way.
+        String day = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, ZoneId.of("Australia/Lord_Howe"), null, DateHistogramInterval.DAY, 0).keyExpr();
+        assertFalse(day, day.contains("INTERVAL '1 millisecond'"));
+        String london = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, ZoneId.of("Europe/London"), null, DateHistogramInterval.HOUR, 0).keyExpr();
+        assertFalse(london, london.contains("INTERVAL '1 millisecond'"));
+    }
+
     /** A zone that is an offset and nothing else has no dates to send through a zone: the key is the floor alone. */
     public void testAZoneOfOneOffsetIsTheFloorAlone() {
         InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
