@@ -7470,7 +7470,11 @@ unsafe fn optimize_with(h: *mut Bridge, name: *const c_char, options: &OptimizeO
             Ok(t) => t,
             Err(_) => return 0,
         };
-        match conn.gate(name).tokened(|t| table.optimize(options, t)) {
+        // No token: only the writer compacts, and a merge commits through the
+        // manifest's compare-and-swap like any write. A node another took the
+        // writes over from is still refused, since its table handle keeps the
+        // fence it passed and refuses every commit once a later one exists.
+        match table.optimize(options) {
             Ok(()) => 0,
             Err(OptimizeError::Fenced(_)) => OPTIMIZE_FENCED,
             Err(e) => {
