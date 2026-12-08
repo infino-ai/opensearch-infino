@@ -5,7 +5,11 @@
 # numbers is refused: stock keys a script's values as their text. So is one
 # of strings on one path and of dates on another, and so is a
 # list from a value script beside a field, which stock keys as the list's text,
-# and so are top hits under a level nested under a script returning a list.
+# and so are top hits under a level nested under a script returning a list,
+# and so is a list read with a value_type other than string. Only an entry
+# that is null itself (an ip doc value a document lacks among them) keys the
+# empty string; another doc value a document lacks keys nothing, as the same
+# script returning one value keys nothing, where stock throws.
 
 ---
 setup:
@@ -416,6 +420,182 @@ teardown:
   - match: { aggregations.t.buckets.0.doc_count: 4 }
   - match: { aggregations.t.buckets.1.key: x }
   - match: { aggregations.t.buckets.1.doc_count: 4 }
+
+---
+"Only an entry null itself keys the empty string; another doc value a document lacks keys nothing":
+  # Stock reads an ip field a document lacks as null, which a list keys as the empty string.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  # A long a document lacks: stock throws, the plugin leaves the document out
+  # of every bucket, as it does for the same script returning one value.
+  - do:
+      catch: /A document doesn't have a value for a field/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: "80" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: "80" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].value + ''" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  # An unmapped field: stock throws, the plugin keys nothing.
+  - do:
+      catch: /No field found for \[nofield\] in mapping/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - length: { aggregations.t.buckets: 0 }
+  # A null joined to a string reads "null", as Painless joins it.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+
+---
+"A value a document's list repeats counts the document once in its bucket":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+
+---
+"A script returning a list read with a value_type other than string is refused":
+  # Stock reads the values as numbers and fails on the strings.
+  - do:
+      catch: /Unsupported script value \[1\], expected a number, date, or boolean/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  - do:
+      catch: /returns a list read as value_type \[long\]; a list is served as strings only/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  - do:
+      catch: /returns a list read as value_type \[long\]; a list is served as strings only/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  # With value_type string the values are keyed as text, as with none.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
 
 ---
 "A script returning a list over no hits and over several indices":

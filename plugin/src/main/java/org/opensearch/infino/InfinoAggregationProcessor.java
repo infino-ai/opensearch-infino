@@ -105,6 +105,7 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
@@ -1412,6 +1413,13 @@ public class InfinoAggregationProcessor {
                         // Stock keys a value script's list as its text, one key per field value, not each entry.
                         throw new Unsupported(label + " beside [" + b.field() + "] returns a list; a value script's list is not served");
                     }
+                    ValueType hint = b.userValueTypeHint();
+                    if (sql.type() == SqlType.LIST && hint != null && hint != ValueType.STRING) {
+                        // Stock reads the values as the value_type names (a number for long), not as text.
+                        throw new Unsupported(
+                            label + " returns a list read as value_type [" + hint.getPreferredName() + "]; a list is served as strings only"
+                        );
+                    }
                     Source source = sql.type() == SqlType.LIST ? Source.ofList(sql, label, cols, table) : new Source(sql.expr(), sql.type(), label, null);
                     return withMissing(b, source, now);
                 }
@@ -1554,8 +1562,10 @@ public class InfinoAggregationProcessor {
          * (a {@link SqlType#LIST}): read as a field some document gives
          * several values, under a name of its own ({@link Values#derived}),
          * which no other level shares, even on the same script.
-         * Its values are strings, as stock keys a script's values; a list of
-         * anything else is refused. A script that only ever returns no value
+         * Its values are strings, as stock keys a script's values when no
+         * value_type, or {@code string}, is given; a list of anything else is
+         * refused, as is one read with another value_type
+         * ({@code sourceOf}). A script that only ever returns no value
          * reads as strings.
          */
         static Source ofList(Sql list, String label, Map<String, Column> cols, String table) {

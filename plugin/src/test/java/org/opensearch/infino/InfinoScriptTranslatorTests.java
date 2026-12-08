@@ -6,12 +6,14 @@ package org.opensearch.infino;
 
 import org.opensearch.infino.InfinoAggregationProcessor.Source;
 import org.opensearch.infino.InfinoNative.Column;
+import org.opensearch.infino.InfinoNative.FieldType;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.LinkedHashMap;
@@ -77,11 +79,12 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(SqlType.STRING, pair.element());
         String noQty = sql("doc['qty'].size() == 0").expr();
         String pairText = sql("doc['name'].value + '_' + doc['qty'].value").expr();
-        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(COALESCE(" + pairText + ", '')) END", pair.expr());
+        // A doc value read stays NULL where a document has none: it keys nothing, as one such value keys nothing.
+        assertEquals("CASE WHEN " + noQty + " THEN make_array() ELSE make_array(" + pairText + ") END", pair.expr());
         Sql two = values("doc['qty'].size() == 0 ? [doc['name'].value] : [doc['name'].value, 'x']");
         assertEquals(SqlType.LIST, two.type());
         assertEquals(
-            "CASE WHEN " + noQty + " THEN make_array(COALESCE(\"name\", '')) ELSE make_array(COALESCE(\"name\", ''), 'x') END",
+            "CASE WHEN " + noQty + " THEN make_array(\"name\") ELSE make_array(\"name\", 'x') END",
             two.expr()
         );
         Sql none = values("return [];");
@@ -96,12 +99,75 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
         assertEquals(SqlType.STRING, values("[null]").element());
         // So is a null expression of no known type, a CASE between two nulls.
         Sql nulls = values("def d = doc['qty'].size() == 0 ? null : null; return [d, 'x'];");
-        assertEquals("make_array(COALESCE(CASE WHEN " + noQty + " THEN NULL ELSE NULL END, ''), 'x')", nulls.expr());
+        assertEquals("make_array(CAST(COALESCE(CASE WHEN " + noQty + " THEN NULL ELSE NULL END, '') AS VARCHAR), 'x')", nulls.expr());
         assertEquals(SqlType.STRING, nulls.element());
+        // A missing _source value is null itself, as Painless reads the source.
+        assertEquals("make_array(COALESCE(\"name\", ''))", values("[_source.name]").expr());
         // A list of numbers keeps its nulls; it is refused where it is read.
         assertEquals("make_array(\"qty\", NULL)", values("[doc['qty'].value, null]").expr());
         // One value is read as before.
         assertEquals(sql("doc['qty'].value").expr(), values("doc['qty'].value").expr());
+    }
+
+    /**
+     * Only an entry that is null itself keys the empty string: a null
+     * literal, a missing parameter or _source value, or a variable or a
+     * branch holding one, and an ip doc value a document lacks, which stock
+     * reads as null. Any other doc value a document does not have, an
+     * unmapped field's included, stays NULL and keys nothing, as the same
+     * script returning one value keys nothing; stock throws there. A null
+     * joined to a string reads "null", as Painless joins it.
+     */
+    public void testOnlyAnOwnNullKeysTheEmptyString() {
+        Map<String, Column> withIp = new LinkedHashMap<>(COLS);
+        withIp.put("addr", new Column("addr", "str", false, false).typed(new FieldType(FieldType.IP, 0)));
+        Script ipList = new Script(ScriptType.INLINE, "painless", "[doc['addr'].value, doc['addr'].value + 'z']", Map.of());
+        assertEquals(
+            "make_array(COALESCE(\"addr\", ''), (COALESCE(\"addr\", 'null') || 'z'))",
+            InfinoScriptTranslator.translateValues(ipList, withIp, null, NOW).expr()
+        );
+        assertEquals("make_array(CAST(NULL AS VARCHAR))", values("[doc['nofield'].value]").expr());
+        assertEquals("make_array(\"name\")", values("[doc['name'].value]").expr());
+        assertEquals("make_array((COALESCE(CAST(NULL AS VARCHAR), 'null') || 'z'))", values("[params.missing + 'z']").expr());
+        assertEquals("make_array(('z' || COALESCE(\"name\", 'null')))", values("['z' + _source.name]").expr());
+        assertEquals("make_array((\"name\" || 'z'))", values("[doc['name'].value + 'z']").expr());
+        // The scalar form reads a null joined to a string alike.
+        assertEquals("(COALESCE(CAST(NULL AS VARCHAR), 'null') || 'z')", sql("params.missing + 'z'").expr());
+        // A variable holding a null is null itself; cast to a String it still is.
+        assertEquals("make_array('', 'x')", values("def d = params.missing; return [d, 'x'];").expr());
+        assertEquals("make_array(COALESCE(CAST(NULL AS VARCHAR), ''))", values("[(String) params.missing]").expr());
+        // A branch between a null and a doc value keys '' only where the null branch is taken.
+        String noQty = sql("doc['qty'].size() == 0").expr();
+        assertEquals(
+            "make_array(COALESCE(CASE WHEN "
+                + noQty
+                + " THEN NULL ELSE \"name\" END, CASE WHEN CASE WHEN "
+                + noQty
+                + " THEN TRUE ELSE FALSE END THEN '' END))",
+            values("[doc['qty'].size() == 0 ? null : doc['name'].value]").expr()
+        );
+    }
+
+    /**
+     * A terms script's list is read as text, as stock reads it with no
+     * value_type or {@code string}; with another value_type stock reads
+     * the values as that type, so the list is refused.
+     */
+    public void testAListWithAValueTypeOtherThanStringIsRefused() {
+        TermsAggregationBuilder terms = AggregationBuilders.terms("t").script(new Script("['1', '2']"));
+        InfinoAggregationProcessor.Spec.sourceOf(terms, COLS, "os_logs_0", NOW);
+        InfinoAggregationProcessor.Spec.sourceOf(terms.userValueTypeHint(ValueType.STRING), COLS, "os_logs_0", NOW);
+        for (ValueType type : List.of(ValueType.LONG, ValueType.DOUBLE, ValueType.DATE, ValueType.IP, ValueType.BOOLEAN)) {
+            TermsAggregationBuilder typed = AggregationBuilders.terms("t").script(new Script("['1', '2']")).userValueTypeHint(type);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoAggregationProcessor.Spec.sourceOf(typed, COLS, "os_logs_0", NOW)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("returns a list read as value_type [" + type.getPreferredName() + "]"));
+        }
+        // One value is read as before.
+        TermsAggregationBuilder one = AggregationBuilders.terms("t").script(new Script("'1'")).userValueTypeHint(ValueType.LONG);
+        InfinoAggregationProcessor.Spec.sourceOf(one, COLS, "os_logs_0", NOW);
     }
 
     /**
