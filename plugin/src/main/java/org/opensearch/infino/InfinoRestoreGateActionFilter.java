@@ -1,0 +1,152 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.opensearch.infino;
+
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.action.support.ActionFilter;
+import org.opensearch.action.support.ActionFilterChain;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.tasks.Task;
+import org.opensearch.threadpool.ThreadPool;
+
+import java.util.function.Supplier;
+
+/**
+ * Keeps a client from creating an index over a table the registry is about
+ * to bring back ({@link InfinoRegistry}).
+ *
+ * <p>A node that starts with an empty data directory answers requests before
+ * the elected cluster manager has recreated the indices the registry names.
+ * Meanwhile such an index answers 404, and a write to it would auto-create
+ * it with a mapping of its own over the table that already holds its rows:
+ * the registry's create then finds the index present, and every read of the
+ * index fails, as its mapping does not fit its table. Stock OpenSearch has
+ * no such table, so it has no such window.
+ *
+ * <p>Every index create (an explicit one, and the auto-create of a write or
+ * an update) runs on the elected manager, and is judged there:
+ * <ul>
+ *   <li>before the manager has read the registry, it waits for that read, at
+ *       most {@link #WAIT_FOR_READ}, then is answered 503;</li>
+ *   <li>for a name the restore under way is about to create (an index or one
+ *       of its aliases), it is answered 503 with a {@code Retry-After}
+ *       header, as OpenSearch answers a request the cluster's state is not
+ *       ready for: the client tries again once the index is back, and finds
+ *       it with its own mapping;</li>
+ *   <li>for an index the restore could not create, it is answered 400 naming
+ *       the reason, as its table holds the old index's rows;</li>
+ *   <li>otherwise it goes on as it came.</li>
+ * </ul>
+ * A node with its indices in its data directory finds every registered
+ * index present, so only the short wait for the first read applies.
+ */
+public class InfinoRestoreGateActionFilter implements ActionFilter {
+
+    /** The seconds a create refused while its index is restored is told to wait. */
+    static final int RETRY_AFTER_SECONDS = 5;
+    /**
+     * How long a create waits for the manager's first read of the registry
+     * before it is answered 503: as long as a create waits for a cluster
+     * manager by default.
+     */
+    static final TimeValue WAIT_FOR_READ = TimeValue.timeValueSeconds(30);
+    /** How often a waiting create asks again whether the registry has been read. */
+    static final TimeValue READ_POLL = TimeValue.timeValueMillis(100);
+    /** The wait {@link #judge} uses: {@link #WAIT_FOR_READ}, shorter in tests. */
+    private static volatile TimeValue waitForRead = WAIT_FOR_READ;
+
+    private final Supplier<ClusterService> clusterService;
+
+    public InfinoRestoreGateActionFilter(Supplier<ClusterService> clusterService) {
+        this.clusterService = clusterService;
+    }
+
+    @Override
+    public int order() {
+        // After the security plugin's checks, so a caller who may not create the index is told that first.
+        return Integer.MAX_VALUE;
+    }
+
+    @Override
+    public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+        Task task,
+        String action,
+        Request request,
+        ActionListener<Response> listener,
+        ActionFilterChain<Request, Response> chain
+    ) {
+        if (!(request instanceof CreateIndexRequest create)) {
+            chain.proceed(task, action, request, listener);
+            return;
+        }
+        judge(create, System.nanoTime() + waitForRead.nanos(), listener, () -> chain.proceed(task, action, request, listener));
+    }
+
+    /**
+     * Let {@code create} go on ({@code proceed}), refuse it, or wait and ask
+     * again until {@code deadline} ({@link System#nanoTime}).
+     */
+    private void judge(CreateIndexRequest create, long deadline, ActionListener<?> listener, Runnable proceed) {
+        ClusterService clusters = clusterService.get();
+        if (clusters == null) {
+            proceed.run();
+            return;
+        }
+        ClusterState state = clusters.state();
+        // Only the elected manager restores and judges; another node sends the create on to it.
+        // A name the cluster holds is answered by the create itself, as stock answers it.
+        String name = create.index();
+        if (!state.nodes().isLocalNodeElectedClusterManager() || name == null || state.metadata().getIndicesLookup().containsKey(name)) {
+            proceed.run();
+            return;
+        }
+        switch (InfinoRegistry.admission(create)) {
+            case PASS -> proceed.run();
+            case RESTORING -> listener.onFailure(retryLater("[infino] index [" + name + "] is being restored from the registry; try again shortly"));
+            case UNRESTORED -> listener.onFailure(
+                new IllegalArgumentException(
+                    "[infino] index ["
+                        + name
+                        + "] is not created: the registry holds an index of that name whose table keeps its rows, and it could not be restored ("
+                        + InfinoRegistry.unrestoredReason(name)
+                        + "); restore it with POST "
+                        + InfinoAccount.INDICES_ROUTE
+                        + "?name="
+                        + name
+                )
+            );
+            case WAIT -> {
+                if (System.nanoTime() - deadline >= 0) {
+                    listener.onFailure(retryLater("[infino] the indices are not yet restored from the registry; try again shortly"));
+                    return;
+                }
+                InfinoServices.forkAfter(
+                    ThreadPool.Names.GENERIC,
+                    READ_POLL.nanos(),
+                    listener::onFailure,
+                    () -> judge(create, deadline, listener, proceed)
+                );
+            }
+        }
+    }
+
+    /** A 503 that tells the client to try again in {@link #RETRY_AFTER_SECONDS}. */
+    static InfinoNative.InfinoException retryLater(String message) {
+        InfinoNative.InfinoException refused = new InfinoNative.InfinoException(message, RestStatus.SERVICE_UNAVAILABLE);
+        refused.addHeader(InfinoSearchActionFilter.RETRY_AFTER, String.valueOf(RETRY_AFTER_SECONDS));
+        return refused;
+    }
+
+    /** For tests: how long a create waits for the first read of the registry; {@link #WAIT_FOR_READ} restores it. */
+    static void waitForRead(TimeValue wait) {
+        waitForRead = wait;
+    }
+}

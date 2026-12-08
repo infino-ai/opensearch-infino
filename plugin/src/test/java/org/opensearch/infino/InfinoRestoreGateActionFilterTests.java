@@ -1,0 +1,297 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.opensearch.infino;
+
+import com.sun.jna.Memory;
+import com.sun.jna.Pointer;
+
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
+import org.opensearch.Version;
+import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.test.ClusterServiceUtils;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
+
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * A node that starts with an empty data directory restores its indices from
+ * the registry; until an index is back, a client must not create it (a
+ * write's auto-create, or an explicit create) over the table that already
+ * holds its rows.
+ */
+public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
+
+    /** The registered index, its alias, and its mapping, as the issue's repro has it. */
+    private static final String INDEX = "rb_one";
+    private static final String ALIAS = "rb_alias";
+    private static final String MAPPING = "{\"properties\":{\"w\":{\"type\":\"keyword\"}}}";
+    /** An index the registry does not name. */
+    private static final String OTHER = "not_registered";
+    /** How long a create waits for the first read of the registry in these tests. */
+    private static final TimeValue WAIT_IN_TESTS = TimeValue.timeValueMillis(300);
+    /** How long a test waits for something it expects to happen. */
+    private static final long BUSY_SECONDS = 10;
+
+    private ThreadPool threadPool;
+    private ClusterService clusterService;
+    private StubRegistry bridge;
+    /** The restore's own create requests, each with its listener, unanswered until a test answers it. */
+    private final List<Map.Entry<CreateIndexRequest, ActionListener<Void>>> restoreCreates = new CopyOnWriteArrayList<>();
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        threadPool = new TestThreadPool(getTestName());
+        clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        bridge = new StubRegistry();
+        InfinoServices.bind(clusterService, threadPool);
+        InfinoNative.useLib(bridge.lib());
+        InfinoRegistry.undeclare();
+        InfinoRegistry.unrestore();
+        InfinoRegistry.creator((request, listener) -> restoreCreates.add(Map.entry(request, listener)));
+        InfinoRestoreGateActionFilter.waitForRead(WAIT_IN_TESTS);
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        InfinoRestoreGateActionFilter.waitForRead(InfinoRestoreGateActionFilter.WAIT_FOR_READ);
+        InfinoRegistry.creator(null);
+        InfinoRegistry.unrestore();
+        InfinoServices.bind(null, null);
+        InfinoNative.useLib(null);
+        clusterService.close();
+        terminate(threadPool);
+        super.tearDown();
+    }
+
+    public void testAWriteWhileItsIndexIsRestoredIsRefusedWith503AndRetryAfter() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        InfinoRegistry.rebuild(clusterService.state());
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+
+        // The issue's write: an auto-create of the index, and an explicit create, while it comes back.
+        for (String name : List.of(INDEX, ALIAS)) {
+            Answer answer = create(new CreateIndexRequest(name).cause("auto(bulk api)"));
+            assertFalse(name + " is not created over the table", answer.proceeded);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
+            assertEquals(
+                List.of(String.valueOf(InfinoRestoreGateActionFilter.RETRY_AFTER_SECONDS)),
+                ((OpenSearchException) answer.failure).getHeader(InfinoSearchActionFilter.RETRY_AFTER)
+            );
+        }
+        // An index the registry does not name is created as ever.
+        assertTrue(create(new CreateIndexRequest(OTHER)).proceeded);
+        // The restore's own create goes on, with the registered mapping.
+        CreateIndexRequest own = restoreCreates.get(0).getKey();
+        assertTrue(own.mappings().contains("keyword"));
+        assertTrue(create(own).proceeded);
+
+        // Back: the name is the cluster's again, which answers a create of it as stock does.
+        restoreCreates.get(0).getValue().onResponse(null);
+        assertTrue(create(new CreateIndexRequest(INDEX)).proceeded);
+        assertTrue(create(new CreateIndexRequest(ALIAS)).proceeded);
+    }
+
+    public void testACreateBeforeTheRegistryIsReadWaitsForTheRead() throws Exception {
+        InfinoRestoreGateActionFilter.waitForRead(TimeValue.timeValueSeconds(BUSY_SECONDS));
+        bridge.rows.put(INDEX, registeredRow());
+        Answer early = createAsync(new CreateIndexRequest(INDEX));
+        Answer other = createAsync(new CreateIndexRequest(OTHER));
+        Thread.sleep(WAIT_IN_TESTS.millis());
+        assertFalse(early.done());
+        assertFalse(other.done());
+
+        InfinoRegistry.rebuild(clusterService.state());
+        // Once read, the registered name is refused while it is restored, and any other passes.
+        assertBusy(() -> assertTrue(early.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertFalse(early.proceeded);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(early.failure));
+        assertBusy(() -> assertTrue(other.proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+    }
+
+    public void testACreateThatWaitsTooLongForTheReadIsAnswered503() throws Exception {
+        Answer answer = createAsync(new CreateIndexRequest(OTHER));
+        assertBusy(() -> assertTrue(answer.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertFalse(answer.proceeded);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
+    }
+
+    public void testARegistryThatCannotBeReadIsReadAgainAndCreatesWaitMeanwhile() throws Exception {
+        bridge.failing = true;
+        InfinoRegistry.rebuild(clusterService.state());
+        Answer refused = createAsync(new CreateIndexRequest(OTHER));
+        assertBusy(() -> assertTrue(refused.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(refused.failure));
+
+        bridge.failing = false;
+        // Read again after the first retry delay.
+        assertBusy(() -> assertTrue(create(new CreateIndexRequest(OTHER)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+    }
+
+    public void testAnIndexTheRestoreCouldNotCreateIsRefusedWith400() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        InfinoRegistry.rebuild(clusterService.state());
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        restoreCreates.get(0).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+
+        Answer answer = create(new CreateIndexRequest(INDEX));
+        assertFalse(answer.proceeded);
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(answer.failure));
+        assertTrue(answer.failure.getMessage(), answer.failure.getMessage().contains("mapping cannot be parsed"));
+        assertTrue(answer.failure.getMessage(), answer.failure.getMessage().contains(InfinoAccount.INDICES_ROUTE + "?name=" + INDEX));
+        // The alias is no longer about to be created: a name like any other.
+        assertTrue(create(new CreateIndexRequest(ALIAS)).proceeded);
+    }
+
+    public void testANodeThatKeptItsIndicesRestoresNothingAndHoldsNothingBack() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        ClusterServiceUtils.setState(clusterService, withIndex(clusterService.state(), INDEX));
+        InfinoRegistry.rebuild(clusterService.state());
+        assertBusy(() -> assertTrue(create(new CreateIndexRequest(OTHER)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertTrue(restoreCreates.isEmpty());
+        assertTrue(create(new CreateIndexRequest(INDEX)).proceeded);
+    }
+
+    public void testANodeThatIsNotTheElectedManagerSendsTheCreateOn() throws Exception {
+        DiscoveryNode manager = new DiscoveryNode("other-manager", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNodes nodes = DiscoveryNodes.builder(clusterService.state().nodes()).add(manager).clusterManagerNodeId(manager.getId()).build();
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes).build());
+        // The registry is unread here, and still the create goes on to the manager, which judges it.
+        assertTrue(create(new CreateIndexRequest(INDEX)).proceeded);
+    }
+
+    /** Run {@code request} through the filter on this thread; the registry must have been read, so nothing waits. */
+    private Answer create(CreateIndexRequest request) throws Exception {
+        Answer answer = createAsync(request);
+        assertBusy(() -> assertTrue(answer.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        return answer;
+    }
+
+    private Answer createAsync(CreateIndexRequest request) {
+        Answer answer = new Answer();
+        new InfinoRestoreGateActionFilter(() -> clusterService).apply(
+            null,
+            "indices:admin/create",
+            request,
+            ActionListener.<CreateIndexResponse>wrap(r -> {}, e -> {
+                answer.failure = e;
+                answer.finished.set(true);
+            }),
+            (task, action, req, listener) -> {
+                answer.proceeded = true;
+                answer.finished.set(true);
+            }
+        );
+        return answer;
+    }
+
+    /** What became of a create: passed on, or refused with {@link #failure}. */
+    private static final class Answer {
+        volatile boolean proceeded;
+        volatile Exception failure;
+        final AtomicBoolean finished = new AtomicBoolean();
+
+        boolean done() {
+            return finished.get();
+        }
+    }
+
+    /** The registry row of {@link #INDEX}, as the cluster records it. */
+    private static String registeredRow() {
+        return "{\"name\":\""
+            + INDEX
+            + "\",\"table\":\""
+            + INDEX
+            + "\",\"version\":3,\"settings\":{\"index.number_of_shards\":\"1\",\"index.infino.enabled\":\"true\"},\"mappings\":"
+            + quote(MAPPING)
+            + ",\"aliases\":{\""
+            + ALIAS
+            + "\":{}}}";
+    }
+
+    private static String quote(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    private static ClusterState withIndex(ClusterState state, String name) {
+        IndexMetadata md = IndexMetadata.builder(name)
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, name + "-uuid"))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        return ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(md, false)).build();
+    }
+
+    /** A bridge whose registry table holds {@link #rows} (source by id), and fails every read while {@link #failing}. */
+    private static final class StubRegistry implements InvocationHandler {
+        final Map<String, String> rows = new ConcurrentHashMap<>();
+        volatile boolean failing;
+
+        InfinoLib lib() {
+            return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, this);
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) {
+            switch (method.getName()) {
+                case "infino_open_with":
+                    return new Memory(1);
+                case "infino_ensure_table":
+                    return string("{}");
+                case "infino_sql": {
+                    if (failing) {
+                        return string("{\"error\":\"the service is down\"}");
+                    }
+                    StringBuilder out = new StringBuilder("[");
+                    for (Map.Entry<String, String> row : rows.entrySet()) {
+                        out.append(out.length() > 1 ? "," : "")
+                            .append("{\"")
+                            .append(InfinoQueryTranslator.OSID)
+                            .append("\":")
+                            .append(quote(row.getKey()))
+                            .append(",\"")
+                            .append(InfinoQueryTranslator.SOURCE)
+                            .append("\":")
+                            .append(quote(row.getValue()))
+                            .append('}');
+                    }
+                    return string(out.append(']').toString());
+                }
+                default:
+                    return null; // the frees
+            }
+        }
+
+        private static Pointer string(String s) {
+            byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+            Memory m = new Memory(bytes.length + 1);
+            m.write(0, bytes, 0, bytes.length);
+            m.setByte(bytes.length, (byte) 0);
+            return m;
+        }
+    }
+}

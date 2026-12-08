@@ -33,6 +33,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 /**
  * The indices, kept beside their tables so a fresh cluster gets them back.
@@ -57,6 +59,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * creates every index it names, with the same shape; its table, named by the
  * index, is found by name, so the rows are there before the first request.
  * Cluster state is a cache of this, rebuilt at boot, never the source.
+ * Until an index is back, no client may create it, or one of its aliases,
+ * over its table ({@link InfinoRestoreGateActionFilter}).
  *
  * <p>A default-mode index comes back marked {@link InfinoPlugin#INFINO_REBUILT}:
  * its Lucene skeleton lived on the old node, and the new one starts empty
@@ -162,6 +166,30 @@ final class InfinoRegistry {
     private static final AtomicBoolean settled = new AtomicBoolean();
     /** Whether this node has rebuilt the indices from the registry since it started. */
     private static final AtomicBoolean rebuilt = new AtomicBoolean();
+    /**
+     * Whether this node has read the registry to restore the indices it
+     * names since it started. Until then, the elected manager cannot tell
+     * which names a client must not create ({@link #admission}).
+     */
+    private static final AtomicBoolean restoreRead = new AtomicBoolean();
+    /**
+     * The names a restore under way is about to create, each to its index:
+     * the index's own name and every alias its row gives it. A client that
+     * creates one of them first (a write auto-creating it, or an explicit
+     * create) would put a fresh index, with a mapping of its own, over the
+     * table the registry's index already fills.
+     */
+    private static final Map<String, String> restoring = new ConcurrentHashMap<>();
+    /**
+     * The indices this node's restore could not create while it is the
+     * elected manager, each with why: their tables still hold their rows, so
+     * a client must not create a fresh index of that name over one.
+     */
+    private static final Map<String, String> unrestored = new ConcurrentHashMap<>();
+    /** The create requests a restore sent, which pass {@link #admission} as they are its own. */
+    private static final Set<CreateIndexRequest> ownCreates = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    /** How a restore creates an index: {@link InfinoClient#createIndex}, but in a unit test. */
+    private static volatile BiConsumer<CreateIndexRequest, ActionListener<Void>> creator = InfinoClient::createIndex;
 
     private InfinoRegistry() {}
 
@@ -173,7 +201,13 @@ final class InfinoRegistry {
      */
     static void onClusterChanged(ClusterChangedEvent event) {
         ClusterState state = event.state();
-        if (!state.nodes().isLocalNodeElectedClusterManager() || state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
+        if (!state.nodes().isLocalNodeElectedClusterManager()) {
+            // Only the elected manager judges creates; what this node failed to restore
+            // while it was the manager may be stale by the time it is elected again.
+            unrestored.clear();
+            return;
+        }
+        if (state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
             return;
         }
         ThreadPool threadPool = InfinoServices.threadPool();
@@ -691,8 +725,18 @@ final class InfinoRegistry {
     /** One registered index, what became of it, and why when it failed. */
     record Restored(String name, Outcome outcome, String reason) {}
 
-    /** Create every index the registry names that the cluster lacks, one after another: once per node life, at boot. */
+    /**
+     * Create every index the registry names that the cluster lacks, one after
+     * another: once per node life, at boot. A registry that cannot be read is
+     * read again later ({@link #retryDelay}), as long as this node is the
+     * elected manager: until it is, the manager holds back every index create
+     * ({@link #admission}), and the indices are not back.
+     */
     static void rebuild(ClusterState state) {
+        rebuild(state, 0);
+    }
+
+    private static void rebuild(ClusterState state, int failedBefore) {
         restore(state, null, ActionListener.wrap(restored -> {
             long created = restored.stream().filter(r -> r.outcome() == Outcome.CREATED).count();
             if (created == 0 && restored.stream().noneMatch(r -> r.outcome() == Outcome.FAILED)) {
@@ -700,7 +744,65 @@ final class InfinoRegistry {
             } else {
                 log.info("[infino] rebuilt {} of the {} indices the registry names", created, restored.size());
             }
-        }, e -> log.warn("[infino] the registry could not be read; the indices are not rebuilt", e)));
+        }, e -> {
+            int failed = failedBefore + 1;
+            TimeValue delay = retryDelay(failed);
+            log.warn("[infino] the registry could not be read; the indices are not rebuilt and index creation waits; reading it again in {}", delay, e);
+            ThreadPool threadPool = InfinoServices.threadPool();
+            ClusterService clusterService = InfinoServices.clusterService();
+            if (threadPool == null || clusterService == null) {
+                return;
+            }
+            try {
+                threadPool.schedule(() -> {
+                    if (electedManager()) {
+                        rebuild(clusterService.state(), failed);
+                    }
+                }, delay, ThreadPool.Names.GENERIC);
+            } catch (RuntimeException notScheduled) {
+                log.debug("[infino] the registry read could not be scheduled again", notScheduled);
+            }
+        }));
+    }
+
+    /** What the elected manager does with a client's request to create an index, while the registry's indices come back. */
+    enum Admission {
+        /** Create it: the restore has nothing to say against it. */
+        PASS,
+        /** Wait: this node has not read the registry yet, so it cannot tell whether the name is the registry's. */
+        WAIT,
+        /** Refuse it for now (503): the restore under way is about to create an index or alias of that name. */
+        RESTORING,
+        /** Refuse it (400): the registry names an index of that name that the restore could not create, over a table that holds its rows. */
+        UNRESTORED
+    }
+
+    /**
+     * Whether a client may create the index {@code request} names now, as the
+     * registry's restore sees it. Asked on the elected manager, which every
+     * create reaches ({@link InfinoRestoreGateActionFilter}). A restore's own
+     * create always passes.
+     */
+    static Admission admission(CreateIndexRequest request) {
+        if (ownCreates.contains(request)) {
+            return Admission.PASS;
+        }
+        if (!restoreRead.get()) {
+            return Admission.WAIT;
+        }
+        String name = request.index();
+        if (restoring.containsKey(name)) {
+            return Admission.RESTORING;
+        }
+        if (unrestored.containsKey(name)) {
+            return Admission.UNRESTORED;
+        }
+        return Admission.PASS;
+    }
+
+    /** Why the restore could not create {@code name}, or null when it did or never tried. */
+    static String unrestoredReason(String name) {
+        return unrestored.get(name);
     }
 
     /**
@@ -728,6 +830,7 @@ final class InfinoRegistry {
                 continue;
             }
             if (state.metadata().hasIndex(name) || state.metadata().hasAlias(name)) {
+                unrestored.remove(name);
                 restored.add(new Restored(name, Outcome.PRESENT, null));
                 continue;
             }
@@ -736,10 +839,39 @@ final class InfinoRegistry {
                 missing.add(new Pending(requestOf(name, row, InfinoServices.indexScopedSettings(), leftOut), leftOut));
             } catch (Exception e) {
                 log.warn("[infino] index {} could not be rebuilt from its registry row", name, e);
-                restored.add(new Restored(name, Outcome.FAILED, "its registry row is not a create request: " + e.getMessage()));
+                String reason = "its registry row is not a create request: " + e.getMessage();
+                unrestoredIfManager(name, reason);
+                restored.add(new Restored(name, Outcome.FAILED, reason));
             }
         }
+        // The names about to be created are held back from clients before this node counts the
+        // registry as read: a create judged in between would otherwise pass.
+        for (Pending p : missing) {
+            restoring.put(p.request().index(), p.request().index());
+            for (Alias alias : p.request().aliases()) {
+                restoring.put(alias.name(), p.request().index());
+            }
+        }
+        if (only == null) {
+            restoreRead.set(true);
+        }
         createNext(missing, 0, restored, () -> listener.onResponse(List.copyOf(restored)));
+    }
+
+    /** Note that {@code name} could not be restored, for {@link #admission}, if this node is the elected manager that judges creates. */
+    private static void unrestoredIfManager(String name, String reason) {
+        if (electedManager()) {
+            unrestored.put(name, reason);
+        }
+    }
+
+    /** {@code request}'s index is created or failed: its names are no longer held back as about to be created. */
+    private static void doneRestoring(CreateIndexRequest request) {
+        String index = request.index();
+        restoring.remove(index, index);
+        for (Alias alias : request.aliases()) {
+            restoring.remove(alias.name(), index);
+        }
     }
 
     /** An index to create, and the settings of its row the cluster does not know, left out of its request. */
@@ -770,7 +902,11 @@ final class InfinoRegistry {
         }
         CreateIndexRequest request = pending.get(at).request();
         List<String> leftOut = pending.get(at).leftOut();
-        InfinoClient.createIndex(request, ActionListener.wrap(created -> {
+        ownCreates.add(request);
+        ActionListener<Void> answered = ActionListener.wrap(created -> {
+            ownCreates.remove(request);
+            unrestored.remove(request.index());
+            doneRestoring(request);
             String note = leftOut.isEmpty() ? null : "created without the settings this cluster does not know: " + String.join(", ", leftOut);
             if (note != null) {
                 log.warn("[infino] index {} was {}", request.index(), note);
@@ -778,10 +914,19 @@ final class InfinoRegistry {
             restored.add(new Restored(request.index(), Outcome.CREATED, note));
             createNext(pending, at + 1, restored, done);
         }, e -> {
+            ownCreates.remove(request);
             log.warn("[infino] index {} could not be rebuilt", request.index(), e);
+            // Noted before its names are let go, so a client's create never finds it neither restoring nor refused.
+            unrestoredIfManager(request.index(), e.getMessage());
+            doneRestoring(request);
             restored.add(new Restored(request.index(), Outcome.FAILED, e.getMessage()));
             createNext(pending, at + 1, restored, done);
-        }));
+        });
+        try {
+            creator.accept(request, answered);
+        } catch (RuntimeException e) {
+            answered.onFailure(e);
+        }
     }
 
     /**
@@ -835,6 +980,20 @@ final class InfinoRegistry {
     /** For tests: the longest a stop waits for the registry write; {@link #STOP_WAIT} restores it. */
     static void stopWait(TimeValue wait) {
         stopWait = wait;
+    }
+
+    /** For tests: how a restore creates an index; null restores {@link InfinoClient#createIndex}. */
+    static void creator(BiConsumer<CreateIndexRequest, ActionListener<Void>> create) {
+        creator = create == null ? InfinoClient::createIndex : create;
+    }
+
+    /** For tests: the restore's state as on a node that has just started, before it has read the registry. */
+    static void unrestore() {
+        rebuilt.set(false);
+        restoreRead.set(false);
+        restoring.clear();
+        unrestored.clear();
+        ownCreates.clear();
     }
 
     /** For tests: the next call declares the registry table again, as on a node that has just started. */
