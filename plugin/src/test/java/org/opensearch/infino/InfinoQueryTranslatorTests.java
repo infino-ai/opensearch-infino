@@ -2694,6 +2694,55 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertSameTranslation(QueryBuilders.queryStringQuery("disk\\ full").defaultField("message"), simple("disk full").flags(SimpleQueryStringFlag.OR));
     }
 
+    /**
+     * A simple_query_string clause with no word in it is dropped only when
+     * every field it reaches is a text field. Stock reads it on a keyword
+     * field with that field's analyzer, which keeps the whole value.
+     */
+    public void testSimpleQueryStringKeepsWordlessClausesOnKeywordFields() {
+        assertEquals(translate(QueryBuilders.termQuery("level", "#")).where(), translate(onLevel("#")).where());
+        assertEquals(translate(QueryBuilders.termQuery("level", "/")).where(), translate(onLevel("/")).where());
+        // On a text field alone it still matches nothing.
+        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("#")).where());
+        // Over a text and a keyword field, # stays a required clause on the keyword one.
+        String both = translate(QueryBuilders.simpleQueryStringQuery("disk + #").field("message").field("level").defaultOperator(Operator.AND)).where();
+        assertTrue(both, both.contains("\"level\" = '#'"));
+        // On the text field alone, # is dropped and disk is all that is left.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk + #").defaultOperator(Operator.AND)
+        );
+    }
+
+    /**
+     * A simple_query_string prefix is its text taken literally: simple
+     * syntax has no ? operator, and an escaped star is a star.
+     */
+    public void testSimpleQueryStringPrefixIsLiteral() {
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a?b")).where(), translate(onLevel("a?b*")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a*b")).where(), translate(onLevel("a\\*b*")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a\\b")).where(), translate(onLevel("a\\\\b*")).where());
+        assertEquals("regexp_like(\"message\", '\\bdis\\?[^\\s]*', 'i')", translate(simple("dis?*")).where());
+        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(simple("dis*")).where());
+    }
+
+    /**
+     * A blank simple_query_string matches nothing, and its *:* is the
+     * prefix *: on each field, as stock reads them. A lone * matches every
+     * document in both.
+     */
+    public void testSimpleQueryStringBlankMatchesNothing() {
+        assertEquals("1=0", translate(simple("")).where());
+        assertEquals("1=0", translate(simple("   ")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "*:")).where(), translate(onLevel("*:*")).where());
+        assertEquals("1=1", translate(simple("*")).where());
+        assertEquals("1=1", translate(QueryBuilders.queryStringQuery("*:*").defaultField("message")).where());
+    }
+
+    private static SimpleQueryStringBuilder onLevel(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("level");
+    }
+
     private static SimpleQueryStringBuilder simple(String q) {
         return QueryBuilders.simpleQueryStringQuery(q).field("message");
     }

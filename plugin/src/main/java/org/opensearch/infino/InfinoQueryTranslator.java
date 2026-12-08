@@ -4147,8 +4147,13 @@ final class InfinoQueryTranslator {
         ZoneId zone
     ) {
         String q = query == null ? "" : query.trim();
-        if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
+        if ("*".equals(q) || (!simple && (q.isEmpty() || "*:*".equals(q)))) {
             return ALL;
+        }
+        if (q.isEmpty()) {
+            // A blank simple_query_string has no clause, and stock matches nothing;
+            // its *:* is the prefix *: on each field, as the simple parser reads it.
+            return NONE;
         }
         List<String> named = namedFields(fields, defaultField);
         boolean was = lenient;
@@ -4195,14 +4200,17 @@ final class InfinoQueryTranslator {
         }
         // Only where the hits rank, and not under minimum_should_match: stock
         // counts a run over several fields as one clause, matching fields or not.
+        // Which clauses a simple string drops is set by every field it reaches,
+        // before the fields that match no row are left out below.
+        boolean textOnly = textOnly(fields);
         List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
-            ? liveTargets(parsed(q, op, runs, simple).node(), fields, q, op)
+            ? liveTargets(parsed(q, op, runs, simple, textOnly).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
             runs = !simple && joinsRuns(q, op, targets);
         }
         searched = targets;
-        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple);
+        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple, textOnly);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
@@ -4242,12 +4250,31 @@ final class InfinoQueryTranslator {
 
     /**
      * The tree of query string {@code q}: a simple_query_string's in its own
-     * syntax, with the operators {@link #simpleFlags} turns on; a
-     * query_string's in Lucene's classic syntax, each run one term with
-     * {@code runs}.
+     * syntax, with the operators {@link #simpleFlags} turns on, a clause
+     * with no word dropped when {@code textOnly}; a query_string's in
+     * Lucene's classic syntax, each run one term with {@code runs}.
      */
-    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple) {
-        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags) : InfinoLuceneQuery.parseTop(q, op, runs);
+    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple, boolean textOnly) {
+        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags, textOnly) : InfinoLuceneQuery.parseTop(q, op, runs);
+    }
+
+    /**
+     * Whether every one of {@code fields} reads a query's text with the
+     * standard analyzer: a text column, or a name the table has no column
+     * of (it adds nothing). A keyword, number, date or boolean column reads
+     * the text whole, and so does {@code _index}.
+     */
+    private boolean textOnly(List<String> fields) {
+        for (String f : fields) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                return false;
+            }
+            Column c = column(f);
+            if (c != null && !c.fts()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -5030,24 +5057,24 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
-                    c -> like(c, wildcardToLike(w.pattern())),
+                    c -> wildcardOnText(c, w),
+                    c -> like(c, wildcardLike(w)),
                     "the wildcard [" + w.pattern() + "]",
-                    () -> indexMatches(w.pattern(), false)
+                    () -> wildcardOnIndex(w)
                 );
             }
             if (InfinoIndexField.NAME.equals(w.field())) {
-                return indexMatches(w.pattern(), false);
+                return wildcardOnIndex(w);
             }
             Column c = column(w.field());
             if (c == null) {
                 return NONE;
             }
             if (c.fts()) {
-                return termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*"));
+                return wildcardOnText(c, w);
             }
             // Any of the field's values, its list column's too, as a wildcard query reads them.
-            return like(c, wildcardToLike(w.pattern()));
+            return like(c, wildcardLike(w));
         }
         if (n instanceof Regex r) {
             if (r.field() == null) {
@@ -5251,6 +5278,40 @@ final class InfinoQueryTranslator {
     private String wholeValueMatches(Column c, String pattern) {
         String anchored = literal("^(?:" + pattern + ")$");
         return anyValue(c, v -> "regexp_like(" + v + ", " + anchored + ")");
+    }
+
+    /** A query string's wildcard on a text column: a pattern on its terms, a backslash escaping where the node says so. */
+    private String wildcardOnText(Column c, Wildcard w) {
+        return termPattern(c, wildcardToRegex(w.pattern(), w.escapes()), openEnd(w));
+    }
+
+    /** A query string's wildcard as a LIKE pattern on a column that keeps its values whole. */
+    private static String wildcardLike(Wildcard w) {
+        return w.escapes() ? escapedWildcardToLike(w.pattern()) : wildcardToLike(w.pattern());
+    }
+
+    /**
+     * A query string's wildcard on {@code _index}. An escaped character is a
+     * backslash, star or question mark, which no index name may hold.
+     */
+    private String wildcardOnIndex(Wildcard w) {
+        return w.escapes() && w.pattern().indexOf('\\') >= 0 ? NONE : indexMatches(w.pattern(), false);
+    }
+
+    /** Whether a wildcard ends with a star that is not escaped, so its last term may run on. */
+    private static boolean openEnd(Wildcard w) {
+        String p = w.pattern();
+        if (!p.endsWith("*")) {
+            return false;
+        }
+        if (!w.escapes()) {
+            return true;
+        }
+        int slashes = 0;
+        for (int i = p.length() - 2; i >= 0 && p.charAt(i) == '\\'; i--) {
+            slashes++;
+        }
+        return slashes % 2 == 0;
     }
 
     /** A Lucene wildcard as a regular expression: {@code *} any run within a term, {@code ?} one character, the rest literal. */

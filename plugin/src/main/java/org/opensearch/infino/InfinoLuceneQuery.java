@@ -69,8 +69,16 @@ final class InfinoLuceneQuery {
         }
     }
 
-    /** A term with {@code *} or {@code ?} in it. */
-    record Wildcard(String field, String pattern) implements Node {}
+    /**
+     * A term with {@code *} or {@code ?} in it. With {@code escapes}, a
+     * backslash makes the character after it literal, as a wildcard query
+     * reads it: a simple_query_string's prefix is written that way.
+     */
+    record Wildcard(String field, String pattern, boolean escapes) implements Node {
+        Wildcard(String field, String pattern) {
+            this(field, pattern, false);
+        }
+    }
 
     /** A {@code /pattern/}. */
     record Regex(String field, String pattern) implements Node {}
@@ -167,12 +175,17 @@ final class InfinoLuceneQuery {
      * there are no field prefixes or ranges. {@code +} and {@code |} join
      * the clauses on either side (the default operator joins the rest), each
      * operator taking over the clauses before it, and {@code -x} is the
-     * documents without x: under OR, {@code a -b} is a, or not b. A clause
-     * whose text the standard analyzer makes no word of adds nothing, as
-     * stock drops it; a query with no clause left matches nothing.
+     * documents without x: under OR, {@code a -b} is a, or not b. With
+     * {@code textOnly} (every field the query reaches is a text field), a
+     * clause whose text the standard analyzer makes no word of adds
+     * nothing, as stock drops it; a query with no clause left matches
+     * nothing. Beside a keyword field such a clause stays: stock reads it
+     * there with that field's analyzer, which keeps the whole value. A
+     * prefix ({@code dis*}) is its text taken literally: simple syntax has
+     * no {@code ?} operator, and an escaped star is a star.
      */
-    static Parsed parseSimple(String query, Operator op, int flags) {
-        return new Parsed(simpleNode(new SimpleTree(flags, op).parse(query)), false);
+    static Parsed parseSimple(String query, Operator op, int flags, boolean textOnly) {
+        return new Parsed(simpleNode(new SimpleTree(flags, op, textOnly).parse(query)), false);
     }
 
     /** The field name the simple parser is given; the leaves it makes name no field of their own. */
@@ -186,30 +199,52 @@ final class InfinoLuceneQuery {
 
     /** Lucene's simple parser, its leaves made into this tree's nodes rather than Lucene queries. */
     private static final class SimpleTree extends SimpleQueryParser {
-        SimpleTree(int flags, Operator op) {
+        /** Whether every field the query reaches is a text field, so that a clause with no word is dropped. */
+        private final boolean textOnly;
+
+        SimpleTree(int flags, Operator op, boolean textOnly) {
             super(STANDARD, Map.of(SIMPLE_FIELD, 1f), flags);
+            this.textOnly = textOnly;
             setDefaultOperator(op == Operator.AND ? BooleanClause.Occur.MUST : BooleanClause.Occur.SHOULD);
         }
 
         @Override
         protected Query newDefaultQuery(String text) {
-            return hasWord(text) ? new Leaf(new Term(null, text, false, 0, 0)) : null;
+            return kept(text) ? new Leaf(new Term(null, text, false, 0, 0)) : null;
         }
 
         @Override
         protected Query newFuzzyQuery(String text, int fuzziness) {
-            return hasWord(text) ? new Leaf(new Term(null, text, false, 0, fuzziness)) : null;
+            return kept(text) ? new Leaf(new Term(null, text, false, 0, fuzziness)) : null;
         }
 
         @Override
         protected Query newPhraseQuery(String text, int slop) {
-            return hasWord(text) ? new Leaf(new Term(null, text, true, slop, 0)) : null;
+            return kept(text) ? new Leaf(new Term(null, text, true, slop, 0)) : null;
         }
 
         @Override
         protected Query newPrefixQuery(String text) {
-            return new Leaf(new Wildcard(null, text + "*"));
+            return new Leaf(new Wildcard(null, escapeWildcard(text) + "*", true));
         }
+
+        /** Whether a clause of {@code text} stays: on text fields alone, only when it has a word. */
+        private boolean kept(String text) {
+            return !textOnly || hasWord(text);
+        }
+    }
+
+    /** {@code text} as a wildcard pattern that matches it literally: each backslash, star and question mark escaped. */
+    private static String escapeWildcard(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 1);
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '\\' || ch == '*' || ch == '?') {
+                out.append('\\');
+            }
+            out.append(ch);
+        }
+        return out.toString();
     }
 
     /** Whether the standard analyzer makes a word of {@code text}. */
@@ -730,7 +765,7 @@ final class InfinoLuceneQuery {
                 return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy(), t.run());
             }
             if (n instanceof Wildcard w) {
-                return new Wildcard(field, w.pattern());
+                return new Wildcard(field, w.pattern(), w.escapes());
             }
             if (n instanceof Regex r) {
                 return new Regex(field, r.pattern());
