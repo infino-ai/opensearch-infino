@@ -2243,7 +2243,7 @@ final class InfinoQueryTranslator {
             // On a text column a prefix is a term's prefix; on an exact column the value's.
             Column c = column(p.fieldName());
             if (c != null && c.fts()) {
-                return termPattern(c, wildcardToRegex(p.value()), true);
+                return unanalyzedTermPattern(c, p.value(), wildcardToRegex(p.value()), true, p.caseInsensitive());
             }
             if (p.caseInsensitive() && c != null) {
                 return caselessLike(caseless(c, "prefix"), escapeLike(p.value()) + "%");
@@ -2253,7 +2253,8 @@ final class InfinoQueryTranslator {
         if (qb instanceof WildcardQueryBuilder w) {
             Column c = column(w.fieldName());
             if (c != null && c.fts()) {
-                return termPattern(c, wildcardToRegex(w.value(), true), w.value().endsWith("*") && !w.value().endsWith("\\*"));
+                boolean openEnd = w.value().endsWith("*") && !w.value().endsWith("\\*");
+                return unanalyzedTermPattern(c, w.value(), wildcardToRegex(w.value(), true), openEnd, w.caseInsensitive());
             }
             // A backslash escapes the character after it, as Lucene's wildcard reads it.
             String pattern = escapedWildcardToLike(w.value());
@@ -5187,6 +5188,22 @@ final class InfinoQueryTranslator {
      */
     private static String termPattern(Column c, String regex, boolean openEnd) {
         return termPattern(quoteIdent(c.name()), regex, openEnd);
+    }
+
+    /**
+     * {@link #termPattern(Column, String, boolean)} for a prefix or wildcard
+     * query on a text column, whose {@code value} stock does not analyze: it
+     * is matched as written against the indexed terms, which the analyzer
+     * has lowercased. A letter that lowercasing changes is in no term, so
+     * such a value matches nothing, unless the query sets
+     * {@code case_insensitive}. A query_string pattern is not read here:
+     * stock lowercases it first.
+     */
+    private static String unanalyzedTermPattern(Column c, String value, String regex, boolean openEnd, boolean caseInsensitive) {
+        if (!caseInsensitive && value.codePoints().anyMatch(cp -> Character.toLowerCase(cp) != cp)) {
+            return NONE;
+        }
+        return termPattern(c, regex, openEnd);
     }
 
     /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */

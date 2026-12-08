@@ -2629,6 +2629,20 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
     }
 
+    /**
+     * Stock does not analyze a prefix or wildcard query, and a text column's
+     * terms are lowercase: an uppercase letter matches no term (#424), unless
+     * the query asks to ignore case. A query_string pattern is lowercased by
+     * stock first, so it still ignores case.
+     */
+    public void testPatternsOnTextColumnsKeepCase() {
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "Dis")).where());
+        assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "d?SK")).where());
+        assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
+        assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
+        assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+    }
+
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {
         assertEquals("1=0", translate(QueryBuilders.termQuery("nope", 1)).where());
         assertNull(translate(QueryBuilders.fuzzyQuery("message", "dsk")));
