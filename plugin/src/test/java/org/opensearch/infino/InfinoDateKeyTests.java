@@ -190,6 +190,90 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         assertFalse(london, london.contains("INTERVAL '1 millisecond'"));
     }
 
+    /**
+     * Around each clock change in the request's span, a calendar hour takes
+     * stock's own key, minute by minute for three hours on each side: where
+     * the clocks skip a whole hour from 02:45 (Pacific/Chatham, both ways),
+     * from 00:01 (America/St_Johns before 2011), and by half an hour with an
+     * offset (Australia/Lord_Howe). Truncating local time gives another key
+     * there: in Chatham's spring change 03:45 local truncates to 04:00,
+     * where stock's key is 02:00 in the offset before it.
+     */
+    public void testAnHourNearAChangeTakesStocksKey() {
+        String[][] changes = {
+            { "Pacific/Chatham", "2026-09-26T14:00:00Z" },
+            { "Pacific/Chatham", "2026-04-04T14:00:00Z" },
+            { "America/St_Johns", "2010-03-14T03:31:00Z" },
+            { "America/St_Johns", "2010-11-07T02:31:00Z" },
+            { "Australia/Lord_Howe", "2026-10-03T15:30:00Z" },
+            { "Australia/Lord_Howe", "2026-04-04T15:00:00Z" } };
+        long[] offsets = { 0, HOUR / 4, -HOUR / 4, HOUR / 2 };
+        for (String[] change : changes) {
+            ZoneId tz = ZoneId.of(change[0]);
+            // The change as this JVM's zone data has it: the instants above only place the window.
+            long at = tz.getRules().nextTransition(Instant.parse(change[1]).minusSeconds(24 * 3600)).getInstant().toEpochMilli();
+            for (long offset : offsets) {
+                DateIntervalWrapper wrapper = new DateIntervalWrapper();
+                wrapper.calendarInterval(DateHistogramInterval.HOUR);
+                Rounding rounding = wrapper.createRounding(tz, offset);
+                Rounding.Prepared stock = rounding.prepare(at - 50 * HOUR, at + 50 * HOUR);
+                List<InfinoAggregationProcessor.Grouped.Exact> exact = InfinoAggregationProcessor.Grouped.exactNear(
+                    InfinoAggregationProcessor.Grouped.steady(tz, at - 48 * HOUR, at + 48 * HOUR),
+                    rounding,
+                    HOUR,
+                    offset
+                );
+                for (int i = 1; i < exact.size(); i++) {
+                    assertEquals("the runs follow one another", exact.get(i - 1).to() + 1, exact.get(i).from());
+                }
+                for (long u = at - HOUR - Math.abs(offset); u <= at + 2 * HOUR + Math.abs(offset); u += 60_000L) {
+                    String what = change[0] + " " + Instant.ofEpochMilli(u) + " offset " + offset;
+                    InfinoAggregationProcessor.Grouped.Exact in = null;
+                    for (InfinoAggregationProcessor.Grouped.Exact e : exact) {
+                        if (u >= e.from() && u <= e.to()) {
+                            in = e;
+                        }
+                    }
+                    assertNotNull(what + " takes a key spelled out", in);
+                    assertEquals(what, stock.round(u), in.key());
+                }
+            }
+        }
+        // Chatham's spring change: 14:05Z (03:50 local, +13:45) is in 02:00 +12:45 (13:15Z), as stock has it.
+        ZoneId chatham = ZoneId.of("Pacific/Chatham");
+        long from = Instant.parse("2026-09-26T00:00:00Z").toEpochMilli();
+        long to = Instant.parse("2026-09-28T00:00:00Z").toEpochMilli();
+        InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
+        String hour = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, chatham, null, DateHistogramInterval.HOUR, 0, from, to).keyExpr();
+        long change = chatham.getRules().nextTransition(Instant.ofEpochMilli(from)).getInstant().toEpochMilli();
+        // 13:15Z to the end of 14:14Z (02:00 to 02:45 +12:45, then 03:45 to 03:59 +13:45) is one bucket, keyed 13:15Z.
+        long key = Instant.parse("2026-09-26T13:15:00Z").toEpochMilli();
+        long last = change + HOUR / 4 - 1;
+        assertTrue(hour, hour.contains(" BETWEEN " + key + " AND " + last + " THEN arrow_cast(" + key + ", "));
+        // A day is truncated as before.
+        String day = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, chatham, null, DateHistogramInterval.DAY, 0, from, to).keyExpr();
+        assertFalse(day, day.contains(" BETWEEN " + change + " AND "));
+    }
+
+    /**
+     * With an offset, a calendar hour truncated into a skipped part of an
+     * hour is moved out of it too, as stock's offset rounding rounds the date
+     * less the offset; with no span to spell keys out over, that is how
+     * Australia/Lord_Howe gets stock's key.
+     */
+    public void testAnHourWithAnOffsetIsMovedOutOfAPartHourGap() {
+        InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
+        String lordHowe = "'Timestamp(Millisecond, Some(\"Australia/Lord_Howe\"))'";
+        String trunc = "date_trunc('hour', arrow_cast(" + AS_UTC + ", " + lordHowe + ") - INTERVAL '900000 milliseconds')";
+        String hour = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, ZoneId.of("Australia/Lord_Howe"), null, DateHistogramInterval.HOUR, HOUR / 4)
+            .keyExpr();
+        assertEquals("(" + InfinoAggregationProcessor.Grouped.outOfGap(trunc) + " + INTERVAL '900000 milliseconds')", hour);
+        // Zones that skip whole hours only, from a time off the hour, are not read row by row.
+        for (String whole : List.of("Pacific/Chatham", "America/St_Johns", "America/Goose_Bay", "America/Moncton", "Asia/Gaza", "Asia/Hebron")) {
+            assertFalse(whole, InfinoAggregationProcessor.Grouped.partHourGaps(ZoneId.of(whole)));
+        }
+    }
+
     /** A zone that is an offset and nothing else has no dates to send through a zone: the key is the floor alone. */
     public void testAZoneOfOneOffsetIsTheFloorAlone() {
         InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
