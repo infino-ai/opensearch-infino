@@ -180,13 +180,13 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
      * past it, it fails with stock's own error, which stock's reduce raises
      * for all of the level's buckets at once: they are counted in the engine,
      * with no rows read. A group missing its key is no bucket and is left out:
-     * dropped from the groups read, which carry no condition on their keys,
-     * and only past the limit read again without it.
+     * it sorts after every bucket, so one read tells whether the buckets
+     * pass the limit, with no second read.
      */
     public void testAHistogramPastMaxBucketsFailsWithStocksErrorWithoutReadingMore() {
         List<String> statements = new ArrayList<>();
         AtomicInteger groups = new AtomicInteger();
-        // A group with no key, returned after the keyed ones (nulls sort last) by a read without the condition.
+        // A group with no key, which the engine returns after the keyed ones (the order's flag).
         AtomicBoolean keyless = new AtomicBoolean();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
@@ -203,17 +203,19 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 for (int i = 0; i < keyed; i++) {
                     rows.append(i == 0 ? "" : ",").append("{\"k0\":").append(i).append(",\"doc_count\":1}");
                 }
-                if (keyless.get() && keyed < limit && statement.contains("IS NOT NULL") == false) {
+                if (keyless.get() && keyed < limit) {
                     rows.append(keyed == 0 ? "" : ",").append("{\"k0\":null,\"doc_count\":7}");
                 }
                 yield string(rows.append("]").toString());
             }
             default -> null;
         }));
+        String read = "SELECT * FROM (SELECT g) t ORDER BY (k0 IS NULL), k0 LIMIT 4";
+        String count = "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL";
         try {
             groups.set(3);
             assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
-            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
+            assertEquals(List.of(read), statements);
             // Under the limit, a group missing its key is dropped from the one read.
             groups.set(2);
             keyless.set(true);
@@ -221,19 +223,31 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
             List<Map<String, Object>> rows = InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3);
             assertEquals(2, rows.size());
             assertTrue(rows.stream().allMatch(row -> row.get("k0") != null));
-            assertEquals(List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4"), statements);
-            // Reaching the limit with it, the groups are read again without it.
+            assertEquals(List.of(read), statements);
+            // At the limit with it: the read is full, its last group has no key, so every bucket is in it.
             groups.set(3);
             statements.clear();
-            assertEquals(3, InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3).size());
-            assertEquals(
-                List.of("SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4", "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4"),
-                statements
+            rows = InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3);
+            assertEquals(3, rows.size());
+            assertTrue(rows.stream().allMatch(row -> row.get("k0") != null));
+            assertEquals(List.of(read), statements);
+            // One past it: every group read has its key, so the buckets pass the limit.
+            groups.set(4);
+            statements.clear();
+            MultiBucketConsumerService.TooManyBucketsException e = expectThrows(
+                MultiBucketConsumerService.TooManyBucketsException.class,
+                () -> InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3)
             );
+            assertEquals(
+                "Trying to create too many buckets. Must be less than or equal to: [3] but was [4]. "
+                    + "This limit can be set by changing the [search.max_buckets] cluster level setting.",
+                e.getMessage()
+            );
+            assertEquals(List.of(read, count), statements);
             keyless.set(false);
             groups.set(50_000_000);
             statements.clear();
-            MultiBucketConsumerService.TooManyBucketsException e = expectThrows(
+            e = expectThrows(
                 MultiBucketConsumerService.TooManyBucketsException.class,
                 () -> InfinoAggregationProcessor.boundedByMaxBuckets("SELECT g", List.of("k0"), 3)
             );
@@ -243,17 +257,68 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 e.getMessage()
             );
             assertEquals(3, e.getMaxBuckets());
-            assertEquals(
-                List.of(
-                    "SELECT * FROM (SELECT g) t ORDER BY k0 LIMIT 4",
-                    "SELECT * FROM (SELECT g) t WHERE k0 IS NOT NULL ORDER BY k0 LIMIT 4",
-                    "SELECT COUNT(*) AS n FROM (SELECT g) t WHERE k0 IS NOT NULL"
-                ),
-                statements
-            );
+            assertEquals(List.of(read, count), statements);
         } finally {
             InfinoNative.useLib(null);
         }
+    }
+
+    /**
+     * The same rule over the real engine: groups missing a key sort after
+     * every bucket, for one key and under a parent, where a group missing
+     * only the second key, (0, NULL), would sort before (1, 0) by the keys
+     * alone. With exactly the limit of buckets and such groups, the buckets
+     * are served; with one more, stock's error names them all.
+     */
+    public void testGroupsMissingAKeySortLastOverTheEngine() {
+        String table = "max_buckets_nulls";
+        InfinoNative.useLib(null);
+        InfinoNative.readWindow(TimeValue.ZERO);
+        try {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"a\":{\"type\":\"long\"},\"b\":{\"type\":\"long\"}}}");
+            // Groups of (a, b): (0, 0), (0, NULL), (1, 0), (2, 0), (NULL, NULL).
+            String[] sources = { "{\"a\":0,\"b\":0}", "{\"a\":0}", "{\"a\":1,\"b\":0}", "{\"a\":2,\"b\":0}", "{}" };
+            String[] ids = { "1", "2", "3", "4", "5" };
+            assertEquals(ids.length, InfinoNative.indexBatch(table, ids, sources, ids.length).ok());
+            String from = InfinoQueryTranslator.quoteIdent(table);
+            String one = "SELECT \"a\" AS k0, COUNT(*) AS doc_count FROM " + from + " GROUP BY \"a\"";
+            String two = "SELECT \"a\" AS k0, \"b\" AS k1, COUNT(*) AS doc_count FROM " + from + " GROUP BY \"a\", \"b\"";
+            // One key: three buckets and a group missing it.
+            assertEquals(List.of(0L, 1L, 2L), keys(InfinoAggregationProcessor.boundedByMaxBuckets(one, List.of("k0"), 3), "k0"));
+            assertEquals(
+                "Trying to create too many buckets. Must be less than or equal to: [2] but was [3]. "
+                    + "This limit can be set by changing the [search.max_buckets] cluster level setting.",
+                expectThrows(
+                    MultiBucketConsumerService.TooManyBucketsException.class,
+                    () -> InfinoAggregationProcessor.boundedByMaxBuckets(one, List.of("k0"), 2)
+                ).getMessage()
+            );
+            // Two keys: three buckets and two groups missing one.
+            List<Map<String, Object>> rows = InfinoAggregationProcessor.boundedByMaxBuckets(two, List.of("k0", "k1"), 3);
+            assertEquals(List.of(0L, 1L, 2L), keys(rows, "k0"));
+            assertEquals(List.of(0L, 0L, 0L), keys(rows, "k1"));
+            assertEquals(
+                "Trying to create too many buckets. Must be less than or equal to: [2] but was [3]. "
+                    + "This limit can be set by changing the [search.max_buckets] cluster level setting.",
+                expectThrows(
+                    MultiBucketConsumerService.TooManyBucketsException.class,
+                    () -> InfinoAggregationProcessor.boundedByMaxBuckets(two, List.of("k0", "k1"), 2)
+                ).getMessage()
+            );
+        } finally {
+            InfinoNative.dropTable(table);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+        }
+    }
+
+    /** Each row's {@code alias}, as a long. */
+    private static List<Long> keys(List<Map<String, Object>> rows, String alias) {
+        List<Long> keys = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            keys.add(((Number) row.get(alias)).longValue());
+        }
+        return keys;
     }
 
     private static Pointer string(String s) {

@@ -5063,42 +5063,45 @@ public class InfinoAggregationProcessor {
      * of the level at once, so the groups are counted in the engine first,
      * one count and no rows.
      *
-     * <p>The groups are read first with no condition on their keys, and
-     * those missing one dropped here: a condition on a grouped statement's
-     * keys is moved under its GROUP BY, where each row's key is computed a
-     * second time, and a date key costs more than the grouping itself (a
-     * minute histogram over 19M rows read in 87 ms rather than 57). Only
-     * when that read reaches the limit are the groups read again without
-     * the ones missing a key, which then may be what the limit cut. A level
-     * with metrics leaves out the rows missing its key in {@code inner}
-     * itself, by a check on the value ({@link #presence}), so its metrics
-     * never run on a row stock puts in no bucket.
+     * <p>The groups are read with no condition on their keys, and those
+     * missing one dropped here: a condition on a grouped statement's keys is
+     * moved under its GROUP BY, where each row's key is computed a second
+     * time, and a date key costs more than the grouping itself (a minute
+     * histogram over 19M rows read in 87 ms rather than 57). The groups
+     * missing a key sort after every bucket instead, which costs a sort of
+     * the groups, not of the rows. So one read answers: when it is full and
+     * holds a group missing a key, every bucket sorted before that group and
+     * is in it; when every group it holds has its keys, there are more
+     * buckets than the limit. A level with metrics leaves out the rows
+     * missing its key in {@code inner} itself, by a check on the value
+     * ({@link #presence}), so its metrics never run on a row stock puts in
+     * no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
-        String order = " ORDER BY " + String.join(", ", aliases) + " LIMIT " + ((long) maxBuckets + 1);
-        List<Map<String, Object>> every = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order);
-        if (every.size() <= maxBuckets) {
-            List<Map<String, Object>> keyed = new ArrayList<>(every.size());
-            for (Map<String, Object> row : every) {
-                if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
-                    keyed.add(row);
-                }
-            }
-            return keyed;
-        }
+        List<String> missing = new ArrayList<>();
         List<String> present = new ArrayList<>();
         for (String alias : aliases) {
+            missing.add(alias + " IS NULL");
             present.add(alias + " IS NOT NULL");
         }
-        String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
-        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * " + buckets + order);
-        if (rows.size() > maxBuckets) {
+        // Each key's own NULLS LAST is not enough under a parent: (0, NULL)
+        // sorts before (1, 0). The flag puts every group missing a key last.
+        String order = " ORDER BY (" + String.join(" OR ", missing) + "), " + String.join(", ", aliases);
+        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
+        List<Map<String, Object>> keyed = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
+                keyed.add(row);
+            }
+        }
+        if (keyed.size() > maxBuckets) {
+            String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
             long groups = asLong(InfinoNative.sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
-                (int) Math.min(Integer.MAX_VALUE, Math.max(groups, rows.size()))
+                (int) Math.min(Integer.MAX_VALUE, Math.max(groups, keyed.size()))
             );
         }
-        return rows;
+        return keyed;
     }
 
     /**
