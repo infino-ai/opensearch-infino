@@ -4644,8 +4644,7 @@ public class InfinoAggregationProcessor {
      * histogram source over the column the request's one range bounds (the
      * range gives the buckets to count), no missing bucket, no after key, and
      * nothing in a bucket but its count. Each bucket is one interval of the
-     * column ({@link InfinoNative#countWhere}), so the engine counts it from
-     * the index. Null when the composite is not of that shape, or spans more
+     * column ({@link #bucketCounts}), so the engine counts it from the index. Null when the composite is not of that shape, or spans more
      * than {@link #MAX_COUNTED_DATE_BUCKETS} buckets.
      */
     private List<Map<String, Object>> countedDateBuckets(Composite c, String from, String where) {
@@ -4716,7 +4715,7 @@ public class InfinoAggregationProcessor {
     /**
      * A date histogram's buckets as one interval of the date column each,
      * counted in one engine call with no statement planned
-     * ({@link InfinoNative#countWhere}), which counts them from the column's
+     * ({@link #bucketCounts}), which counts them from the column's
      * range index, every bucket in one pass over each superfile, with no row
      * read: a histogram whose buckets hold nothing but their count, over a
      * field that is the column itself, with no missing value and no hard
@@ -4725,9 +4724,12 @@ public class InfinoAggregationProcessor {
      * the range's start to its end, or with no range from the column's
      * least value to its greatest. Rows only for the buckets that hold a
      * row, keyed as the grouped statement keys them. Null when the
-     * histogram is not of that shape, the table holds no value, or it spans
-     * more than {@link #MAX_RANGE_COUNTED_BUCKETS} buckets, or on the hosted
-     * service more than {@link InfinoNative#MAX_CONNECTIVES}.
+     * histogram is not of that shape, the table holds no value, it spans
+     * more than {@link #MAX_DENSE_COUNTED_BUCKETS} buckets, or more than
+     * {@link #MAX_RANGE_COUNTED_BUCKETS} that hold fewer than
+     * {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average, or on the
+     * hosted service its counts would take more AND/OR connectives than one
+     * statement may hold ({@link InfinoNative#MAX_CONNECTIVES}).
      */
     private List<Map<String, Object>> rangeCountedHistogram(Grouped level, String from, String where) {
         if (level.date == null
@@ -4807,7 +4809,7 @@ public class InfinoAggregationProcessor {
             return unfiltered ? bucket : "(" + where + ") AND " + bucket;
         });
         if (counts.length != starts.size()) {
-            throw new IllegalStateException("[infino] count_where gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
+            throw new IllegalStateException("[infino] bucket counts gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
         }
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < starts.size(); i++) {
