@@ -899,11 +899,21 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         }
         // As the stock bulk: no write while the cluster refuses writes (no cluster
         // manager), and none to a closed index or one whose writes are blocked. A node
-        // cut off from the cluster holds the block, so it answers no write it cannot
-        // commit as the cluster's writer.
+        // cut off from the cluster holds the block, so it writes nothing until it is
+        // back; a block that may lift is waited out for the bulk's timeout.
         ClusterBlockException blocked = state.blocks().globalBlockedException(ClusterBlockLevel.WRITE);
         if (blocked != null) {
-            listener.onFailure(blocked);
+            if (blocked.retryable() && bulk.timeout().nanos() > 0) {
+                awaitUnblocked(
+                    blocked,
+                    bulk.timeout(),
+                    clusters,
+                    listener,
+                    () -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener)
+                );
+            } else {
+                listener.onFailure(blocked);
+            }
             return;
         }
         String local = state.nodes().getLocalNodeId();
@@ -1165,6 +1175,38 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * then {@code retry}; past it, answer that it has none, as the stock bulk
      * does.
      */
+    /**
+     * Wait up to {@code timeout} for the cluster to take writes again (a
+     * cluster manager elected), then {@code retry}; past it, answer with
+     * the block, as the stock bulk does.
+     */
+    private static void awaitUnblocked(
+        ClusterBlockException blocked,
+        TimeValue timeout,
+        ClusterService clusters,
+        ActionListener<BulkResponse> listener,
+        Runnable retry
+    ) {
+        ThreadContext context = InfinoServices.threadContext();
+        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
+        observer.waitForNextChange(new ClusterStateObserver.Listener() {
+            @Override
+            public void onNewClusterState(ClusterState state) {
+                retry.run();
+            }
+
+            @Override
+            public void onClusterServiceClose() {
+                listener.onFailure(new NodeClosedException(clusters.localNode()));
+            }
+
+            @Override
+            public void onTimeout(TimeValue timeout) {
+                listener.onFailure(blocked);
+            }
+        }, state -> state.blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null);
+    }
+
     private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
         if (timeout.nanos() <= 0) {
             listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout));
