@@ -2487,7 +2487,7 @@ public final class InfinoNative {
     }
 
     /** The statement selecting {@code columns} of the rows under these ids, narrowed by {@code where} (null for none). */
-    private static String byIds(String name, String columns, Collection<String> osids, String where) {
+    static String byIds(String name, String columns, Collection<String> osids, String where) {
         List<String> lits = new ArrayList<>(osids.size());
         for (String id : osids) {
             lits.add(InfinoQueryTranslator.literal(id));
@@ -2500,11 +2500,12 @@ public final class InfinoNative {
     private static final int PROBE_IDS_PER_STATEMENT = 1_000;
 
     /**
-     * Which of these ids the table already holds, through the id column's
-     * term index: one statement per thousand ids, a union of their postings
-     * (asked as plain terms, see {@link #idTerms}), then an exact comparison,
-     * since an id with punctuation indexes as several terms and the union may
-     * name ids that only share one. An id with no term is compared by value.
+     * Which of these ids the table already holds: one statement per thousand
+     * ids, each an {@code IN} list of whole ids ({@link #byIds}). The engine
+     * looks each id up as one value: the rows holding all of its terms, then
+     * an exact comparison. A union of every id's terms would also match the
+     * rows that share only one piece of an id, such as a uuid's group of four
+     * hex digits, and on a large table that is most of the table.
      */
     public static Set<String> existingOsids(String name, Collection<String> osids) {
         return probe(name, osids, false, false).keySet();
@@ -2589,58 +2590,13 @@ public final class InfinoNative {
         if (withVersions) {
             columns += ", " + InfinoQueryTranslator.VER;
         }
-        // An id with no letter or digit indexes as no term, so the term index
-        // cannot find it: those are compared by value over the id column.
-        List<String> termed = new ArrayList<>(ids.size());
-        List<String> bare = new ArrayList<>();
-        for (String id : ids) {
-            (hasTerm(id) ? termed : bare).add(id);
-        }
-        List<String> statements = new ArrayList<>(2);
-        if (!termed.isEmpty()) {
-            statements.add(
-                "SELECT " + columns + " FROM token_match(" + InfinoQueryTranslator.literal(name) + ", '" + InfinoQueryTranslator.OSID + "', "
-                    + InfinoQueryTranslator.literal(idTerms(termed)) + ", 'or')"
-            );
-        }
-        if (!bare.isEmpty()) {
-            statements.add(byIds(name, columns, bare, null));
-        }
-        for (String sql : statements) {
-            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
-                Object id = row.get(InfinoQueryTranslator.OSID);
-                if (id != null && wanted.contains(id.toString())) {
-                    found.put(id.toString(), new Stored(seq(row.get(InfinoQueryTranslator.SEQ)), version(row.get(InfinoQueryTranslator.VER))));
-                }
+        String sql = byIds(name, columns, ids, null);
+        for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
+            Object id = row.get(InfinoQueryTranslator.OSID);
+            if (id != null && wanted.contains(id.toString())) {
+                found.put(id.toString(), new Stored(seq(row.get(InfinoQueryTranslator.SEQ)), version(row.get(InfinoQueryTranslator.VER))));
             }
         }
-    }
-
-    /**
-     * Ids as an engine text query of plain terms
-     * ({@link InfinoQueryTranslator#plainTerms}): an id holding a leading
-     * {@code +} or {@code -} (a phone number such as {@code +15551234}, a
-     * negative number) would otherwise be a required or excluded clause, and
-     * with a required clause in it the union finds only the rows holding
-     * that one id.
-     */
-    static String idTerms(Collection<String> ids) {
-        StringBuilder out = new StringBuilder();
-        for (String id : ids) {
-            String terms = InfinoQueryTranslator.plainTerms(id);
-            if (!terms.isEmpty()) {
-                if (out.length() > 0) {
-                    out.append(' ');
-                }
-                out.append(terms);
-            }
-        }
-        return out.toString();
-    }
-
-    /** Whether an id holds a letter or a digit, and so indexes as at least one term of the id column's term index. */
-    static boolean hasTerm(String id) {
-        return id.codePoints().anyMatch(Character::isLetterOrDigit);
     }
 
     /** The paths of the fields the mapper ignored in {@code id}'s document, as the table holds them ({@link InfinoIgnored}); none when it ignored none. */
@@ -2655,8 +2611,8 @@ public final class InfinoNative {
 
     /**
      * {@link #ignoredOf(String, String)} for each of these ids that has any,
-     * by id: through the id column's term index as {@link #existingOsids}
-     * finds ids, and only over rows that hold the column; none when the
+     * by id: looked up by whole id as {@link #existingOsids} finds ids, and
+     * only over rows that hold the column; none when the
      * table holds no such column. As of the table's latest commit when
      * {@code latest} ({@link #latestRows}): for a node that may not have read
      * the last commit another node made.
@@ -2668,21 +2624,10 @@ public final class InfinoNative {
         Set<String> wanted = new HashSet<>(ids);
         String columns = InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.ignoredPaths();
         String held = InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.IGNORED) + " IS NOT NULL";
-        List<String> termed = new ArrayList<>(wanted.size());
-        List<String> bare = new ArrayList<>();
-        for (String id : wanted) {
-            (hasTerm(id) ? termed : bare).add(id);
-        }
-        List<String> statements = new ArrayList<>(2);
-        for (int from = 0; from < termed.size(); from += PROBE_IDS_PER_STATEMENT) {
-            List<String> batch = termed.subList(from, Math.min(termed.size(), from + PROBE_IDS_PER_STATEMENT));
-            statements.add(
-                "SELECT " + columns + " FROM token_match(" + InfinoQueryTranslator.literal(name) + ", '" + InfinoQueryTranslator.OSID + "', "
-                    + InfinoQueryTranslator.literal(idTerms(batch)) + ", 'or') WHERE " + held
-            );
-        }
-        if (!bare.isEmpty()) {
-            statements.add(byIds(name, columns, bare, held));
+        List<String> all = new ArrayList<>(wanted);
+        List<String> statements = new ArrayList<>();
+        for (int from = 0; from < all.size(); from += PROBE_IDS_PER_STATEMENT) {
+            statements.add(byIds(name, columns, all.subList(from, Math.min(all.size(), from + PROBE_IDS_PER_STATEMENT)), held));
         }
         Map<String, List<String>> out = new HashMap<>();
         for (String sql : statements) {
