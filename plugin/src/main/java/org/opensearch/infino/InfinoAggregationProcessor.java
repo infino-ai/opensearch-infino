@@ -4670,6 +4670,9 @@ public class InfinoAggregationProcessor {
             return null;
         }
         long[] counts = bucketCounts(span.column(), buckets, where);
+        if (counts == null) {
+            return null;
+        }
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             if (counts[i] > 0) {
@@ -4691,6 +4694,13 @@ public class InfinoAggregationProcessor {
 
     /** Most buckets {@link #rangeCountedHistogram} counts in one call; past it the grouped statement reads them. */
     static final int MAX_DENSE_COUNTED_BUCKETS = 65_536;
+
+    /**
+     * AND / OR connectives in each interval the engine counts
+     * ({@link InfinoNative#countIntervals}): the one AND between its bounds,
+     * as the hosted service receives it.
+     */
+    static final int INTERVAL_CONNECTIVES = 1;
 
     /**
      * Rows a bucket past {@link #MAX_RANGE_COUNTED_BUCKETS} holds on average
@@ -4764,9 +4774,10 @@ public class InfinoAggregationProcessor {
         if (starts.isEmpty()) {
             return List.of();
         }
-        // The hosted service takes the counts as one statement, one AND per
-        // bucket, and refuses one past its limit of connectives.
-        if (InfinoNative.hosted() && starts.size() > InfinoNative.MAX_CONNECTIVES) {
+        // The hosted service takes the counts as one statement, and refuses one
+        // past its limit of connectives: here those of the engine's intervals,
+        // and bucketCounts checks the predicates it writes when there are none.
+        if (InfinoNative.hosted() && (long) starts.size() * INTERVAL_CONNECTIVES > InfinoNative.MAX_CONNECTIVES) {
             return null;
         }
         if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
@@ -4776,6 +4787,9 @@ public class InfinoAggregationProcessor {
         // bucket, an interval of the column, in one pass over each superfile's
         // range index.
         long[] counts = bucketCounts(level.source.column(), buckets, where);
+        if (counts == null) {
+            return null;
+        }
         if (counts.length != starts.size()) {
             throw new IllegalStateException("[infino] bucket counts gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
         }
@@ -4836,7 +4850,9 @@ public class InfinoAggregationProcessor {
      * {@code where}, written out only then: on a column finer than a
      * millisecond (an attached table's nanoseconds, say) the cut interval,
      * whose ends are milliseconds, may gain or lose a row at the range's
-     * ends.
+     * ends. Null on the hosted service when those predicates hold more AND/OR
+     * connectives than it takes in one statement
+     * ({@link InfinoNative#MAX_CONNECTIVES}): the caller groups the rows.
      */
     private long[] bucketCounts(String dateColumn, DateBuckets buckets, String where) {
         long[] counts = InfinoNative.countIntervals(
@@ -4854,7 +4870,42 @@ public class InfinoAggregationProcessor {
             String bucket = column + " >= " + timestampLiteral(buckets.starts().get(i)) + " AND " + column + " < " + timestampLiteral(buckets.ends().get(i));
             predicates.add(InfinoQueryTranslator.ALL.equals(where) ? bucket : "(" + where + ") AND " + bucket);
         }
+        if (InfinoNative.hosted() && predicates.stream().mapToLong(InfinoAggregationProcessor::connectives).sum() > InfinoNative.MAX_CONNECTIVES) {
+            return null;
+        }
         return InfinoNative.countWhere(table, predicates);
+    }
+
+    /**
+     * The AND / OR connectives in {@code sql}, as the engine counts them
+     * against {@link InfinoNative#MAX_CONNECTIVES}, or more: each word AND or
+     * OR outside a quoted literal or identifier. The AND of a BETWEEN counts
+     * too, which only errs high.
+     */
+    static int connectives(String sql) {
+        int n = 0;
+        int i = 0;
+        while (i < sql.length()) {
+            char ch = sql.charAt(i);
+            if (ch == '\'' || ch == '"') {
+                // A doubled quote inside closes and opens again, which skips the same text.
+                int close = sql.indexOf(ch, i + 1);
+                i = close < 0 ? sql.length() : close + 1;
+            } else if (Character.isLetterOrDigit(ch) || ch == '_') {
+                int end = i;
+                while (end < sql.length() && (Character.isLetterOrDigit(sql.charAt(end)) || sql.charAt(end) == '_')) {
+                    end++;
+                }
+                String word = sql.substring(i, end);
+                if (word.equalsIgnoreCase("AND") || word.equalsIgnoreCase("OR")) {
+                    n++;
+                }
+                i = end;
+            } else {
+                i++;
+            }
+        }
+        return n;
     }
 
     /**

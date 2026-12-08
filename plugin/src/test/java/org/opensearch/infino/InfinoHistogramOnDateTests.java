@@ -9,8 +9,14 @@ import com.sun.jna.Pointer;
 
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.xcontent.DeprecationHandler;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.infino.InfinoAggregationProcessor.Grouped;
 import org.opensearch.infino.InfinoAggregationProcessor.Leaves;
 import org.opensearch.infino.InfinoNative.Column;
@@ -32,9 +38,12 @@ import org.opensearch.search.aggregations.bucket.histogram.InternalHistogram;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -353,6 +362,93 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * When the engine leaves a filtered histogram's buckets to predicates
+     * (it counts no interval of the column), each bucket is written as its
+     * interval under the request's range: about three connectives, not one.
+     * On the hosted service the histogram is counted only while all of them
+     * fit in one statement, and grouped past that, with the same buckets.
+     * The bridge is the real one; the stub counts no interval and refuses
+     * counts the way the service does.
+     */
+    public void testFilteredBucketPredicatesPastTheConnectiveLimitAreGroupedOnTheHostedService() {
+        String table = "filtered_histogram_hosted";
+        int limit = InfinoNative.MAX_CONNECTIVES;
+        // The predicates of each count_where call, in order.
+        List<List<Object>> counted = Collections.synchronizedList(new ArrayList<>());
+        Set<Pointer> ours = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+        InfinoNative.useLib(null);
+        InfinoLib real = InfinoNative.lib();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            Pointer answer = null;
+            if (m.getName().equals("infino_count_intervals")) {
+                answer = string("null");
+            } else if (m.getName().equals("infino_count_where")) {
+                List<Object> predicates = parseList((String) a[2]);
+                counted.add(predicates);
+                int connectives = predicates.stream().mapToInt(x -> InfinoAggregationProcessor.connectives((String) x)).sum();
+                if (InfinoNative.hosted() && connectives > limit) {
+                    answer = string("{\"error\":\"query has more than " + limit + " AND/OR connectives\"}");
+                }
+            }
+            if (answer != null) {
+                ours.add(answer);
+                return answer;
+            }
+            if (m.getName().equals("infino_free_string") && ours.remove((Pointer) a[0])) {
+                return null;
+            }
+            try {
+                return m.invoke(real, a);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }));
+        InfinoNative.readWindow(TimeValue.ZERO);
+        NamedWriteableRegistry registry = InfinoServices.namedWriteableRegistry();
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        try {
+            // Over the node's own storage: each bucket's predicate is its
+            // interval (one AND) under the range (one more inside, one joining).
+            int most = limit / 3;
+            minutes(table, 0, most + 1);
+            List<String> node = minuteHistogram(table, most + 1);
+            assertEquals(most + 1, node.size());
+            assertEquals(1, counted.size());
+            assertEquals(most + 1, counted.get(0).size());
+            assertEquals(3, InfinoAggregationProcessor.connectives((String) counted.get(0).get(0)));
+
+            InfinoNative.configure(new InfinoNative.Target("memory://", null, true, "a fake of the hosted service"));
+            minutes(table, 0, most + 1);
+            // On the hosted service, predicates that fit in one statement are counted.
+            counted.clear();
+            assertEquals(node.subList(0, most), minuteHistogram(table, most));
+            assertEquals(1, counted.size());
+            assertEquals(most, counted.get(0).size());
+            // One more bucket is past the limit: grouped, with the same buckets.
+            counted.clear();
+            assertEquals(node, minuteHistogram(table, most + 1));
+            assertEquals(List.of(), counted);
+        } finally {
+            InfinoNative.dropTable(table);
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+            InfinoServices.namedWriteableRegistry(registry);
+        }
+    }
+
+    /** {@code json}, an array, as a list. */
+    private static List<Object> parseList(String json) {
+        try (
+            XContentParser parser = JsonXContent.jsonXContent.createParser(NamedXContentRegistry.EMPTY, DeprecationHandler.THROW_UNSUPPORTED_OPERATION, json)
+        ) {
+            return parser.list();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     /** One document a minute, at minutes {@code from} to {@code until} (exclusive) past a whole minute; a new table at 0. */
     private static void minutes(String table, int from, int until) {
         if (from == 0) {
@@ -370,8 +466,21 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
 
     /** A one-minute date histogram over every document of {@code table}: each bucket's key and count. */
     private static List<String> minuteHistogram(String table) {
+        return histogram(table, new SearchSourceBuilder());
+    }
+
+    /** A one-minute date histogram over the first {@code minutes} minutes of {@code table}, a range on the date. */
+    private static List<String> minuteHistogram(String table, int minutes) {
+        RangeQueryBuilder range = QueryBuilders.rangeQuery("ts")
+            .gte(Instant.ofEpochMilli(WHOLE_MINUTE).toString())
+            .lt(Instant.ofEpochMilli(WHOLE_MINUTE + minutes * (long) MINUTE).toString());
+        return histogram(table, new SearchSourceBuilder().query(range));
+    }
+
+    /** A one-minute date histogram under {@code source}'s query: each bucket's key and count. */
+    private static List<String> histogram(String table, SearchSourceBuilder source) {
         DateHistogramAggregationBuilder agg = AggregationBuilders.dateHistogram("h").field("ts").fixedInterval(DateHistogramInterval.MINUTE);
-        SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+        source.size(0).aggregation(agg);
         InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
         InfinoAggregationProcessor.Counted answer = new InfinoAggregationProcessor(new Index(table, "_na_")).evaluate(List.of(agg), plan, null);
         List<String> buckets = new ArrayList<>();
