@@ -35,6 +35,8 @@ import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.HistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.InternalHistogram;
+import org.opensearch.search.aggregations.metrics.Percentiles;
+import org.opensearch.search.aggregations.metrics.PercentilesMethod;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -500,6 +502,53 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
             InfinoNative.dropTable(table);
             InfinoNative.configure(InfinoNative.Target.node());
             InfinoNative.useLib(null);
+            InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
+            InfinoServices.namedWriteableRegistry(registry);
+        }
+    }
+
+    /**
+     * An HDR percentiles' values are read only over the rows in a bucket,
+     * also past the number of buckets whose keys are named in the statement:
+     * a script stock never runs on a document with no date, which here
+     * divides by its zero, is not run on it either.
+     */
+    public void testPercentilesOverManyBucketsSkipTheRowsWithNoDate() {
+        String table = "hdr_many_buckets";
+        int buckets = 1_001;
+        InfinoNative.useLib(null);
+        InfinoNative.readWindow(TimeValue.ZERO);
+        NamedWriteableRegistry registry = InfinoServices.namedWriteableRegistry();
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        try {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"ts\":{\"type\":\"date\"},\"p\":{\"type\":\"long\"}}}");
+            String[] ids = new String[buckets + 1];
+            String[] sources = new String[ids.length];
+            for (int i = 0; i < buckets; i++) {
+                ids[i] = Integer.toString(i);
+                sources[i] = "{\"ts\":" + (WHOLE_MINUTE + i * (long) MINUTE) + ",\"p\":2}";
+            }
+            ids[buckets] = "no-date";
+            sources[buckets] = "{\"p\":0}";
+            assertEquals(ids.length, InfinoNative.indexBatch(table, ids, sources, ids.length).ok());
+            DateHistogramAggregationBuilder agg = AggregationBuilders.dateHistogram("h")
+                .field("ts")
+                .fixedInterval(DateHistogramInterval.MINUTE)
+                .subAggregation(
+                    AggregationBuilders.percentiles("q").script(new Script("10 / doc['p'].value")).percentiles(50).method(PercentilesMethod.HDR)
+                );
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            InfinoAggregationProcessor.Counted answer = new InfinoAggregationProcessor(new Index(table, "_na_")).evaluate(List.of(agg), plan, null);
+            List<? extends Histogram.Bucket> got = ((Histogram) answer.aggregations().get("h")).getBuckets();
+            assertEquals(buckets, got.size());
+            for (Histogram.Bucket b : got) {
+                assertEquals(1, b.getDocCount());
+                assertEquals(5.0, ((Percentiles) b.getAggregations().get("q")).percentile(50), 0.01);
+            }
+        } finally {
+            InfinoNative.dropTable(table);
             InfinoNative.readWindow(InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY));
             InfinoServices.namedWriteableRegistry(registry);
         }

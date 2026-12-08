@@ -4199,9 +4199,17 @@ public class InfinoAggregationProcessor {
             }
             List<String> cols = new ArrayList<>(keyCols);
             cols.add(m.hdrBucket() + " AS " + bucket);
-            String sql = groupStatement(cols, "", from, "(" + where + ") AND " + m.hdrValue() + " IS NOT NULL", multi, "");
+            // The value is read only in the GROUP BY, over the rows the WHERE
+            // keeps, and a row without one is a group with no histogram bucket,
+            // skipped here. A condition on the value would run a metric script
+            // on every row of the table, as the engine evaluates both sides of
+            // an AND, and stock never runs it on a row in no bucket.
+            String sql = groupStatement(cols, "", from, where, multi, "");
             Map<String, DoubleHistogram> byKeys = new HashMap<>();
             for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
+                if (r.get(bucket) == null) {
+                    continue;
+                }
                 byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
                     .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
             }
@@ -5031,8 +5039,12 @@ public class InfinoAggregationProcessor {
             }
             hitsByLevel.add(levelHits(chain, i, kept, from, where));
             // The histograms of the level's HDR metrics, for its own buckets when
-            // they are few enough to name, else under the parents' it was read under.
-            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES ? " AND " + tupleRestriction(chain, kept, i + 1, true) : restriction;
+            // they are few enough to name, else under the parents' it was read under
+            // and over the rows with the level's key: a metric script stock never
+            // runs on a row in no bucket may fail on it.
+            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
+                ? " AND " + tupleRestriction(chain, kept, i + 1, true)
+                : restriction + " AND " + presence(level.keyExpr, level.source);
             readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + histogramsOf, levelMultiKeys(chain, i));
             if (rows.isEmpty()) {
                 break;
