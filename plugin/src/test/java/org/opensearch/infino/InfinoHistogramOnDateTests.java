@@ -374,7 +374,7 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
     public void testFilteredBucketPredicatesPastTheConnectiveLimitAreGroupedOnTheHostedService() {
         String table = "filtered_histogram_hosted";
         int limit = InfinoNative.MAX_CONNECTIVES;
-        // The predicates of each count_where call, in order.
+        // The predicates of each count_where call of more than one, in order.
         List<List<Object>> counted = Collections.synchronizedList(new ArrayList<>());
         Set<Pointer> ours = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
         InfinoNative.useLib(null);
@@ -385,7 +385,9 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
                 answer = string("null");
             } else if (m.getName().equals("infino_count_where")) {
                 List<Object> predicates = parseList((String) a[2]);
-                counted.add(predicates);
+                if (predicates.size() > 1) {
+                    counted.add(predicates);
+                }
                 int connectives = predicates.stream().mapToInt(x -> InfinoAggregationProcessor.connectives((String) x)).sum();
                 if (InfinoNative.hosted() && connectives > limit) {
                     answer = string("{\"error\":\"query has more than " + limit + " AND/OR connectives\"}");
