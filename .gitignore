@@ -1,5 +1,7 @@
 # Rust build
 infino-capi/target/
+# A target dir or link at the root, as a build run from there leaves
+/target
 
 # Gradle/Java build
 plugin/build/

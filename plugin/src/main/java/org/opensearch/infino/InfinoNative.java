@@ -139,6 +139,8 @@ public final class InfinoNative {
     private static volatile InfinoLib lib;
     /** Where the engine caches what it reads from the node's own storage (see {@link InfinoPlugin#CACHE_DIR}); null for none. */
     private static volatile String cacheDir;
+    /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
+    private static volatile long cacheBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -153,6 +155,8 @@ public final class InfinoNative {
     private static final Map<String, Map<String, Column>> COLUMNS = new ConcurrentHashMap<>();
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
+    /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
+    private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
     /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
@@ -597,6 +601,7 @@ public final class InfinoNative {
                 return;
             }
             InfinoLib loaded = lib();
+            loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
             Pointer p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : cacheDir);
             if (p == null) {
                 throw openFailure(loaded, target);
@@ -661,6 +666,11 @@ public final class InfinoNative {
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
     static void cacheDir(String dir) {
         cacheDir = dir;
+    }
+
+    /** Take {@code bytes} as the most each table's disk cache keeps, at boot, before the first open; 0 for the engine's default. */
+    static void cacheBudgetBytes(long bytes) {
+        cacheBudgetBytes = bytes;
     }
 
     /** The target the node is configured for. */
@@ -1152,8 +1162,37 @@ public final class InfinoNative {
      */
     static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
+        Set<String> pattern = new HashSet<>();
+        if (object(mappingJson).get(InfinoPatternAnalyzer.KEY) instanceof List<?> listed) {
+            for (Object f : listed) {
+                pattern.add(String.valueOf(f));
+            }
+        }
+        PATTERNS.put(name, Set.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         COLUMNS.remove(name);
+    }
+
+    /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
+    static Set<String> patternFields(String table) {
+        return PATTERNS.getOrDefault(table, Set.of());
+    }
+
+    /**
+     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
+     * directly or through a field alias, which OpenSearch analyzes as the
+     * field it names.
+     */
+    static boolean patternField(String table, String field) {
+        if (table == null || field == null) {
+            return false;
+        }
+        Set<String> fields = patternFields(table);
+        if (fields.contains(field)) {
+            return true;
+        }
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
     }
 
     /**
@@ -2361,7 +2400,31 @@ public final class InfinoNative {
      */
     public static long[] countWhere(String n, List<String> predicates) {
         init();
-        String out = takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates)));
+        return longs(takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates))));
+    }
+
+    /**
+     * The rows each interval of the date column {@code column} holds, in
+     * order: {@code from[i]} (inclusive) to {@code until[i]} (exclusive), in
+     * epoch milliseconds, each counted as {@link #countWhere} counts
+     * {@code column >= from AND column < until}. A date histogram's buckets,
+     * counted from the column's range index with no predicate written out
+     * and parsed, which costs more than the count. Null when the engine
+     * leaves them to {@link #countWhere}: the column is not a date in
+     * milliseconds, or the table is attached.
+     */
+    public static long[] countIntervals(String n, String column, long[] from, long[] until) {
+        init();
+        StringBuilder intervals = new StringBuilder("[");
+        for (int i = 0; i < from.length; i++) {
+            intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
+        }
+        String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
+        return "null".equals(out) ? null : longs(out);
+    }
+
+    /** {@code out}, a JSON array of whole numbers, as longs. */
+    private static long[] longs(String out) {
         try (XContentParser parser = parser(out)) {
             List<Object> list = parser.list();
             long[] counts = new long[list.size()];
@@ -2372,6 +2435,19 @@ public final class InfinoNative {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The rows {@code predicate} (SQL over the table's columns) holds, when
+     * the engine counts them from a range index without reading a row: one
+     * interval of one range-indexed column. Null otherwise (any other
+     * predicate, or an attached table), as the engine's count of it would
+     * read every row it holds.
+     */
+    public static Long countFromIndex(String n, String predicate) {
+        init();
+        String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
+        return "null".equals(out) ? null : Long.parseLong(out);
     }
 
     /** {@code values} as a JSON array of strings. */
