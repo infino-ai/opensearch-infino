@@ -2386,9 +2386,10 @@ public final class InfinoNative {
 
     /**
      * The rows {@code predicate} (SQL over the table's columns) holds, when
-     * it is a predicate on one column, counted as {@link #countWhere} counts
-     * it. Null otherwise (several columns, a subquery, or an attached table):
-     * the caller counts it by a statement that stops at its cap.
+     * the engine counts them from a range index without reading a row: one
+     * interval of one range-indexed column. Null otherwise (any other
+     * predicate, or an attached table), as the engine's count of it would
+     * read every row it holds.
      */
     public static Long countFromIndex(String n, String predicate) {
         init();

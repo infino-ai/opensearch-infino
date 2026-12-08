@@ -2924,9 +2924,9 @@ public final class InfinoSearch {
      * a LIMIT, so the scan stops at the cap instead of matching every row: from
      * the token index itself when it is filters and one OR of plain-words text
      * clauses ({@link InfinoQueryTranslator#textCountStatement}). A condition
-     * on one of the table's columns keeps the engine's count, which a range
-     * answers from its index ({@link InfinoNative#countFromIndex}); under a
-     * cap, any other is counted under the same LIMIT.
+     * on the table's columns keeps the engine's count when the engine answers
+     * it from a range index ({@link InfinoNative#countFromIndex}); under a cap,
+     * any other is counted under the same LIMIT.
      */
     static long count(String table, Translation q, long cap) {
         if (cap != Long.MAX_VALUE && q.principal() == null) {
@@ -2936,7 +2936,7 @@ public final class InfinoSearch {
                     return firstCount(InfinoNative.sqlRows(fromIndex));
                 }
             } else {
-                // A condition on one column: the engine's count, which a range answers from its index.
+                // One interval of a range-indexed column: the engine counts it from the index, with no statement.
                 Long indexed = InfinoNative.countFromIndex(table, q.where());
                 if (indexed != null) {
                     return indexed;

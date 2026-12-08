@@ -58,6 +58,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::Operator;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
@@ -7720,12 +7722,16 @@ pub unsafe extern "C" fn infino_count_intervals(
     .unwrap_or(ptr::null_mut())
 }
 
-/// The rows `predicate` (SQL over table `name`'s columns) holds, when it is
-/// a predicate on one column, counted as [`infino_count_where`] counts it;
-/// `null` otherwise, and the caller counts them by a statement that stops
-/// reading at its cap. An attached table, a predicate that does not parse
-/// as an expression of the table's columns, and one with a subquery are
-/// `null` too.
+/// The rows `predicate` (SQL over table `name`'s columns) holds, when the
+/// engine counts them from a range index without reading a row; `null`
+/// otherwise, and the caller counts them by a statement that stops reading
+/// at its cap. The engine answers from the index only a predicate that is
+/// one interval of one range-indexed column ([`index_counts`]). For any
+/// other predicate, one column or several, its count is an aggregate over
+/// every row the predicate holds, and nothing stops it early. An attached
+/// table, which has no range index, a predicate that does not parse as an
+/// expression of the table's columns, and one with a subquery are `null`
+/// too.
 #[no_mangle]
 pub unsafe extern "C" fn infino_count_from_index(
     h: *mut Bridge,
@@ -7744,6 +7750,15 @@ pub unsafe extern "C" fn infino_count_from_index(
         if conn.is_attached(name) {
             return none();
         }
+        let range_columns: HashSet<String> = match conn.conn.schema(name) {
+            Ok(schema) => schema
+                .fields()
+                .iter()
+                .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
+                .map(|f| f.name.clone())
+                .collect(),
+            Err(e) => return err_json(&e.to_string()),
+        };
         let table = match conn.table(name) {
             Ok(t) => t,
             Err(e) => return err_json(&e.to_string()),
@@ -7755,7 +7770,7 @@ pub unsafe extern "C" fn infino_count_from_index(
         let Some(expr) = predicate_expr(predicate, &schema) else {
             return none();
         };
-        if holds_subquery(&expr) || expr.column_refs().len() > 1 {
+        if holds_subquery(&expr) || !index_counts(&expr, &range_columns) {
             return none();
         }
         match table.count_where(&[expr]) {
@@ -7767,6 +7782,46 @@ pub unsafe extern "C" fn infino_count_from_index(
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Whether the engine counts `predicate` from a range index with no row
+/// read, as it counts one interval of a column: a conjunction of
+/// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
+/// `range_columns` against values (expressions of no column, which the
+/// engine folds to literals), and of `IS NOT NULL` on it. A predicate of no
+/// column is counted without a row too: `1=1` from the index, `1=0` as
+/// nothing. A keyword `=`, a wildcard or an `exists` (no range index), an
+/// `OR`, a `!=` or a second column is read row by row. So is a predicate
+/// the engine would first simplify into the shape (a `NOT` of a
+/// comparison, say): `false` for it only costs the caller its statement.
+fn index_counts(predicate: &Expr, range_columns: &HashSet<String>) -> bool {
+    let columns = predicate.column_refs();
+    let Some(column) = columns.iter().next() else {
+        return true;
+    };
+    if columns.len() > 1 || !range_columns.contains(&column.name) {
+        return false;
+    }
+    let is_column = |e: &Expr| matches!(e, Expr::Column(_));
+    let is_value = |e: &Expr| e.column_refs().is_empty();
+    split_conjunction(predicate)
+        .into_iter()
+        .all(|conjunct| match conjunct {
+            Expr::IsNotNull(e) => is_column(e),
+            Expr::BinaryExpr(b)
+                if matches!(
+                    b.op,
+                    Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                ) =>
+            {
+                (is_column(&b.left) && is_value(&b.right))
+                    || (is_value(&b.left) && is_column(&b.right))
+            }
+            Expr::Between(b) => {
+                !b.negated && is_column(&b.expr) && is_value(&b.low) && is_value(&b.high)
+            }
+            _ => false,
+        })
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -9277,10 +9332,11 @@ mod tests {
         close(h);
     }
 
-    /// A predicate on one column is counted as count_where counts it; one
-    /// over several columns, or with a subquery, is left to the caller.
+    /// One interval of a range-indexed column is counted from the index;
+    /// any other predicate is left to the caller (`null`), on a range-indexed
+    /// column too, as the engine would read it row by row.
     #[test]
-    fn count_from_index_counts_a_predicate_on_one_column() {
+    fn count_from_index_counts_only_an_interval_of_a_range_indexed_column() {
         let h = open_logs();
         index(
             h,
@@ -9297,6 +9353,11 @@ mod tests {
                     "c",
                     r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#,
                 ),
+                (
+                    "d",
+                    r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#,
+                ),
+                ("e", r#"{"message":"no status"}"#),
             ],
         );
         let counted = |predicate: &str| -> Option<u64> {
@@ -9305,8 +9366,25 @@ mod tests {
             });
             serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
         };
-        assert_eq!(counted(r#""status" >= 400"#), Some(2));
-        assert_eq!(counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#), Some(2));
+        // One interval of a range-indexed column, every row, or none.
+        assert_eq!(counted(r#""status" >= 400"#), Some(3));
+        assert_eq!(counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#), Some(3));
+        assert_eq!(counted(r#"400 <= "status" AND "status" < 503"#), Some(2));
+        assert_eq!(counted(r#""status" BETWEEN 404 AND 500"#), Some(2));
+        assert_eq!(counted(r#""status" = 404"#), Some(1));
+        assert_eq!(counted(r#""status" IS NOT NULL AND "status" > 500"#), Some(1));
+        assert_eq!(counted(r#""status" IS NOT NULL"#), Some(4));
+        assert_eq!(counted("1=1"), Some(5));
+        // One column without a range index: a keyword's value, a wildcard,
+        // an exists.
+        assert_eq!(counted(r#""level" = 'warn'"#), None);
+        assert_eq!(counted(r#""level" LIKE 'w%'"#), None);
+        assert_eq!(counted(r#""level" IS NOT NULL"#), None);
+        // A range-indexed column, but no one interval of it.
+        assert_eq!(counted(r#""status" <> 404"#), None);
+        assert_eq!(counted(r#""status" = 200 OR "status" = 404"#), None);
+        assert_eq!(counted(r#""status" NOT BETWEEN 404 AND 500"#), None);
+        // Several columns, and a subquery.
         assert_eq!(counted(r#""status" >= 400 AND "level" = 'warn'"#), None);
         assert_eq!(
             counted(r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#),
