@@ -2078,3 +2078,421 @@ teardown:
   - match: { hits.hits.0._id: "3" }
   - do:
       indices.delete: { index: "pa_two_luc,pa_two_prx,pa_two_def" }
+
+---
+"qs p:www.goo* with analyze_wildcard: a term and a prefix under the default operator":
+  # Stock splits the prefix term's text with the field's analyzer: `www`
+  # as a term and `goo` as a prefix, under OR. Without the flag no term
+  # holds the dot, so nothing matches; under AND both must.
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.goo*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.goo*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.goo*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true, "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true, "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true, "default_operator": "AND"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:.goo*", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "www.goo*", "default_field": "p", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "www.goo*", "default_field": "p", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "www.goo*", "default_field": "p", "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+---
+"sqs www.goo* with analyze_wildcard: a term and a prefix under the default operator":
+  - do: { search: { index: pa_luc, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_prx, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_def, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_luc, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true, "default_operator": "and"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_prx, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true, "default_operator": "and"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_def, body: {"query": {"simple_query_string": {"query": "www.goo*", "fields": ["p"], "analyze_wildcard": true, "default_operator": "and"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+---
+"An analyzed prefix of several tokens read by its score is refused; sorted by a field it is served":
+  # Stock scores the term's BM25 beside the prefix's constant, which no ranked
+  # read of the table gives.
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}, "track_total_hits": true} } }
+  - match: { hits.total.value: 4 }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}} }
+  - match: { error.root_cause.0.reason: "/.*read.by.its.score.is.not.served.*analyze_wildcard.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.goo*", "analyze_wildcard": true}}} }
+  - match: { error.root_cause.0.reason: "/.*read.by.its.score.is.not.served.*analyze_wildcard.*/" }
+---
+"A query_string or simple_query_string with an analyzer of its own on a pattern field is refused, as match is":
+  # Stock reads `www.google.com` with the standard analyzer as one term,
+  # which the pattern field never indexed: no hits.
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "standard"}}, "track_total_hits": true} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:\"www.google.com\"", "quote_analyzer": "standard"}}, "track_total_hits": true} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pa_luc, body: {"query": {"simple_query_string": {"query": "www.google.com", "fields": ["p"], "analyzer": "standard"}}, "track_total_hits": true} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:\"www.google.com\"", "quote_analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: {"query": {"query_string": {"query": "www.google.com", "default_field": "p", "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_prx, body: {"query": {"simple_query_string": {"query": "www.google.com", "fields": ["p"], "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: {"query": {"query_string": {"query": "p:\"www.google.com\"", "quote_analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: {"query": {"query_string": {"query": "www.google.com", "default_field": "p", "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_def, body: {"query": {"simple_query_string": {"query": "www.google.com", "fields": ["p"], "analyzer": "standard"}}} }
+  - match: { error.root_cause.0.reason: "/^\\[infino\\].a.query.on.\\[p\\].with.analyzer.\\[standard\\].is.not.served.*/" }
+---
+"A match or query_string naming an analyzer that is the default pattern analyzer too is served":
+  # `pat` is the field's own analyzer and `wordSplit` a custom one with the
+  # default pattern tokenizer: both read the words as the field does.
+  - do: { search: { index: pa_luc, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "pat"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "pat"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "pat"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "wordSplit"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "wordSplit"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"match": {"p": {"query": "www.google.com", "analyzer": "wordSplit"}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "pat"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "pat"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"query_string": {"query": "p:www.google.com", "analyzer": "pat"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_luc, body: {"query": {"multi_match": {"query": "www.google.com", "fields": ["p"], "analyzer": "wordSplit"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_prx, body: {"query": {"multi_match": {"query": "www.google.com", "fields": ["p"], "analyzer": "wordSplit"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+  - do: { search: { index: pa_def, body: {"query": {"multi_match": {"query": "www.google.com", "fields": ["p"], "analyzer": "wordSplit"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.2._id: "2" }
+  - match: { hits.hits.3._id: "3" }
+  - match: { hits.hits.4._id: "8" }
+---
+"match p google ranks by the same BM25 as stock":
+  - do: { search: { index: pa_luc, body: {"query": {"match": {"p": "google"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "8" }
+  - gt: { hits.hits.0._score: 0.747076 }
+  - lt: { hits.hits.0._score: 0.749076 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.573777 }
+  - lt: { hits.hits.1._score: 0.575777 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.514111 }
+  - lt: { hits.hits.2._score: 0.516111 }
+  - do: { search: { index: pa_prx, body: {"query": {"match": {"p": "google"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "8" }
+  - gt: { hits.hits.0._score: 0.747076 }
+  - lt: { hits.hits.0._score: 0.749076 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.573777 }
+  - lt: { hits.hits.1._score: 0.575777 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.514111 }
+  - lt: { hits.hits.2._score: 0.516111 }
+  - do: { search: { index: pa_def, body: {"query": {"match": {"p": "google"}}, "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "8" }
+  - gt: { hits.hits.0._score: 0.747076 }
+  - lt: { hits.hits.0._score: 0.749076 }
+  - match: { hits.hits.1._id: "0" }
+  - gt: { hits.hits.1._score: 0.573777 }
+  - lt: { hits.hits.1._score: 0.575777 }
+  - match: { hits.hits.2._id: "1" }
+  - gt: { hits.hits.2._score: 0.514111 }
+  - lt: { hits.hits.2._score: 0.516111 }
+
+---
+"Letters outside ASCII that fold to s or k split words, as Java's \\W reads them":
+  # U+017F (long s) and U+212A (Kelvin sign) are no word characters to the
+  # analyzer: `\u017Ftop` is the token `top`, `\u212Aelvin` the token
+  # `elvin`. Under Unicode case folding they are `s` and `k`, which no
+  # prefix, wildcard or term on the field may read them as.
+  - do:
+      indices.create:
+        index: pa_u_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_u_luc
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "\u017Ftop"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "\u212Aelvin"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "stop kelvin"}
+  - do:
+      indices.create:
+        index: pa_u_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_u_prx
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "\u017Ftop"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "\u212Aelvin"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "stop kelvin"}
+  - do:
+      indices.create:
+        index: pa_u_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_u_def
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "p": "\u017Ftop"}
+          - index: { _id: "1" }
+          - {"n": 1, "p": "\u212Aelvin"}
+          - index: { _id: "2" }
+          - {"n": 2, "p": "stop kelvin"}
+  - do: { search: { index: pa_u_luc, body: {"query": {"prefix": {"p": "s"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"prefix": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"prefix": {"p": "k"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"prefix": {"p": "elvin"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"wildcard": {"p": "s*p"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"prefix": {"p": {"value": "S", "case_insensitive": true}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"query_string": {"query": "p:k*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_luc, body: {"query": {"match": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"prefix": {"p": "s"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"prefix": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"prefix": {"p": "k"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"prefix": {"p": "elvin"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"wildcard": {"p": "s*p"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"prefix": {"p": {"value": "S", "case_insensitive": true}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"query_string": {"query": "p:k*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_prx, body: {"query": {"match": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_u_def, body: {"query": {"prefix": {"p": "s"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_def, body: {"query": {"prefix": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do: { search: { index: pa_u_def, body: {"query": {"prefix": {"p": "k"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_def, body: {"query": {"prefix": {"p": "elvin"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_u_def, body: {"query": {"wildcard": {"p": "s*p"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_def, body: {"query": {"prefix": {"p": {"value": "S", "case_insensitive": true}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_def, body: {"query": {"query_string": {"query": "p:k*"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pa_u_def, body: {"query": {"match": {"p": "top"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "0" }
+  - do:
+      indices.delete: { index: "pa_u_luc,pa_u_prx,pa_u_def" }

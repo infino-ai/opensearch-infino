@@ -2433,6 +2433,80 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
     }
 
+    /** A table whose {@code p} the mapping lists as a pattern field, beside the plain text {@code message}. */
+    private static Map<String, Column> patternTable(String table) {
+        InfinoNative.keepMapping(table, "{\"_pattern_analyzer\":[\"p\"],\"properties\":{\"p\":{\"type\":\"text\"},\"message\":{\"type\":\"text\"}}}", true);
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("osid", new Column("osid", "str", false, false));
+        cols.put("p", new Column("p", "str", true, false));
+        cols.put("message", new Column("message", "str", true, false));
+        return cols;
+    }
+
+    private static String patternWhere(String table, org.opensearch.index.query.QueryBuilder qb) {
+        return InfinoQueryTranslator.translate(qb, patternTable(table), table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
+    }
+
+    /**
+     * A prefix or wildcard on a pattern field reads the value's tokens, split
+     * at ASCII non-word characters and then lowercased, with no case folding
+     * of the expression: under Unicode case folding U+017F and U+212A would
+     * read as s and k, where Java's \W splits on them.
+     */
+    public void testAPrefixOnAPatternFieldFoldsNoCaseOfItsOwn() {
+        String table = "os_pattern_fold_0";
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.prefixQuery("p", "s"),
+            QueryBuilders.prefixQuery("p", "S").caseInsensitive(true),
+            QueryBuilders.wildcardQuery("p", "s*p"),
+            QueryBuilders.queryStringQuery("p:k*")
+        )) {
+            String where = patternWhere(table, qb);
+            assertTrue(where, where.contains("regexp_like(lower(btrim(regexp_replace(\"p\", '[^A-Za-z0-9_]+', ' ', 'g'))), "));
+            assertFalse(where, where.contains(", 'i')"));
+        }
+    }
+
+    /**
+     * A query_string or simple_query_string naming an analyzer of its own
+     * over a pattern field is refused, as match is: stock reads the field's
+     * words with that analyzer, the table with the field's.
+     */
+    public void testAQueryStringWithAnAnalyzerOfItsOwnOnAPatternFieldIsRefused() {
+        String table = "os_pattern_qs_0";
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.queryStringQuery("p:www.google.com").analyzer("standard"),
+            QueryBuilders.queryStringQuery("p:\"www.google.com\"").quoteAnalyzer("standard"),
+            QueryBuilders.queryStringQuery("www.google.com").defaultField("p").analyzer("standard"),
+            QueryBuilders.simpleQueryStringQuery("www.google.com").field("p").analyzer("standard")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> patternWhere(table, qb));
+            assertTrue(e.getMessage(), e.getMessage().contains("a query on [p] with analyzer [standard] is not served"));
+        }
+        // On a plain text field, or naming the built-in pattern analyzer, it is read as before.
+        assertNotNull(patternWhere(table, QueryBuilders.queryStringQuery("message:google").analyzer("standard")));
+        assertNotNull(patternWhere(table, QueryBuilders.queryStringQuery("p:google").analyzer("pattern")));
+    }
+
+    /**
+     * Under analyze_wildcard a prefix term on a pattern field is split as
+     * stock splits it: every token but the last a term, the last a prefix,
+     * joined under the default operator. Without the flag no term holds
+     * the dot.
+     */
+    public void testAnAnalyzedPrefixOnAPatternFieldIsATermAndAPrefix() {
+        String table = "os_pattern_aw_0";
+        String or = patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*").analyzeWildcard(true));
+        assertTrue(or, or.contains("text_match(\"p\", 'www', 'and') OR regexp_like("));
+        assertTrue(or, or.contains("'(^| )goo[A-Za-z0-9_]*($| )'"));
+        String and = patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*").analyzeWildcard(true).defaultOperator(Operator.AND));
+        assertTrue(and, and.contains("text_match(\"p\", 'www', 'and') AND regexp_like("));
+        String simple = patternWhere(table, QueryBuilders.simpleQueryStringQuery("www.goo*").field("p").analyzeWildcard(true));
+        assertTrue(simple, simple.contains("text_match(\"p\", 'www', 'and') OR regexp_like("));
+        assertEquals("1=0", patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*")));
+        assertEquals("1=0", patternWhere(table, QueryBuilders.simpleQueryStringQuery("www.goo*").field("p")));
+    }
+
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {
         assertEquals("1=0", translate(QueryBuilders.termQuery("nope", 1)).where());
         assertNull(translate(QueryBuilders.fuzzyQuery("message", "dsk")));

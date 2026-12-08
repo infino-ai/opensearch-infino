@@ -2150,12 +2150,24 @@ final class InfinoQueryTranslator {
                 false,
                 qs.lenient(),
                 positive,
-                qs.timeZone()
+                qs.timeZone(),
+                new QueryAnalysis(qs.analyzer(), qs.quoteAnalyzer(), qs.analyzeWildcard() != null && qs.analyzeWildcard())
             );
         }
         if (qb instanceof SimpleQueryStringBuilder sqs) {
             Boolean asked = LENIENT_SET.matcher(sqs.toString()).find() ? sqs.lenient() : null;
-            return queryString(sqs.value(), null, new ArrayList<>(sqs.fields().keySet()), sqs.defaultOperator(), sqs.minimumShouldMatch(), true, asked, positive, null);
+            return queryString(
+                sqs.value(),
+                null,
+                new ArrayList<>(sqs.fields().keySet()),
+                sqs.defaultOperator(),
+                sqs.minimumShouldMatch(),
+                true,
+                asked,
+                positive,
+                null,
+                new QueryAnalysis(sqs.analyzer(), null, sqs.analyzeWildcard())
+            );
         }
         if (qb instanceof BoolQueryBuilder b) {
             return bool(b, positive);
@@ -3228,10 +3240,12 @@ final class InfinoQueryTranslator {
     /**
      * Refuses a query on a {@code pattern} field that names an analyzer of its
      * own: the table reads the field's words with the analyzer its index was
-     * built with.
+     * built with. An analyzer that is the default pattern analyzer too (the
+     * built-in {@code pattern}, or one the index declares with its defaults)
+     * reads them as the field's does, so it is served.
      */
     private void refuseOwnAnalyzer(String field, String analyzer) {
-        if (analyzer == null || PATTERN_ANALYZER.equals(analyzer) || !patternField(field) || !pattern(column(field))) {
+        if (analyzer == null || !patternField(field) || !pattern(column(field)) || InfinoPatternAnalyzer.servedPattern(analyzer, indexSettings())) {
             return;
         }
         throw new IllegalArgumentException(
@@ -3239,8 +3253,38 @@ final class InfinoQueryTranslator {
         );
     }
 
-    /** The name of OpenSearch's built-in default pattern analyzer. */
-    private static final String PATTERN_ANALYZER = "pattern";
+    /**
+     * Refuses a query string that names an analyzer or a quote analyzer of
+     * its own when one of its clauses reaches a {@code pattern} field: a
+     * clause naming the field, or one naming none over the default fields
+     * {@code targets}. Stock reads that field's words with the query's
+     * analyzer, as match does with its own.
+     */
+    private void refuseQueryAnalyzers(Node parsed, List<String> targets) {
+        if (queryAnalysis.analyzer() == null && queryAnalysis.quoteAnalyzer() == null) {
+            return;
+        }
+        List<String> reached = new ArrayList<>();
+        if (InfinoLuceneQuery.searchesDefaultFields(parsed, reached)) {
+            reached.addAll(targets);
+        }
+        for (String f : reached) {
+            refuseOwnAnalyzer(f, queryAnalysis.analyzer());
+            refuseOwnAnalyzer(f, queryAnalysis.quoteAnalyzer());
+        }
+    }
+
+    /**
+     * The analysis options of the query string being translated: its
+     * {@code analyzer} and {@code quote_analyzer} (null when it names none),
+     * and whether it analyzes a prefix term ({@code analyze_wildcard}).
+     */
+    private record QueryAnalysis(String analyzer, String quoteAnalyzer, boolean analyzeWildcard) {
+        static final QueryAnalysis DEFAULTS = new QueryAnalysis(null, null, false);
+    }
+
+    /** {@link QueryAnalysis} of the query string being translated; {@link QueryAnalysis#DEFAULTS} outside one. */
+    private QueryAnalysis queryAnalysis = QueryAnalysis.DEFAULTS;
 
     /** How a field clause of a query string reads several tokens of one term: the query's default operator. */
     private String atomMode = "and";
@@ -3985,7 +4029,8 @@ final class InfinoQueryTranslator {
         boolean simple,
         Boolean asked,
         boolean positive,
-        ZoneId zone
+        ZoneId zone,
+        QueryAnalysis analysis
     ) {
         String q = query == null ? "" : query.trim();
         if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
@@ -3994,6 +4039,8 @@ final class InfinoQueryTranslator {
         List<String> named = namedFields(fields, defaultField);
         boolean was = lenient;
         ZoneId wasZone = wordZone;
+        QueryAnalysis wasAnalysis = queryAnalysis;
+        queryAnalysis = analysis;
         lenient = lenient(asked, named, !simple && IndexSettings.QUERY_STRING_LENIENT_SETTING.get(indexSettings()));
         // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
         wordZone = defaultField != null && !org.opensearch.common.regex.Regex.isSimpleMatchPattern(defaultField) ? zone : null;
@@ -4002,6 +4049,7 @@ final class InfinoQueryTranslator {
         } finally {
             lenient = was;
             wordZone = wasZone;
+            queryAnalysis = wasAnalysis;
         }
     }
 
@@ -4045,6 +4093,7 @@ final class InfinoQueryTranslator {
         searched = targets;
         InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
         Node parsed = top.node();
+        refuseQueryAnalyzers(parsed, targets);
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
         }
@@ -4840,7 +4889,7 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> pattern(c) ? patternWildcard(c, w.pattern()) : termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
+                    c -> pattern(c) ? patternWildcard(c, w.pattern(), op, positive, query) : termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*")),
                     c -> like(c, wildcardToLike(w.pattern())),
                     "the wildcard [" + w.pattern() + "]",
                     () -> indexMatches(w.pattern(), false)
@@ -4854,7 +4903,7 @@ final class InfinoQueryTranslator {
                 return NONE;
             }
             if (pattern(c)) {
-                return patternWildcard(c, w.pattern());
+                return patternWildcard(c, w.pattern(), op, positive, query);
             }
             if (c.fts()) {
                 return termPattern(c, wildcardToRegex(w.pattern()), w.pattern().endsWith("*"));
@@ -5107,7 +5156,11 @@ final class InfinoQueryTranslator {
      * nothing matches, as stock matches nothing against the lowercase terms.
      * A token is never empty: a pattern of only {@code *}, or an empty
      * prefix, matches a value holding at least one token, and an empty
-     * wildcard matches none, as no value indexes the empty term.
+     * wildcard matches none, as no value indexes the empty term. The match
+     * reads the value's tokens ({@link #patternTokens}), with no case
+     * folding of its own: under Unicode case folding {@code [A-Za-z0-9_]}
+     * would also take U+017F (long s) and U+212A (Kelvin sign), which the
+     * analyzer, reading {@code \W} as Java does, splits on.
      */
     private static String patternTerm(Column c, String value, boolean wildcard, boolean caseInsensitive) {
         StringBuilder body = new StringBuilder();
@@ -5139,8 +5192,18 @@ final class InfinoQueryTranslator {
         } else if (!wildcard) {
             body.append(PATTERN_WORD).append('*');
         }
-        String bounded = "(^|" + PATTERN_GAP + ")" + body + "($|" + PATTERN_GAP + ")";
-        return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(bounded) + ", 'i')";
+        return "regexp_like(" + patternTokens(c) + ", " + literal("(^| )" + body + "($| )") + ")";
+    }
+
+    /**
+     * The tokens of a {@code pattern} column's value, lowercased and joined by
+     * single spaces: each run of characters outside {@code [A-Za-z0-9_]} is a
+     * space, then the whole is lowercased. Only ASCII word characters are
+     * left by then, so lowercasing changes no character into another word
+     * character.
+     */
+    private static String patternTokens(Column c) {
+        return "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
     }
 
     /**
@@ -5155,6 +5218,52 @@ final class InfinoQueryTranslator {
     }
 
     /**
+     * {@link #patternWildcard(Column, String)}, or, under
+     * {@code analyze_wildcard}, a prefix term read as stock reads it: a word
+     * with one {@code *} at its end and no other wildcard has its text split
+     * by the field's analyzer, every token but the last is a term and the
+     * last a prefix, joined under the default operator {@code op}. So
+     * {@code www.goo*} is {@code www} and a token starting {@code goo}, where
+     * without the flag no term holds the dot. Text with no token matches
+     * nothing. With several tokens stock scores a term's BM25 beside the
+     * prefix's constant, which the table does not, so such a clause read by
+     * its score is refused ({@link #splitScored}).
+     */
+    private String patternWildcard(Column c, String pattern, Operator op, boolean positive, String query) {
+        if (!queryAnalysis.analyzeWildcard() || !prefixTerm(pattern)) {
+            return patternWildcard(c, pattern);
+        }
+        List<String> tokens = InfinoPatternAnalyzer.tokens(pattern.substring(0, pattern.length() - 1));
+        if (tokens.isEmpty()) {
+            return NONE;
+        }
+        String last = patternTerm(c, tokens.get(tokens.size() - 1), false, false);
+        if (tokens.size() == 1) {
+            return last;
+        }
+        if (positive && filtering == 0 && splitScored == null) {
+            splitScored = "[infino] query_string ["
+                + query
+                + "] read by its score is not served: with analyze_wildcard its prefix ["
+                + pattern
+                + "] is several tokens on a pattern field, which stock scores as terms and a prefix;"
+                + " a request sorted by a field is served";
+        }
+        List<String> parts = new ArrayList<>();
+        for (String token : tokens.subList(0, tokens.size() - 1)) {
+            parts.add(textClause(c.name(), token, "and", false));
+        }
+        parts.add(last);
+        return "(" + String.join(op == Operator.AND ? " AND " : " OR ", parts) + ")";
+    }
+
+    /** Whether a query string's word is a prefix term to Lucene's parser: one {@code *} at its end and no other wildcard. */
+    private static boolean prefixTerm(String word) {
+        int star = word.indexOf('*');
+        return word.length() > 1 && star == word.length() - 1 && word.indexOf('?') < 0;
+    }
+
+    /**
      * A regexp on a {@code pattern} column: the rows where one of its tokens
      * matches the whole expression, as stock matches it against each term.
      * The value's tokens, lowercased, are joined by single spaces, and the
@@ -5166,7 +5275,7 @@ final class InfinoQueryTranslator {
      * written unless {@code caseInsensitive}.
      */
     private static String patternRegexp(Column c, String regex, boolean caseInsensitive) {
-        String tokens = "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
+        String tokens = patternTokens(c);
         String bounded = "(^| )(?:" + tokenRegex(regex) + ")($| )";
         return "(" + tokens + " <> '' AND regexp_like(" + tokens + ", " + literal(bounded) + (caseInsensitive ? ", 'i'" : "") + "))";
     }

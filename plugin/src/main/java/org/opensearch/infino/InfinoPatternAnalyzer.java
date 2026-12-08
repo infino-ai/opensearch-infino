@@ -303,6 +303,11 @@ final class InfinoPatternAnalyzer {
         return !settings.getByPrefix(ANALYZERS + analyzer + ".").isEmpty();
     }
 
+    /** Whether the analyzer named {@code name} is the default pattern analyzer under {@code settings}, the index's. */
+    static boolean servedPattern(String name, Settings settings) {
+        return name != null && kind(name, settings).name != null;
+    }
+
     /** What the analyzer named {@code name} is under {@code settings}. */
     static Kind kind(String name, Settings settings) {
         Settings a = settings.getByPrefix(ANALYZERS + name + ".");
