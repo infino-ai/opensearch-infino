@@ -1019,11 +1019,16 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** One bulk to {@code md}: {@code write} under {@code request}, answered into {@code answered}. */
     private static InfinoWriter.Waiter oneWrite(IndexMetadata md, DocWriteRequest<?> request, InfinoWriter.Write write, AtomicReference<BulkResponse> answered) {
+        return bulkOf(md, answered, new InfinoWriter.Outcome(0, request, write, null));
+    }
+
+    /** One bulk to {@code md} of {@code outcomes}, answered into {@code answered}. */
+    private static InfinoWriter.Waiter bulkOf(IndexMetadata md, AtomicReference<BulkResponse> answered, InfinoWriter.Outcome... outcomes) {
         return new InfinoWriter.Waiter(
             new ShardId(md.getIndex(), 0),
             md.getIndex().getName(),
-            List.of(new InfinoWriter.Outcome(0, request, write, null)),
-            new BulkItemResponse[1],
+            List.of(outcomes),
+            new BulkItemResponse[outcomes.length],
             System.nanoTime(),
             ActionListener.wrap(answered::set, e -> fail("the bulk failed whole: " + e))
         );
@@ -1083,6 +1088,49 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             assertEquals("the second bulk made no call to the table: " + calls, 1, calls.stream().filter("infino_append_prepared"::equals).count());
             assertEquals(calls.toString(), 1, calls.stream().filter(c -> c.startsWith("infino_take_over")).count());
         });
+    }
+
+    /** The table's answer to a lookup of the ids a bulk names: it holds {@code x}, written under sequence number 5. */
+    private static final String HOLDS_X = "[{\"osid\":\"x\",\"osseq\":5}]";
+    /** What the bridge returns for a delete that failed for a reason it has no code of its own for. */
+    private static final int DELETE_FAILED = -2;
+
+    /**
+     * A bulk that writes an id the table holds and then deletes it is
+     * written as the delete alone: the write's row is never appended, and
+     * the delete removes the old row. When that delete fails, nothing of the
+     * id changed, so the write is answered with the delete's failure too.
+     * Before, it was answered as written while the table kept the old row:
+     * an acknowledged write lost, and an older version visible again. A
+     * delete refused because another node took the table over answers both
+     * 503, for the client to send them again to the node that writes it now.
+     */
+    public void testAWriteFoldedIntoADeleteThatFailedIsNotAcknowledged() {
+        IndexMetadata md = takenIndex();
+        for (int rc : new int[] { InfinoNative.DELETE_FENCED, DELETE_FAILED }) {
+            List<String> calls = new ArrayList<>();
+            Map<String, Object> answers = takesEverything(Map.of("infino_sql_latest", HOLDS_X, "infino_delete_osids", rc));
+            asTheWriter(md, answers, calls, () -> {
+                InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                writer.submit(
+                    "t",
+                    bulkOf(
+                        md,
+                        answered,
+                        new InfinoWriter.Outcome(0, new IndexRequest("taken").id("x"), new InfinoWriter.Write("x", "{\"n\":2}", true), null),
+                        new InfinoWriter.Outcome(1, new DeleteRequest("taken").id("x"), new InfinoWriter.Write("x", null, true), null)
+                    )
+                );
+                assertNotNull("the bulk was not answered", answered.get());
+                assertTrue("the delete was not sent: " + calls, calls.contains("infino_delete_osids"));
+                RestStatus expected = rc == InfinoNative.DELETE_FENCED ? RestStatus.SERVICE_UNAVAILABLE : RestStatus.INTERNAL_SERVER_ERROR;
+                for (BulkItemResponse item : answered.get().getItems()) {
+                    assertTrue("rc " + rc + ": the " + item.getOpType() + " of an id whose delete failed was acknowledged", item.isFailed());
+                    assertEquals("rc " + rc + ": " + item.getOpType(), expected, item.status());
+                }
+            });
+        }
     }
 
     /**

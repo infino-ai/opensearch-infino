@@ -1168,8 +1168,10 @@ public final class InfinoWriter {
         try {
             // The deletes are a mutation of their own after the append, which has
             // committed by now: when they fail, the appended writes are answered as
-            // written and only the deletes as failed, so a client retries just those,
-            // and a delete retried removes what it names.
+            // written and only the writes of the ids the deletes name as failed, so a
+            // client retries just those, and a delete retried removes what it names.
+            // An id here appended no row: its last write deletes it, and its writes
+            // before that were folded into the delete ({@link #answer}).
             RestStatus ended = endedBy(refused);
             if (!tombstones.isEmpty() && ended != null) {
                 // The hosted service ended the append (a rate limit, or no answer): the
@@ -1696,6 +1698,22 @@ public final class InfinoWriter {
             }
             Write write = o.write();
             Written done = applied.written().get(o);
+            if (applied.undeleted().contains(write.id())) {
+                // The id's delete failed after the append: a 429 or 503 when the hosted
+                // service turned it away or did not answer, a 503 when another node took
+                // the table over, else a 500. Every write of the id in the batch fails
+                // with it, not only the delete: the writes before the delete were folded
+                // into it and appended no row, so the table still holds the id as it
+                // stood before the batch. Answering such a write as written acknowledged
+                // a write that was lost, and a conflict or a missing document reported
+                // from the batch's own view of the id may no longer hold.
+                w.items()[o.slot()] = new BulkItemResponse(
+                    o.slot(),
+                    o.item().opType(),
+                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), ExceptionsHelper.status(applied.deleteFailure()))
+                );
+                continue;
+            }
             if (done.rejection() != null) {
                 // A create over a document, a condition the document does not meet, or an
                 // update of a missing document or into one the columns refuse: the failure
@@ -1710,16 +1728,6 @@ public final class InfinoWriter {
             if (done.noop() != null) {
                 // An update whose script wrote nothing: stock's no-op answer.
                 w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), done.noop());
-                continue;
-            }
-            boolean deletes = write.deletes() || done.deleted();
-            if (deletes && applied.undeleted().contains(write.id())) {
-                // A 429 or 503 when the hosted service turned the delete away or did not answer, else a 500.
-                w.items()[o.slot()] = new BulkItemResponse(
-                    o.slot(),
-                    o.item().opType(),
-                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), ExceptionsHelper.status(applied.deleteFailure()))
-                );
                 continue;
             }
             InfinoNative.PreparedFailure notTaken = applied.refused().get(write.id());
