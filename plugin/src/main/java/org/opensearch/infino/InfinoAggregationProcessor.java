@@ -133,7 +133,6 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
-import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -4666,26 +4665,15 @@ public class InfinoAggregationProcessor {
         if (s.rounding() == null || s.missingBucket() || !s.source().expr().equals(column)) {
             return null;
         }
-        Rounding.Prepared rounding = s.rounding().prepareForUnknown();
-        List<Long> starts = new ArrayList<>();
-        List<Long> los = new ArrayList<>();
-        List<Long> his = new ArrayList<>();
-        long start = rounding.round(span.fromMillis());
-        while (start < span.untilMillis()) {
-            long next = rounding.nextRoundingValue(start);
-            if (next <= start || starts.size() == MAX_COUNTED_DATE_BUCKETS) {
-                return null;
-            }
-            los.add(Math.max(start, span.fromMillis()));
-            his.add(Math.min(next, span.untilMillis()));
-            starts.add(start);
-            start = next;
+        DateBuckets buckets = DateBuckets.of(s.rounding().prepareForUnknown(), span.fromMillis(), span.untilMillis(), MAX_COUNTED_DATE_BUCKETS);
+        if (buckets == null) {
+            return null;
         }
-        long[] counts = bucketCounts(span.column(), los, his, i -> column + " >= " + timestampLiteral(los.get(i)) + " AND " + column + " < " + timestampLiteral(his.get(i)));
+        long[] counts = bucketCounts(span.column(), buckets, where);
         List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             if (counts[i] > 0) {
-                rows.add(Map.of("k0", starts.get(i), "doc_count", counts[i]));
+                rows.add(Map.of("k0", buckets.starts().get(i), "doc_count", counts[i]));
             }
         }
         if (s.desc()) {
@@ -4768,19 +4756,11 @@ public class InfinoAggregationProcessor {
             lo = span.fromMillis();
             until = span.untilMillis();
         }
-        Rounding.Prepared rounding = level.date.rounding().prepareForUnknown();
-        List<Long> starts = new ArrayList<>();
-        List<Long> ends = new ArrayList<>();
-        long start = rounding.round(lo);
-        while (start < until) {
-            long next = rounding.nextRoundingValue(start);
-            if (next <= start || starts.size() == MAX_DENSE_COUNTED_BUCKETS) {
-                return null;
-            }
-            starts.add(start);
-            ends.add(next);
-            start = next;
+        DateBuckets buckets = DateBuckets.of(level.date.rounding().prepareForUnknown(), lo, until, MAX_DENSE_COUNTED_BUCKETS);
+        if (buckets == null) {
+            return null;
         }
+        List<Long> starts = buckets.starts();
         if (starts.isEmpty()) {
             return List.of();
         }
@@ -4792,22 +4772,10 @@ public class InfinoAggregationProcessor {
         if (starts.size() > MAX_RANGE_COUNTED_BUCKETS && !denseEnough(level.source.column(), lo, until, starts.size())) {
             return null;
         }
-        // Each bucket as the request's rows in it: filtered by the one range
-        // on the column, a bucket is the part of its interval inside the
-        // range, its rows exactly those the range and the bucket keep both.
-        List<Long> los = new ArrayList<>(starts.size());
-        List<Long> his = new ArrayList<>(starts.size());
-        for (int i = 0; i < starts.size(); i++) {
-            los.add(Math.max(starts.get(i), lo));
-            his.add(Math.min(ends.get(i), until));
-        }
         // One engine call with no statement planned: the engine counts every
         // bucket, an interval of the column, in one pass over each superfile's
         // range index.
-        long[] counts = bucketCounts(level.source.column(), los, his, i -> {
-            String bucket = column + " >= " + timestampLiteral(starts.get(i)) + " AND " + column + " < " + timestampLiteral(ends.get(i));
-            return unfiltered ? bucket : "(" + where + ") AND " + bucket;
-        });
+        long[] counts = bucketCounts(level.source.column(), buckets, where);
         if (counts.length != starts.size()) {
             throw new IllegalStateException("[infino] bucket counts gave " + counts.length + " counts for " + starts.size() + " buckets of " + table);
         }
@@ -4833,24 +4801,58 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The rows of each bucket {@code [los[i], his[i])} of the date column, in
-     * order, counted as intervals ({@link InfinoNative#countIntervals}); when
-     * the engine leaves them to predicates, as {@code predicate.apply(i)}
-     * each, written out only then.
+     * A date histogram's buckets over the rows from {@code from} to
+     * {@code until} (exclusive), in order: each bucket's key, which starts
+     * its interval, the interval's end, and the interval cut to those rows
+     * ({@code los}, {@code his}).
      */
-    private long[] bucketCounts(String dateColumn, List<Long> los, List<Long> his, IntFunction<String> predicate) {
+    record DateBuckets(List<Long> starts, List<Long> ends, List<Long> los, List<Long> his) {
+        /** The buckets {@code rounding} makes; null when it does not advance, or past {@code max} buckets. */
+        static DateBuckets of(Rounding.Prepared rounding, long from, long until, int max) {
+            DateBuckets b = new DateBuckets(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+            long start = rounding.round(from);
+            while (start < until) {
+                long next = rounding.nextRoundingValue(start);
+                if (next <= start || b.starts.size() == max) {
+                    return null;
+                }
+                b.starts.add(start);
+                b.ends.add(next);
+                b.los.add(Math.max(start, from));
+                b.his.add(Math.min(next, until));
+                start = next;
+            }
+            return b;
+        }
+    }
+
+    /**
+     * The rows of each of {@code buckets} of the date column, in order, under
+     * {@code where}, which keeps every row or exactly the buckets' rows (the
+     * request's one range on the column). Counted as the cut intervals
+     * ({@link InfinoNative#countIntervals}) when the engine counts intervals
+     * of the column, a date in milliseconds, which the cut intervals hold
+     * exactly. Otherwise each bucket is its whole interval under
+     * {@code where}, written out only then: on a column finer than a
+     * millisecond (an attached table's nanoseconds, say) the cut interval,
+     * whose ends are milliseconds, may gain or lose a row at the range's
+     * ends.
+     */
+    private long[] bucketCounts(String dateColumn, DateBuckets buckets, String where) {
         long[] counts = InfinoNative.countIntervals(
             table,
             dateColumn,
-            los.stream().mapToLong(Long::longValue).toArray(),
-            his.stream().mapToLong(Long::longValue).toArray()
+            buckets.los().stream().mapToLong(Long::longValue).toArray(),
+            buckets.his().stream().mapToLong(Long::longValue).toArray()
         );
         if (counts != null) {
             return counts;
         }
-        List<String> predicates = new ArrayList<>(los.size());
-        for (int i = 0; i < los.size(); i++) {
-            predicates.add(predicate.apply(i));
+        String column = InfinoQueryTranslator.quoteIdent(dateColumn);
+        List<String> predicates = new ArrayList<>(buckets.starts().size());
+        for (int i = 0; i < buckets.starts().size(); i++) {
+            String bucket = column + " >= " + timestampLiteral(buckets.starts().get(i)) + " AND " + column + " < " + timestampLiteral(buckets.ends().get(i));
+            predicates.add(InfinoQueryTranslator.ALL.equals(where) ? bucket : "(" + where + ") AND " + bucket);
         }
         return InfinoNative.countWhere(table, predicates);
     }
