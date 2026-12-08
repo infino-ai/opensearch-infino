@@ -1118,6 +1118,51 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A bool whose should clauses are plain matches, one of which must match,
+     * ranks by the sum of their BM25 where each matches, as stock sums them:
+     * alone, under a filter with minimum_should_match 1, and across columns.
+     * Where the should clauses are optional beside a filter, two must match,
+     * or a clause scores otherwise than plain BM25 (a boost), the hits are
+     * still left unranked.
+     */
+    public void testRequiredShouldMatchesRankBySummedBm25() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        BoolQueryBuilder two = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full"));
+        Translation alone = InfinoQueryTranslator.translate(two, cols, TABLE, NOW);
+        InfinoQueryTranslator.Across across = alone.scoring().across();
+        assertNotNull(across);
+        assertFalse(alone.scoring().unrankable());
+        assertEquals(
+            List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk", "or")), List.of(new InfinoQueryTranslator.TextClause("message", "full", "or"))),
+            across.clauses()
+        );
+        assertEquals("or", across.mode());
+        assertTrue(alone.where() + " / " + across.match(), alone.where().contains(across.match()));
+
+        org.opensearch.index.query.QueryBuilder level = QueryBuilders.termQuery("level", "error");
+        Translation filtered = InfinoQueryTranslator.translate(
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("title", "full")).minimumShouldMatch(1).filter(level),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertNotNull(filtered.scoring().across());
+        assertEquals(2, filtered.scoring().across().clauses().size());
+        assertTrue(filtered.where().contains(filtered.scoring().across().match()));
+
+        for (org.opensearch.index.query.QueryBuilder q : List.<org.opensearch.index.query.QueryBuilder>of(
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full")).filter(level),
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full")).minimumShouldMatch(2),
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk").boost(2f)).should(QueryBuilders.matchQuery("message", "full"))
+        )) {
+            Translation t = InfinoQueryTranslator.translate(q, cols, TABLE, NOW);
+            assertNull(q.toString(), t.scoring().across());
+            assertTrue(q.toString(), t.scoring().unrankable());
+        }
+    }
+
+    /**
      * A field weighing 0 adds 0 to stock's dis_max: the other fields rank
      * the hits, and a hit only it matches scores 0, after every ranked one.
      * One text column beside it ranks too, rather than being the principal.
