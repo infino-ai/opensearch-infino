@@ -5,8 +5,10 @@
 package org.opensearch.infino;
 
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
@@ -2593,8 +2595,10 @@ public final class InfinoSearch {
      * A {@code top_hits} result from a bucket's first rows (in order, at most
      * {@code from + size} of them, each with its id, source and sort values)
      * and the bucket's row count. The final reduction pages the rows past
-     * {@code from} itself, so all of them are handed over, in order: the
-     * reduction merges by score then position, and every hit scores alike.
+     * {@code from} itself, so all of them are handed over, in order. With a
+     * sort the reduction merges several indices' hits by their sort values,
+     * as stock's does; with none, by score then position, every hit scoring
+     * alike.
      */
     static InternalAggregation topHits(
         TopHitsAggregationBuilder b,
@@ -2666,13 +2670,25 @@ public final class InfinoSearch {
         if (tokenCounts != null) {
             tokenCounts.fill();
         }
-        ScoreDoc[] docs = new ScoreDoc[hits.size()];
-        for (int i = 0; i < docs.length; i++) {
-            docs[i] = new ScoreDoc(i, 1.0f);
-        }
         float maxScore = hits.isEmpty() || !sorts.isEmpty() ? Float.NaN : 1.0f;
         TotalHits total = new TotalHits(bucketCount, TotalHits.Relation.EQUAL_TO);
-        TopDocsAndMaxScore topDocs = new TopDocsAndMaxScore(new TopDocs(total, docs), maxScore);
+        TopDocs top;
+        if (sorts.isEmpty()) {
+            ScoreDoc[] docs = new ScoreDoc[hits.size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = new ScoreDoc(i, 1.0f);
+            }
+            top = new TopDocs(total, docs);
+        } else {
+            // Sorted, each hit carries its sort values as the shards' hits do, so the
+            // reduction merges several indices' hits by the sort, not by index.
+            FieldDoc[] docs = new FieldDoc[hits.size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = new FieldDoc(i, Float.NaN, InfinoQueryPhaseSearcher.sortValues(hits.get(i).getSortValues(), sorts));
+            }
+            top = new TopFieldDocs(total, docs, InfinoQueryPhaseSearcher.sortFields(sorts));
+        }
+        TopDocsAndMaxScore topDocs = new TopDocsAndMaxScore(top, maxScore);
         SearchHits searchHits = new SearchHits(hits.toArray(new SearchHit[0]), total, maxScore);
         return new InternalTopHits(b.getName(), from, size, topDocs, searchHits, InfinoAggregationProcessor.metadataOf(b));
     }
