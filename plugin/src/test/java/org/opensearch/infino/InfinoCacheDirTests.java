@@ -38,4 +38,15 @@ public class InfinoCacheDirTests extends OpenSearchTestCase {
     public void testWithoutAHomeThereIsNone() {
         assertNull(InfinoPlugin.cacheDir(Settings.EMPTY));
     }
+
+    public void testTheCacheSizeIsUnboundedUnlessSet() {
+        assertEquals(0L, InfinoPlugin.CACHE_SIZE.get(Settings.EMPTY).getBytes());
+        Settings settings = Settings.builder().put("infino.cache.size", "500gb").build();
+        assertEquals(500L << 30, InfinoPlugin.CACHE_SIZE.get(settings).getBytes());
+    }
+
+    public void testANegativeCacheSizeIsRefused() {
+        Settings settings = Settings.builder().put("infino.cache.size", "-1b").build();
+        expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.CACHE_SIZE.get(settings));
+    }
 }

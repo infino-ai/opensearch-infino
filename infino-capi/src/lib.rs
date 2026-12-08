@@ -57,7 +57,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::DFSchema;
+use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::Operator;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
@@ -128,6 +130,10 @@ const ENGINE_COLUMNS: &str = "_engine_columns";
 /// has no column for and the mapping would map is refused for a later try
 /// ([`not_mapped_yet`]) instead of the path being typed by the engine.
 const MAPPED_FIRST: &str = "_mapped_first";
+/// The key at a table mapping's root that lists the text fields the table
+/// indexes with the engine's `pattern` analyzer: those OpenSearch analyzes
+/// with its default pattern analyzer (the plugin's `InfinoPatternAnalyzer`).
+const PATTERN_FIELDS: &str = "_pattern_analyzer";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -714,10 +720,15 @@ impl Bridge {
 
     /// Record how the fields `mapped` declares keep their values for
     /// `name`, replacing the mapping's earlier ones.
-    fn keep_rules(&self, name: &str, mapped: &[MappedField]) {
+    fn keep_rules(&self, name: &str, mapped: &[MappedField], pattern: &HashSet<String>) {
         let kept: HashMap<String, Kept> = mapped
             .iter()
-            .filter_map(|f| f.kept().map(|k| (f.path.clone(), k)))
+            .filter_map(|f| {
+                if pattern.contains(&f.path) {
+                    return Some((f.path.clone(), Kept::Pattern(f.multi.clone())));
+                }
+                f.kept().map(|k| (f.path.clone(), k))
+            })
             .collect();
         if let Ok(mut all) = self.kept.write() {
             all.insert(name.to_string(), Arc::new(kept));
@@ -955,7 +966,7 @@ impl Bridge {
             options = options.with_api_key(key);
         }
         if let Some(dir) = &from.cache_dir {
-            options = options.with_cache_dir(dir);
+            options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
         }
         let conn = connect_with(&from.uri, options)?;
         *latest = Some(conn.clone());
@@ -1213,6 +1224,13 @@ impl Bridge {
         !self.hosted
     }
 
+    /// Whether a text field may be indexed with the engine's `pattern`
+    /// analyzer ([`PATTERN_FIELDS`]). Not on the hosted service, which
+    /// refuses a table that declares it, so such a mapping is refused there.
+    fn pattern_analyzer(&self) -> bool {
+        !self.hosted
+    }
+
     /// The [`Gate`] of `name`'s writes on this node.
     fn gate(&self, name: &str) -> Arc<Gate> {
         let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1338,7 +1356,7 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
     }
     let hosted = is_hosted(uri);
     if let Some(dir) = cache_dir.filter(|_| !hosted) {
-        options = options.with_cache_dir(dir);
+        options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
     }
     let staleness = READ_STALENESS_MS.load(Ordering::SeqCst);
     if staleness > 0 && !hosted {
@@ -1376,6 +1394,29 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         latest: Mutex::new(None),
         latest_holds: AtomicUsize::new(0),
     })
+}
+
+/// Cache in `dir`, keeping at most `budget_bytes` per table; 0 leaves the
+/// engine's default of 90% of the disk `dir` is on.
+fn with_cache(options: ConnectOptions, dir: &str, budget_bytes: u64) -> ConnectOptions {
+    let options = options.with_cache_dir(dir);
+    if budget_bytes == 0 {
+        options
+    } else {
+        options.with_cache_budget_bytes(budget_bytes)
+    }
+}
+
+/// The most each table's disk cache keeps on the connections opened from
+/// here on, in bytes ([`infino_set_cache_budget_bytes`]); 0 for the engine's
+/// default.
+static CACHE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Keep at most `bytes` in each table's disk cache on the connections opened
+/// from here on; 0 restores the engine's default of 90% of the cache's disk.
+#[no_mangle]
+pub extern "C" fn infino_set_cache_budget_bytes(bytes: u64) {
+    CACHE_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -1881,6 +1922,11 @@ enum Kept {
     /// multi-fields index its values: a value one of them indexes is refused
     /// past [`MAX_TERM_BYTES`]. The field's own column keeps every value.
     MultiFields(Vec<TermView>),
+    /// A `text` field indexed with the `pattern` analyzer ([`PATTERN_FIELDS`]):
+    /// each run of word characters is one term, of any length, so a value
+    /// holding a run past [`MAX_TERM_BYTES`] is refused, as Lucene refuses
+    /// it; as is one its keyword multi-fields (`0`) index past it.
+    Pattern(Vec<TermView>),
     /// An `ip` or narrow integer value, which its column takes beyond what
     /// OpenSearch accepts.
     Valid(Valid),
@@ -2192,6 +2238,21 @@ fn stream_timestamp(mapping: &Value) -> Option<String> {
 /// plugin answers a reason that starts so as stock's parse failure.
 fn no_timestamp(field: &str) -> String {
     format!("documents must contain a single-valued timestamp field '{field}' of date type")
+}
+
+/// The fields a table mapping lists under [`PATTERN_FIELDS`].
+fn pattern_fields(mapping: &Value) -> HashSet<String> {
+    mapping
+        .get(PATTERN_FIELDS)
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The `properties` object of a mapping, whether the caller passed the
@@ -2776,15 +2837,30 @@ fn declare_table(
         walk_properties(props, "", &mut engine);
     }
     let engine_columns: Vec<String> = engine.iter().map(|f| f.path.clone()).collect();
+    // The text fields the `pattern` analyzer indexes, by their columns.
+    let listed = pattern_fields(mapping);
+    let mut pattern: HashSet<String> = HashSet::new();
     for f in &mut mapped {
+        let in_pattern = f.fts && listed.contains(&f.path);
         if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
+        if in_pattern {
+            pattern.insert(f.path.clone());
+        }
     }
     mapped.extend(engine);
+    if !pattern.is_empty() && !bridge.pattern_analyzer() {
+        let mut fields: Vec<&str> = pattern.iter().map(String::as_str).collect();
+        fields.sort_unstable();
+        return Err(format!(
+            "the mapping of {name} indexes [{}] with the pattern analyzer, which hosted tables do not serve yet",
+            fields.join(", ")
+        ));
+    }
     let conn = &bridge.conn;
     if !check_only {
-        bridge.keep_rules(name, &mapped);
+        bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
         bridge.stamp_rule(name, mapping);
         bridge.index_rule(name, mapping);
@@ -2836,6 +2912,24 @@ fn declare_table(
                 }
                 exact
             });
+            // The index a text field the `pattern` analyzer indexes gets when
+            // it is added now: the text index above, under that analyzer.
+            let pattern_index = text_index.as_ref().map(|index| {
+                let mut split = with_positions(ColumnIndex::fts(Analyzer::Pattern), true);
+                if let (
+                    ColumnIndex::Fts { stored, bm25, .. },
+                    ColumnIndex::Fts {
+                        stored: from_stored,
+                        bm25: from_bm25,
+                        ..
+                    },
+                ) = (&mut split, index)
+                {
+                    *stored = *from_stored;
+                    *bm25 = *from_bm25;
+                }
+                split
+            });
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
                 let present = schema.field_with_name(&f.path).is_ok();
@@ -2853,6 +2947,36 @@ fn declare_table(
                 if f.fts && present && !indexed {
                     conflicts.push(format!(
                         "[{}] is mapped as text but the table holds it without a text index",
+                        f.path
+                    ));
+                }
+                // The analyzer is part of the index too, both ways: a field
+                // the `pattern` analyzer now reads that the table indexed
+                // under another (as a build before pattern fields did), or a
+                // column the `pattern` analyzer indexed that the mapping now
+                // reads as plain text (an attached index, or a second index
+                // on an explicit table), would match other terms than the
+                // query reads. A table indexed one way is not re-indexed the
+                // other: its rows must be written again, into a new index.
+                let split = table_schema.fields().iter().any(|c| {
+                    c.name == f.path
+                        && matches!(
+                            c.index,
+                            Some(ColumnIndex::Fts {
+                                analyzer: Analyzer::Pattern,
+                                ..
+                            })
+                        )
+                });
+                if present && pattern.contains(&f.path) && !split {
+                    conflicts.push(format!(
+                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
+                        f.path
+                    ));
+                }
+                if present && f.fts && split && !pattern.contains(&f.path) {
+                    conflicts.push(format!(
+                        "[{}] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it",
                         f.path
                     ));
                 }
@@ -2965,8 +3089,11 @@ fn declare_table(
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
                         .with_nullable(true);
+                    let split = pattern_index.as_ref().filter(|_| pattern.contains(&f.path));
                     if f.range {
                         patch.with_index(ColumnIndex::Range)
+                    } else if let Some(index) = split {
+                        patch.with_index(index.clone())
                     } else {
                         match (&text_index, &exact_index, f.fts, f.exact) {
                             (Some(index), _, true, _) => patch.with_index(index.clone()),
@@ -3028,7 +3155,12 @@ fn declare_table(
                 if f.fts {
                     // Positions let a quoted phrase match adjacent terms in
                     // order (match_phrase, quoted atoms of a query_string).
-                    spec = spec.fts(FtsField::new(f.path.clone()).positions(true));
+                    let field = FtsField::new(f.path.clone()).positions(true);
+                    spec = spec.fts(if pattern.contains(&f.path) {
+                        field.analyzer("pattern")
+                    } else {
+                        field
+                    });
                 } else if f.exact {
                     // One term per value where the connection can declare
                     // it (see `exact_index` above).
@@ -3876,9 +4008,10 @@ fn ignored_paths(paths: &str) -> Vec<&str> {
 /// length refuses the document as well; the field's own column keeps it.
 fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -> Result<(), String> {
     for (path, value) in flat.iter_mut() {
-        let (own, multi) = match kept.get(path) {
-            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice()),
-            Some(Kept::MultiFields(multi)) => (None, multi.as_slice()),
+        let (own, multi, pattern) = match kept.get(path) {
+            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice(), false),
+            Some(Kept::MultiFields(multi)) => (None, multi.as_slice(), false),
+            Some(Kept::Pattern(multi)) => (None, multi.as_slice(), true),
             _ => continue,
         };
         // Whether the field's own column keeps `v`; an error when the field
@@ -3897,6 +4030,11 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
                 _ => return Ok(true),
             };
             let mut keeps = true;
+            if pattern {
+                if let Some(run) = immense_pattern_run(text) {
+                    return Err(immense_term(path, &run.to_ascii_lowercase()));
+                }
+            }
             if let Some(own) = own {
                 if own.skips(text) {
                     keeps = false;
@@ -3948,6 +4086,15 @@ fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>)
         }
     }
     Ok(())
+}
+
+/// The first run of the `pattern` analyzer's word characters
+/// (`[A-Za-z0-9_]`) in `text` longer than [`MAX_TERM_BYTES`]: the first
+/// immense term it would index, the one Lucene's reason names; `None` when
+/// every run fits.
+fn immense_pattern_run(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|run| run.len() > MAX_TERM_BYTES)
 }
 
 /// The reason Lucene gives, word for word, for a document whose `field`
@@ -7707,14 +7854,10 @@ pub unsafe extern "C" fn infino_count_where(
         // columns' types, so a date compared with a string literal is a
         // comparison with a timestamp, which the table counts from its range
         // index rather than by reading every row.
-        let Ok(exprs) = predicates
+        let Some(exprs) = predicates
             .iter()
-            .map(|p| {
-                let expr = predicate_parser().parse_sql_expr(p, &schema)?;
-                expr.rewrite(&mut TypeCoercionRewriter::new(&schema))
-                    .map(|t| t.data)
-            })
-            .collect::<Result<Vec<_>, _>>()
+            .map(|p| predicate_expr(p, &schema))
+            .collect::<Option<Vec<_>>>()
         else {
             return count_where_by_sql(conn, name, &predicates);
         };
@@ -7727,6 +7870,181 @@ pub unsafe extern "C" fn infino_count_where(
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// The rows each of `intervals` holds on the date column `column` of table
+/// `name`, in order: `intervals` a JSON array of `[from, until]` pairs of
+/// epoch milliseconds, each counted as [`infino_count_where`] counts
+/// `column >= from AND column < until`. A date histogram's buckets: each is
+/// built here as an expression of the column's own type, where parsing it
+/// from SQL, and the engine simplifying what was parsed, costs more than the
+/// engine's count of it from the range index. `null` when the column is not
+/// a timestamp in milliseconds, whose bounds the given ones are exactly, or
+/// the table is attached (counted by statements): the caller then counts
+/// the buckets as predicates.
+#[no_mangle]
+pub unsafe extern "C" fn infino_count_intervals(
+    h: *mut Bridge,
+    name: *const c_char,
+    column: *const c_char,
+    intervals: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(column), Some(intervals)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(column) },
+            unsafe { cstr(intervals) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let intervals: Vec<(i64, i64)> = match serde_json::from_str(intervals) {
+            Ok(i) => i,
+            Err(e) => return err_json(&format!("intervals: {e}")),
+        };
+        if conn.is_attached(name) {
+            return out_string(Value::Null.to_string());
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let zone = match table.schema().field_with_name(column).map(Field::data_type) {
+            Ok(DataType::Timestamp(TimeUnit::Millisecond, zone)) => zone.clone(),
+            _ => return out_string(Value::Null.to_string()),
+        };
+        let date = Expr::Column(ColumnRef::new_unqualified(column));
+        let at = |millis: i64| {
+            lit(ScalarValue::TimestampMillisecond(
+                Some(millis),
+                zone.clone(),
+            ))
+        };
+        let predicates: Vec<Expr> = intervals
+            .iter()
+            .map(|&(from, until)| date.clone().gt_eq(at(from)).and(date.clone().lt(at(until))))
+            .collect();
+        match table.count_where(&predicates) {
+            Ok(counts) => out_string(json!(counts).to_string()),
+            Err(e) => err_json(&e.to_string()),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// The rows `predicate` (SQL over table `name`'s columns) holds, when the
+/// engine counts them from a range index without reading a row; `null`
+/// otherwise, and the caller counts them by a statement that stops reading
+/// at its cap. The engine answers from the index only a predicate that is
+/// one interval of one range-indexed column ([`index_counts`]). For any
+/// other predicate, one column or several, its count is an aggregate over
+/// every row the predicate holds, and nothing stops it early. An attached
+/// table, which has no range index, a predicate that does not parse as an
+/// expression of the table's columns, and one with a subquery are `null`
+/// too.
+#[no_mangle]
+pub unsafe extern "C" fn infino_count_from_index(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let none = || out_string(Value::Null.to_string());
+        if conn.is_attached(name) {
+            return none();
+        }
+        let range_columns: HashSet<String> = match conn.conn.schema(name) {
+            Ok(schema) => schema
+                .fields()
+                .iter()
+                .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
+                .map(|f| f.name.clone())
+                .collect(),
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return none();
+        };
+        if holds_subquery(&expr) || !index_counts(&expr, &range_columns) {
+            return none();
+        }
+        match table.count_where(&[expr]) {
+            Ok(counts) => match counts.first() {
+                Some(count) => out_string(json!(count).to_string()),
+                None => err_json("count_from_index: the engine gave no count"),
+            },
+            Err(e) => err_json(&e.to_string()),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Whether the engine counts `predicate` from a range index with no row
+/// read, as it counts one interval of a column: a conjunction of
+/// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
+/// `range_columns` (or its cast to a timestamp) against values (expressions
+/// of no column, which the engine folds to literals), and of `IS NOT NULL`
+/// on it. A predicate of no
+/// column is counted without a row too: `1=1` from the index, `1=0` as
+/// nothing. A keyword `=`, a wildcard or an `exists` (no range index), an
+/// `OR`, a `!=` or a second column is read row by row. So is a predicate
+/// the engine would first simplify into the shape (a `NOT` of a
+/// comparison, say): `false` for it only costs the caller its statement.
+fn index_counts(predicate: &Expr, range_columns: &HashSet<String>) -> bool {
+    let columns = predicate.column_refs();
+    let Some(column) = columns.iter().next() else {
+        return true;
+    };
+    if columns.len() > 1 || !range_columns.contains(&column.name) {
+        return false;
+    }
+    // A date compared with a string is read as the column cast to the
+    // literal's timestamp unit, a cast the engine unwraps back to the column
+    // before it counts. A cast to a number is left out: the engine keeps one
+    // that would lose a value (an integer column against 400.5), and reads
+    // every row.
+    let is_column = |e: &Expr| match e {
+        Expr::Column(_) => true,
+        Expr::Cast(cast) => {
+            matches!(*cast.expr, Expr::Column(_))
+                && matches!(cast.field.data_type(), DataType::Timestamp(..))
+        }
+        _ => false,
+    };
+    let is_value = |e: &Expr| e.column_refs().is_empty();
+    split_conjunction(predicate)
+        .into_iter()
+        .all(|conjunct| match conjunct {
+            Expr::IsNotNull(e) => is_column(e),
+            Expr::BinaryExpr(b)
+                if matches!(
+                    b.op,
+                    Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                ) =>
+            {
+                (is_column(&b.left) && is_value(&b.right))
+                    || (is_value(&b.left) && is_column(&b.right))
+            }
+            Expr::Between(b) => {
+                !b.negated && is_column(&b.expr) && is_value(&b.low) && is_value(&b.high)
+            }
+            _ => false,
+        })
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -7766,6 +8084,18 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
         }
     }
     out_string(json!(counts).to_string())
+}
+
+/// `predicate` (SQL over the table's columns) as a statement would read it:
+/// coerced to the columns' types, so a date compared with a string literal
+/// is a comparison with a timestamp, which the table counts from its range
+/// index rather than by reading every row. `None` when it does not parse
+/// as an expression of `schema`'s columns.
+fn predicate_expr(predicate: &str, schema: &DFSchema) -> Option<Expr> {
+    let expr = predicate_parser().parse_sql_expr(predicate, schema).ok()?;
+    expr.rewrite(&mut TypeCoercionRewriter::new(schema))
+        .map(|t| t.data)
+        .ok()
 }
 
 /// The context [`infino_count_where`] parses predicates with: one for the
@@ -8221,6 +8551,14 @@ mod tests {
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
+
+    #[test]
+    fn a_cache_budget_of_zero_leaves_the_engines_default() {
+        let unset = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 0));
+        assert!(unset.contains("cache_budget_bytes: None"), "{unset}");
+        let set = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 1 << 30));
+        assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
+    }
 
     /// A directory its owner may read and enter but not write.
     const READ_ONLY_DIR: u32 = 0o555;
@@ -9159,6 +9497,165 @@ mod tests {
         close(h);
     }
 
+    #[test]
+    fn count_intervals_counts_each_interval_as_count_where_does() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200}"#),
+                (
+                    "b",
+                    r#"{"@timestamp":"2026-10-24T10:00:59.999Z","status":404}"#,
+                ),
+                ("c", r#"{"@timestamp":"2026-10-24T10:01:00Z","status":500}"#),
+                ("d", r#"{"@timestamp":"2026-10-24T10:03:30Z","status":200}"#),
+                ("e", r#"{"message":"no date"}"#),
+            ],
+        );
+        // Minutes from 10:00 to 10:04, a range a millisecond either side of
+        // 10:01, and an empty one: each as count_where counts the interval.
+        let minute = 60_000i64;
+        let start = 1_792_836_000_000i64; // 2026-10-24T10:00:00Z
+        let mut intervals: Vec<(i64, i64)> = (0..4)
+            .map(|i| (start + i * minute, start + (i + 1) * minute))
+            .collect();
+        intervals.push((start + minute - 1, start + minute + 1));
+        intervals.push((start, start));
+        let predicates: Vec<String> = intervals
+            .iter()
+            .map(|(from, until)| {
+                format!(
+                    r#""@timestamp" >= arrow_cast(arrow_cast({from}, 'Int64'), 'Timestamp(Millisecond, Some("UTC"))') AND "@timestamp" < arrow_cast(arrow_cast({until}, 'Int64'), 'Timestamp(Millisecond, Some("UTC"))')"#
+                )
+            })
+            .collect();
+        let expected = take(unsafe {
+            infino_count_where(
+                h,
+                c("logs").as_ptr(),
+                c(&json!(predicates).to_string()).as_ptr(),
+            )
+        });
+        let expected: Vec<u64> =
+            serde_json::from_str(&expected).unwrap_or_else(|_| panic!("{expected}"));
+        let out = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("logs").as_ptr(),
+                c("@timestamp").as_ptr(),
+                c(&json!(intervals).to_string()).as_ptr(),
+            )
+        });
+        let counts: Vec<u64> = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+        assert_eq!(counts, expected);
+        assert_eq!(counts, [2, 1, 0, 1, 2, 0]);
+        // A column that is no millisecond date is left to the caller.
+        let out = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("logs").as_ptr(),
+                c("status").as_ptr(),
+                c(&json!(intervals).to_string()).as_ptr(),
+            )
+        });
+        assert_eq!(out, "null");
+        close(h);
+    }
+
+    /// One interval of a range-indexed column is counted from the index;
+    /// any other predicate is left to the caller (`null`), on a range-indexed
+    /// column too, as the engine would read it row by row.
+    #[test]
+    fn count_from_index_counts_only_an_interval_of_a_range_indexed_column() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                (
+                    "a",
+                    r#"{"@timestamp":"2026-10-24T10:00:00Z","status":200,"level":"info"}"#,
+                ),
+                (
+                    "b",
+                    r#"{"@timestamp":"2026-10-24T10:01:00Z","status":404,"level":"warn"}"#,
+                ),
+                (
+                    "c",
+                    r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#,
+                ),
+                (
+                    "d",
+                    r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#,
+                ),
+                ("e", r#"{"message":"no status"}"#),
+            ],
+        );
+        let counted = |predicate: &str| -> Option<u64> {
+            let out = take(unsafe {
+                infino_count_from_index(h, c("logs").as_ptr(), c(predicate).as_ptr())
+            });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        // One interval of a range-indexed column, every row, or none.
+        assert_eq!(counted(r#""status" >= 400"#), Some(3));
+        assert_eq!(counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#), Some(3));
+        assert_eq!(counted(r#"400 <= "status" AND "status" < 503"#), Some(2));
+        assert_eq!(counted(r#""status" BETWEEN 404 AND 500"#), Some(2));
+        assert_eq!(counted(r#""status" = 404"#), Some(1));
+        assert_eq!(counted(r#""status" IS NOT NULL AND "status" > 500"#), Some(1));
+        assert_eq!(counted(r#""status" IS NOT NULL"#), Some(4));
+        assert_eq!(counted("1=1"), Some(5));
+        // One column without a range index: a keyword's value, a wildcard,
+        // an exists.
+        assert_eq!(counted(r#""level" = 'warn'"#), None);
+        assert_eq!(counted(r#""level" LIKE 'w%'"#), None);
+        assert_eq!(counted(r#""level" IS NOT NULL"#), None);
+        // A range-indexed column, but no one interval of it.
+        assert_eq!(counted(r#""status" <> 404"#), None);
+        assert_eq!(counted(r#""status" = 200 OR "status" = 404"#), None);
+        assert_eq!(counted(r#""status" NOT BETWEEN 404 AND 500"#), None);
+        // An integer column against a fraction is cast to a float, which the
+        // engine keeps and reads row by row.
+        assert_eq!(counted(r#""status" > 400.5"#), None);
+        // Several columns, and a subquery.
+        assert_eq!(counted(r#""status" >= 400 AND "level" = 'warn'"#), None);
+        assert_eq!(
+            counted(r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#),
+            None
+        );
+        close(h);
+    }
+
+    /// An attached table is counted by statements, which the caller writes:
+    /// neither its intervals nor its predicates are counted here.
+    #[test]
+    fn an_attached_table_leaves_intervals_and_index_counts_to_the_caller() {
+        let h = open_logs();
+        plain_table(bridge_ref(h).unwrap());
+        let out = attach_plain(h, PLAIN_MAPPING);
+        assert!(!out.contains("error"), "{out}");
+        let intervals = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("plain").as_ptr(),
+                c("hits").as_ptr(),
+                c("[[0,10]]").as_ptr(),
+            )
+        });
+        assert_eq!(intervals, "null");
+        let counted = take(unsafe {
+            infino_count_from_index(h, c("plain").as_ptr(), c(r#""hits" > 4"#).as_ptr())
+        });
+        assert_eq!(counted, "null");
+        // The same predicate is still counted, by a statement.
+        let counts = take(unsafe {
+            infino_count_where(h, c("plain").as_ptr(), c(r#"["\"hits\" > 4"]"#).as_ptr())
+        });
+        assert_eq!(counts, "[2]");
+        close(h);
+    }
+
     /// A table made outside the plugin, with none of its columns, and the
     /// result of attaching `mapping` to it.
     fn attach_plain(h: *mut Bridge, mapping: &str) -> String {
@@ -10013,6 +10510,88 @@ mod tests {
         // `level` is a keyword column: mapping it as text cannot add the index.
         let out = ensure(h, r#"{"properties":{"level":{"type":"text"}}}"#);
         assert!(out.contains("without a text index"), "{out}");
+        close(h);
+    }
+
+    /// A text field the mapping lists under [`PATTERN_FIELDS`] is added with
+    /// the `pattern` analyzer, and declaring it again is accepted. A text
+    /// field the table already indexes with the standard analyzer, as a
+    /// build before pattern fields left it, is refused when the mapping
+    /// lists it: its terms are not those the pattern analyzer reads.
+    #[test]
+    fn a_pattern_field_the_table_indexes_otherwise_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        index(h, &[("p1", r#"{"host":"www.Example.com"}"#)]);
+        let hits = bm25(h, "host", "example");
+        assert!(hits.contains("\"p1\""), "{hits}");
+        let out = ensure(h, r#"{"properties":{"url":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        close(h);
+    }
+
+    /// The other way round: a column the table indexes with the `pattern`
+    /// analyzer is refused when a mapping reads the field as plain text (an
+    /// attached index, or a second index on the same explicit table), since
+    /// the query would read `www.Example.com` as one term the column never
+    /// indexed. A mapping that lists it again is served.
+    #[test]
+    fn a_pattern_column_the_mapping_reads_as_plain_text_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"properties":{"host":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[host] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        close(h);
+    }
+
+    /// A pattern field's value is refused in Lucene's words when one of its
+    /// runs of word characters is one term past [`MAX_TERM_BYTES`]: a run of
+    /// exactly 32,766 bytes is stored and found, one of 32,767 refused. Of
+    /// two runs past the limit, the reason names the first, as Lucene's
+    /// does, even when a later one is longer.
+    #[test]
+    fn a_pattern_field_refuses_its_first_immense_run() {
+        let h = open_logs();
+        let out = ensure(h, r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let fits = format!("x.{}.y", "A".repeat(MAX_TERM_BYTES));
+        let out = index(h, &[("fits", &format!(r#"{{"host":"{fits}"}}"#))]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let hits = bm25(h, "host", &"a".repeat(MAX_TERM_BYTES));
+        assert!(hits.contains("\"fits\""), "{hits}");
+        let past = format!(r#"{{"host":"x.{}.y"}}"#, "A".repeat(MAX_TERM_BYTES + 1));
+        let why = check(h, &past);
+        let lower_a = vec!["97"; IMMENSE_TERM_PREFIX_BYTES].join(", ");
+        assert_eq!(why, immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)), "{why}");
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
+        let out = index(h, &[("past", &past)]);
+        assert_eq!(out["ok"], 0, "{out}");
+        // Two immense runs, the first shorter: Lucene names the first.
+        let two = format!(
+            r#"{{"host":"{}-{}"}}"#,
+            "a".repeat(MAX_TERM_BYTES + 1),
+            "b".repeat(MAX_TERM_BYTES + 2)
+        );
+        let why = check(h, &two);
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
         close(h);
     }
 
