@@ -961,15 +961,21 @@ public class InfinoWriterTests extends OpenSearchTestCase {
      * every call it gets recorded, in order, in {@code calls}.
      */
     private void asTheWriter(IndexMetadata md, Map<String, Object> answers, List<String> calls, Runnable test) {
+        withPrimaryOn("node", md, answers, calls, test);
+    }
+
+    /** {@link #asTheWriter}, with {@code md}'s primary on node {@code primaryNode} of a cluster of this node and {@code other}. */
+    private void withPrimaryOn(String primaryNode, IndexMetadata md, Map<String, Object> answers, List<String> calls, Runnable test) {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         DiscoveryNode local = new DiscoveryNode("node", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode other = new DiscoveryNode("other", buildNewFakeTransportAddress(), Version.CURRENT);
         ShardId shard = new ShardId(md.getIndex(), 0);
         ClusterState state = ClusterState.builder(new ClusterName("test"))
-            .nodes(DiscoveryNodes.builder().add(local).localNodeId("node").clusterManagerNodeId("node"))
+            .nodes(DiscoveryNodes.builder().add(local).add(other).localNodeId("node").clusterManagerNodeId("node"))
             .metadata(Metadata.builder().put(md, false))
             .routingTable(
                 RoutingTable.builder()
-                    .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, "node", true, ShardRoutingState.STARTED)))
+                    .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, primaryNode, true, ShardRoutingState.STARTED)))
                     .build()
             )
             .build();
@@ -1107,5 +1113,29 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 }
             });
         }
+    }
+
+    /**
+     * A bulk staged on a node whose cluster state, by the time its append
+     * runs, puts the table's writer on another node (a node that woke from a
+     * pause with bulks staged) writes nothing and takes nothing over: its
+     * writes are answered 503 for the client to send again. Before, the node
+     * took the writes over as the other node's copy, at the newer cluster
+     * state's version, and so cut off the node that writes the table.
+     */
+    public void testABulkStagedBeforeThePrimaryMovedAwayWritesNothingHere() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        withPrimaryOn("other", md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g"), new InfinoWriter.Write("g", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            BulkItemResponse item = answered.get().getItems()[0];
+            assertTrue("a write staged before the primary moved was written here", item.isFailed());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            assertFalse("took the table over as another node's copy: " + calls, calls.stream().anyMatch(c -> c.startsWith("infino_take_over")));
+            assertFalse("appended: " + calls, calls.contains("infino_append_prepared"));
+        });
     }
 }

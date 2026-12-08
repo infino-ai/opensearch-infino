@@ -10,6 +10,7 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
+import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteResponse;
@@ -740,7 +741,12 @@ public final class InfinoWriter {
                 }
             } catch (Exception e) {
                 RestStatus retry = e instanceof InfinoNative.InfinoException ie ? ie.retryStatus() : null;
-                if (noteFenced(batch, e)) {
+                if (e instanceof UnavailableShardsException) {
+                    // Nothing of these bulks was written here: each write is answered 503,
+                    // for the client to send again, to the node that writes the table now.
+                    log.debug("[infino] {} bulks to {} were not written: the primary moved to another node", staged.size(), table);
+                    retry = RestStatus.SERVICE_UNAVAILABLE;
+                } else if (noteFenced(batch, e)) {
                     // Another node writes the table now: nothing of these bulks was
                     // committed, and each write is answered 503 for the client to
                     // send again, to the node that writes the table now.
@@ -888,6 +894,12 @@ public final class InfinoWriter {
             // The appends running at once write one index ({@link #take}).
             String index = staged.isEmpty() ? null : staged.get(0).waiter().shardId().getIndex().getUUID();
             synchronized (batch.seqLock) {
+                if (!writer.here()) {
+                    // The copy that writes the table is on another node now: a bulk
+                    // staged here before the cluster state moved, as on a node that
+                    // was paused, writes nothing here and takes nothing over.
+                    throw movedAway(staged.get(0).waiter().shardId());
+                }
                 if (allocation != null && allocation.equals(batch.fencedOut)) {
                     throw fencedOut(table);
                 }
@@ -1366,12 +1378,12 @@ public final class InfinoWriter {
 
     /**
      * The copy of an index that writes its table, as a node's cluster state
-     * names it, and the epoch this node takes the writes over at when it
-     * starts writing as that copy ({@link InfinoFence}): null and
-     * {@link InfinoFence#NONE} when unknown.
+     * names it, the epoch this node takes the writes over at when it starts
+     * writing as that copy ({@link InfinoFence}), and whether the copy is on
+     * this node: null, {@link InfinoFence#NONE} and true when unknown.
      */
-    record Writer(String allocation, long epoch) {
-        static final Writer UNKNOWN = new Writer(null, InfinoFence.NONE);
+    record Writer(String allocation, long epoch, boolean here) {
+        static final Writer UNKNOWN = new Writer(null, InfinoFence.NONE, true);
     }
 
     /** The copy of the batch's index that writes its table, as this node's cluster state names it. */
@@ -1393,7 +1405,14 @@ public final class InfinoWriter {
      */
     static Writer writer(ClusterState state, Index index) {
         String allocation = InfinoBulkActionFilter.writerAllocation(state, index);
-        return new Writer(allocation, allocation == null ? InfinoFence.NONE : state.version());
+        String node = InfinoBulkActionFilter.writerNode(state, index);
+        boolean here = node == null || node.equals(state.nodes().getLocalNodeId());
+        return new Writer(allocation, allocation == null ? InfinoFence.NONE : state.version(), here);
+    }
+
+    /** What a bulk staged on this node is refused with once the copy that writes its table is on another node: a client retries it. */
+    static UnavailableShardsException movedAway(ShardId shard) {
+        return new UnavailableShardsException(shard, "the primary moved to another node before the bulk was written here");
     }
 
     /**
