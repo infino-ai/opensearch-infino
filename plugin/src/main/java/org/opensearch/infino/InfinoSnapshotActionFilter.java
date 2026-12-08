@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotAction;
@@ -26,6 +27,7 @@ import org.opensearch.repositories.IndexId;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.RepositoryData;
+import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.snapshots.SnapshotId;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
@@ -35,6 +37,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Refuses a snapshot that would hold an Infino-backed index, and the
@@ -47,9 +50,11 @@ import java.util.Set;
  * names, wildcards, aliases and exclusions resolved as the snapshot resolves
  * them; none, or {@code _all}, is every index). A snapshot that leaves every
  * Infino-backed index out goes on as it came. A restore reads the settings
- * each index it would restore was snapshotted with, from the repository; a
- * request whose repository or snapshot cannot be read goes on, and the
- * stock action reports what it finds.
+ * each index it would restore was snapshotted with, from the repository. A
+ * restore whose repository or snapshot does not exist goes on, and the stock
+ * action reports it; one whose repository cannot be read is refused with a
+ * 503, since the stock restore could read it a moment later and bring an
+ * Infino-backed index back empty.
  */
 public class InfinoSnapshotActionFilter implements ActionFilter {
 
@@ -87,26 +92,79 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
             return;
         }
         if (RestoreSnapshotAction.NAME.equals(action) && request instanceof RestoreSnapshotRequest restore) {
-            // Not ActionListener.wrap: a failure thrown out of the chain must not send the request on twice.
-            checkRestore(restore, new ActionListener<>() {
-                @Override
-                public void onResponse(OpenSearchStatusException refused) {
-                    if (refused != null) {
-                        listener.onFailure(refused);
-                    } else {
-                        chain.proceed(task, action, request, listener);
-                    }
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    log.debug("[infino] snapshot [{}] could not be read to check its indices; the restore reports it", restore.snapshot(), e);
-                    chain.proceed(task, action, request, listener);
-                }
-            });
+            applyRestore(InfinoServices.repositoriesService(), task, action, request, restore, listener, chain);
             return;
         }
         chain.proceed(task, action, request, listener);
+    }
+
+    /**
+     * {@link #apply} for a restore: once the check of {@code restore}'s
+     * indices ({@link #checkRestore}) has answered, refuse it, or send it on
+     * once. The check answers once: a later answer, such as the failure of
+     * the work that sent the request on, is dropped, so the request is never
+     * sent on twice. A failure thrown while sending it on goes to
+     * {@code listener}.
+     */
+    static <Request extends ActionRequest, Response extends ActionResponse> void applyRestore(
+        RepositoriesService repositories,
+        Task task,
+        String action,
+        Request request,
+        RestoreSnapshotRequest restore,
+        ActionListener<Response> listener,
+        ActionFilterChain<Request, Response> chain
+    ) {
+        AtomicBoolean answered = new AtomicBoolean();
+        checkRestore(repositories, restore, new ActionListener<>() {
+            @Override
+            public void onResponse(OpenSearchStatusException refused) {
+                if (answered.compareAndSet(false, true)) {
+                    decide(refused);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (!answered.compareAndSet(false, true)) {
+                    log.debug("[infino] a failure after the check of snapshot [{}] answered is dropped", restore.snapshot(), e);
+                    return;
+                }
+                if (ExceptionsHelper.unwrap(e, RepositoryMissingException.class) != null) {
+                    decide(null); // the stock restore reports the missing repository
+                    return;
+                }
+                decide(unreadable(restore, e));
+            }
+
+            private void decide(OpenSearchStatusException refused) {
+                if (refused != null) {
+                    listener.onFailure(refused);
+                    return;
+                }
+                try {
+                    chain.proceed(task, action, request, listener);
+                } catch (Exception e) {
+                    listener.onFailure(e);
+                }
+            }
+        });
+    }
+
+    /**
+     * The refusal of {@code restore} when its repository or snapshot could
+     * not be read ({@code cause}) to check its indices: 503, so the client
+     * tries again.
+     */
+    static OpenSearchStatusException unreadable(RestoreSnapshotRequest restore, Exception cause) {
+        return new OpenSearchStatusException(
+            "[infino] snapshot [{}:{}] could not be read to check whether it holds Infino-backed indices, which a restore would bring "
+                + "back empty; try again",
+            RestStatus.SERVICE_UNAVAILABLE,
+            cause,
+            restore.repository(),
+            restore.snapshot()
+        );
     }
 
     /**
@@ -157,12 +215,11 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
 
     /**
      * Hand {@code then} the refusal of {@code restore} when an index it would
-     * restore was Infino-backed when snapshotted, or null. The repository is
-     * read on the snapshot pool; a repository or snapshot that cannot be
-     * read fails {@code then}, and the restore goes on to report it.
+     * restore was Infino-backed when snapshotted, or null (also when the
+     * snapshot does not exist). The repository is read on the snapshot pool;
+     * a repository that does not exist or cannot be read fails {@code then}.
      */
-    private static void checkRestore(RestoreSnapshotRequest restore, ActionListener<OpenSearchStatusException> then) {
-        RepositoriesService repositories = InfinoServices.repositoriesService();
+    private static void checkRestore(RepositoriesService repositories, RestoreSnapshotRequest restore, ActionListener<OpenSearchStatusException> then) {
         if (repositories == null) {
             then.onResponse(null);
             return;

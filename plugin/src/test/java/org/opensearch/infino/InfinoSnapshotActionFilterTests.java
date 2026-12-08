@@ -6,7 +6,12 @@ package org.opensearch.infino;
 
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
+import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotAction;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
+import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
@@ -15,11 +20,33 @@ import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.repositories.IndexId;
+import org.opensearch.repositories.IndexMetaDataGenerations;
+import org.opensearch.repositories.RepositoriesService;
+import org.opensearch.repositories.Repository;
+import org.opensearch.repositories.RepositoryData;
+import org.opensearch.repositories.RepositoryException;
+import org.opensearch.repositories.RepositoryMissingException;
+import org.opensearch.repositories.ShardGenerations;
+import org.opensearch.snapshots.SnapshotId;
+import org.opensearch.snapshots.SnapshotState;
+import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Which snapshots and restores of Infino-backed indices are refused, and how. */
 public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
@@ -132,5 +159,116 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         assertTrue(InfinoSnapshotActionFilter.infinoBacked(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build()));
         assertFalse(InfinoSnapshotActionFilter.infinoBacked(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build()));
         assertFalse(InfinoSnapshotActionFilter.infinoBacked(Settings.EMPTY));
+    }
+
+    private static final String REPO = "repo";
+    private static final String SNAP = "snap";
+
+    /** A restore sent through the filter, and what it did: the calls to the stock action, and the failure the client got. */
+    private static final class Restore {
+        final AtomicInteger proceeded = new AtomicInteger();
+        final AtomicReference<Exception> failed = new AtomicReference<>();
+        final AtomicInteger answers = new AtomicInteger();
+
+        /** Send a restore of every index of {@link #SNAP} through the filter; {@code proceed} is what the stock action does. */
+        Restore run(RepositoriesService repositories, Runnable proceed) throws Exception {
+            RestoreSnapshotRequest restore = new RestoreSnapshotRequest(REPO, SNAP);
+            ActionListener<RestoreSnapshotResponse> listener = new ActionListener<>() {
+                @Override
+                public void onResponse(RestoreSnapshotResponse response) {
+                    answers.incrementAndGet();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    answers.incrementAndGet();
+                    failed.set(e);
+                }
+            };
+            ActionFilterChain<ActionRequest, RestoreSnapshotResponse> chain = (task, action, request, l) -> {
+                proceeded.incrementAndGet();
+                proceed.run();
+            };
+            InfinoSnapshotActionFilter.applyRestore(repositories, mock(Task.class), RestoreSnapshotAction.NAME, restore, restore, listener, chain);
+            assertBusy(() -> assertTrue("the restore was answered or sent on", answers.get() > 0 || proceeded.get() > 0));
+            return this;
+        }
+    }
+
+    /** A repository holding {@link #SNAP}, with {@code indices} and whether each was Infino-backed when snapshotted. */
+    private static RepositoriesService repositoryHolding(Map<String, Boolean> indices) throws Exception {
+        SnapshotId snapshot = new SnapshotId(SNAP, "uuid");
+        Map<IndexId, List<SnapshotId>> held = new LinkedHashMap<>();
+        for (String name : indices.keySet()) {
+            held.put(new IndexId(name, name + "-uuid"), List.of(snapshot));
+        }
+        RepositoryData data = new RepositoryData(
+            1,
+            Map.of(snapshot.getUUID(), snapshot),
+            Map.of(snapshot.getUUID(), SnapshotState.SUCCESS),
+            Map.of(snapshot.getUUID(), Version.CURRENT),
+            held,
+            ShardGenerations.EMPTY,
+            IndexMetaDataGenerations.EMPTY
+        );
+        Repository repository = mock(Repository.class);
+        for (IndexId id : held.keySet()) {
+            when(repository.getSnapshotIndexMetaData(data, snapshot, id)).thenReturn(
+                index(id.getName(), Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), indices.get(id.getName())).build())
+            );
+        }
+        doAnswer(call -> {
+            ActionListener<RepositoryData> l = call.getArgument(0);
+            l.onResponse(data);
+            return null;
+        }).when(repository).getRepositoryData(any());
+        RepositoriesService repositories = mock(RepositoriesService.class);
+        when(repositories.repository(eq(REPO))).thenReturn(repository);
+        return repositories;
+    }
+
+    /** A restore through the filter of a snapshot holding an Infino-backed index is refused with a 400, and never reaches the stock action. */
+    public void testARestoreThroughTheFilterOfAnInfinoBackedIndexIsRefused() throws Exception {
+        Restore r = new Restore().run(repositoryHolding(Map.of(PROXY, true, PLAIN, false)), () -> {});
+        assertEquals(0, r.proceeded.get());
+        assertTrue(String.valueOf(r.failed.get()), r.failed.get() instanceof OpenSearchStatusException);
+        assertEquals(RestStatus.BAD_REQUEST, ((OpenSearchStatusException) r.failed.get()).status());
+        // One that holds none goes on.
+        assertEquals(1, new Restore().run(repositoryHolding(Map.of(PLAIN, false)), () -> {}).proceeded.get());
+    }
+
+    /**
+     * A restore whose repository cannot be read is refused with a 503, so
+     * the client tries again, rather than sent on: the stock restore could
+     * read the repository a moment later and bring an Infino-backed index
+     * back empty. One from a repository that does not exist goes on, and the
+     * stock action reports it.
+     */
+    public void testARestoreWhoseRepositoryCannotBeReadIsRefusedUnlessItIsMissing() throws Exception {
+        Repository repository = mock(Repository.class);
+        doAnswer(call -> {
+            ActionListener<RepositoryData> l = call.getArgument(0);
+            l.onFailure(new RepositoryException(REPO, "a blob could not be read"));
+            return null;
+        }).when(repository).getRepositoryData(any());
+        RepositoriesService unreadable = mock(RepositoriesService.class);
+        when(unreadable.repository(eq(REPO))).thenReturn(repository);
+        Restore r = new Restore().run(unreadable, () -> {});
+        assertEquals(0, r.proceeded.get());
+        assertTrue(String.valueOf(r.failed.get()), r.failed.get() instanceof OpenSearchStatusException);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ((OpenSearchStatusException) r.failed.get()).status());
+
+        RepositoriesService missing = mock(RepositoriesService.class);
+        when(missing.repository(eq(REPO))).thenThrow(new RepositoryMissingException(REPO));
+        assertEquals(1, new Restore().run(missing, () -> {}).proceeded.get());
+    }
+
+    /** A restore sent on whose sending throws reaches the stock action once, and the client gets the failure. */
+    public void testARestoreIsSentOnOnceWhenSendingItOnThrows() throws Exception {
+        RuntimeException thrown = new IllegalStateException("the chain threw");
+        Restore r = new Restore().run(repositoryHolding(Map.of(PLAIN, false)), () -> { throw thrown; });
+        assertEquals("sent on once", 1, r.proceeded.get());
+        assertSame(thrown, r.failed.get());
+        assertEquals(1, r.answers.get());
     }
 }
