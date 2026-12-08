@@ -1995,15 +1995,39 @@ final class InfinoQueryTranslator {
      */
     static String anyValue(String table, String own, String list, Function<String, String> test) {
         String mine = own == null ? null : test.apply(own);
-        String each = test.apply(LIST_ROWS + "." + LIST_VALUE);
-        if (each == null || (own != null && mine == null)) {
+        String read = LIST_SOURCE + "." + list;
+        String any = listValues(quoteIdent(table) + " " + LIST_SOURCE + " WHERE " + read + " IS NOT NULL", read, test);
+        if (any == null || (own != null && mine == null)) {
             return null;
         }
-        String read = LIST_SOURCE + "." + list;
-        String any = OSID + ID_SUBQUERY + LIST_ROWS + "." + LIST_ID + " FROM (SELECT " + LIST_SOURCE + "." + OSID + " AS " + LIST_ID + ", unnest(" + read
-            + ") AS " + LIST_VALUE + " FROM " + quoteIdent(table) + " " + LIST_SOURCE + " WHERE " + read + " IS NOT NULL) " + LIST_ROWS + " WHERE " + each
-            + ")";
         return own == null ? any : "((" + list + " IS NULL AND " + mine + ") OR " + any + ")";
+    }
+
+    /**
+     * {@link #anyValue(String, String, String, Function)} over {@code read},
+     * an expression of a row's own columns that is a list (a script's
+     * values), read from the rows of {@code from} that {@code where} keeps
+     * and from no other: the expression is evaluated on those rows only, as
+     * stock runs a script on the documents the query matches, so one that
+     * fails on a document the query leaves out fails nothing.
+     */
+    static String anyDerivedValue(String from, String where, String read, Function<String, String> test) {
+        return listValues("(SELECT * FROM " + from + " WHERE " + where + ") " + LIST_SOURCE, read, test);
+    }
+
+    /**
+     * The rows any value of {@code read}, a list over the rows of
+     * {@code source} (a relation read as {@code list_source}, with any
+     * condition on its rows), passes {@code test}: a subquery over the
+     * list's values by id. Null when {@code test} is.
+     */
+    private static String listValues(String source, String read, Function<String, String> test) {
+        String each = test.apply(LIST_ROWS + "." + LIST_VALUE);
+        if (each == null) {
+            return null;
+        }
+        return OSID + ID_SUBQUERY + LIST_ROWS + "." + LIST_ID + " FROM (SELECT " + LIST_SOURCE + "." + OSID + " AS " + LIST_ID + ", unnest(" + read + ") AS "
+            + LIST_VALUE + " FROM " + source + ") " + LIST_ROWS + " WHERE " + each + ")";
     }
 
     /**
