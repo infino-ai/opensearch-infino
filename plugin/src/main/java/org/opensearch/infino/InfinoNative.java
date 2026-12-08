@@ -2369,7 +2369,31 @@ public final class InfinoNative {
      */
     public static long[] countWhere(String n, List<String> predicates) {
         init();
-        String out = takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates)));
+        return longs(takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates))));
+    }
+
+    /**
+     * The rows each interval of the date column {@code column} holds, in
+     * order: {@code from[i]} (inclusive) to {@code until[i]} (exclusive), in
+     * epoch milliseconds, each counted as {@link #countWhere} counts
+     * {@code column >= from AND column < until}. A date histogram's buckets,
+     * counted from the column's range index with no predicate written out
+     * and parsed, which costs more than the count. Null when the engine
+     * leaves them to {@link #countWhere}: the column is not a date in
+     * milliseconds, or the table is attached.
+     */
+    public static long[] countIntervals(String n, String column, long[] from, long[] until) {
+        init();
+        StringBuilder intervals = new StringBuilder("[");
+        for (int i = 0; i < from.length; i++) {
+            intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
+        }
+        String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
+        return "null".equals(out) ? null : longs(out);
+    }
+
+    /** {@code out}, a JSON array of whole numbers, as longs. */
+    private static long[] longs(String out) {
         try (XContentParser parser = parser(out)) {
             List<Object> list = parser.list();
             long[] counts = new long[list.size()];
@@ -2380,6 +2404,19 @@ public final class InfinoNative {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The rows {@code predicate} (SQL over the table's columns) holds, when
+     * the engine counts them from a range index without reading a row: one
+     * interval of one range-indexed column. Null otherwise (any other
+     * predicate, or an attached table), as the engine's count of it would
+     * read every row it holds.
+     */
+    public static Long countFromIndex(String n, String predicate) {
+        init();
+        String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
+        return "null".equals(out) ? null : Long.parseLong(out);
     }
 
     /** {@code values} as a JSON array of strings. */
