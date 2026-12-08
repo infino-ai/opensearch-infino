@@ -1395,7 +1395,7 @@ public class InfinoAggregationProcessor {
             if (c == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
             }
-            return withMissing(b, Source.of(c, cols, table), now);
+            return withMissing(b, Source.of(c, cols, table), InfinoQueryTranslator.isIp(c), now);
         }
 
         /**
@@ -1423,6 +1423,17 @@ public class InfinoAggregationProcessor {
          * gives several values, or one masked for the user, is refused with it.
          */
         static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, long now) {
+            return withMissing(b, source, false, now);
+        }
+
+        /**
+         * {@link #withMissing(ValuesSourceAggregationBuilder, Source, long)}, where {@code ip}
+         * says {@code source} is an ip field's column: the stand-in is then written in the one
+         * spelling the column keeps an address in ({@link InfinoIp#canonical}), so a comparison
+         * of spellings (an include or exclude list) reads it as the address it is; one that is
+         * not an address is refused with stock's message.
+         */
+        static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, boolean ip, long now) {
             if (b.missing() == null) {
                 return source;
             }
@@ -1434,6 +1445,7 @@ public class InfinoAggregationProcessor {
             }
             String literal = source.type() == SqlType.DATE
                 ? missingDate(b, source, now)
+                : ip ? literal(InfinoIp.shown(InfinoIp.keyOf(b.missing())))
                 : InfinoQueryTranslator.literalForType(source.type(), b.missing(), now);
             if (literal == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] has [missing: " + b.missing() + "], which " + source.label() + " cannot hold");

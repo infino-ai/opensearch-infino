@@ -10,6 +10,7 @@ import org.opensearch.infino.InfinoAggregationProcessor.Source;
 import org.opensearch.infino.InfinoAggregationProcessor.Spec;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.search.aggregations.bucket.range.DateRangeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
@@ -60,6 +61,22 @@ public class InfinoRangeMissingTests extends OpenSearchTestCase {
     public void testMissingStandsInAsATimestamp() {
         DateRangeAggregationBuilder b = new DateRangeAggregationBuilder("r").field("d").missing("2020-01-01");
         assertEquals("COALESCE(\"d\", arrow_cast(" + millis("2020-01-01T00:00:00Z") + ", " + MILLIS + "))", Spec.withMissing(b, date(null), NOW).expr());
+    }
+
+    /**
+     * On an ip field the stand-in is the spelling the column keeps an address in, so an
+     * include or exclude list of that spelling reads it as the address; elsewhere it is kept
+     * as written, and one that is no address is refused with stock's message.
+     */
+    public void testAnIpMissingIsTheSpellingTheColumnKeeps() {
+        Source ip = new Source("\"ip\"", SqlType.STRING, "[ip]", null, "ip", null, null, null);
+        TermsAggregationBuilder b = new TermsAggregationBuilder("t").field("ip").missing("2001:DB8:0:0:0:0:0:1");
+        assertEquals("COALESCE(\"ip\", '2001:db8::1')", Spec.withMissing(b, ip, true, NOW).expr());
+        assertEquals("COALESCE(\"ip\", '10.0.0.1')", Spec.withMissing(b.missing("::ffff:10.0.0.1"), ip, true, NOW).expr());
+        assertEquals("COALESCE(\"ip\", '10.0.0.1')", Spec.withMissing(b.missing("10.0.0.1"), ip, true, NOW).expr());
+        assertEquals("COALESCE(\"ip\", '::ffff:10.0.0.1')", Spec.withMissing(b.missing("::ffff:10.0.0.1"), ip, false, NOW).expr());
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> Spec.withMissing(b.missing("nope"), ip, true, NOW));
+        assertTrue(e.getMessage(), e.getMessage().contains("'nope' is not an IP string literal"));
     }
 
     /** A bound is text where a nanosecond timestamp holds it, and the epoch value outside 1677-2262. */
