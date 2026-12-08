@@ -65,11 +65,69 @@ setup:
           - { index: { _index: dt_def } }
           - { "@timestamp": "2024-03-04T00:00:00Z", k: "next" }
 
+  - do:
+      indices.create:
+        index: dtf_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date, format: "yyyy-MM-dd||epoch_second" } } }
+  - do:
+      indices.create:
+        index: dtf_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date, format: "yyyy-MM-dd||epoch_second" } } }
+  - do:
+      indices.create:
+        index: dtf_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { "@timestamp": { type: date, format: "yyyy-MM-dd||epoch_second" } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": "2024-03-02"}
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": "2024-03-03"}
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": 1709460900}
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": 1709510399}
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": 1709510400}
+          - { index: { _index: dtf_luc } }
+          - {"@timestamp": "2024-03-04"}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": "2024-03-02"}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": "2024-03-03"}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": 1709460900}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": 1709510399}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": 1709510400}
+          - { index: { _index: dtf_px } }
+          - {"@timestamp": "2024-03-04"}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": "2024-03-02"}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": "2024-03-03"}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": 1709460900}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": 1709510399}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": 1709510400}
+          - { index: { _index: dtf_def } }
+          - {"@timestamp": "2024-03-04"}
 ---
 teardown:
   - do:
       indices.delete:
-        index: dt_luc,dt_px,dt_def
+        index: dt_luc,dt_px,dt_def,dtf_luc,dtf_px,dtf_def
         ignore_unavailable: true
 
 ---
@@ -215,3 +273,123 @@ teardown:
         index: dt_def
         body: { query: { bool: { should: [ { term: { "@timestamp": "2024-03-02" } }, { term: { "@timestamp": "2024-03-04" } } ] } } }
   - match: { count: 2 }
+
+---
+"A term on a day matches the whole day on a field with its own format":
+  - do:
+      count:
+        index: dtf_luc
+        body: {"query": {"term": {"@timestamp": "2024-03-03"}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dtf_px
+        body: {"query": {"term": {"@timestamp": "2024-03-03"}}}
+  - match: { count: 3 }
+  - do:
+      count:
+        index: dtf_def
+        body: {"query": {"term": {"@timestamp": "2024-03-03"}}}
+  - match: { count: 3 }
+
+---
+"A term in epoch seconds on a field with its own format matches that second":
+  - do:
+      count:
+        index: dtf_luc
+        body: {"query": {"term": {"@timestamp": "1709460900"}}}
+  - match: { count: 1 }
+  - do:
+      count:
+        index: dtf_px
+        body: {"query": {"term": {"@timestamp": "1709460900"}}}
+  - match: { count: 1 }
+  - do:
+      count:
+        index: dtf_def
+        body: {"query": {"term": {"@timestamp": "1709460900"}}}
+  - match: { count: 1 }
+
+---
+"A must_not term on a day leaves out the whole day":
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"bool": {"must_not": [{"term": {"@timestamp": "2024-03-03"}}]}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: next }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"bool": {"must_not": [{"term": {"@timestamp": "2024-03-03"}}]}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: next }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"bool": {"must_not": [{"term": {"@timestamp": "2024-03-03"}}]}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: next }
+
+---
+"A query string on a day in a time zone matches that zone's day":
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: midnight }
+  - match: { hits.hits.2._source.k: exact }
+  - match: { hits.hits.3._source.k: morning }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: midnight }
+  - match: { hits.hits.2._source.k: exact }
+  - match: { hits.hits.3._source.k: morning }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: before }
+  - match: { hits.hits.1._source.k: midnight }
+  - match: { hits.hits.2._source.k: exact }
+  - match: { hits.hits.3._source.k: morning }
+
+---
+"A query string on a day in a named zone matches that zone's day":
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: exact }
+  - match: { hits.hits.1._source.k: morning }
+  - match: { hits.hits.2._source.k: last }
+  - match: { hits.hits.3._source.k: next }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: exact }
+  - match: { hits.hits.1._source.k: morning }
+  - match: { hits.hits.2._source.k: last }
+  - match: { hits.hits.3._source.k: next }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"query_string": {"query": "@timestamp:2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: exact }
+  - match: { hits.hits.1._source.k: morning }
+  - match: { hits.hits.2._source.k: last }
+  - match: { hits.hits.3._source.k: next }

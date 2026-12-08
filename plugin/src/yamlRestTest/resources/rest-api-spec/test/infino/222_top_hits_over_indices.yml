@@ -100,11 +100,87 @@ setup:
           - { index: { _index: th_def_c, _id: c2 } }
           - { ts: "2026-11-07T23:59:00Z", host: "h", latency: 6 }
 
+  - do:
+      indices.create:
+        index: thm_luc_a
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      indices.create:
+        index: thm_luc_b
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      indices.create:
+        index: thm_px_a
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      indices.create:
+        index: thm_px_b
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      indices.create:
+        index: thm_def_a
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      indices.create:
+        index: thm_def_b
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: thm_luc_a, _id: m1 } }
+          - {"ts": "2026-11-01T10:00:00Z", "latency": 1, "host": "beta"}
+          - { index: { _index: thm_luc_a, _id: m2 } }
+          - {"ts": "2026-11-02T10:00:00Z", "latency": 2}
+          - { index: { _index: thm_luc_a, _id: m3 } }
+          - {"ts": "2026-11-03T10:00:00Z", "latency": 2, "host": "delta"}
+          - { index: { _index: thm_luc_b, _id: n1 } }
+          - {"ts": "2026-11-04T10:00:00Z", "latency": 3, "host": "alpha"}
+          - { index: { _index: thm_luc_b, _id: n2 } }
+          - {"ts": "2026-11-05T10:00:00Z", "latency": 4}
+          - { index: { _index: thm_luc_b, _id: n3 } }
+          - {"ts": "2026-11-06T10:00:00Z", "latency": 2, "host": "gamma"}
+          - { index: { _index: thm_px_a, _id: m1 } }
+          - {"ts": "2026-11-01T10:00:00Z", "latency": 1, "host": "beta"}
+          - { index: { _index: thm_px_a, _id: m2 } }
+          - {"ts": "2026-11-02T10:00:00Z", "latency": 2}
+          - { index: { _index: thm_px_a, _id: m3 } }
+          - {"ts": "2026-11-03T10:00:00Z", "latency": 2, "host": "delta"}
+          - { index: { _index: thm_px_b, _id: n1 } }
+          - {"ts": "2026-11-04T10:00:00Z", "latency": 3, "host": "alpha"}
+          - { index: { _index: thm_px_b, _id: n2 } }
+          - {"ts": "2026-11-05T10:00:00Z", "latency": 4}
+          - { index: { _index: thm_px_b, _id: n3 } }
+          - {"ts": "2026-11-06T10:00:00Z", "latency": 2, "host": "gamma"}
+          - { index: { _index: thm_def_a, _id: m1 } }
+          - {"ts": "2026-11-01T10:00:00Z", "latency": 1, "host": "beta"}
+          - { index: { _index: thm_def_a, _id: m2 } }
+          - {"ts": "2026-11-02T10:00:00Z", "latency": 2}
+          - { index: { _index: thm_def_a, _id: m3 } }
+          - {"ts": "2026-11-03T10:00:00Z", "latency": 2, "host": "delta"}
+          - { index: { _index: thm_def_b, _id: n1 } }
+          - {"ts": "2026-11-04T10:00:00Z", "latency": 3, "host": "alpha"}
+          - { index: { _index: thm_def_b, _id: n2 } }
+          - {"ts": "2026-11-05T10:00:00Z", "latency": 4}
+          - { index: { _index: thm_def_b, _id: n3 } }
+          - {"ts": "2026-11-06T10:00:00Z", "latency": 2, "host": "gamma"}
 ---
 teardown:
   - do:
       indices.delete:
-        index: th_luc_a,th_luc_b,th_luc_c,th_px_a,th_px_b,th_px_c,th_def_a,th_def_b,th_def_c
+        index: th_luc_a,th_luc_b,th_luc_c,th_px_a,th_px_b,th_px_c,th_def_a,th_def_b,th_def_c,thm_luc_a,thm_luc_b,thm_px_a,thm_px_b,thm_def_a,thm_def_b
         ignore_unavailable: true
 
 ---
@@ -262,3 +338,354 @@ teardown:
   - match: { aggregations.d.buckets.0.top.hits.hits.0._id: c2 }
   - match: { aggregations.d.buckets.0.top.hits.hits.0._index: th_def_c }
   - match: { aggregations.d.buckets.0.top.hits.hits.0._source.latency: 6 }
+
+---
+"The newest hits carry their sort values":
+  - do:
+      search:
+        index: th_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 3, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 3 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_luc_c }
+  - match: { aggregations.last.hits.hits.0.sort: [1794095940000] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_luc_c }
+  - match: { aggregations.last.hits.hits.1.sort: [1793959200000] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_luc_b }
+  - match: { aggregations.last.hits.hits.2.sort: [1793872800000] }
+  - do:
+      search:
+        index: th_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 3, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 3 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_px_c }
+  - match: { aggregations.last.hits.hits.0.sort: [1794095940000] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_px_c }
+  - match: { aggregations.last.hits.hits.1.sort: [1793959200000] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_px_b }
+  - match: { aggregations.last.hits.hits.2.sort: [1793872800000] }
+  - do:
+      search:
+        index: th_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 3, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 3 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_def_c }
+  - match: { aggregations.last.hits.hits.0.sort: [1794095940000] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_def_c }
+  - match: { aggregations.last.hits.hits.1.sort: [1793959200000] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_def_b }
+  - match: { aggregations.last.hits.hits.2.sort: [1793872800000] }
+
+---
+"A page past from merges the indices by the sort":
+  - do:
+      search:
+        index: th_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"from": 2, "size": 2, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 2 }
+  - match: { aggregations.last.hits.hits.0._id: b2 }
+  - match: { aggregations.last.hits.hits.0._index: th_luc_b }
+  - match: { aggregations.last.hits.hits.0.sort: [1793872800000] }
+  - match: { aggregations.last.hits.hits.1._id: b1 }
+  - match: { aggregations.last.hits.hits.1._index: th_luc_b }
+  - match: { aggregations.last.hits.hits.1.sort: [1793786400000] }
+  - do:
+      search:
+        index: th_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"from": 2, "size": 2, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 2 }
+  - match: { aggregations.last.hits.hits.0._id: b2 }
+  - match: { aggregations.last.hits.hits.0._index: th_px_b }
+  - match: { aggregations.last.hits.hits.0.sort: [1793872800000] }
+  - match: { aggregations.last.hits.hits.1._id: b1 }
+  - match: { aggregations.last.hits.hits.1._index: th_px_b }
+  - match: { aggregations.last.hits.hits.1.sort: [1793786400000] }
+  - do:
+      search:
+        index: th_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"from": 2, "size": 2, "sort": [{"ts": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 2 }
+  - match: { aggregations.last.hits.hits.0._id: b2 }
+  - match: { aggregations.last.hits.hits.0._index: th_def_b }
+  - match: { aggregations.last.hits.hits.0.sort: [1793872800000] }
+  - match: { aggregations.last.hits.hits.1._id: b1 }
+  - match: { aggregations.last.hits.hits.1._index: th_def_b }
+  - match: { aggregations.last.hits.hits.1.sort: [1793786400000] }
+
+---
+"Two sort keys merge the indices by both":
+  - do:
+      search:
+        index: th_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": "asc"}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_luc_c }
+  - match: { aggregations.last.hits.hits.0.sort: ["h", 6] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_luc_c }
+  - match: { aggregations.last.hits.hits.1.sort: ["h", 5] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_luc_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["h", 4] }
+  - match: { aggregations.last.hits.hits.3._id: b1 }
+  - match: { aggregations.last.hits.hits.3._index: th_luc_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["h", 3] }
+  - do:
+      search:
+        index: th_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": "asc"}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_px_c }
+  - match: { aggregations.last.hits.hits.0.sort: ["h", 6] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_px_c }
+  - match: { aggregations.last.hits.hits.1.sort: ["h", 5] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_px_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["h", 4] }
+  - match: { aggregations.last.hits.hits.3._id: b1 }
+  - match: { aggregations.last.hits.hits.3._index: th_px_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["h", 3] }
+  - do:
+      search:
+        index: th_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": "asc"}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: c2 }
+  - match: { aggregations.last.hits.hits.0._index: th_def_c }
+  - match: { aggregations.last.hits.hits.0.sort: ["h", 6] }
+  - match: { aggregations.last.hits.hits.1._id: c1 }
+  - match: { aggregations.last.hits.hits.1._index: th_def_c }
+  - match: { aggregations.last.hits.hits.1.sort: ["h", 5] }
+  - match: { aggregations.last.hits.hits.2._id: b2 }
+  - match: { aggregations.last.hits.hits.2._index: th_def_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["h", 4] }
+  - match: { aggregations.last.hits.hits.3._id: b1 }
+  - match: { aggregations.last.hits.hits.3._index: th_def_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["h", 3] }
+
+---
+"A keyword sort puts the hits missing the value last":
+  - do:
+      search:
+        index: thm_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "asc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n1 }
+  - match: { aggregations.last.hits.hits.0._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.1._id: m1 }
+  - match: { aggregations.last.hits.hits.1._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.2._id: m3 }
+  - match: { aggregations.last.hits.hits.2._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.3._id: n3 }
+  - match: { aggregations.last.hits.hits.3._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+  - do:
+      search:
+        index: thm_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "asc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n1 }
+  - match: { aggregations.last.hits.hits.0._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.1._id: m1 }
+  - match: { aggregations.last.hits.hits.1._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.2._id: m3 }
+  - match: { aggregations.last.hits.hits.2._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.3._id: n3 }
+  - match: { aggregations.last.hits.hits.3._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+  - do:
+      search:
+        index: thm_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "asc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n1 }
+  - match: { aggregations.last.hits.hits.0._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.1._id: m1 }
+  - match: { aggregations.last.hits.hits.1._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.2._id: m3 }
+  - match: { aggregations.last.hits.hits.2._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.3._id: n3 }
+  - match: { aggregations.last.hits.hits.3._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+
+---
+"A descending keyword sort puts the hits missing the value last":
+  - do:
+      search:
+        index: thm_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "desc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n3 }
+  - match: { aggregations.last.hits.hits.0._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.1._id: m3 }
+  - match: { aggregations.last.hits.hits.1._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.2._id: m1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.3._id: n1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+  - do:
+      search:
+        index: thm_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "desc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n3 }
+  - match: { aggregations.last.hits.hits.0._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.1._id: m3 }
+  - match: { aggregations.last.hits.hits.1._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.2._id: m1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.3._id: n1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+  - do:
+      search:
+        index: thm_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 6, "sort": [{"host": "desc"}, {"ts": "asc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 6 }
+  - match: { aggregations.last.hits.hits.0._id: n3 }
+  - match: { aggregations.last.hits.hits.0._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.0.sort: ["gamma", 1793959200000] }
+  - match: { aggregations.last.hits.hits.1._id: m3 }
+  - match: { aggregations.last.hits.hits.1._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.1.sort: ["delta", 1793700000000] }
+  - match: { aggregations.last.hits.hits.2._id: m1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.2.sort: ["beta", 1793527200000] }
+  - match: { aggregations.last.hits.hits.3._id: n1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.3.sort: ["alpha", 1793786400000] }
+  - match: { aggregations.last.hits.hits.4._id: m2 }
+  - match: { aggregations.last.hits.hits.4._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.4.sort: [null, 1793613600000] }
+  - match: { aggregations.last.hits.hits.5._id: n2 }
+  - match: { aggregations.last.hits.hits.5._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.5.sort: [null, 1793872800000] }
+
+---
+"A keyword sort with missing first and two keys":
+  - do:
+      search:
+        index: thm_luc_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": {"order": "asc", "missing": "_first"}}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: n2 }
+  - match: { aggregations.last.hits.hits.0._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.0.sort: [null, 4] }
+  - match: { aggregations.last.hits.hits.1._id: m2 }
+  - match: { aggregations.last.hits.hits.1._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.1.sort: [null, 2] }
+  - match: { aggregations.last.hits.hits.2._id: n1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_luc_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["alpha", 3] }
+  - match: { aggregations.last.hits.hits.3._id: m1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_luc_a }
+  - match: { aggregations.last.hits.hits.3.sort: ["beta", 1] }
+  - do:
+      search:
+        index: thm_px_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": {"order": "asc", "missing": "_first"}}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: n2 }
+  - match: { aggregations.last.hits.hits.0._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.0.sort: [null, 4] }
+  - match: { aggregations.last.hits.hits.1._id: m2 }
+  - match: { aggregations.last.hits.hits.1._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.1.sort: [null, 2] }
+  - match: { aggregations.last.hits.hits.2._id: n1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_px_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["alpha", 3] }
+  - match: { aggregations.last.hits.hits.3._id: m1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_px_a }
+  - match: { aggregations.last.hits.hits.3.sort: ["beta", 1] }
+  - do:
+      search:
+        index: thm_def_*
+        body: {"size": 0, "aggs": {"last": {"top_hits": {"size": 4, "sort": [{"host": {"order": "asc", "missing": "_first"}}, {"latency": "desc"}], "_source": ["latency"]}}}}
+  - match: { aggregations.last.hits.total.value: 6 }
+  - length: { aggregations.last.hits.hits: 4 }
+  - match: { aggregations.last.hits.hits.0._id: n2 }
+  - match: { aggregations.last.hits.hits.0._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.0.sort: [null, 4] }
+  - match: { aggregations.last.hits.hits.1._id: m2 }
+  - match: { aggregations.last.hits.hits.1._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.1.sort: [null, 2] }
+  - match: { aggregations.last.hits.hits.2._id: n1 }
+  - match: { aggregations.last.hits.hits.2._index: thm_def_b }
+  - match: { aggregations.last.hits.hits.2.sort: ["alpha", 3] }
+  - match: { aggregations.last.hits.hits.3._id: m1 }
+  - match: { aggregations.last.hits.hits.3._index: thm_def_a }
+  - match: { aggregations.last.hits.hits.3.sort: ["beta", 1] }

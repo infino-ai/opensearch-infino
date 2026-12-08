@@ -606,6 +606,12 @@ final class InfinoQueryTranslator {
      */
     private ZoneId wordZone;
     /**
+     * The query string's {@code time_zone}, null when it sets none: a word
+     * on a date field the string names ({@code @timestamp:2026-10-24}) is
+     * read in it, as stock reads such a word as a range in that zone.
+     */
+    private ZoneId fieldZone;
+    /**
      * Whether a text clause in filter context is a predicate rather than the
      * principal: so when another text clause scores the hits, which must
      * then be the ranked one, read with the filter's restriction on its rows.
@@ -4136,6 +4142,8 @@ final class InfinoQueryTranslator {
         List<String> named = namedFields(fields, defaultField);
         boolean was = lenient;
         ZoneId wasZone = wordZone;
+        ZoneId wasFieldZone = fieldZone;
+        fieldZone = zone;
         lenient = lenient(asked, named, !simple && IndexSettings.QUERY_STRING_LENIENT_SETTING.get(indexSettings()));
         // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
         wordZone = defaultField != null && !org.opensearch.common.regex.Regex.isSimpleMatchPattern(defaultField) ? zone : null;
@@ -4144,6 +4152,7 @@ final class InfinoQueryTranslator {
         } finally {
             lenient = was;
             wordZone = wasZone;
+            fieldZone = wasFieldZone;
         }
     }
 
@@ -5262,6 +5271,11 @@ final class InfinoQueryTranslator {
         }
         if (!a.quoted() && (a.text().indexOf('*') >= 0 || a.text().indexOf('?') >= 0)) {
             return like(c, wildcardToLike(a.text()));
+        }
+        if (!a.quoted() && fieldZone != null && c.element().isTimestamp()) {
+            // A word on the date field the string names is read in the query's time zone.
+            Function<String, String> span = dateTerm(c.element(), a.text(), fieldZone);
+            return span == null ? null : anyValue(c, span);
         }
         return equality(a.field(), a.text());
     }

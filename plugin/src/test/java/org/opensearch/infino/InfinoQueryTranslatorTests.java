@@ -465,6 +465,26 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> InfinoSearch.sorts(java.util.List.of(dateText), columns(), NOW));
     }
 
+    /**
+     * A query string's word on the date field it names is read in the
+     * query's time_zone, as stock reads it; a quoted phrase is read through
+     * the field's term query, in UTC.
+     */
+    public void testAQueryStringDayOnANamedDateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-23T19:00:00Z' AND \"@timestamp\" <= '2026-10-24T18:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T04:00:00Z' AND \"@timestamp\" <= '2026-10-25T03:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:\"2026-10-24\"").timeZone("+05:00")).where()
+        );
+    }
+
     /** The sort on a field the table has no column for, asc, with {@code unmappedType} and {@code missing} (null for none). */
     private static InfinoSearch.SortSpec unmappedSort(String unmappedType, Object missing) {
         org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType(unmappedType);
