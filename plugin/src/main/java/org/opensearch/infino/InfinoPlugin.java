@@ -254,6 +254,20 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     public static final Setting<String> CACHE_DIR = Setting.simpleString("infino.cache.dir", Setting.Property.NodeScope);
 
     /**
+     * The most the engine's disk cache in {@link #CACHE_DIR} keeps for each
+     * index. {@code 0} lets each index's cache grow to 90% of the disk it is
+     * on, so set it when the disk is shared with anything else. Not used for a
+     * hosted account.
+     */
+    public static final Setting<ByteSizeValue> CACHE_SIZE = Setting.byteSizeSetting(
+        "infino.cache.size",
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ZERO,
+        new ByteSizeValue(Long.MAX_VALUE),
+        Setting.Property.NodeScope
+    );
+
+    /**
      * How long a read on the hosted service may be answered from a snapshot
      * taken before a write. A refresh waits this long after the last write it
      * covers before it returns, so the search after it sees the writes, as
@@ -311,6 +325,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         }
         this.account = new InfinoAccount(PLATFORM_DEFAULT_URL.get(settings));
         InfinoNative.cacheDir(cacheDir(settings));
+        InfinoNative.cacheBudgetBytes(CACHE_SIZE.get(settings).getBytes());
         InfinoRequestCache.configure(settings);
         InfinoSql.configure(settings);
         InfinoNative.readWindow(PLATFORM_READ_WINDOW.get(settings));
@@ -465,7 +480,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             new InfinoMultiGetActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, TABLES),
             new InfinoStatsActionFilter(InfinoServices::clusterService, TABLES),
             new InfinoExplicitTableActionFilter(),
-            new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver)
+            new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver),
+            new InfinoAnalyzerActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, () -> defaultEnabled)
         );
     }
 
@@ -732,6 +748,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             PLATFORM_API_KEY,
             PLATFORM_DEFAULT_URL,
             CACHE_DIR,
+            CACHE_SIZE,
             PLATFORM_READ_WINDOW,
             SQL_MAX_RESULT_SIZE,
             InfinoStorageIdentity.CLUSTER_STORAGE_ID
