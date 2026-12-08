@@ -1587,7 +1587,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             }
         }
         for (String name : infino.keySet()) {
-            if (!InfinoSecurity.access(name, "write").unrestricted()) {
+            if (!InfinoAccess.rules(name, "write").unrestricted()) {
                 throw InfinoAccess.refused("a write to " + name + " under a document, field or masking rule is not served");
             }
         }
