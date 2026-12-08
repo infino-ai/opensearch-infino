@@ -91,7 +91,7 @@ An index is served in one of two modes, fixed when it is created:
 | Searches | Search, `_count`, each request of an `_msearch`, and get are answered from the table before any shard | Each shard's query phase is answered from its table |
 | Lucene | Holds nothing; the index's one shard stays empty | Holds each document's id only |
 
-A new index is in proxy mode unless its settings or a template set `index.infino.mode: shard`. To create a node's new indices in shard mode instead, set `infino.index.mode: shard` in `opensearch.yml`.
+A new index is in proxy mode unless its settings or a template set `index.infino.mode: shard`. To create a node's new indices in shard mode instead, set `infino.index.mode: shard` in `opensearch.yml`. A cluster upgraded from a release that created shard-mode indices keeps creating new indices in shard mode while it holds any of those, so a pattern, alias or data stream never mixes the two modes (a search over both is refused); set `infino.index.mode: proxy` on the nodes to create new indices in proxy mode anyway.
 
 An index keeps the mode it was created in, across restarts and upgrades. An index created in shard mode by a release from before proxy mode became the default stays in shard mode. Such an index may hold `index.infino.mode: default`, shard mode's former name, which is still read as shard mode, in index settings, templates and requests alike.
 

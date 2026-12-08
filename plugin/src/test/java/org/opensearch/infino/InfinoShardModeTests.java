@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.shard.IndexSettingProvider;
@@ -15,6 +16,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.UUID;
 
 /** Whether a node serves shard-mode indices, beside neural search or not, and which mode an index is in. */
 public class InfinoShardModeTests extends OpenSearchTestCase {
@@ -206,5 +208,50 @@ public class InfinoShardModeTests extends OpenSearchTestCase {
     public void testWithoutAHomeNothingIsInstalled() {
         assertFalse(InfinoPlugin.neuralSearchInstalled(Settings.EMPTY));
         assertTrue(InfinoPlugin.servesShardMode(Settings.EMPTY));
+    }
+
+    /** A cluster holding one index per entry of {@code indices}, each with those settings. */
+    private static Metadata cluster(Settings... indices) {
+        Metadata.Builder b = Metadata.builder();
+        for (int i = 0; i < indices.length; i++) {
+            Settings settings = Settings.builder()
+                .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(IndexMetadata.SETTING_INDEX_UUID, UUID.randomUUID().toString())
+                .put(indices[i])
+                .build();
+            b.put(IndexMetadata.builder("logs-" + i).settings(settings).build(), false);
+        }
+        return b.build();
+    }
+
+    /**
+     * After an upgrade, a cluster holding shard-mode indices from before proxy
+     * mode became the default keeps creating shard-mode indices, so a new
+     * daily index or a rollover's backing index never lands in proxy mode
+     * beside them, where every search over both would be refused.
+     */
+    public void testAClusterWithShardModeIndicesFromBeforeKeepsCreatingShardModeIndices() {
+        for (Settings old : List.of(index("default"), index(null))) {
+            Metadata upgraded = cluster(index(InfinoPlugin.MODE_PROXY), old);
+            assertEquals(InfinoPlugin.MODE_SHARD, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, upgraded));
+            // A node that names the mode gets it, and one that does not serve shard mode stays in proxy mode.
+            assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, true, true, upgraded));
+            assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, false, upgraded));
+        }
+    }
+
+    /** A new cluster, or one whose shard-mode indices this release created, gets proxy mode for indices that name none. */
+    public void testANewClusterCreatesProxyModeIndices() {
+        Settings plain = Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build();
+        for (Metadata fresh : List.of(
+            Metadata.EMPTY_METADATA,
+            cluster(index(InfinoPlugin.MODE_PROXY)),
+            cluster(index(InfinoPlugin.MODE_SHARD), plain)
+        )) {
+            assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, fresh));
+        }
+        assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, null));
     }
 }

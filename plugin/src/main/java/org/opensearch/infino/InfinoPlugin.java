@@ -8,10 +8,13 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.lifecycle.LifecycleComponent;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
@@ -354,6 +357,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     private final boolean defaultEnabled;
     private final boolean shardModeEnabled;
     private final String newIndexMode;
+    /** Whether the node sets {@link #INFINO_INDEX_MODE} itself, rather than leaving it at its default. */
+    private final boolean newIndexModeSet;
     private final InfinoAccount account;
 
     public InfinoPlugin(Settings settings) {
@@ -361,6 +366,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         this.defaultEnabled = INFINO_DEFAULT_ENABLED.get(settings);
         this.shardModeEnabled = servesShardMode(settings);
         this.newIndexMode = newIndexMode(settings);
+        this.newIndexModeSet = INFINO_INDEX_MODE.exists(settings);
         if (!shardModeEnabled && !SHARD_MODE_ENABLED.existsOrFallbackExists(settings)) {
             log.warn(
                 "[infino] [{}] is installed and takes the node's query-phase searcher, so this node serves proxy mode only, "
@@ -464,6 +470,52 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             );
         }
         return mode;
+    }
+
+    /**
+     * The mode an Infino-backed index created without one is stamped with,
+     * on a cluster holding the indices of {@code metadata}: the node's
+     * {@code nodeMode}, except that a node which leaves
+     * {@link #INFINO_INDEX_MODE} unset ({@code nodeModeSet} false), and serves
+     * shard mode, keeps creating shard-mode indices while the cluster holds an
+     * index created in shard mode by a release from before proxy mode became
+     * the default. Such a cluster's new indices land beside its old ones,
+     * under the same patterns, aliases and data streams (a daily index, a
+     * rollover's new backing index), and a search over shard-mode indices and
+     * others is refused: in proxy mode they would break every search over
+     * them after the upgrade. A node that sets the setting gets the mode it
+     * names.
+     */
+    static String modeForNewIndex(String nodeMode, boolean nodeModeSet, boolean servesShardMode, Metadata metadata) {
+        if (nodeModeSet || !servesShardMode || metadata == null) {
+            return nodeMode;
+        }
+        for (IndexMetadata index : metadata) {
+            if (inShardModeFromBeforeProxyDefault(index.getSettings())) {
+                return MODE_SHARD;
+            }
+        }
+        return nodeMode;
+    }
+
+    /**
+     * Whether an index is an Infino-backed one created in shard mode by a
+     * release from before proxy mode became the default: its mode is
+     * {@link #MODE_SHARD_FORMER_NAME}, or it names none. This release stamps
+     * {@link #MODE_SHARD} on the shard-mode indices it creates.
+     */
+    static boolean inShardModeFromBeforeProxyDefault(Settings indexSettings) {
+        if (!indexSettings.getAsBoolean(INFINO_ENABLED.getKey(), false)) {
+            return false;
+        }
+        String mode = indexSettings.get(INFINO_MODE.getKey());
+        return mode == null || MODE_SHARD_FORMER_NAME.equals(mode);
+    }
+
+    /** The metadata of the cluster state the node last applied, or null before the services are injected. */
+    private static Metadata appliedMetadata() {
+        ClusterService clusters = InfinoServices.clusterService();
+        return clusters == null ? null : clusters.state().metadata();
     }
 
     /**
@@ -748,7 +800,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 if (enabled && !templateAndRequestSettings.hasValue(INFINO_MODE.getKey())) {
                     // An attached index has no shard writes to keep a Lucene skeleton of: it is served before any shard.
                     boolean attached = templateAndRequestSettings.getAsBoolean(INFINO_ATTACHED.getKey(), false);
-                    out.put(INFINO_MODE.getKey(), attached ? MODE_PROXY : newIndexMode);
+                    out.put(
+                        INFINO_MODE.getKey(),
+                        attached ? MODE_PROXY : modeForNewIndex(newIndexMode, newIndexModeSet, shardModeEnabled, appliedMetadata())
+                    );
                 }
                 if (enabled) {
                     // The index's tables as it will hold them: the request and its templates over the defaults above.
