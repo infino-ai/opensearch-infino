@@ -155,6 +155,8 @@ public final class InfinoNative {
     private static final Map<String, Map<String, Column>> COLUMNS = new ConcurrentHashMap<>();
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
+    /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
+    private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
     /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
@@ -1160,8 +1162,37 @@ public final class InfinoNative {
      */
     static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
+        Set<String> pattern = new HashSet<>();
+        if (object(mappingJson).get(InfinoPatternAnalyzer.KEY) instanceof List<?> listed) {
+            for (Object f : listed) {
+                pattern.add(String.valueOf(f));
+            }
+        }
+        PATTERNS.put(name, Set.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         COLUMNS.remove(name);
+    }
+
+    /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
+    static Set<String> patternFields(String table) {
+        return PATTERNS.getOrDefault(table, Set.of());
+    }
+
+    /**
+     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
+     * directly or through a field alias, which OpenSearch analyzes as the
+     * field it names.
+     */
+    static boolean patternField(String table, String field) {
+        if (table == null || field == null) {
+            return false;
+        }
+        Set<String> fields = patternFields(table);
+        if (fields.contains(field)) {
+            return true;
+        }
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
     }
 
     /**
