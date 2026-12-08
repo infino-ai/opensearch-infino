@@ -71,10 +71,15 @@ final class InfinoAggregationWire {
         }
     }
 
-    /** An {@code InternalDateHistogram}, as the reduce phase expects one from a shard. */
+    /**
+     * An {@code InternalDateHistogram}, as the reduce phase expects one from a
+     * shard: its buckets by key, ascending, and the {@code order} the reduce
+     * sorts them by once it has filled in the empty ones.
+     */
     static InternalDateHistogram dateHistogram(
         String name,
         Map<String, Object> metadata,
+        BucketOrder order,
         List<InternalDateHistogram.Bucket> buckets,
         long minDocCount,
         long offset,
@@ -89,7 +94,7 @@ final class InfinoAggregationWire {
             out.writeString(name);
             out.writeGenericValue(metadata);
             // InternalDateHistogram.doWriteTo
-            InternalOrder.Streams.writeHistogramOrder(BucketOrder.key(true), out, false);
+            InternalOrder.Streams.writeHistogramOrder(order, out, false);
             out.writeVLong(minDocCount);
             if (minDocCount == 0) {
                 // EmptyBucketInfo.writeTo

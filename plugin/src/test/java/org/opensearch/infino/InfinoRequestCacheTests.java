@@ -186,6 +186,37 @@ public class InfinoRequestCacheTests extends OpenSearchTestCase {
     }
 
     /**
+     * A response kept for a table this node never wrote (as on a node that
+     * holds only a replica) is not served once the table is dropped: the
+     * same search over a table made again under the name, still unwritten
+     * here, builds a different key.
+     */
+    public void testAResponseKeptBeforeADropIsNotServedAfterIt() {
+        InfinoRequestCache.configure(Settings.EMPTY);
+        InfinoRequestCache cache = InfinoRequestCache.node();
+        assertNotNull(cache);
+        InfinoRequestCache.dropped(TABLE);
+        SearchResponse response = new SearchResponse(
+            InternalSearchResponse.empty(),
+            null,
+            1,
+            1,
+            0,
+            KEPT_TOOK_MILLIS,
+            ShardSearchFailure.EMPTY_ARRAY,
+            SearchResponse.Clusters.EMPTY
+        );
+        String before = key(aggregationOnly());
+        cache.put(before, response, TimeValue.timeValueMinutes(1));
+        assertNotNull(cache.get(before, System.nanoTime()));
+
+        InfinoRequestCache.dropped(TABLE);
+        String after = key(aggregationOnly());
+        assertNotEquals(before, after);
+        assertNull(cache.get(after, System.nanoTime()));
+    }
+
+    /**
      * A response some index failed is not kept: a hit is served without
      * failures, so it would report a partial answer as whole.
      */

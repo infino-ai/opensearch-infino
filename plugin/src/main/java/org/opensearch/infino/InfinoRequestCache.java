@@ -75,8 +75,25 @@ final class InfinoRequestCache {
     /** A score drawn at random for each request. */
     private static final String RANDOM_SCORE = "random_score";
 
-    /** Writes this node made to each table, counted. */
-    private static final Map<String, AtomicLong> GENERATIONS = new ConcurrentHashMap<>();
+    /**
+     * Each table's generation: moved to a number no table has had before at
+     * each write this node makes to it, so a dropped table's entry can go
+     * (see {@link #dropped}) without a table made again under its name ever
+     * reading a generation a kept response was read under.
+     */
+    private static final Map<String, Long> GENERATIONS = new ConcurrentHashMap<>();
+    /** The last generation handed out ({@link #GENERATIONS}). */
+    private static final AtomicLong LAST_GENERATION = new AtomicLong();
+    /**
+     * The generation of a table without one of its own ({@link #GENERATIONS}),
+     * moved at every drop ({@link #dropped}). A fixed value would come back for
+     * a table dropped and made again under its name that this node has not
+     * written yet, as on a node that holds only a replica: that node would
+     * serve the dropped table's kept response under the same key. Moving it
+     * at a drop also stops serving what was kept for other tables this node
+     * has not written, which a drop, being rare, can afford.
+     */
+    private static volatile long unwritten = 0;
     /** Moves when the connection is reopened elsewhere, which changes every table at once. */
     private static final AtomicLong CONNECTION = new AtomicLong();
     /**
@@ -110,7 +127,24 @@ final class InfinoRequestCache {
 
     /** {@code table} is about to change, or has: responses read from it before now are not served again. */
     static void changed(String table) {
-        GENERATIONS.computeIfAbsent(table, t -> new AtomicLong()).incrementAndGet();
+        GENERATIONS.put(table, LAST_GENERATION.incrementAndGet());
+    }
+
+    /**
+     * {@code table} was dropped: nothing read from it before now is served
+     * again, and nothing is kept for it. A table without a generation reads
+     * {@link #unwritten}, which moves here to a number no table has had
+     * before, so no response read from the dropped table is served again.
+     */
+    static void dropped(String table) {
+        unwritten = LAST_GENERATION.incrementAndGet();
+        GENERATIONS.remove(table);
+        UNSETTLED.remove(table);
+    }
+
+    /** Whether anything is kept for {@code table}; for tests. */
+    static boolean keepsAnythingFor(String table) {
+        return GENERATIONS.containsKey(table) || UNSETTLED.containsKey(table);
     }
 
     /**
@@ -168,9 +202,10 @@ final class InfinoRequestCache {
         }
     }
 
-    private static long generation(String table) {
-        AtomicLong g = GENERATIONS.get(table);
-        return g == null ? 0 : g.get();
+    /** {@code table}'s generation ({@link #GENERATIONS}); {@link #unwritten} for a table this node has not written. */
+    static long generation(String table) {
+        Long g = GENERATIONS.get(table);
+        return g == null ? unwritten : g;
     }
 
     /**

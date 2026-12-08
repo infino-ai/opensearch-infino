@@ -125,6 +125,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1420,7 +1421,7 @@ public class InfinoAggregationProcessor {
             if (c == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
             }
-            return withMissing(b, Source.of(c, cols, table), now);
+            return withMissing(b, Source.of(c, cols, table), InfinoQueryTranslator.isIp(c), now);
         }
 
         /**
@@ -1448,6 +1449,17 @@ public class InfinoAggregationProcessor {
          * gives several values, or one masked for the user, is refused with it.
          */
         static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, long now) {
+            return withMissing(b, source, false, now);
+        }
+
+        /**
+         * {@link #withMissing(ValuesSourceAggregationBuilder, Source, long)}, where {@code ip}
+         * says {@code source} is an ip field's column: the stand-in is then written in the one
+         * spelling the column keeps an address in ({@link InfinoIp#canonical}), so a comparison
+         * of spellings (an include or exclude list) reads it as the address it is; one that is
+         * not an address is refused with stock's message.
+         */
+        static Source withMissing(ValuesSourceAggregationBuilder<?> b, Source source, boolean ip, long now) {
             if (b.missing() == null) {
                 return source;
             }
@@ -1459,6 +1471,7 @@ public class InfinoAggregationProcessor {
             }
             String literal = source.type() == SqlType.DATE
                 ? missingDate(b, source, now)
+                : ip ? literal(InfinoIp.shown(InfinoIp.keyOf(b.missing())))
                 : InfinoQueryTranslator.literalForType(source.type(), b.missing(), now);
             if (literal == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] has [missing: " + b.missing() + "], which " + source.label() + " cannot hold");
@@ -2685,6 +2698,9 @@ public class InfinoAggregationProcessor {
                 Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
+            if (dh.order() != null && !byCountOrKey(dh.order())) {
+                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count or key");
+            }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
             return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
@@ -2713,8 +2729,8 @@ public class InfinoAggregationProcessor {
                 throw masked(h, c);
             }
             String keyExpr = histExpr(h.getName(), c, h.interval(), h.offset());
-            if (h.order() != null && !InternalOrder.isKeyOrder(h.order())) {
-                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by key");
+            if (h.order() != null && !byCountOrKey(h.order())) {
+                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count or key");
             }
             String within = null;
             if (hardBounds != null) {
@@ -2723,9 +2739,17 @@ public class InfinoAggregationProcessor {
                 boolean ranged = c.values() != null && c.values().samples() != null;
                 within = ranged ? null : hardBoundsWhere(c, h.interval(), h.offset(), hardBounds);
             }
-            String order = h.order() != null && InternalOrder.isKeyDesc(h.order()) ? "{key} DESC" : "{key} ASC";
+            // As a stock shard sends them: by key, ascending. The reduce fills the empty buckets
+            // between the keys, then sorts every bucket by the requested order.
+            String order = "{key} ASC";
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), histFormat(h, c, cols, table), h.minBound(), h.maxBound());
             return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, within);
+        }
+
+        /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
+        static boolean byCountOrKey(BucketOrder order) {
+            // With no metrics to sort by, the terms order accepts exactly the count and key orders.
+            return orderClause(order, List.of()) != null;
         }
 
         /**
@@ -3309,6 +3333,28 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * Whether a bucket of this level is the rows whose key equals the
+         * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
+         * {@link #docPredicate} for a field each document gives one value), so
+         * a list of keys may stand for a list of buckets: not a date bucket,
+         * which is a range of dates, nor a double or date key, which a list
+         * of keys would compare as another type.
+         */
+        boolean keyedByEquality(boolean perValue) {
+            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE && (perValue || !source.multi());
+        }
+
+        /**
+         * Whether this level's key is its field's column itself, so it may lead
+         * a row value, {@code (k0, k1) IN (..)}: the engine's planner takes only
+         * a column or a literal first there, so not a computed key such as a
+         * {@code missing} stand-in, a script or a filtered include.
+         */
+        boolean keyIsColumn() {
+            return source.column() != null && keyExpr.equals(quoteIdent(source.column()));
+        }
+
+        /**
          * The documents in this level's bucket keyed {@code key}: as
          * {@link #rowPredicate} for a field each document gives one value,
          * and a document any of whose values falls in the bucket for a field
@@ -3453,6 +3499,7 @@ public class InfinoAggregationProcessor {
             return InfinoAggregationWire.dateHistogram(
                 builder.getName(),
                 metadataOf(builder),
+                ((DateHistogramAggregationBuilder) builder).order(),
                 buckets,
                 minDocCount,
                 date.offset(),
@@ -6072,15 +6119,64 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code ((k0 = a AND k1 = b) OR ...)} over the parent levels' buckets,
-     * for the tuples they kept: over rows that each hold one value of a
-     * field ({@code perValue}, {@link Grouped#rowPredicate}), else over the
-     * documents ({@link Grouped#docPredicate}) of {@code from} that
-     * {@code where} keeps (null over rows).
+     * The rows in the parent levels' buckets, for the tuples they kept: over
+     * rows that each hold one value of a field ({@code perValue},
+     * {@link Grouped#rowPredicate}), else over the documents
+     * ({@link Grouped#docPredicate}) of {@code from} that {@code where}
+     * keeps (null over rows). Where every level's bucket is its key
+     * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
+     * {@code k0 IN (a, ..) AND k1 IN (b, ..) AND (k0, k1) IN ((a, b), ..)},
+     * whose connectives grow with the depth, not with how many buckets the
+     * levels keep: a deep nesting keeps many, and the engine refuses a
+     * statement past a fixed count of connectives. Each key's own list lets
+     * the engine skip the files that hold none of that key's values, which it
+     * cannot read off the row-value list. A tuple with a missing key, or under a
+     * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
+     * OR beside the list. The engine's planner reads a row value by its first
+     * element alone, which must be a column or a literal, so the row value is
+     * led by a level whose key is a column ({@link #leadLevel}), both sides in
+     * that order; only when no level's key is a column do the tuples stay out
+     * of the list. A negative number is a negation to the planner, not a
+     * literal, so a tuple whose leading key is one keeps its own predicate.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue, String from, String where) {
+        boolean listed = kept.size() > 1;
+        for (int j = 0; j < level && listed; j++) {
+            listed = chain.get(j).keyedByEquality(perValue);
+        }
+        int lead = level == 1 ? 0 : leadLevel(chain, level);
+        listed = listed && lead >= 0;
+        List<Integer> order = new ArrayList<>(level);
+        order.add(Math.max(lead, 0));
+        for (int j = 0; j < level; j++) {
+            if (j != lead) {
+                order.add(j);
+            }
+        }
         List<String> ors = new ArrayList<>();
+        List<Set<String>> perKey = new ArrayList<>(level);
+        for (int j = 0; j < level; j++) {
+            perKey.add(new LinkedHashSet<>());
+        }
+        Set<String> rows = new LinkedHashSet<>();
         for (List<Object> tuple : kept) {
+            List<Object> keys = tuple.subList(0, level);
+            List<String> literals = null;
+            if (listed && !keys.contains(null) && !negativeLead(chain, keys, lead, level)) {
+                literals = new ArrayList<>(level);
+                for (int j = 0; j < level; j++) {
+                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                }
+            }
+            if (literals != null) {
+                List<String> row = new ArrayList<>(level);
+                for (int j : order) {
+                    perKey.get(j).add(literals.get(j));
+                    row.add(literals.get(j));
+                }
+                rows.add("(" + String.join(", ", row) + ")");
+                continue;
+            }
             List<String> ands = new ArrayList<>();
             for (int j = 0; j < level; j++) {
                 Grouped g = chain.get(j);
@@ -6088,7 +6184,47 @@ public class InfinoAggregationProcessor {
             }
             ors.add("(" + String.join(" AND ", ands) + ")");
         }
+        if (!rows.isEmpty()) {
+            List<String> lists = new ArrayList<>(level + 1);
+            List<String> keyExprs = new ArrayList<>(level);
+            for (int j : order) {
+                keyExprs.add(chain.get(j).keyExpr);
+                lists.add(chain.get(j).keyExpr + " IN (" + String.join(", ", perKey.get(j)) + ")");
+            }
+            if (level == 1) {
+                ors.add(0, lists.get(0));
+            } else {
+                lists.add("(" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", rows) + ")");
+                ors.add(0, "(" + String.join(" AND ", lists) + ")");
+            }
+        }
         return "(" + String.join(" OR ", ors) + ")";
+    }
+
+    /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */
+    private static boolean negativeLead(List<Grouped> chain, List<Object> keys, int lead, int level) {
+        return level > 1 && chain.get(lead).keyKind == KeyKind.LONG && asLong(keys.get(lead)) < 0;
+    }
+
+    /**
+     * The parent level, of the first {@code level}, whose key leads a row value
+     * of their keys: the first whose key is a column and never negative (not
+     * a long), else the first whose key is a column; -1 when none is.
+     */
+    private static int leadLevel(List<Grouped> chain, int level) {
+        int column = -1;
+        for (int j = 0; j < level; j++) {
+            Grouped g = chain.get(j);
+            if (g.keyIsColumn()) {
+                if (g.keyKind != KeyKind.LONG) {
+                    return j;
+                }
+                if (column < 0) {
+                    column = j;
+                }
+            }
+        }
+        return column;
     }
 
     /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}. */

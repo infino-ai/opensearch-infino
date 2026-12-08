@@ -1515,13 +1515,35 @@ public final class InfinoNative {
         init();
         COLUMNS.remove(name);
         InfinoRequestCache.changed(name);
+        boolean gone = false;
         try {
-            return lib.infino_drop(conn, name);
+            int dropped = lib.infino_drop(conn, name);
+            gone = dropped == 0;
+            return dropped;
         } finally {
-            InfinoRequestCache.changed(name);
             WRITTEN.remove(name); // nothing of it is left to see
             InfinoReadWindow.dropped(name);
+            COLUMNS.remove(name);
+            if (gone) {
+                // Nothing of the table is kept past its drop: a node that creates and drops
+                // indices all day would otherwise keep every mapping it ever declared. Only
+                // once it is gone (dropped, or not found), as the bridge forgets it: a table
+                // the drop failed on still exists, and is still written and read.
+                InfinoRequestCache.dropped(name);
+                MAPPINGS.remove(name);
+                InfinoWriter writer = InfinoServices.writer();
+                if (writer != null) {
+                    writer.forget(name);
+                }
+            } else {
+                InfinoRequestCache.changed(name);
+            }
         }
+    }
+
+    /** Whether a mapping is kept for {@code table} ({@link #keepMapping}); for tests. */
+    static boolean keepsMapping(String table) {
+        return MAPPINGS.containsKey(table);
     }
 
     /**

@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static org.opensearch.infino.InfinoQueryTranslator.listOf;
 import static org.opensearch.infino.InfinoQueryTranslator.literal;
@@ -26,7 +27,8 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  * expression instead of a per-document interpreter.
  *
  * <p>Read: literals; {@code doc['f'].value}, {@code .size()}, {@code .empty},
- * {@code .length}; {@code params.x} and {@code params['x']} as literals;
+ * {@code .length}, the key a string literal or a string parameter
+ * ({@code doc[params.f]}); {@code params.x} and {@code params['x']} as literals;
  * {@code _value} (the field of a value script) and {@code _source.f};
  * arithmetic, comparison, equality (with {@code null}), logical and ternary
  * operators; casts; {@code Math.*}, {@code Integer.parseInt} and the other
@@ -109,16 +111,33 @@ final class InfinoScriptTranslator {
     private static final long SECOND_MS = 1_000L;
     /** What Painless puts before a member's name to call it as a getter ({@code .hour} is {@code getHour()}). */
     private static final String GETTER_PREFIX = "get";
+    /**
+     * The {@code params} entries stock binds when the script runs, over any
+     * the request gives: the document, its source and its fields. Every
+     * context but a script query's puts them there; a filter script keeps the
+     * request's map as it is.
+     */
+    private static final Set<String> RUNTIME_PARAMS = Set.of("doc", "_doc", "_source", "_fields");
 
     private final Map<String, Column> cols;
     private final Map<String, Object> params;
+    /** Whether stock binds {@link #RUNTIME_PARAMS} in {@code params} over the request's entries. */
+    private final boolean bindsLookup;
     private final Column valueColumn;
     private final long nowMillis;
     private final String source;
 
-    private InfinoScriptTranslator(Map<String, Column> cols, Map<String, Object> params, Column valueColumn, long nowMillis, String source) {
+    private InfinoScriptTranslator(
+        Map<String, Column> cols,
+        Map<String, Object> params,
+        boolean bindsLookup,
+        Column valueColumn,
+        long nowMillis,
+        String source
+    ) {
         this.cols = cols;
         this.params = params == null ? Map.of() : params;
+        this.bindsLookup = bindsLookup;
         this.valueColumn = valueColumn;
         this.nowMillis = nowMillis;
         this.source = source;
@@ -130,11 +149,7 @@ final class InfinoScriptTranslator {
      * otherwise. Throws {@link Unsupported} naming what cannot be read.
      */
     static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
-        Sql out = translateValues(script, cols, valueColumn, nowMillis);
-        if (out.type() == SqlType.LIST) {
-            throw new Unsupported("[" + script.getIdOrCode() + "] returns a list where one value is read");
-        }
-        return out;
+        return one(script, translateValues(script, cols, valueColumn, nowMillis));
     }
 
     /**
@@ -144,6 +159,27 @@ final class InfinoScriptTranslator {
      * {@code make_array(a, b)}, its values typed {@link Sql#element}.
      */
     static Sql translateValues(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis) {
+        return translate(script, cols, valueColumn, nowMillis, true);
+    }
+
+    /**
+     * The SQL expression of a script query's {@code script}: stock's filter
+     * script keeps the request's {@code params} as given, so a parameter named
+     * {@code _source} or {@code doc} is the request's value there.
+     */
+    static Sql translateFilter(Script script, Map<String, Column> cols, long nowMillis) {
+        return one(script, translate(script, cols, null, nowMillis, false));
+    }
+
+    /** {@code out}, refused when it is a list where one value is read. */
+    private static Sql one(Script script, Sql out) {
+        if (out.type() == SqlType.LIST) {
+            throw new Unsupported("[" + script.getIdOrCode() + "] returns a list where one value is read");
+        }
+        return out;
+    }
+
+    private static Sql translate(Script script, Map<String, Column> cols, Column valueColumn, long nowMillis, boolean bindsLookup) {
         if (script.getType() != ScriptType.INLINE) {
             throw new Unsupported("[" + script.getIdOrCode() + "] is a stored script; only inline scripts are served");
         }
@@ -152,7 +188,7 @@ final class InfinoScriptTranslator {
             throw new Unsupported("language [" + lang + "] is not served; painless is");
         }
         String code = script.getIdOrCode();
-        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), valueColumn, nowMillis, code);
+        InfinoScriptTranslator t = new InfinoScriptTranslator(cols, script.getParams(), bindsLookup, valueColumn, nowMillis, code);
         List<Stmt> statements = new Parser(code, t).program();
         Sql out = t.block(statements, new Scope(null), null);
         if (out == null) {
@@ -952,7 +988,7 @@ final class InfinoScriptTranslator {
                     return docField(key, null);
                 }
                 case "params" -> {
-                    return param(key);
+                    return param(paramKey(ix.index(), key));
                 }
                 case "_source" -> {
                     return columnValue(key);
@@ -964,12 +1000,59 @@ final class InfinoScriptTranslator {
         throw refuse("indexes [" + describe(ix.target()) + "], which is not read");
     }
 
+    /**
+     * A key read where Painless takes a string: a string literal, or a
+     * parameter the script's {@code params} give as a string
+     * ({@code params.f}, {@code params['f']}, {@code params.get('f')}), which
+     * Painless reads as that string when the script runs, so
+     * {@code doc[params.f]} reads the field the request names.
+     */
     private String constantString(Expr e, Scope scope) {
         if (e instanceof Str s) {
             return s.value();
         }
+        String param = paramName(e, scope);
+        // A name stock binds when the script runs reads that binding, not the request's string.
+        if (param != null && (bindsLookup == false || RUNTIME_PARAMS.contains(param) == false) && params.get(param) instanceof String s) {
+            return s;
+        }
         Sql v = emit(e, scope);
         throw refuse("uses [" + v.expr() + "] as a key where a string literal is read");
+    }
+
+    /**
+     * {@code key}, read from {@code e}, as a key into the script's
+     * {@code params}. Where stock binds {@link #RUNTIME_PARAMS} when the
+     * script runs, a key taken from another parameter that names one of them
+     * reads that binding, not the request's entry: refused.
+     */
+    private String paramKey(Expr e, String key) {
+        if (bindsLookup && e instanceof Str == false && RUNTIME_PARAMS.contains(key)) {
+            throw refuse("reads params['" + key + "'] by a key taken from a parameter; stock binds that entry when the script runs");
+        }
+        return key;
+    }
+
+    /** The name {@code e} reads from the script's {@code params}, written {@code params.f}, {@code params['f']} or {@code params.get('f')}; null for anything else. */
+    private static String paramName(Expr e, Scope scope) {
+        if (scope.var("params") != null) {
+            return null;
+        }
+        if (e instanceof Access a && a.target() instanceof Ident id && id.name().equals("params")) {
+            return a.name();
+        }
+        if (e instanceof Index ix && ix.target() instanceof Ident id && id.name().equals("params") && ix.index() instanceof Str key) {
+            return key.value();
+        }
+        if (e instanceof Call c
+            && c.target() instanceof Ident id
+            && id.name().equals("params")
+            && c.name().equals("get")
+            && c.args().size() == 1
+            && c.args().get(0) instanceof Str key) {
+            return key.value();
+        }
+        return null;
     }
 
     /** {@code doc['f']} itself, or one of its properties when {@code property} is given. */
@@ -1115,10 +1198,11 @@ final class InfinoScriptTranslator {
                 }
                 case "params" -> {
                     if (c.name().equals("get") && c.args().size() == 1) {
-                        return param(constantString(c.args().get(0), scope));
+                        return param(paramKey(c.args().get(0), constantString(c.args().get(0), scope)));
                     }
                     if (c.name().equals("containsKey") && c.args().size() == 1) {
-                        return new Sql(params.containsKey(constantString(c.args().get(0), scope)) ? "TRUE" : "FALSE", SqlType.BOOL);
+                        String key = paramKey(c.args().get(0), constantString(c.args().get(0), scope));
+                        return new Sql(params.containsKey(key) ? "TRUE" : "FALSE", SqlType.BOOL);
                     }
                     throw refuse("calls params." + c.name() + ", which is not served");
                 }
