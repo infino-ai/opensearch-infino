@@ -4478,7 +4478,32 @@ fn conform_doc(
     for (path, values) in lists {
         flat.insert(path, values);
     }
+    if let Some(column) = missing_vector(&flat, columns) {
+        return Err(no_vector(column));
+    }
     Ok(flat)
+}
+
+/// The first vector column `row` gives no vector, if any. The engine holds
+/// no row without one: it refuses the whole commit, so in default mode the
+/// document would be lost after OpenSearch acknowledged it.
+fn missing_vector<'a>(row: &Map<String, Value>, columns: &'a Columns) -> Option<&'a str> {
+    columns
+        .schema
+        .fields()
+        .iter()
+        .filter(|f| matches!(f.data_type(), DataType::FixedSizeList(..)))
+        .map(|f| f.name().as_str())
+        .find(|name| row.get(*name).map_or(true, Value::is_null))
+}
+
+/// Why a document without a value for the vector column `column` is
+/// refused ([`missing_vector`]).
+fn no_vector(column: &str) -> String {
+    let field = column.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(column);
+    format!(
+        "field [{field}]: the document gives no vector; an Infino-backed index stores a document only with a vector for each of its knn_vector fields"
+    )
 }
 
 /// What starts the reason a document is refused with when it gives a value
@@ -11445,6 +11470,43 @@ mod tests {
             "{rows}"
         );
         assert!(rows[0]["osseq"].is_null(), "{rows}");
+        close(h);
+    }
+
+    /// A mapping with a vector field of the engine's smallest dimension.
+    const VECTOR_MAPPING: &str =
+        r#"{"properties":{"emb":{"type":"knn_vector","dimension":16},"tag":{"type":"keyword"}}}"#;
+    const A_VECTOR: &str = "[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
+
+    /// A document without a value for a vector field is refused before it
+    /// is written, by the check default mode runs before OpenSearch
+    /// acknowledges the write and by the append proxy mode runs: the engine
+    /// holds no row without its vector, so its commit would refuse the
+    /// document after the acknowledgement, and the document would be lost.
+    /// The other documents of the batch are written.
+    #[test]
+    fn a_document_without_its_vector_is_refused_before_it_is_written() {
+        let h = open_storage();
+        let out = ensure(h, VECTOR_MAPPING);
+        assert!(out.contains("\"created\":true"), "{out}");
+        let with = format!(r#"{{"emb":{A_VECTOR},"tag":"x"}}"#);
+        assert_eq!(check(h, &with), "");
+        for without in [
+            r#"{"tag":"no-vector"}"#,
+            r#"{"emb":null,"tag":"null-vector"}"#,
+        ] {
+            let why = check(h, without);
+            assert!(
+                why.contains("field [emb]") && why.contains("no vector"),
+                "{why}"
+            );
+        }
+        let out = index(h, &[("a", &with), ("b", r#"{"tag":"no-vector"}"#)]);
+        assert_eq!(out["ok"], 1, "{out}");
+        assert_eq!(out["failed"][0]["i"], 1, "{out}");
+        assert_eq!(out["failed"][0]["permanent"], true, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
+        assert_eq!(rows, json!([{"osid":"a"}]), "{rows}");
         close(h);
     }
 

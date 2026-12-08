@@ -462,3 +462,182 @@
         body: { properties: { g: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
   - match: { acknowledged: true }
 
+---
+"A document without its vector is refused before it is acknowledged, in both modes, as a Lucene index stores it (#402)":
+  # The engine holds no row without its vector, and refused such a document
+  # at the commit: in default mode after OpenSearch acknowledged it, so it
+  # was lost. It is refused with a 400 before the acknowledgement instead,
+  # on index, bulk and update, as proxy mode refused it already. Stock
+  # stores it, as the Lucene twin shows.
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: nv_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: nv_luc
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { result: created }
+  - do:
+      get:
+        index: nv_luc
+        id: a
+  - match: { found: true }
+  # nv_prx
+  - do:
+      catch: bad_request
+      index:
+        index: nv_prx
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { error.reason: "/.*field.\\[emb\\]:.the.document.gives.no.vector.*/" }
+  - do:
+      catch: missing
+      get:
+        index: nv_prx
+        id: a
+  - do:
+      catch: bad_request
+      index:
+        index: nv_prx
+        id: n
+        body: { emb: null, tag: null-vector }
+  - do:
+      bulk:
+        refresh: true
+        index: nv_prx
+        body:
+          - index: { _id: "v" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x }
+          - index: { _id: "b" }
+          - { tag: no-vector }
+  - match: { errors: true }
+  - match: { items.0.index.status: 201 }
+  - match: { items.1.index.status: 400 }
+  - do:
+      count:
+        index: nv_prx
+  - match: { count: 1 }
+  # An update that keeps the vector is written; one that drops it is refused, and the document keeps it.
+  - do:
+      update:
+        index: nv_prx
+        id: v
+        refresh: true
+        body: { doc: { tag: y } }
+  - match: { result: updated }
+  - do:
+      catch: bad_request
+      update:
+        index: nv_prx
+        id: v
+        refresh: true
+        body: { doc: { emb: null } }
+  - do:
+      get:
+        index: nv_prx
+        id: v
+  - match: { _source.tag: y }
+  - length: { _source.emb: 16 }
+  # An upsert without a vector is refused.
+  - do:
+      catch: bad_request
+      update:
+        index: nv_prx
+        id: u
+        refresh: true
+        body: { doc: { tag: z }, doc_as_upsert: true }
+  - do:
+      count:
+        index: nv_prx
+  - match: { count: 1 }
+  # nv_def
+  - do:
+      catch: bad_request
+      index:
+        index: nv_def
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { error.reason: "/.*field.\\[emb\\]:.the.document.gives.no.vector.*/" }
+  - do:
+      catch: missing
+      get:
+        index: nv_def
+        id: a
+  - do:
+      catch: bad_request
+      index:
+        index: nv_def
+        id: n
+        body: { emb: null, tag: null-vector }
+  - do:
+      bulk:
+        refresh: true
+        index: nv_def
+        body:
+          - index: { _id: "v" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x }
+          - index: { _id: "b" }
+          - { tag: no-vector }
+  - match: { errors: true }
+  - match: { items.0.index.status: 201 }
+  - match: { items.1.index.status: 400 }
+  - do:
+      count:
+        index: nv_def
+  - match: { count: 1 }
+  # An update that keeps the vector is written; one that drops it is refused, and the document keeps it.
+  - do:
+      update:
+        index: nv_def
+        id: v
+        refresh: true
+        body: { doc: { tag: y } }
+  - match: { result: updated }
+  - do:
+      catch: bad_request
+      update:
+        index: nv_def
+        id: v
+        refresh: true
+        body: { doc: { emb: null } }
+  - do:
+      get:
+        index: nv_def
+        id: v
+  - match: { _source.tag: y }
+  - length: { _source.emb: 16 }
+  # An upsert without a vector is refused.
+  - do:
+      catch: bad_request
+      update:
+        index: nv_def
+        id: u
+        refresh: true
+        body: { doc: { tag: z }, doc_as_upsert: true }
+  - do:
+      count:
+        index: nv_def
+  - match: { count: 1 }
