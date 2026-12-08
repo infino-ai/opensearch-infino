@@ -680,6 +680,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             commit,
             () -> pending.get() >= backlog,
             limit,
+            idle(clock),
             () -> false,
             clock::get,
             clock::addAndGet,
@@ -733,6 +734,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                         failing,
                         () -> true,
                         new InfinoEngine.RateLimit(pause -> pause),
+                        idle(clock),
                         closing::get,
                         clock::get,
                         clock::addAndGet,
@@ -777,6 +779,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                 turnedAway,
                 () -> true,
                 limit,
+                idle(clock),
                 () -> false,
                 clock::get,
                 clock::addAndGet,
@@ -790,6 +793,133 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertEquals("no operation read after the batch it waited on", 1, read.get());
         int made = calls.get();
         assertTrue("it called again as each pause ended: " + made, made > 1);
+    }
+
+    /** Stalls on {@code clock} with no commit stalled, which a fill never parks on. */
+    private static InfinoEngine.Stalls idle(AtomicLong clock) {
+        return new InfinoEngine.Stalls(clock::get, n -> fail("a fill was held as a replay"));
+    }
+
+    /** A fill's wait with no cap. */
+    private static InfinoEngine.FillWait noCap() {
+        return new InfinoEngine.FillWait(NO_WAIT_CAP);
+    }
+
+    /**
+     * A fill as {@code InfinoEngine#fillTable} wires it, with the real
+     * stalls, rate limit and {@link InfinoEngine#fillCommit}, on a fake
+     * clock: each commit that reaches the hosted service takes
+     * {@code callNanos} (here a call nobody answers, up to the hosted
+     * request's deadline) and fails as {@code commitBatch} notes it.
+     * {@code unanswered} says whether the service did not answer it.
+     * {@code calls} counts the calls made, {@code attempts} the commits the
+     * fill asked for.
+     */
+    private static IllegalStateException fillThatFails(
+        AtomicLong clock,
+        long callNanos,
+        boolean unanswered,
+        AtomicInteger calls,
+        AtomicInteger attempts
+    ) {
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, n -> fail("a fill was held as a replay"));
+        InfinoEngine.RateLimit limit = new InfinoEngine.RateLimit(pause -> pause);
+        BooleanSupplier commitBatch = () -> {
+            calls.incrementAndGet();
+            clock.addAndGet(callNanos);
+            String why = unanswered ? "the hosted service did not answer" : "the table refused them";
+            stalls.noteStall(unanswered, "the commit failed: " + why);
+            throw new IllegalStateException(why);
+        };
+        BooleanSupplier commitPartOfFill = () -> {
+            attempts.incrementAndGet();
+            return InfinoEngine.fillCommit(stalls, () -> true, commitBatch, e -> {});
+        };
+        return expectThrows(
+            IllegalStateException.class,
+            () -> InfinoEngine.writeHistory(
+                history(100, new AtomicInteger()),
+                op -> InfinoEngine.Added.FULL,
+                commitPartOfFill,
+                () -> true,
+                limit,
+                stalls,
+                () -> false,
+                clock::get,
+                clock::addAndGet,
+                InfinoEngine.FILL_WAIT_MAX_NANOS,
+                new ShardId("i", "_na_", 0),
+                "t"
+            )
+        );
+    }
+
+    /**
+     * A fill whose commits each take long and fail, because the hosted
+     * service takes connections but does not answer, stops once it has been
+     * held back {@link InfinoEngine#FILL_WAIT_MAX_NANOS} by the clock, its
+     * commits' time included: past the cap by no more than the one call in
+     * flight. Each commit the fill asks for calls the service; none is
+     * skipped by the commits' own backoff after the fill waited.
+     */
+    public void testAHistoryFillsCapCountsTheTimeItsCommitsTake() {
+        long cap = InfinoEngine.FILL_WAIT_MAX_NANOS;
+        // A call as long as the hosted request's deadline, and one well inside the cap.
+        for (long callNanos : new long[] { TimeUnit.SECONDS.toNanos(620), TimeUnit.SECONDS.toNanos(20) }) {
+            AtomicLong clock = new AtomicLong();
+            AtomicInteger calls = new AtomicInteger();
+            AtomicInteger attempts = new AtomicInteger();
+            IllegalStateException e = fillThatFails(clock, callNanos, true, calls, attempts);
+            assertTrue(e.getMessage(), e.getMessage().contains("to take the history"));
+            assertTrue("held back " + clock.get() + " ns with calls of " + callNanos, clock.get() < cap + callNanos);
+            assertEquals("every commit the fill asked for called the service", attempts.get(), calls.get());
+            if (callNanos > cap) {
+                assertEquals("no second call once the first ran past the cap", 1, calls.get());
+            } else {
+                assertTrue("it called again while under the cap: " + calls.get(), calls.get() > 1);
+            }
+        }
+    }
+
+    /**
+     * A fill whose commit the table refuses (the hosted service answered, so
+     * it will refuse it again) stops at once with the reason, as a held
+     * replay does, rather than waiting out the cap with every operation on
+     * the shard blocked.
+     */
+    public void testAHistoryFillStopsAtOnceOnAFailureThatDoesNotPass() {
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger calls = new AtomicInteger();
+        IllegalStateException e = fillThatFails(clock, 0, false, calls, new AtomicInteger());
+        assertTrue(e.getMessage(), e.getMessage().contains("its last commit took none of its writes (the commit failed: the table refused them)"));
+        assertEquals("one call", 1, calls.get());
+        assertEquals("no wait", 0, clock.get());
+    }
+
+    /**
+     * A fill backing off on its own spreads each wait by a random part of it,
+     * up to half again, as the rate limit spreads its pause, so the fills of
+     * shards promoted together do not call again in step; it never calls
+     * before the backoff ends.
+     */
+    public void testAHistoryFillsOwnBackoffIsSpread() {
+        AtomicLong clock = new AtomicLong();
+        List<Long> callTimes = new ArrayList<>();
+        AtomicBoolean closing = new AtomicBoolean();
+        // The most a pause is spread: the jitter takes half of it.
+        InfinoEngine.RateLimit limit = new InfinoEngine.RateLimit(pause -> pause / 2);
+        BooleanSupplier failing = () -> {
+            callTimes.add(clock.get());
+            if (callTimes.size() == 3) {
+                closing.set(true);
+            }
+            return false;
+        };
+        assertFalse(InfinoEngine.commitHeldBack(failing, () -> true, limit, idle(clock), closing::get, clock::get, clock::addAndGet, noCap()));
+        long min = InfinoEngine.RATE_LIMIT_PAUSE_MIN_NANOS;
+        assertEquals(min + min / 2, callTimes.get(1) - callTimes.get(0));
+        assertEquals(2 * min + min, callTimes.get(2) - callTimes.get(1));
+        assertEquals(min, new InfinoEngine.RateLimit(pause -> pause).spread(min));
     }
 
     /**
@@ -837,7 +967,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             }
             return false; // the commit threw, and the writes stay in the batch
         };
-        assertFalse(InfinoEngine.commitHeldBack(failing, () -> true, limit, closing::get, clock::get, clock::addAndGet, new AtomicLong(), NO_WAIT_CAP));
+        assertFalse(InfinoEngine.commitHeldBack(failing, () -> true, limit, idle(clock), closing::get, clock::get, clock::addAndGet, noCap()));
         assertEquals("no call after the close", failures, callTimes.size());
         long backoff = InfinoEngine.RATE_LIMIT_PAUSE_MIN_NANOS;
         for (int i = 1; i < failures; i++) {
@@ -846,7 +976,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         }
         // A fill that is not past its backlog goes on at once, with no wait.
         AtomicLong parked = new AtomicLong();
-        assertTrue(InfinoEngine.commitHeldBack(() -> false, () -> false, limit, () -> false, clock::get, parked::addAndGet, new AtomicLong(), NO_WAIT_CAP));
+        assertTrue(InfinoEngine.commitHeldBack(() -> false, () -> false, limit, idle(clock), () -> false, clock::get, parked::addAndGet, noCap()));
         assertEquals(0, parked.get());
     }
 
@@ -873,6 +1003,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                         () -> false, // every commit fails: the fill backs off for a second, then two, ...
                         () -> true,
                         new InfinoEngine.RateLimit(pause -> pause),
+                        new InfinoEngine.Stalls(System::nanoTime, n -> fail("a fill was held as a replay")),
                         stopped::get,
                         System::nanoTime,
                         nanos -> {
@@ -880,8 +1011,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                             parked.countDown();
                             LockSupport.parkNanos(nanos);
                         },
-                        new AtomicLong(),
-                        NO_WAIT_CAP
+                        noCap()
                     )
                 );
                 interruptedAfter.set(Thread.currentThread().isInterrupted());
@@ -1348,15 +1478,17 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * The history a copy writes into the table on becoming primary is never
-     * held: a promotion writes it while every operation on the shard is
-     * blocked. Whether the hosted service does not answer or the table
-     * refuses the writes, the fill neither sleeps nor throws, goes through
-     * the whole history, and backs its commits off: once two have stalled
-     * (here the clock does not move), it commits no more, and the writes stay
-     * in the batch. A recovery held in the same state stops instead.
+     * A commit of a fill ({@link InfinoEngine#fillCommit}) alone: whether the
+     * hosted service does not answer or the table refuses the writes, it
+     * neither sleeps nor throws, and it backs off: once two commits have
+     * stalled (here the clock does not move), it commits no more, and the
+     * writes stay in the batch. Whether the fill then waits or stops is
+     * {@link InfinoEngine#writeHistory}'s (see
+     * {@link #testAHistoryFillsCapCountsTheTimeItsCommitsTake} and
+     * {@link #testAHistoryFillStopsAtOnceOnAFailureThatDoesNotPass}). A
+     * recovery held in the same state stops.
      */
-    public void testAPromotionsFillNeitherWaitsNorFailsWhileTheTableTakesNothing() {
+    public void testAFillCommitBacksOffWithoutSleepingOrThrowingWhileTheTableTakesNothing() {
         for (boolean refuses : new boolean[] { false, true }) {
             AtomicLong clock = new AtomicLong();
             InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, n -> fail("a fill slept"));
@@ -1379,7 +1511,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                 }
             }
             InfinoEngine.fillCommit(stalls, () -> InfinoEngine.pastBound(waiting.get(), 0), commit, failures::add);
-            assertEquals("every operation of the history is written to the batch", ops, waiting.get());
+            assertEquals("every write is added to the batch", ops, waiting.get());
             assertEquals("backed off after two stalls", 2, commits.get());
             assertEquals(refuses ? 2 : 0, failures.size());
 

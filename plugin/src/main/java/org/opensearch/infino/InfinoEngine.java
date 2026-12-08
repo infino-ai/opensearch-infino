@@ -64,7 +64,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
@@ -276,11 +275,17 @@ public class InfinoEngine extends InternalEngine {
      */
     static final long FILL_CLOSE_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     /**
-     * The longest a fill ({@link #fillTable}) waits in all for the table to
-     * take its writes while as many wait as new writes may: a bulk request's
-     * default timeout. Past it the fill fails, so the promotion or the move
-     * fails and is tried again, rather than reading more of the history into
-     * memory or blocking the shard longer.
+     * The longest a fill ({@link #fillTable}) is held back in all, by the
+     * clock, while as many writes wait as new writes may: the time it waits
+     * and the time its commits take, from the start of the commit that left
+     * them waiting. A bulk request's default timeout. A commit is not cut
+     * short, so the call in flight when it runs out can add up to the hosted
+     * request's deadline to it. Past it the fill fails rather than reading
+     * more of the history into memory or blocking the shard longer: on a
+     * promotion OpenSearch then fails the shard, and the master picks another
+     * copy or, with none, leaves the shard unassigned until its store is
+     * recovered; after a move the engine fails, and with it the copy that
+     * just became primary.
      */
     static final long FILL_WAIT_MAX_NANOS = TimeUnit.MINUTES.toNanos(1);
     /** The changes-snapshot source of the history a new primary writes into the table. */
@@ -614,7 +619,8 @@ public class InfinoEngine extends InternalEngine {
      * {@link InfinoEngine#refuseWhileBacklogged}); this holds it instead. The
      * history a copy writes into the table on becoming primary is not held
      * here: its commits back off, and it waits on its own, for a bounded
-     * time, while the writes waiting are past the bound (see
+     * time, while the writes waiting are past the bound, and stops as
+     * {@link #hold} does on a failure that does not pass (see
      * {@link InfinoEngine#fillTable}).
      * While commits stall, a full batch past the bound a client's write is
      * refused at commits at once until {@link InfinoEngine#STALLS_BEFORE_REPLAY_HOLDS}
@@ -653,6 +659,26 @@ public class InfinoEngine extends InternalEngine {
             this.unanswered = unanswered;
             dueNanos = clock.getAsLong() + stallBackoffNanos(stalls);
             count = stalls;
+        }
+
+        /**
+         * How long after {@code now} a commit a full batch asks for is held
+         * back by the stalls before it ({@link #fullBatchMayCommit}); 0 when
+         * it is not.
+         */
+        synchronized long remaining(long now) {
+            return count == 0 || now - dueNanos >= 0 ? 0 : dueNanos - now;
+        }
+
+        /**
+         * Why the last commit took no write when that will not pass on its
+         * own: the hosted service answered it (the table refused what the
+         * writes carry, a request too large), as {@link #hold} stops on.
+         * Null when no commit stalled, or the service did not answer the
+         * last one.
+         */
+        synchronized String lasting() {
+            return count > 0 && !unanswered ? last : null;
         }
 
         /** A commit took a write: commits are no longer held back. */
@@ -765,6 +791,16 @@ public class InfinoEngine extends InternalEngine {
 
         RateLimit(LongUnaryOperator jitter) {
             this.jitter = jitter;
+        }
+
+        /**
+         * {@code wait} and a random part of it, up to half again, as a pause
+         * is spread: so the fills of shards promoted together that back off
+         * do not all call again at once, and none calls before {@code wait}
+         * ends.
+         */
+        long spread(long wait) {
+            return wait + (wait - jitter.applyAsLong(wait));
         }
 
         /** Whether a commit at {@code now} waits, making no call. */
@@ -2646,7 +2682,8 @@ public class InfinoEngine extends InternalEngine {
     /**
      * Hold this engine's translog or peer recovery while its commits stall
      * past the bound ({@link Stalls#hold}). The fill of a copy becoming
-     * primary is never held (see {@link #fillTable}).
+     * primary is not held here: it waits on its own, for
+     * {@link #FILL_WAIT_MAX_NANOS} at most (see {@link #fillTable}).
      */
     private void holdReplay() {
         assert !Thread.holdsLock(commitLock) : "a held replay commits, which needs the commit lock free";
@@ -3333,9 +3370,11 @@ public class InfinoEngine extends InternalEngine {
      * may hold some of them already; a write is looked up, so writing it
      * again leaves one row. Every operation on the shard is blocked while
      * this runs, so it waits for the table only while as many writes wait as
-     * may, and for {@link #FILL_WAIT_MAX_NANOS} at most in all; past that the
-     * promotion fails and is tried again. A commit the table does not take
-     * otherwise leaves its writes in the batch for a later commit.
+     * may, and for {@link #FILL_WAIT_MAX_NANOS} at most in all. Past that, or
+     * on a failure that does not pass, it throws, and OpenSearch fails the
+     * shard: a rate limit that lasts longer than that fails the promotion. A
+     * commit the table does not take otherwise leaves its writes in the batch
+     * for a later commit.
      */
     @Override
     public int fillSeqNoGaps(long primaryTerm) throws IOException {
@@ -3369,8 +3408,12 @@ public class InfinoEngine extends InternalEngine {
      * write of the old primary's reaches the table after a newer one of
      * this copy's. Writes arrive meanwhile, so it reads the history through
      * what this copy has processed; those after it are its own, in the
-     * batch. A history that cannot be written fails the engine, as it fails
-     * a promotion; one a close or an interrupt stops does not.
+     * batch. A history that cannot be written, or that waits past
+     * {@link #FILL_WAIT_MAX_NANOS}, fails the engine, as it fails a
+     * promotion: the move has completed, so the copy that just became
+     * primary fails, and the master picks another. Meanwhile every commit on
+     * the shard waits behind it, and so every sync, refresh and flush. One a
+     * close or an interrupt stops does not fail the engine.
      */
     private void fillAfterHandOff() {
         assert Thread.holdsLock(commitLock);
@@ -3424,10 +3467,11 @@ public class InfinoEngine extends InternalEngine {
      * that fails, leaves the writes in the batch; the fill then waits, while
      * as many writes wait as new writes may ({@code backlogged}), and commits
      * again (see {@link #commitHeldBack}), so it never reads more of the
-     * history into memory than that. It waits {@code maxWaitNanos} at most
-     * in all, then fails. A closing engine or an interrupt stops it: its
-     * history keeps what the table lacks. Returns how many operations it
-     * wrote.
+     * history into memory than that. It is held back {@code maxWaitNanos} at
+     * most in all, by the clock, then fails; it fails at once on a commit
+     * that failed for a reason that does not pass ({@code stalls}). A closing
+     * engine or an interrupt stops it: its history keeps what the table
+     * lacks. Returns how many operations it wrote.
      */
     static int writeHistory(
         Translog.Snapshot history,
@@ -3435,6 +3479,7 @@ public class InfinoEngine extends InternalEngine {
         BooleanSupplier commit,
         BooleanSupplier backlogged,
         RateLimit limit,
+        Stalls stalls,
         BooleanSupplier stopped,
         LongSupplier clock,
         LongConsumer park,
@@ -3443,7 +3488,7 @@ public class InfinoEngine extends InternalEngine {
         String table
     ) throws IOException {
         int written = 0;
-        AtomicLong waited = new AtomicLong();
+        FillWait wait = new FillWait(maxWaitNanos);
         Translog.Operation op;
         while ((op = history.next()) != null) {
             Added added = add.apply(op);
@@ -3451,22 +3496,33 @@ public class InfinoEngine extends InternalEngine {
                 continue;
             }
             written++;
-            if (added == Added.FULL && !commitHeldBack(commit, backlogged, limit, stopped, clock, park, waited, maxWaitNanos)) {
+            if (added == Added.FULL && !commitHeldBack(commit, backlogged, limit, stalls, stopped, clock, park, wait)) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new ThreadInterruptedException(
                         new InterruptedException("[infino] " + shard + " interrupted while writing its history into " + table + "; the history keeps the rest")
                     );
                 }
-                if (waited.get() >= maxWaitNanos) {
+                if (wait.lasting != null) {
+                    throw new IllegalStateException(
+                        "[infino] "
+                            + shard
+                            + " stopped writing its history into "
+                            + table
+                            + " on becoming primary: its last commit took none of its writes ("
+                            + wait.lasting
+                            + "), and as many writes as may wait are waiting; the history keeps the rest"
+                    );
+                }
+                if (wait.heldNanos >= maxWaitNanos) {
                     throw new IllegalStateException(
                         "[infino] "
                             + shard
                             + " waited "
-                            + TimeUnit.NANOSECONDS.toSeconds(waited.get())
+                            + TimeUnit.NANOSECONDS.toSeconds(wait.heldNanos)
                             + " s for "
                             + table
                             + " to take the history it writes on becoming primary, and as many writes as may wait are still waiting;"
-                            + " it stops so the shard is tried again, and the history keeps the rest"
+                            + " it stops, and the history keeps the rest"
                     );
                 }
                 throw new AlreadyClosedException("[infino] " + shard + " closed while writing its history into " + table + "; the history keeps the rest");
@@ -3524,54 +3580,97 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * How long a fill has been held back ({@link #commitHeldBack}), by the
+     * clock, out of the most it may be ({@code maxNanos}), and why it stopped
+     * when a failure that does not pass stopped it.
+     */
+    static final class FillWait {
+        final long maxNanos;
+        long heldNanos;
+        String lasting;
+
+        FillWait(long maxNanos) {
+            this.maxNanos = maxNanos;
+        }
+    }
+
+    /**
      * Commit ({@code commit}, false when it left writes behind), and while it
      * leaves them behind and {@code backlogged} holds, wait and commit again:
-     * until the rate limit's pause ends ({@link RateLimit#remaining}), or,
-     * when no pause holds the commit back (it failed, or the table did not
-     * take every write), for a backoff of its own that doubles from
-     * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
-     * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, so a service that keeps failing is
-     * not called in a loop. It parks at most {@link #FILL_CLOSE_CHECK_NANOS}
-     * at a time to look at {@code stopped}; false when that stopped it, or
-     * when the thread is interrupted, whose flag it leaves set (a park returns
-     * at once while the flag is set, so waiting on would spin). It adds the
-     * time it waits to {@code waited}, and is false too once that reaches
-     * {@code maxWaitNanos}. No write is dropped: the writes wait in the batch
-     * until a commit takes them.
+     * until the rate limit's pause ends ({@link RateLimit#remaining}), or
+     * until the backoff after the stalls before it ends
+     * ({@link Stalls#remaining}), spread ({@link RateLimit#spread}), so the
+     * commit then calls the service. When neither holds it (the table did
+     * not take every write) it backs off on its own, from
+     * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} doubling up to
+     * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, spread too, so a service that
+     * keeps failing is not called in a loop. It parks at most
+     * {@link #FILL_CLOSE_CHECK_NANOS} at a time to look at {@code stopped};
+     * false when that stopped it, or when the thread is interrupted, whose
+     * flag it leaves set (a park returns at once while the flag is set, so
+     * waiting on would spin).
+     *
+     * <p>It adds to {@code wait} the time it was held back by the clock, its
+     * commits' time with its parks', from the start of its first commit, and
+     * is false once that reaches {@link FillWait#maxNanos}: it looks before
+     * each park and each commit, so only a commit already in flight runs
+     * past it. It is false at once, with the reason in
+     * {@link FillWait#lasting}, when the last commit failed for a reason that
+     * does not pass ({@link Stalls#lasting}) and no rate-limit pause is
+     * pending. No write is dropped: the writes wait in the batch until a
+     * commit takes them.
      */
     static boolean commitHeldBack(
         BooleanSupplier commit,
         BooleanSupplier backlogged,
         RateLimit limit,
+        Stalls stalls,
         BooleanSupplier stopped,
         LongSupplier clock,
         LongConsumer park,
-        AtomicLong waited,
-        long maxWaitNanos
+        FillWait wait
     ) {
-        long backoff = 0;
-        while (!commit.getAsBoolean() && backlogged.getAsBoolean()) {
-            long now = clock.getAsLong();
-            long wait = limit.remaining(now);
-            if (wait == 0) {
-                backoff = backoff == 0 ? RATE_LIMIT_PAUSE_MIN_NANOS : Math.min(RATE_LIMIT_PAUSE_MAX_NANOS, backoff * 2);
-                wait = backoff;
-            }
-            long until = now + wait;
-            for (long left = wait; left > 0; left = until - clock.getAsLong()) {
-                long budget = maxWaitNanos - waited.get();
-                if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted() || budget <= 0) {
+        long start = clock.getAsLong();
+        long allowed = wait.maxNanos - wait.heldNanos; // compared with the time held, so a cap of Long.MAX_VALUE does not overflow
+        if (commit.getAsBoolean() || !backlogged.getAsBoolean()) {
+            return true;
+        }
+        try {
+            long backoff = 0;
+            while (true) {
+                long now = clock.getAsLong();
+                long pause = limit.remaining(now);
+                if (pause == 0) {
+                    String lasting = stalls.lasting();
+                    if (lasting != null) {
+                        wait.lasting = lasting;
+                        return false;
+                    }
+                    long held = stalls.remaining(now);
+                    if (held == 0) {
+                        backoff = backoff == 0 ? RATE_LIMIT_PAUSE_MIN_NANOS : Math.min(RATE_LIMIT_PAUSE_MAX_NANOS, backoff * 2);
+                        held = backoff;
+                    }
+                    pause = limit.spread(held);
+                }
+                long until = now + pause;
+                for (long left = pause; left > 0; left = until - clock.getAsLong()) {
+                    long budget = allowed - (clock.getAsLong() - start);
+                    if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted() || budget <= 0) {
+                        return false;
+                    }
+                    park.accept(Math.min(Math.min(left, FILL_CLOSE_CHECK_NANOS), budget));
+                }
+                if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted() || clock.getAsLong() - start >= allowed) {
                     return false;
                 }
-                long before = clock.getAsLong();
-                park.accept(Math.min(Math.min(left, FILL_CLOSE_CHECK_NANOS), budget));
-                waited.addAndGet(clock.getAsLong() - before);
+                if (commit.getAsBoolean() || !backlogged.getAsBoolean()) {
+                    return true;
+                }
             }
-            if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) {
-                return false;
-            }
+        } finally {
+            wait.heldNanos += clock.getAsLong() - start;
         }
-        return true;
     }
 
     /**
@@ -3596,10 +3695,13 @@ public class InfinoEngine extends InternalEngine {
      * writes in the batch. While as many writes wait as a client's write is
      * refused at ({@link #backlog}), it waits for the table to take them
      * before it reads more of the history ({@link #writeHistory}), so the
-     * history it holds in memory stays at that bound. It waits
-     * {@link #FILL_WAIT_MAX_NANOS} at most in all; past that it fails, and
-     * the promotion or the move with it, to be tried again. A commit it
-     * tries waits for its answer, up to the hosted request's deadline.
+     * history it holds in memory stays at that bound. It is held back
+     * {@link #FILL_WAIT_MAX_NANOS} at most in all, by the clock, its commits
+     * included; past that, or at once when a commit fails for a reason that
+     * does not pass, it fails, and the shard with it (see
+     * {@link #fillSeqNoGaps} and {@link #fillAfterHandOff}). A commit it
+     * tries waits for its answer, up to the hosted request's deadline, so
+     * the call in flight at the cap can run past it by that much.
      */
     private void fillTable(long to) throws IOException {
         long retained = getMinRetainedSeqNo();
@@ -3641,6 +3743,7 @@ public class InfinoEngine extends InternalEngine {
                 this::commitPartOfFill,
                 () -> backlog() != null,
                 rateLimit,
+                stalls,
                 () -> closing || isClosed.get(),
                 System::nanoTime,
                 LockSupport::parkNanos,
