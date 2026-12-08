@@ -7787,8 +7787,9 @@ pub unsafe extern "C" fn infino_count_from_index(
 /// Whether the engine counts `predicate` from a range index with no row
 /// read, as it counts one interval of a column: a conjunction of
 /// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
-/// `range_columns` against values (expressions of no column, which the
-/// engine folds to literals), and of `IS NOT NULL` on it. A predicate of no
+/// `range_columns` (or its cast to a timestamp) against values (expressions
+/// of no column, which the engine folds to literals), and of `IS NOT NULL`
+/// on it. A predicate of no
 /// column is counted without a row too: `1=1` from the index, `1=0` as
 /// nothing. A keyword `=`, a wildcard or an `exists` (no range index), an
 /// `OR`, a `!=` or a second column is read row by row. So is a predicate
@@ -7802,7 +7803,19 @@ fn index_counts(predicate: &Expr, range_columns: &HashSet<String>) -> bool {
     if columns.len() > 1 || !range_columns.contains(&column.name) {
         return false;
     }
-    let is_column = |e: &Expr| matches!(e, Expr::Column(_));
+    // A date compared with a string is read as the column cast to the
+    // literal's timestamp unit, a cast the engine unwraps back to the column
+    // before it counts. A cast to a number is left out: the engine keeps one
+    // that would lose a value (an integer column against 400.5), and reads
+    // every row.
+    let is_column = |e: &Expr| match e {
+        Expr::Column(_) => true,
+        Expr::Cast(cast) => {
+            matches!(*cast.expr, Expr::Column(_))
+                && matches!(cast.field.data_type(), DataType::Timestamp(..))
+        }
+        _ => false,
+    };
     let is_value = |e: &Expr| e.column_refs().is_empty();
     split_conjunction(predicate)
         .into_iter()
@@ -9384,6 +9397,9 @@ mod tests {
         assert_eq!(counted(r#""status" <> 404"#), None);
         assert_eq!(counted(r#""status" = 200 OR "status" = 404"#), None);
         assert_eq!(counted(r#""status" NOT BETWEEN 404 AND 500"#), None);
+        // An integer column against a fraction is cast to a float, which the
+        // engine keeps and reads row by row.
+        assert_eq!(counted(r#""status" > 400.5"#), None);
         // Several columns, and a subquery.
         assert_eq!(counted(r#""status" >= 400 AND "level" = 'warn'"#), None);
         assert_eq!(
