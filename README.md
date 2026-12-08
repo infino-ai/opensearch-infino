@@ -97,6 +97,8 @@ Writes are group-committed, and each table is compacted every 60 seconds (`index
 
 ## Install on a cluster
 
+**Memory.** The engine's memory sits outside the JVM heap and is not bounded by it yet. Under a steady bulk load a node can use its heap plus about 16 GB, and it does not give all of it back when idle, so size nodes (and container limits) at heap + 20 GB for now (see #409).
+
 Build the two artifacts first (`./scripts/build.sh`):
 
 - the native bridge: `infino-capi/target/release/libinfino_capi.so` (`.dylib` on macOS);
