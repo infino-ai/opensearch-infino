@@ -89,6 +89,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -814,7 +815,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * Create the indices the bulk's items name that do not exist, then serve
      * it from the tables with {@code answered} (the items its pipelines
      * answered), or run {@code instead} when none of its indices is
-     * Infino-backed.
+     * Infino-backed ({@link #serveCreated}).
      */
     private static void createAndServe(
         BulkRequest bulk,
@@ -825,16 +826,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         ActionListener<BulkResponse> listener,
         Runnable instead
     ) {
-        Runnable serve = () -> {
-            List<String> concrete = concreteIndices(clusters.state(), bulk);
-            Map<String, IndexMetadata> infino = infinoIndices(clusters, concrete);
-            if (infino.isEmpty()) {
-                instead.run();
-            } else {
-                dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
-            }
-        };
         List<String> missing = missingIndices(clusters, bulk, answered);
+        Served served = (concrete, infino) -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
+        Runnable serve = () -> serveCreated(bulk, clusters, missing, answered, served, instead, listener::onFailure);
         if (missing.isEmpty()) {
             try {
                 serve.run();
@@ -846,6 +840,175 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         // The creations answer on a cluster-state or transport thread: the bulk goes on on the write
         // pool, as the stock bulk does once its indices are created, and a failure of its own answers it.
         createMissing(missing, bulk, answered, () -> InfinoServices.fork(ThreadPool.Names.WRITE, listener::onFailure, serve));
+    }
+
+    /** How {@link #serveCreated} hands a bulk on to its indices ({@link #dispatch} but in a unit test). */
+    @FunctionalInterface
+    interface Served {
+        void to(List<String> concrete, Map<String, IndexMetadata> infino);
+    }
+
+    /**
+     * Serve a bulk once the indices just {@code created} for it are in this
+     * node's cluster state: from the tables ({@code served}) when any of its
+     * indices is Infino-backed, else through {@code instead}, the stock bulk
+     * as the bulk came.
+     *
+     * <p>The stock bulk never runs while the bulk depends on an index this
+     * node has not applied, or once any item is {@code answered}. An index
+     * created in proxy mode keeps nothing in its shard that a read finds, so
+     * a document the stock bulk wrote there would be acknowledged and lost.
+     * Two cases reach here without the index: its creation failed (a cluster
+     * manager timeout, say), which answered its items with that failure, as
+     * the stock bulk answers them; or the creation succeeded, or another
+     * writer created it first, and this node has not applied it yet. Then
+     * the bulk waits for this node to apply it, up to the bulk's timeout, and
+     * past it answers those items unavailable (503), which a client retries.
+     * Whether the index would be in proxy mode is not guessed: every index
+     * the bulk created is waited for. A bulk with any item answered goes on
+     * past the stock bulk ({@link #dispatch}, which keeps each answer and
+     * sends the rest to the stock bulk as a bulk of their own), since the
+     * stock bulk, given the bulk as it came, would write those items too.
+     */
+    static void serveCreated(
+        BulkRequest bulk,
+        ClusterService clusters,
+        List<String> created,
+        BulkItemResponse[] answered,
+        Served served,
+        Runnable instead,
+        Consumer<Exception> onFailure
+    ) {
+        ClusterState state = clusters.state();
+        IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
+        List<String> waiting = notApplied(state, resolver, created, bulk, answered);
+        if (!waiting.isEmpty()) {
+            Runnable again = () -> InfinoServices.fork(
+                ThreadPool.Names.WRITE,
+                onFailure,
+                () -> serveCreated(bulk, clusters, created, answered, served, instead, onFailure)
+            );
+            awaitCreated(state, waiting, resolver, bulk, answered, clusters, onFailure, again);
+            return;
+        }
+        List<String> concrete = concreteIndices(state, bulk);
+        Map<String, IndexMetadata> infino = infinoIndices(clusters, concrete);
+        if (infino.isEmpty() && noneAnswered(answered)) {
+            instead.run();
+        } else {
+            served.to(concrete, infino);
+        }
+    }
+
+    /** Whether no slot of {@code answered} holds an answer. */
+    private static boolean noneAnswered(BulkItemResponse[] answered) {
+        for (BulkItemResponse item : answered) {
+            if (item != null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The names of {@code created} that an item of {@code bulk} not yet
+     * {@code answered} writes to and that {@code state} does not hold, as an
+     * index, alias or data stream. A date math name is looked up as the index
+     * it resolves to; one whose date math does not parse is left to the stock
+     * bulk, which reports it.
+     */
+    static List<String> notApplied(
+        ClusterState state,
+        IndexNameExpressionResolver resolver,
+        List<String> created,
+        BulkRequest bulk,
+        BulkItemResponse[] answered
+    ) {
+        Set<String> written = new HashSet<>();
+        for (int slot = 0; slot < bulk.requests().size(); slot++) {
+            String name = bulk.requests().get(slot).index();
+            if (answered[slot] == null && name != null) {
+                written.add(name);
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (String name : created) {
+            if (!written.contains(name)) {
+                continue;
+            }
+            String index;
+            try {
+                index = resolver == null ? name : resolver.resolveDateMathExpression(name);
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!state.metadata().getIndicesLookup().containsKey(index)) {
+                out.add(name);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Wait up to the bulk's timeout for a cluster state newer than
+     * {@code seen} that holds each of {@code names} ({@link #notApplied}),
+     * then run {@code again}; past it, answer the items that write to those
+     * still missing as unavailable ({@link #notAppliedYet}) and run
+     * {@code again}.
+     */
+    private static void awaitCreated(
+        ClusterState seen,
+        List<String> names,
+        IndexNameExpressionResolver resolver,
+        BulkRequest bulk,
+        BulkItemResponse[] answered,
+        ClusterService clusters,
+        Consumer<Exception> onFailure,
+        Runnable again
+    ) {
+        TimeValue timeout = bulk.timeout();
+        Runnable giveUp = () -> {
+            for (String name : notApplied(clusters.state(), resolver, names, bulk, answered)) {
+                failItemsOf(name, notAppliedYet(name, timeout), bulk, answered);
+            }
+            again.run();
+        };
+        if (timeout.nanos() <= 0) {
+            giveUp.run();
+            return;
+        }
+        // Observed from the state the names were missing from, so one applied since is seen at once.
+        ClusterStateObserver observer = new ClusterStateObserver(seen, clusters, timeout, log, InfinoServices.threadContext());
+        observer.waitForNextChange(new ClusterStateObserver.Listener() {
+            @Override
+            public void onNewClusterState(ClusterState state) {
+                again.run();
+            }
+
+            @Override
+            public void onClusterServiceClose() {
+                onFailure.accept(new NodeClosedException(clusters.localNode()));
+            }
+
+            @Override
+            public void onTimeout(TimeValue waited) {
+                giveUp.run();
+            }
+        }, state -> notApplied(state, resolver, names, bulk, answered).isEmpty());
+    }
+
+    /**
+     * What an item is answered with when the index it writes to was created
+     * but this node did not apply it within the bulk's timeout: unavailable,
+     * which a client sends again, rather than written where no read finds it.
+     */
+    static OpenSearchStatusException notAppliedYet(String index, TimeValue timeout) {
+        return new OpenSearchStatusException(
+            "[infino] index [{}] was created, but this node did not apply it within the bulk's timeout [{}]; retry the request",
+            RestStatus.SERVICE_UNAVAILABLE,
+            index,
+            timeout
+        );
     }
 
     /**
