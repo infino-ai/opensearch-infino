@@ -2867,10 +2867,14 @@ fn declare_table(
                         f.path
                     ));
                 }
-                // The analyzer is part of the index too: a field the
-                // `pattern` analyzer now reads that the table indexed under
-                // another (as a build before pattern fields did) would match
-                // other terms than the query reads.
+                // The analyzer is part of the index too, both ways: a field
+                // the `pattern` analyzer now reads that the table indexed
+                // under another (as a build before pattern fields did), or a
+                // column the `pattern` analyzer indexed that the mapping now
+                // reads as plain text (an attached index, or a second index
+                // on an explicit table), would match other terms than the
+                // query reads. A table indexed one way is not re-indexed the
+                // other: its rows must be written again, into a new index.
                 let split = table_schema.fields().iter().any(|c| {
                     c.name == f.path
                         && matches!(
@@ -2883,7 +2887,13 @@ fn declare_table(
                 });
                 if present && pattern.contains(&f.path) && !split {
                     conflicts.push(format!(
-                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer",
+                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
+                        f.path
+                    ));
+                }
+                if present && f.fts && split && !pattern.contains(&f.path) {
+                    conflicts.push(format!(
+                        "[{}] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it",
                         f.path
                     ));
                 }
@@ -3938,7 +3948,7 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
             };
             let mut keeps = true;
             if pattern {
-                if let Some(run) = longest_pattern_run(text).filter(|run| run.len() > MAX_TERM_BYTES) {
+                if let Some(run) = immense_pattern_run(text) {
                     return Err(immense_term(path, &run.to_ascii_lowercase()));
                 }
             }
@@ -3995,13 +4005,13 @@ fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>)
     Ok(())
 }
 
-/// The longest run of the `pattern` analyzer's word characters
-/// (`[A-Za-z0-9_]`) in `text`, the longest term it indexes of it; `None`
-/// for none.
-fn longest_pattern_run(text: &str) -> Option<&str> {
+/// The first run of the `pattern` analyzer's word characters
+/// (`[A-Za-z0-9_]`) in `text` longer than [`MAX_TERM_BYTES`]: the first
+/// immense term it would index, the one Lucene's reason names; `None` when
+/// every run fits.
+fn immense_pattern_run(text: &str) -> Option<&str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .max_by_key(|run| run.len())
-        .filter(|run| !run.is_empty())
+        .find(|run| run.len() > MAX_TERM_BYTES)
 }
 
 /// The reason Lucene gives, word for word, for a document whose `field`
@@ -10083,9 +10093,65 @@ mod tests {
         assert!(out.contains("\"added\":1"), "{out}");
         let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
         assert!(
-            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer"),
+            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
             "{out}"
         );
+        close(h);
+    }
+
+    /// The other way round: a column the table indexes with the `pattern`
+    /// analyzer is refused when a mapping reads the field as plain text (an
+    /// attached index, or a second index on the same explicit table), since
+    /// the query would read `www.Example.com` as one term the column never
+    /// indexed. A mapping that lists it again is served.
+    #[test]
+    fn a_pattern_column_the_mapping_reads_as_plain_text_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"properties":{"host":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[host] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        close(h);
+    }
+
+    /// A pattern field's value is refused in Lucene's words when one of its
+    /// runs of word characters is one term past [`MAX_TERM_BYTES`]: a run of
+    /// exactly 32,766 bytes is stored and found, one of 32,767 refused. Of
+    /// two runs past the limit, the reason names the first, as Lucene's
+    /// does, even when a later one is longer.
+    #[test]
+    fn a_pattern_field_refuses_its_first_immense_run() {
+        let h = open_logs();
+        let out = ensure(h, r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let fits = format!("x.{}.y", "A".repeat(MAX_TERM_BYTES));
+        let out = index(h, &[("fits", &format!(r#"{{"host":"{fits}"}}"#))]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let hits = bm25(h, "host", &"a".repeat(MAX_TERM_BYTES));
+        assert!(hits.contains("\"fits\""), "{hits}");
+        let past = format!(r#"{{"host":"x.{}.y"}}"#, "A".repeat(MAX_TERM_BYTES + 1));
+        let why = check(h, &past);
+        let lower_a = vec!["97"; IMMENSE_TERM_PREFIX_BYTES].join(", ");
+        assert_eq!(why, immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)), "{why}");
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
+        let out = index(h, &[("past", &past)]);
+        assert_eq!(out["ok"], 0, "{out}");
+        // Two immense runs, the first shorter: Lucene names the first.
+        let two = format!(
+            r#"{{"host":"{}-{}"}}"#,
+            "a".repeat(MAX_TERM_BYTES + 1),
+            "b".repeat(MAX_TERM_BYTES + 2)
+        );
+        let why = check(h, &two);
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
         close(h);
     }
 
