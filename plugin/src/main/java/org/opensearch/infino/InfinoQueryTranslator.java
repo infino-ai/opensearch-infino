@@ -1039,8 +1039,9 @@ final class InfinoQueryTranslator {
      * are text clauses that each score as the plain BM25 of their words
      * ({@code summed}, one per should clause, {@link #summable}) and at least
      * one of them must match (minimum_should_match 1, or no must or filter
-     * clause): the sum over the clauses a hit matches, each on its one column
-     * ({@link Across}), within the rows the query keeps. {@code match} is the
+     * clause): the sum over the clauses a hit matches, the clauses on one
+     * column read as one search of their words ({@link Across}), within the
+     * rows the query keeps. {@code match} is the
      * predicate the should clauses are in the translation, which the summed
      * search keeps by itself. Null when that does not hold: then no ranked
      * read scores the hits as stock sums them, and they are left unranked.
@@ -1057,12 +1058,21 @@ final class InfinoQueryTranslator {
         if (minimumShouldMatch(b.minimumShouldMatch(), b.should().size(), nothingRequired) != 1) {
             return null;
         }
-        List<List<TextClause>> clauses = new ArrayList<>();
+        // One clause per column, its should clauses' words joined: under or, a
+        // hit matches any of them and scores the sum of its words' BM25, which
+        // is the sum over the clauses it matches (a word in two clauses counts
+        // twice, as the engine weighs a repeated word). One search per column
+        // ranks them, rather than one per clause.
+        Map<String, List<String>> words = new LinkedHashMap<>();
         for (TextClause t : summed) {
             if (!plainQuery(t.query())) {
                 return null;
             }
-            clauses.add(List.of(new TextClause(t.column(), t.query(), "or")));
+            words.computeIfAbsent(t.column(), c -> new ArrayList<>()).add(t.query());
+        }
+        List<List<TextClause>> clauses = new ArrayList<>();
+        for (Map.Entry<String, List<String>> e : words.entrySet()) {
+            clauses.add(List.of(new TextClause(e.getKey(), String.join(" ", e.getValue()), "or")));
         }
         String match;
         try {

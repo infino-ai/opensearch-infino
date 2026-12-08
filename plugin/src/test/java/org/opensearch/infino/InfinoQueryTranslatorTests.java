@@ -1133,10 +1133,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         InfinoQueryTranslator.Across across = alone.scoring().across();
         assertNotNull(across);
         assertFalse(alone.scoring().unrankable());
-        assertEquals(
-            List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk", "or")), List.of(new InfinoQueryTranslator.TextClause("message", "full", "or"))),
-            across.clauses()
-        );
+        // Clauses on one column are one search of their words, which scores the same sum.
+        assertEquals(List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk full", "or"))), across.clauses());
         assertEquals("or", across.mode());
         assertTrue(alone.where() + " / " + across.match(), alone.where().contains(across.match()));
 
