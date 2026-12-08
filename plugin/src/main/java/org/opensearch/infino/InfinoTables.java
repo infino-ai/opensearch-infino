@@ -444,7 +444,8 @@ public final class InfinoTables {
 
     /**
      * Refuse to declare a table for {@code md} when its mapping uses a
-     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#refusal}).
+     * pattern analyzer the table cannot serve, or a vector of a dimension
+     * the engine does not index ({@link InfinoAnalyzerActionFilter#refusal}).
      * The requests that make or change an index are judged before they run;
      * this holds for every other way an index gets its mapping and settings
      * (a snapshot restore, the registry recreating an index, a release

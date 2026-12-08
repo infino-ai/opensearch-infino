@@ -42,7 +42,10 @@ import java.util.function.Supplier;
  * the table cannot serve the way stock does (see
  * {@link InfinoPatternAnalyzer#refusal}). Without it such a field would be
  * indexed with another analyzer and answer with other hits than stock's,
- * with no error.
+ * with no error. A {@code knn_vector} field of a dimension the engine does
+ * not index is refused the same way ({@link InfinoVectorMapping#refusal}):
+ * without it the index would be made, and every write and search on it
+ * would fail.
  *
  * <p>Judged here: an index creation (one a write auto-creates too) and a
  * data stream's, each with its templates' settings and mappings under the
@@ -140,13 +143,18 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
 
     /**
      * Why {@code mapping} cannot be served under {@code settings}, the
-     * index's: {@link InfinoPatternAnalyzer#refusal}, and on the hosted
-     * service {@link InfinoPatternAnalyzer#hostedRefusal}. Null when it can.
+     * index's: {@link InfinoPatternAnalyzer#refusal}, on the hosted service
+     * {@link InfinoPatternAnalyzer#hostedRefusal}, and a vector field of a
+     * dimension the engine does not index ({@link InfinoVectorMapping#refusal}).
+     * Null when it can.
      */
     static String refusal(Map<String, Object> mapping, Settings settings) {
         String why = InfinoPatternAnalyzer.refusal(mapping, settings);
         if (why == null && InfinoNative.hosted()) {
             why = InfinoPatternAnalyzer.hostedRefusal(mapping, settings);
+        }
+        if (why == null) {
+            why = InfinoVectorMapping.refusal(mapping);
         }
         return why;
     }

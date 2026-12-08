@@ -266,6 +266,7 @@ A `nested` query (Dashboards' `has_reference` on saved objects' `references` is 
 - **Results.** The engine returns the k nearest documents, and the page is a window over them.
 - **Filters.** A `filter` is applied before the k nearest are picked, as the k-NN plugin's filtered search does. When too few of the nearest documents match, the engine searches within exactly the documents the filter keeps. A filter takes the term-level queries above; a full-text query inside one is refused.
 - **Scoring.** Hits are scored as the k-NN plugin scores them for the field's `space_type`: `l2`, `innerproduct` or `cosinesimil`. Any other space type is refused. Name the `space_type` in the mapping: a vector field mapped without one is treated as cosine.
+- **Dimensions.** A `knn_vector` field holds 16 to 4,096 dimensions, the engine's range. A mapping with a vector field outside it is refused with a 400 that names the field and the range: at index creation (from a template too), on a data stream's creation or a rollover, on a mapping update, and on a template put that turns Infino on. Stock takes any dimension the k-NN plugin does.
 - **Where `knn` goes.** `knn` is the whole query, not a clause inside `bool`.
 - **Refused, with the parameter named:** radial search (`max_distance`, `min_score`), `method_parameters`, `rescore`, `expand_nested_docs`, `ignore_unmapped`, a boost or query name. With a `knn` query, aggregations, field sorts, `post_filter`, `collapse`, `search_after` and scroll are refused too.
 

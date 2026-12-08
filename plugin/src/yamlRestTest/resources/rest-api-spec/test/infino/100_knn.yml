@@ -333,3 +333,132 @@
       search:
         index: sec6
         body: { size: 2, query: { infino_hybrid: { text_column: ip, query: wool, vector_column: secret, vector: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 2 } } }
+
+---
+"A knn_vector outside the engine's 16 to 4096 dimensions is refused at creation and on a mapping update, as a Lucene index takes it (#225)":
+  # The engine indexes vectors of 16 to 4096 dimensions. The k-NN plugin
+  # takes others, so an Infino-backed index of 3 was created and then every
+  # write and search on it failed (in default mode its shard never started).
+  # It is refused with a 400 that names the field and the range instead, and
+  # no index is left behind. The Lucene twin shows what stock does.
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: dim_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: dim_luc
+        id: "1"
+        refresh: true
+        body: { f: [ 1.0, 2.0, 3.0 ] }
+  - match: { result: created }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.type: illegal_argument_exception }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      indices.exists:
+        index: dim_prx
+  - is_false: ''
+  # Past the engine's largest too.
+  - do:
+      catch: /knn_vector of dimension \[4097\]/
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 4097, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  # A dynamic template that would map one.
+  - do:
+      catch: /dynamic template \[vectors\] is a knn_vector of dimension \[3\]/
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ] }
+  # A mapping update that adds one, to an index of the smallest vector the engine takes.
+  - do:
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { e: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      catch: bad_request
+      indices.put_mapping:
+        index: dim_prx
+        body: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      index:
+        index: dim_prx
+        id: "1"
+        refresh: true
+        body: { e: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.type: illegal_argument_exception }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      indices.exists:
+        index: dim_def
+  - is_false: ''
+  # Past the engine's largest too.
+  - do:
+      catch: /knn_vector of dimension \[4097\]/
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 4097, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  # A dynamic template that would map one.
+  - do:
+      catch: /dynamic template \[vectors\] is a knn_vector of dimension \[3\]/
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ] }
+  # A mapping update that adds one, to an index of the smallest vector the engine takes.
+  - do:
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { e: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      catch: bad_request
+      indices.put_mapping:
+        index: dim_def
+        body: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      index:
+        index: dim_def
+        id: "1"
+        refresh: true
+        body: { e: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      indices.put_mapping:
+        index: dim_luc
+        body: { properties: { g: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { acknowledged: true }
+
