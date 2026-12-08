@@ -465,6 +465,39 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> InfinoSearch.sorts(java.util.List.of(dateText), columns(), NOW));
     }
 
+    /** The sort on a field the table has no column for, asc, with {@code unmappedType} and {@code missing} (null for none). */
+    private static InfinoSearch.SortSpec unmappedSort(String unmappedType, Object missing) {
+        org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType(unmappedType);
+        if (missing != null) {
+            sort.missing(missing);
+        }
+        java.util.List<InfinoSearch.SortSpec> sorts = InfinoSearch.sorts(java.util.List.of(sort), columns(), NOW);
+        assertEquals(1, sorts.size());
+        return sorts.get(0);
+    }
+
+    public void testASortWithAnUnmappedTypeReadsAFieldWithNoColumnAsMissingEverywhere() {
+        // Without unmapped_type the sort is refused, as before.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoSearch.sorts(java.util.List.of(org.opensearch.search.sort.SortBuilders.fieldSort("region")), columns(), NOW)
+        );
+        // Every row missing, each carries the type's stand-in, as stock's do.
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("boolean", null).orStandIn(null));
+        assertEquals((long) Integer.MIN_VALUE, unmappedSort("boolean", "_first").orStandIn(null));
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("integer", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("long", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("date", null).orStandIn(null));
+        assertEquals(Double.POSITIVE_INFINITY, unmappedSort("double", null).orStandIn(null));
+        assertNull(unmappedSort("keyword", null).orStandIn(null));
+        assertEquals(java.util.List.of("CAST(NULL AS BIGINT) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort("boolean", null))));
+        // A missing value stands in for every row.
+        assertEquals("COALESCE(CAST(NULL AS BIGINT), 7)", unmappedSort("long", 7).expr());
+        // A type with no mapper is refused as stock refuses it.
+        IllegalArgumentException bogus = expectThrows(IllegalArgumentException.class, () -> unmappedSort("bogus", null));
+        assertEquals("No mapper found for type [bogus]", bogus.getMessage());
+    }
+
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {
         // The sort selects the stand-in under the column's name; the collapse value is the column's own.
         java.util.List<InfinoSearch.SortSpec> sorts = new ArrayList<>(statusSort(org.opensearch.search.sort.SortOrder.DESC, 3));

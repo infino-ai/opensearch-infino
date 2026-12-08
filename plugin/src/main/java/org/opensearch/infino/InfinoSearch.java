@@ -928,6 +928,10 @@ public final class InfinoSearch {
                 continue;
             }
             Column c = columnFor(cols, fs.getFieldName());
+            if (c == null && fs.unmappedType() != null) {
+                out.add(unmappedSort(fs, "sort" + out.size(), nowMillis));
+                continue;
+            }
             if (c == null) {
                 throw new IllegalArgumentException("[infino] sort names field [" + fs.getFieldName() + "], which the table has no column for");
             }
@@ -953,6 +957,37 @@ public final class InfinoSearch {
             out.add(SortSpec.ofValues(c, values, greatest, desc).asInt(asInt).withMissing(fs.missing(), asFloat, nowMillis));
         }
         return out;
+    }
+
+    /**
+     * A sort on a field the table has no column for, under the sort's
+     * {@code unmapped_type}, as stock reads it: a field of that type that no
+     * row has a value in. Every row sorts as missing ({@code _last},
+     * {@code _first} or the {@code missing} value) and carries the type's
+     * stand-in, as a row missing a mapped field's value does: a boolean,
+     * integer, short or byte field's as a 32-bit int, a long or date
+     * field's as a long, a floating-point field's as a double, any other
+     * type's as null. A type with no mapper is refused as stock refuses it.
+     * {@code name} is what the sort value is selected under.
+     */
+    static SortSpec unmappedSort(FieldSortBuilder fs, String name, long nowMillis) {
+        String type = fs.unmappedType();
+        boolean desc = fs.order() == SortOrder.DESC;
+        SortSpec spec = switch (type) {
+            case "boolean", "integer", "short", "byte" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc).asInt(true);
+            case "long", "unsigned_long" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc);
+            case "date", "date_nanos" -> new SortSpec("arrow_cast(NULL, 'Timestamp(Millisecond, Some(\"UTC\"))')", name, SqlType.DATE, desc);
+            case "double", "float", "half_float", "scaled_float" -> new SortSpec("CAST(NULL AS DOUBLE)", name, SqlType.FLOAT, desc);
+            case "keyword", "text", "match_only_text", "wildcard", "constant_keyword", "ip", "version" -> new SortSpec(
+                "CAST(NULL AS VARCHAR)",
+                name,
+                SqlType.STRING,
+                desc
+            );
+            default -> throw new IllegalArgumentException("No mapper found for type [" + type + "]");
+        };
+        boolean asFloat = "float".equals(type) || "half_float".equals(type);
+        return spec.withMissing(fs.missing(), asFloat, nowMillis);
     }
 
     /** ORDER BY terms for the sorts: each expression in its direction, missing values where the sort puts them. */
