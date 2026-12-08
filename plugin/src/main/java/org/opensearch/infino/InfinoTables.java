@@ -97,21 +97,28 @@ public final class InfinoTables {
     private static final List<String> EDGE_TABLES = List.of("src_table", "dst_table");
     private static final List<String> EDGE_IDS = List.of("src_id", "dst_id");
 
-    /** The index and mapping version each table was last declared from, by table. */
+    /** The index, mapping and settings version each table was last declared from, by table. */
     private final Map<String, Declared> declared = new ConcurrentHashMap<>();
 
-    /** The index a table was declared for, by its UUID (null in a test), and the mapping version it was declared from. */
-    private record Declared(String uuid, long version) {
+    /**
+     * The index a table was declared for, by its UUID (null in a test), and
+     * the mapping and settings versions it was declared from.
+     */
+    private record Declared(String uuid, long version, long settingsVersion) {
         /**
          * Whether the table holds {@code md}'s mapping already: declared for
-         * the same index from that mapping or a later one. A table is never
-         * declared from an older mapping than the one it holds: a bulk that
-         * read the cluster state before a newer mapping was applied would
-         * otherwise put the older mapping's rules back over the newer one's
-         * while a bulk checked against the newer one is written.
+         * the same index from that mapping or a later one, under those
+         * settings or later ones. A table is never declared from an older
+         * mapping than the one it holds: a bulk that read the cluster state
+         * before a newer mapping was applied would otherwise put the older
+         * mapping's rules back over the newer one's while a bulk checked
+         * against the newer one is written. The settings count too: they
+         * say which fields the {@code pattern} analyzer indexes
+         * ({@link InfinoPatternAnalyzer}), and an index's analysis can be
+         * changed while it is closed, with no new mapping.
          */
         boolean covers(IndexMetadata md) {
-            return md.getIndexUUID().equals(uuid) && version >= md.getMappingVersion();
+            return md.getIndexUUID().equals(uuid) && version >= md.getMappingVersion() && settingsVersion >= md.getSettingsVersion();
         }
     }
 
@@ -404,8 +411,9 @@ public final class InfinoTables {
             if (last != null && last.covers(md)) {
                 return table;
             }
+            refuseUnservedAnalysis(md);
             InfinoNative.ensureTable(table, tableMapping(md), defaultBm25(md.getSettings()), InfinoPlugin.INFINO_ATTACHED.get(md.getSettings()));
-            noteDeclared(table, md.getIndexUUID(), version, over);
+            noteDeclared(table, md.getIndexUUID(), version, md.getSettingsVersion(), over);
             log.info("[infino] table {} declared from mapping version {} of {}", table, version, md.getIndex().getName());
         }
         return table;
@@ -418,9 +426,26 @@ public final class InfinoTables {
      * next use declares it again. Under the lock {@link #forgetOver} clears
      * under, so no declaration over an old connection is kept past a clear.
      */
-    private synchronized void noteDeclared(String table, String uuid, long version, long over) {
+    private synchronized void noteDeclared(String table, String uuid, long version, long settingsVersion, long over) {
         if (declaredOver == over && InfinoNative.opens() == over) {
-            declared.put(table, new Declared(uuid, version));
+            declared.put(table, new Declared(uuid, version, settingsVersion));
+        }
+    }
+
+    /**
+     * Refuse to declare a table for {@code md} when its mapping uses a
+     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#refusal}).
+     * The requests that make or change an index are judged before they run;
+     * this holds for every other way an index gets its mapping and settings
+     * (a snapshot restore, the registry recreating an index, a release
+     * before this check), so such a field is never indexed with another
+     * analyzer: each write and search of the index fails with the reason.
+     */
+    static void refuseUnservedAnalysis(IndexMetadata md) {
+        MappingMetadata mapping = md.mapping();
+        String why = mapping == null ? null : InfinoAnalyzerActionFilter.refusal(mapping.sourceAsMap(), md.getSettings());
+        if (why != null) {
+            throw new IllegalArgumentException(why);
         }
     }
 
@@ -541,7 +566,7 @@ public final class InfinoTables {
 
     /** Note the table as declared from mapping {@code version}, as {@link #ensure} does once it has declared it; for tests. */
     void declaredForTest(String table, long version) {
-        declared.put(table, new Declared(null, version));
+        declared.put(table, new Declared(null, version, 0));
     }
 
     /** Whether the table is declared from mapping {@code version} over the current connection. */

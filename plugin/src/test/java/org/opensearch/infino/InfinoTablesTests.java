@@ -486,6 +486,71 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         }
     }
 
+    /** A native library that answers every declaration with no error and counts them. */
+    private static void countDeclarations(AtomicInteger declarations) {
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "infino_open_with":
+                    return new Memory(1);
+                case "infino_ensure_table":
+                    declarations.incrementAndGet();
+                    return nativeString("{}");
+                default:
+                    return null;
+            }
+        }));
+    }
+
+    /**
+     * An index whose mapping uses a pattern analyzer the table cannot serve
+     * never has its table declared, however it got that mapping (a snapshot
+     * restore, the registry recreating it, a release before the requests
+     * were judged): each use fails with the reason, rather than the field
+     * being indexed with another analyzer. Before, the table was declared
+     * and the field quietly indexed with the standard analyzer.
+     */
+    public void testATableIsNotDeclaredForAMappingWithARefusedPatternAnalyzer() throws Exception {
+        AtomicInteger declarations = new AtomicInteger();
+        countDeclarations(declarations);
+        try {
+            Settings upper = Settings.builder().put("index.analysis.analyzer.a.type", "pattern").put("index.analysis.analyzer.a.lowercase", false).build();
+            IndexMetadata refused = IndexMetadata.builder(index("restored", "u1", 1, upper))
+                .putMapping("{\"_doc\":{\"properties\":{\"msg\":{\"type\":\"text\",\"analyzer\":\"a\"}}}}")
+                .build();
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new InfinoTables().ensure(refused));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] field [msg] uses analyzer [a], a pattern analyzer with [lowercase: false]"));
+            assertEquals(0, declarations.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A table is declared again when its index's settings change, with no new
+     * mapping: an index's analysis can be changed while it is closed, and the
+     * settings say which fields the pattern analyzer indexes. Before, only a
+     * new mapping version declared it again, so the old fields stayed until
+     * the node restarted.
+     */
+    public void testATableIsDeclaredAgainWhenItsIndexsSettingsChange() {
+        AtomicInteger declarations = new AtomicInteger();
+        countDeclarations(declarations);
+        try {
+            InfinoTables tables = new InfinoTables();
+            IndexMetadata logs = IndexMetadata.builder(index("logs", "u1", 1)).settingsVersion(1).build();
+            tables.ensure(logs);
+            tables.ensure(logs);
+            assertEquals(1, declarations.get());
+            tables.ensure(IndexMetadata.builder(logs).settingsVersion(2).build());
+            assertEquals(2, declarations.get());
+            // An older view of the settings declares nothing over the newer one.
+            tables.ensure(logs);
+            assertEquals(2, declarations.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     /**
      * A default-mode index's table is declared from a mapping the plugin
      * builds, which carries the root {@code dynamic} and {@code enabled}: the

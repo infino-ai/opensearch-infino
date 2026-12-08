@@ -6,35 +6,57 @@ package org.opensearch.infino;
 
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.action.admin.indices.datastream.CreateDataStreamAction;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
+import org.opensearch.action.admin.indices.rollover.RolloverRequest;
+import org.opensearch.action.admin.indices.settings.put.UpdateSettingsRequest;
+import org.opensearch.action.admin.indices.template.put.PutComponentTemplateAction;
+import org.opensearch.action.admin.indices.template.put.PutComposableIndexTemplateAction;
+import org.opensearch.action.admin.indices.template.put.PutIndexTemplateRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.ComponentTemplate;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
+import org.opensearch.cluster.metadata.IndexAbstraction;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.MappingMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.Template;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.tasks.Task;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
- * Refuses, with a 400 that names the field and the setting, an index
- * creation or a mapping update on an Infino-backed index whose mapping uses
- * a pattern analyzer the table cannot serve the way stock does (see
+ * Refuses, with a 400 that names the field and the setting, a request that
+ * would give an Infino-backed index a mapping that uses a pattern analyzer
+ * the table cannot serve the way stock does (see
  * {@link InfinoPatternAnalyzer#refusal}). Without it such a field would be
  * indexed with another analyzer and answer with other hits than stock's,
  * with no error.
  *
- * <p>A create is judged with its templates' settings and mappings under the
- * request's own, as the cluster merges them; a mapping update with the
- * settings of each Infino-backed index it changes.
+ * <p>Judged here: an index creation (one a write auto-creates too) and a
+ * data stream's, each with its templates' settings and mappings under the
+ * request's own, as the cluster merges them; a rollover's new index, with
+ * the templates it takes; a mapping update and a settings update, with
+ * each Infino-backed index they change; and a template put whose settings
+ * (with its component templates') turn Infino on. The table is refused too
+ * when it is declared ({@link InfinoTables#refuseUnservedAnalysis}), for an
+ * index that got its mapping some other way.
  */
 public class InfinoAnalyzerActionFilter implements ActionFilter {
+
+    /** The prefix the cluster gives an index setting written without it. */
+    private static final String INDEX_SETTING_PREFIX = "index.";
 
     private final Supplier<ClusterService> clusterService;
     private final Supplier<IndexNameExpressionResolver> resolver;
@@ -65,13 +87,9 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         ActionListener<Response> listener,
         ActionFilterChain<Request, Response> chain
     ) {
-        String refused = null;
+        String refused;
         try {
-            if (request instanceof CreateIndexRequest create) {
-                refused = createRefusal(create);
-            } else if (request instanceof PutMappingRequest put) {
-                refused = putMappingRefusal(put);
-            }
+            refused = refusal(request);
         } catch (RuntimeException e) {
             // A request this cannot read is left to the cluster, which reports what is wrong with it.
             refused = null;
@@ -83,12 +101,33 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         chain.proceed(task, action, request, listener);
     }
 
-    private String createRefusal(CreateIndexRequest create) {
-        InfinoExplicitTableActionFilter.Made made = InfinoExplicitTableActionFilter.withTemplates(
-            create,
-            create.settings(),
-            clusterService.get()
-        );
+    /** Why {@code request} is refused; null when it is not, or is no request judged here. */
+    String refusal(ActionRequest request) {
+        if (request instanceof CreateIndexRequest create) {
+            return madeRefusal(InfinoExplicitTableActionFilter.withTemplates(create, create.settings(), clusterService.get()));
+        }
+        if (request instanceof CreateDataStreamAction.Request stream) {
+            // The backing index takes the template the stream's name matches.
+            return stream.indices().length == 1 ? madeRefusal(withTemplates(stream.indices()[0], Settings.EMPTY, "{}")) : null;
+        }
+        if (request instanceof RolloverRequest rollover) {
+            return rolloverRefusal(rollover);
+        }
+        if (request instanceof PutMappingRequest put) {
+            return putMappingRefusal(put);
+        }
+        if (request instanceof UpdateSettingsRequest update) {
+            return updateSettingsRefusal(update);
+        }
+        return templateRefusal(request);
+    }
+
+    private InfinoExplicitTableActionFilter.Made withTemplates(String index, Settings requested, String mapping) {
+        return InfinoExplicitTableActionFilter.withTemplates(index, requested, mapping, clusterService.get());
+    }
+
+    /** Why an index made with {@code made}'s settings and mapping is refused: null unless it is Infino-backed. */
+    private String madeRefusal(InfinoExplicitTableActionFilter.Made made) {
         Settings settings = made.settings();
         boolean enabled = settings.hasValue(InfinoPlugin.INFINO_ENABLED.getKey())
             ? settings.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)
@@ -99,13 +138,65 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         return refusal(InfinoNative.object(made.mapping()), settings);
     }
 
-    /** Why {@code mapping} cannot be served under {@code settings}: {@link InfinoPatternAnalyzer#refusal}, and on the hosted service {@link InfinoPatternAnalyzer#hostedRefusal}. */
-    private static String refusal(Map<String, Object> mapping, Settings settings) {
+    /**
+     * Why {@code mapping} cannot be served under {@code settings}, the
+     * index's: {@link InfinoPatternAnalyzer#refusal}, and on the hosted
+     * service {@link InfinoPatternAnalyzer#hostedRefusal}. Null when it can.
+     */
+    static String refusal(Map<String, Object> mapping, Settings settings) {
         String why = InfinoPatternAnalyzer.refusal(mapping, settings);
         if (why == null && InfinoNative.hosted()) {
             why = InfinoPatternAnalyzer.hostedRefusal(mapping, settings);
         }
         return why;
+    }
+
+    /**
+     * Why the index a rollover makes is refused. A data stream's new
+     * backing index takes the template the stream's name matches; an
+     * alias's new index the templates its own name matches (the name the
+     * request gives, else the write index's, whose number the new name
+     * only counts on from), with the request's settings and mapping.
+     */
+    private String rolloverRefusal(RolloverRequest rollover) {
+        ClusterService clusters = clusterService.get();
+        if (clusters == null || rollover.getRolloverTarget() == null) {
+            return null;
+        }
+        IndexAbstraction target = clusters.state().metadata().getIndicesLookup().get(rollover.getRolloverTarget());
+        if (target == null) {
+            return null;
+        }
+        String name;
+        if (target.getType() == IndexAbstraction.Type.DATA_STREAM) {
+            name = target.getName();
+        } else if (rollover.getNewIndexName() != null) {
+            name = rollover.getNewIndexName();
+        } else {
+            name = target.getWriteIndex() == null ? null : target.getWriteIndex().getIndex().getName();
+        }
+        if (name == null) {
+            return null;
+        }
+        CreateIndexRequest create = rollover.getCreateIndexRequest();
+        Settings requested = create == null ? Settings.EMPTY : create.settings();
+        String mapping = create == null ? "{}" : InfinoExplicitTableActionFilter.mappingOf(create);
+        return madeRefusal(withTemplates(name, requested, mapping));
+    }
+
+    /** The Infino-backed indices of {@code state} that {@code names} names; the cluster reports a name it does not hold. */
+    private static List<IndexMetadata> infinoIndices(ClusterState state, String[] names) {
+        List<IndexMetadata> out = new ArrayList<>();
+        if (names == null) {
+            return out;
+        }
+        for (String name : names) {
+            IndexMetadata md = state.metadata().index(name);
+            if (md != null && InfinoPlugin.INFINO_ENABLED.get(md.getSettings())) {
+                out.add(md);
+            }
+        }
+        return out;
     }
 
     private String putMappingRefusal(PutMappingRequest put) {
@@ -121,19 +212,102 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
             IndexNameExpressionResolver r = resolver.get();
             names = r == null ? put.indices() : r.concreteIndexNames(state, put);
         }
-        if (names == null) {
-            return null;
-        }
-        for (String name : names) {
-            IndexMetadata md = state.metadata().index(name);
-            if (md == null || !InfinoPlugin.INFINO_ENABLED.get(md.getSettings())) {
-                continue;
-            }
+        for (IndexMetadata md : infinoIndices(state, names)) {
             String why = refusal(InfinoNative.object(put.source()), md.getSettings());
             if (why != null) {
                 return why;
             }
         }
         return null;
+    }
+
+    /**
+     * Why a settings update is refused: under the index's settings with the
+     * update's over them, its mapping uses a pattern analyzer the table
+     * cannot serve. An index's analysis can be changed while it is closed,
+     * and its fields keep their mapping.
+     */
+    private String updateSettingsRefusal(UpdateSettingsRequest update) {
+        ClusterService clusters = clusterService.get();
+        if (clusters == null || update.settings() == null || update.settings().isEmpty()) {
+            return null;
+        }
+        Settings changes = Settings.builder().put(update.settings()).normalizePrefix(INDEX_SETTING_PREFIX).build();
+        ClusterState state = clusters.state();
+        IndexNameExpressionResolver r = resolver.get();
+        String[] names = r == null ? update.indices() : r.concreteIndexNames(state, update);
+        for (IndexMetadata md : infinoIndices(state, names)) {
+            MappingMetadata mapping = md.mapping();
+            if (mapping == null) {
+                continue;
+            }
+            Settings.Builder merged = Settings.builder().put(md.getSettings());
+            for (String key : changes.keySet()) {
+                if (changes.hasValue(key)) {
+                    merged.copy(key, changes);
+                } else {
+                    // A null value resets the setting.
+                    merged.remove(key);
+                }
+            }
+            String why = refusal(mapping.sourceAsMap(), merged.build());
+            if (why != null) {
+                return why;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Why a template put is refused: the template, with the component
+     * templates a composable one is made of under its own, turns Infino on
+     * ({@code index.infino.enabled: true}) and maps a field with a pattern
+     * analyzer the table cannot serve under the settings it gives. A
+     * template that leaves Infino to the request or the cluster's default
+     * is judged when an index is made from it. Null for any other request.
+     */
+    private String templateRefusal(ActionRequest request) {
+        Settings.Builder settings = Settings.builder();
+        List<String> mappings = new ArrayList<>();
+        if (request instanceof PutIndexTemplateRequest legacy) {
+            settings.put(legacy.settings());
+            if (legacy.mappings() != null) {
+                mappings.add(legacy.mappings());
+            }
+        } else if (request instanceof PutComposableIndexTemplateAction.Request composable && composable.indexTemplate() != null) {
+            ComposableIndexTemplate template = composable.indexTemplate();
+            ClusterService clusters = clusterService.get();
+            Metadata metadata = clusters == null ? null : clusters.state().metadata();
+            if (metadata != null && template.composedOf() != null) {
+                for (String name : template.composedOf()) {
+                    ComponentTemplate component = metadata.componentTemplates().get(name);
+                    if (component != null) {
+                        add(component.template(), settings, mappings);
+                    }
+                }
+            }
+            add(template.template(), settings, mappings);
+        } else if (request instanceof PutComponentTemplateAction.Request component && component.componentTemplate() != null) {
+            add(component.componentTemplate().template(), settings, mappings);
+        } else {
+            return null;
+        }
+        Settings all = settings.normalizePrefix(INDEX_SETTING_PREFIX).build();
+        if (!all.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
+            return null;
+        }
+        return refusal(InfinoNative.object(InfinoExplicitTableActionFilter.mergedMapping(mappings)), all);
+    }
+
+    private static void add(Template template, Settings.Builder settings, List<String> mappings) {
+        if (template == null) {
+            return;
+        }
+        if (template.settings() != null) {
+            settings.put(template.settings());
+        }
+        if (template.mappings() != null) {
+            mappings.add(template.mappings().string());
+        }
     }
 }

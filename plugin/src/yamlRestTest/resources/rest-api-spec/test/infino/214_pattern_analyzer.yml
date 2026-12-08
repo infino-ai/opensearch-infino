@@ -7,7 +7,10 @@
 # multi_match, prefix, wildcard, regexp and _count, over host names, URLs,
 # paths, a token of only `_`, a non-ASCII letter and a 300-character run.
 # Any other pattern setting is refused with a 400 that names the field and
-# the setting, at index creation and on a mapping update.
+# the setting: at index creation (from a template too), on a data stream's
+# creation, a rollover, a mapping or settings update, and on a template put
+# that turns Infino on. A text multi-field with a pattern analyzer is
+# created, and only a query on it is refused.
 setup:
   - do:
       indices.create:
@@ -2496,3 +2499,327 @@ teardown:
   - match: { hits.hits.0._id: "0" }
   - do:
       indices.delete: { index: "pa_u_luc,pa_u_prx,pa_u_def" }
+---
+"A text multi-field with a pattern analyzer is created, and only a query on it is refused":
+  # The table keeps no column of a text multi-field, whatever its analyzer:
+  # the index is created and written, its parent searched, and a query
+  # on the multi-field refused, as for any text multi-field. A dynamic
+  # template's `fields` is read the same way when it maps a document.
+  - do:
+      indices.create:
+        index: pa_mf_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { upper: { type: pattern, lowercase: false } } } }
+          mappings: { dynamic_templates: [ { hosts: { match: "h_*", mapping: { type: text, fields: { pat: { type: text, analyzer: pattern } } } } } ], properties: { n: { type: integer }, title: { type: text, fields: { pat: { type: text, analyzer: pattern }, up: { type: text, analyzer: upper } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_mf_luc
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "title": "www.Example.com", "h_name": "mail.example.org"}
+          - index: { _id: "1" }
+          - {"n": 1, "title": "example", "h_name": "example"}
+  - match: { errors: false }
+  - do: { search: { index: pa_mf_luc, body: {"query": {"match": {"title": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_mf_luc, body: {"query": {"match": {"h_name": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      indices.create:
+        index: pa_mf_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { upper: { type: pattern, lowercase: false } } } }
+          mappings: { dynamic_templates: [ { hosts: { match: "h_*", mapping: { type: text, fields: { pat: { type: text, analyzer: pattern } } } } } ], properties: { n: { type: integer }, title: { type: text, fields: { pat: { type: text, analyzer: pattern }, up: { type: text, analyzer: upper } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_mf_prx
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "title": "www.Example.com", "h_name": "mail.example.org"}
+          - index: { _id: "1" }
+          - {"n": 1, "title": "example", "h_name": "example"}
+  - match: { errors: false }
+  - do: { search: { index: pa_mf_prx, body: {"query": {"match": {"title": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_mf_prx, body: {"query": {"match": {"h_name": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      indices.create:
+        index: pa_mf_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { upper: { type: pattern, lowercase: false } } } }
+          mappings: { dynamic_templates: [ { hosts: { match: "h_*", mapping: { type: text, fields: { pat: { type: text, analyzer: pattern } } } } } ], properties: { n: { type: integer }, title: { type: text, fields: { pat: { type: text, analyzer: pattern }, up: { type: text, analyzer: upper } } } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pa_mf_def
+        body:
+          - index: { _id: "0" }
+          - {"n": 0, "title": "www.Example.com", "h_name": "mail.example.org"}
+          - index: { _id: "1" }
+          - {"n": 1, "title": "example", "h_name": "example"}
+  - match: { errors: false }
+  - do: { search: { index: pa_mf_def, body: {"query": {"match": {"title": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_mf_def, body: {"query": {"match": {"h_name": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: pa_mf_luc, body: {"query": {"match": {"title.pat": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - do: { search: { index: pa_mf_luc, body: {"query": {"match": {"h_name.pat": "example"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "0" }
+  - match: { hits.hits.1._id: "1" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_prx, body: {"query": {"match": {"title.pat": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*title\\.pat.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_prx, body: {"query": {"match": {"title.up": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*title\\.up.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_prx, body: {"query": {"match": {"h_name.pat": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*h_name\\.pat.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_def, body: {"query": {"match": {"title.pat": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*title\\.pat.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_def, body: {"query": {"match": {"title.up": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*title\\.up.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      catch: bad_request
+      search: { index: pa_mf_def, body: {"query": {"match": {"h_name.pat": "example"}}} }
+  - match: { error.root_cause.0.reason: "/.*h_name\\.pat.*multi-field.the.table.keeps.no.column.of.*/" }
+  - do:
+      indices.delete: { index: "pa_mf_luc,pa_mf_prx,pa_mf_def" }
+---
+"A tokenizer group, a char filter and a dynamic template mapping to a refused analyzer are refused":
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, analysis: { tokenizer: { t: { type: pattern, group: 1 } }, analyzer: { a: { type: custom, tokenizer: t, filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*tokenizer.\\[t\\].with.\\[group:.1\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, char_filter: [html_strip], filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*char_filter:.\\[html_strip\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+          mappings: { dynamic_templates: [ { strings: { match_mapping_type: string, mapping: { type: text, analyzer: a } } } ] }
+  - match: { error.reason: "/^\\[infino\\].dynamic.template.\\[strings\\].*lowercase:.false.*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { tokenizer: { t: { type: pattern, group: 1 } }, analyzer: { a: { type: custom, tokenizer: t, filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*tokenizer.\\[t\\].with.\\[group:.1\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, char_filter: [html_strip], filter: [lowercase] } } } }
+          mappings: { properties: { f: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*char_filter:.\\[html_strip\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa_bad_default
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+          mappings: { dynamic_templates: [ { strings: { match_mapping_type: string, mapping: { type: text, analyzer: a } } } ] }
+  - match: { error.reason: "/^\\[infino\\].dynamic.template.\\[strings\\].*lowercase:.false.*/" }
+
+---
+"A refused pattern setting from an index or component template is refused at create, and a template that turns Infino on is refused when put":
+  - do:
+      indices.put_index_template:
+        name: pa-tpl
+        body:
+          index_patterns: [ "pa-tpl-*" ]
+          priority: 300
+          template:
+            settings: { number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+            mappings: { properties: { f: { type: text, analyzer: a } } }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa-tpl-x
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy }
+  - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*lowercase:.false.*/" }
+  - do:
+      cluster.put_component_template:
+        name: pa-comp
+        body:
+          template:
+            settings: { analysis: { analyzer: { a: { type: pattern, pattern: "," } } } }
+            mappings: { properties: { g: { type: text, analyzer: a } } }
+  - do:
+      indices.put_index_template:
+        name: pa-ctpl
+        body:
+          index_patterns: [ "pa-ctpl-*" ]
+          priority: 300
+          composed_of: [ pa-comp ]
+          template:
+            settings: { number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: pa-ctpl-x
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default }
+  - match: { error.reason: "/^\\[infino\\].field.\\[g\\].*pattern:.,.*/" }
+  # A template that turns Infino on is judged when it is put.
+  - do:
+      catch: bad_request
+      indices.put_index_template:
+        name: pa-otpl
+        body:
+          index_patterns: [ "pa-otpl-*" ]
+          priority: 300
+          composed_of: [ pa-comp ]
+          template:
+            settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+  - match: { error.reason: "/^\\[infino\\].field.\\[g\\].*pattern:.,.*/" }
+  - do:
+      catch: bad_request
+      cluster.put_component_template:
+        name: pa-ocomp
+        body:
+          template:
+            settings: { index.infino.enabled: true, analysis: { analyzer: { a: { type: pattern, stopwords: _english_ } } } }
+            mappings: { properties: { g: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[g\\].*stopwords.*/" }
+  - do:
+      catch: bad_request
+      indices.put_template:
+        name: pa-legacy
+        body:
+          index_patterns: [ "pa-legacy-*" ]
+          settings: { index.infino.enabled: true, analysis: { analyzer: { a: { type: pattern, flags: CASE_INSENSITIVE } } } }
+          mappings: { properties: { g: { type: text, analyzer: a } } }
+  - match: { error.reason: "/^\\[infino\\].field.\\[g\\].*flags:.CASE_INSENSITIVE.*/" }
+  - do: { indices.delete_index_template: { name: pa-tpl } }
+  - do: { indices.delete_index_template: { name: pa-ctpl } }
+  - do: { cluster.delete_component_template: { name: pa-comp } }
+
+---
+"A data stream, a rollover and a closed index's settings update are refused when they would give a table a refused pattern setting":
+  # A component template that leaves Infino to the index template is
+  # changed after the template is put: the data stream and the rollover
+  # that would make an index from it are refused, as an index create is.
+  - do:
+      cluster.put_component_template:
+        name: pa-dcomp
+        body:
+          template:
+            settings: { analysis: { analyzer: { a: { type: pattern } } } }
+            mappings: { properties: { msg: { type: text, analyzer: a } } }
+  - do:
+      indices.put_index_template:
+        name: pa-ds
+        body:
+          index_patterns: [ "pa-ds-*" ]
+          data_stream: {}
+          priority: 300
+          composed_of: [ pa-dcomp ]
+          template:
+            settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      indices.put_index_template:
+        name: pa-ro
+        body:
+          index_patterns: [ "pa-ro-*" ]
+          priority: 300
+          composed_of: [ pa-dcomp ]
+          template:
+            settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      indices.create:
+        index: pa-ro-000001
+        body:
+          aliases: { pa-ro: { is_write_index: true } }
+  - do:
+      indices.create_data_stream:
+        name: pa-ds-ok
+  - do:
+      cluster.put_component_template:
+        name: pa-dcomp
+        body:
+          template:
+            settings: { analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+            mappings: { properties: { msg: { type: text, analyzer: a } } }
+  - do:
+      catch: bad_request
+      indices.create_data_stream:
+        name: pa-ds-a
+  - match: { error.reason: "/^\\[infino\\].field.\\[msg\\].*lowercase:.false.*/" }
+  - do:
+      catch: bad_request
+      create:
+        index: pa-ds-b
+        id: "1"
+        body: { "@timestamp": "2026-12-08T00:00:00Z", msg: "www.Example.com" }
+  - do:
+      catch: bad_request
+      indices.rollover:
+        alias: pa-ro
+  - match: { error.reason: "/^\\[infino\\].field.\\[msg\\].*lowercase:.false.*/" }
+  - do:
+      catch: bad_request
+      indices.rollover:
+        alias: pa-ds-ok
+  - match: { error.reason: "/^\\[infino\\].field.\\[msg\\].*lowercase:.false.*/" }
+  - do:
+      indices.get_alias:
+        name: pa-ro
+  - is_true: pa-ro-000001
+  - is_false: pa-ro-000002
+  # A closed index's analysis is changed with no new mapping.
+  - do:
+      indices.close:
+        index: pa-ro-000001
+  - do:
+      catch: bad_request
+      indices.put_settings:
+        index: pa-ro-000001
+        body: { index.analysis.analyzer.a.lowercase: false }
+  - match: { error.reason: "/^\\[infino\\].field.\\[msg\\].*lowercase:.false.*/" }
+  - do:
+      indices.open:
+        index: pa-ro-000001
+  - do:
+      indices.delete_data_stream:
+        name: pa-ds-ok
+  - do: { indices.delete: { index: pa-ro-000001 } }
+  - do: { indices.delete_index_template: { name: pa-ds } }
+  - do: { indices.delete_index_template: { name: pa-ro } }
+  - do: { cluster.delete_component_template: { name: pa-dcomp } }
