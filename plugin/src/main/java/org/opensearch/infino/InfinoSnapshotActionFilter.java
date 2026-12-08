@@ -199,9 +199,22 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
     static OpenSearchStatusException refusal(String what, List<String> indices) {
         List<String> named = indices.size() > NAMED_IN_REFUSAL ? indices.subList(0, NAMED_IN_REFUSAL) : indices;
         String more = indices.size() > NAMED_IN_REFUSAL ? " and " + (indices.size() - NAMED_IN_REFUSAL) + " more" : "";
-        String advice = "snapshot".equals(what)
-            ? "leave them out of the snapshot, for example with \"indices\": \"*,-" + String.join(",-", named) + "\""
-            : "leave them out of the restore";
+        String example = "\"indices\": \"*,-" + String.join(",-", named) + "\"";
+        String advice;
+        if (!"snapshot".equals(what)) {
+            advice = "leave them out of the restore";
+        } else if (more.isEmpty()) {
+            advice = "leave them out of the snapshot, for example with " + example;
+        } else {
+            // Excluding only the named ones would be refused again for the rest: say how to find them all.
+            advice = "leave all "
+                + indices.size()
+                + " out of the snapshot, by name or by a pattern that covers them, as in "
+                + example
+                + "; GET _all/_settings/"
+                + InfinoPlugin.INFINO_ENABLED.getKey()
+                + " lists every index with whether it is Infino-backed";
+        }
         return new OpenSearchStatusException(
             "[infino] a {} of Infino-backed indices is not supported yet: {}{} keep their documents in their tables, which a snapshot "
                 + "does not hold, so a restore would bring them back empty; {}",

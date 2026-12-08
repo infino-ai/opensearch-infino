@@ -125,6 +125,25 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         assertFalse(message, message.contains("i" + InfinoSnapshotActionFilter.NAMED_IN_REFUSAL + ","));
     }
 
+    /**
+     * Excluding only the indices a refusal names would be refused again for
+     * the rest, so a refusal that counts some says to leave all of them out
+     * and how to list them; one that names all of them shows the exclusion
+     * that makes the snapshot pass.
+     */
+    public void testARefusalOfManyIndicesSaysHowToLeaveAllOfThemOut() {
+        List<String> many = new ArrayList<>();
+        for (int i = 0; i < InfinoSnapshotActionFilter.NAMED_IN_REFUSAL + 3; i++) {
+            many.add("i" + i);
+        }
+        String message = InfinoSnapshotActionFilter.refusal("snapshot", many).getMessage();
+        assertTrue(message, message.contains("leave all " + many.size() + " out of the snapshot"));
+        assertTrue(message, message.contains("GET _all/_settings/" + InfinoPlugin.INFINO_ENABLED.getKey()));
+        String few = InfinoSnapshotActionFilter.refusal("snapshot", List.of("logs-a", "logs-b")).getMessage();
+        assertTrue(few, few.contains("\"indices\": \"*,-logs-a,-logs-b\""));
+        assertFalse(few, few.contains("leave all"));
+    }
+
     /** The indices of a snapshot a restore selects: every one by default, by name or wildcard, minus exclusions, a data stream with its backing indices. */
     public void testTheIndicesARestoreSelects() {
         List<String> held = List.of("a", "b", "logs-1", ".ds-events-000001");
