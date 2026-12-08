@@ -7720,19 +7720,17 @@ pub unsafe extern "C" fn infino_count_intervals(
     .unwrap_or(ptr::null_mut())
 }
 
-/// The rows `predicate` (SQL over table `name`'s columns) holds, counted no
-/// further than `cap`: the count when it is below `cap`, else a number from
-/// `cap` up. A predicate on one column is counted as [`infino_count_where`]
-/// counts it, which a range index or the table's statistics answer without
-/// reading a row. One over several columns is no interval of one index and
-/// no statistic, and the engine's count of it reads every row it holds: it
-/// is counted by a statement that stops reading at the cap.
+/// The rows `predicate` (SQL over table `name`'s columns) holds, when it is
+/// a predicate on one column, counted as [`infino_count_where`] counts it;
+/// `null` otherwise, and the caller counts them by a statement that stops
+/// reading at its cap. An attached table, a predicate that does not parse
+/// as an expression of the table's columns, and one with a subquery are
+/// `null` too.
 #[no_mangle]
-pub unsafe extern "C" fn infino_count_capped(
+pub unsafe extern "C" fn infino_count_from_index(
     h: *mut Bridge,
     name: *const c_char,
     predicate: *const c_char,
-    cap: i64,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(conn), Some(name), Some(predicate)) =
@@ -7742,34 +7740,30 @@ pub unsafe extern "C" fn infino_count_capped(
         else {
             return ptr::null_mut();
         };
-        // An attached table, a predicate that does not parse as an
-        // expression of the table's columns, or one with a subquery, takes
-        // the statement too, as `infino_count_where` counts them.
-        let one_column = (!conn.is_attached(name))
-            .then(|| conn.table(name).ok())
-            .flatten()
-            .and_then(|table| {
-                let schema = DFSchema::try_from(table.schema().as_ref().clone()).ok()?;
-                let expr = predicate_expr(predicate, &schema)?;
-                (!holds_subquery(&expr) && expr.column_refs().len() <= 1).then_some((table, expr))
-            });
-        if let Some((table, expr)) = one_column {
-            return match table.count_where(&[expr]) {
-                Ok(counts) => out_string(json!(counts[0]).to_string()),
-                Err(e) => err_json(&e.to_string()),
-            };
+        let none = || out_string(Value::Null.to_string());
+        if conn.is_attached(name) {
+            return none();
         }
-        let table = name.replace('"', "\"\"");
-        let sql = format!(
-            "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM \"{table}\" WHERE {predicate} LIMIT {cap}) capped"
-        );
-        let batches = match conn.query_viewed(&sql) {
-            Ok(b) => b,
+        let table = match conn.table(name) {
+            Ok(t) => t,
             Err(e) => return err_json(&e.to_string()),
         };
-        match first_count(&batches) {
-            Some(count) => out_string(json!(count).to_string()),
-            None => err_json("count_capped: the count came back as no Int64"),
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return none();
+        };
+        if holds_subquery(&expr) || expr.column_refs().len() > 1 {
+            return none();
+        }
+        match table.count_where(&[expr]) {
+            Ok(counts) => match counts.first() {
+                Some(count) => out_string(json!(count).to_string()),
+                None => err_json("count_from_index: the engine gave no count"),
+            },
+            Err(e) => err_json(&e.to_string()),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7801,22 +7795,17 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
             Ok(b) => b,
             Err(e) => return err_json(&e.to_string()),
         };
-        match first_count(&batches) {
+        let count = batches
+            .iter()
+            .find(|b| b.num_rows() > 0)
+            .and_then(|row| row.column(0).as_any().downcast_ref::<Int64Array>())
+            .map(|c| c.value(0));
+        match count {
             Some(count) => counts.push(count),
             None => return err_json("count_where: a count came back as no Int64"),
         }
     }
     out_string(json!(counts).to_string())
-}
-
-/// The count a `SELECT COUNT(*) ...` statement returned: its first row's
-/// first column, an `Int64`.
-fn first_count(batches: &[RecordBatch]) -> Option<i64> {
-    batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .and_then(|row| row.column(0).as_any().downcast_ref::<Int64Array>())
-        .map(|c| c.value(0))
 }
 
 /// `predicate` (SQL over the table's columns) as a statement would read it:
@@ -9288,8 +9277,10 @@ mod tests {
         close(h);
     }
 
+    /// A predicate on one column is counted as count_where counts it; one
+    /// over several columns, or with a subquery, is left to the caller.
     #[test]
-    fn count_capped_counts_one_column_exactly_and_stops_several_at_the_cap() {
+    fn count_from_index_counts_a_predicate_on_one_column() {
         let h = open_logs();
         index(
             h,
@@ -9306,26 +9297,50 @@ mod tests {
                     "c",
                     r#"{"@timestamp":"2026-10-24T10:02:00Z","status":500,"level":"warn"}"#,
                 ),
-                (
-                    "d",
-                    r#"{"@timestamp":"2026-10-24T10:03:00Z","status":503,"level":"warn"}"#,
-                ),
             ],
         );
-        let capped = |predicate: &str, cap: i64| -> u64 {
+        let counted = |predicate: &str| -> Option<u64> {
             let out = take(unsafe {
-                infino_count_capped(h, c("logs").as_ptr(), c(predicate).as_ptr(), cap)
+                infino_count_from_index(h, c("logs").as_ptr(), c(predicate).as_ptr())
             });
             serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
         };
-        // One column: the exact count, past the cap too.
-        assert_eq!(capped(r#""status" >= 400"#, 1), 3);
-        assert_eq!(capped(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#, 2), 3);
-        // Several columns: exact below the cap, the cap where more match.
-        let several = r#""status" >= 400 AND "level" = 'warn'"#;
-        assert_eq!(capped(several, 10), 3);
-        assert_eq!(capped(several, 2), 2);
-        assert_eq!(capped(r#""status" > 500 OR "level" = 'info'"#, 10), 2);
+        assert_eq!(counted(r#""status" >= 400"#), Some(2));
+        assert_eq!(counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#), Some(2));
+        assert_eq!(counted(r#""status" >= 400 AND "level" = 'warn'"#), None);
+        assert_eq!(
+            counted(r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#),
+            None
+        );
+        close(h);
+    }
+
+    /// An attached table is counted by statements, which the caller writes:
+    /// neither its intervals nor its predicates are counted here.
+    #[test]
+    fn an_attached_table_leaves_intervals_and_index_counts_to_the_caller() {
+        let h = open_logs();
+        plain_table(bridge_ref(h).unwrap());
+        let out = attach_plain(h, PLAIN_MAPPING);
+        assert!(!out.contains("error"), "{out}");
+        let intervals = take(unsafe {
+            infino_count_intervals(
+                h,
+                c("plain").as_ptr(),
+                c("hits").as_ptr(),
+                c("[[0,10]]").as_ptr(),
+            )
+        });
+        assert_eq!(intervals, "null");
+        let counted = take(unsafe {
+            infino_count_from_index(h, c("plain").as_ptr(), c(r#""hits" > 4"#).as_ptr())
+        });
+        assert_eq!(counted, "null");
+        // The same predicate is still counted, by a statement.
+        let counts = take(unsafe {
+            infino_count_where(h, c("plain").as_ptr(), c(r#"["\"hits\" > 4"]"#).as_ptr())
+        });
+        assert_eq!(counts, "[2]");
         close(h);
     }
 
