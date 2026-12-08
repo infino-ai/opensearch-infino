@@ -4574,9 +4574,7 @@ final class InfinoQueryTranslator {
         Column t = c.element();
         if (readable(t, value)) {
             if (t.isTimestamp()) {
-                String from = dateLiteral(value, t.dateFormat(), false, zone);
-                String to = dateLiteral(value, t.dateFormat(), true, zone);
-                return anyValue(c, v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")");
+                return anyValue(c, dateTerm(t, value, zone));
             }
             return equality(field, value);
         }
@@ -5301,8 +5299,38 @@ final class InfinoQueryTranslator {
             String lit = ipLiteral(value);
             return lit == null ? NONE : anyValue(c, v -> v + " = " + lit);
         }
+        if (c.element().isTimestamp()) {
+            Function<String, String> span = dateTerm(c.element(), value, null);
+            return span == null ? null : anyValue(c, span);
+        }
         String lit = scalar(c.element(), value, false);
         return lit == null ? null : anyValue(c, v -> v + " = " + lit);
+    }
+
+    /**
+     * The test a term on a date column puts to a value, as stock's date
+     * field reads a term: every instant from the value rounded down to the
+     * value rounded up, so a day ({@code 2026-10-24}) covers the whole day
+     * and an hour the whole hour, and a value given to the millisecond only
+     * that instant ({@code =}). Read in the column's format and in
+     * {@code zone} (UTC when null). Null when the value is no date there.
+     */
+    private Function<String, String> dateTerm(Column t, Object value, ZoneId zone) {
+        String from = dateLiteral(value, t.dateFormat(), false, zone);
+        String to = dateLiteral(value, t.dateFormat(), true, zone);
+        if (from == null || to == null) {
+            return null;
+        }
+        if (from.equals(to)) {
+            return v -> v + " = " + from;
+        }
+        return v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")";
+    }
+
+    /** Whether {@code value} names one instant of a date column, so a term on it is an equality; a value no date is one too, and fails as one. */
+    private boolean instantTerm(Column t, Object value) {
+        String from = dateLiteral(value, t.dateFormat(), false, null);
+        return from == null || from.equals(dateLiteral(value, t.dateFormat(), true, null));
     }
 
     private String inList(String field, List<Object> values) {
@@ -5362,6 +5390,19 @@ final class InfinoQueryTranslator {
                 }
                 return "(" + String.join(" OR ", any) + ")";
             });
+        }
+        if (c.element().isTimestamp() && values.stream().anyMatch(v -> !instantTerm(c.element(), v))) {
+            // A value that names more than one instant (a day) is a range of
+            // its own, as each of a terms query's values is a term query.
+            List<Function<String, String>> spans = new ArrayList<>();
+            for (Object v : values) {
+                Function<String, String> span = dateTerm(c.element(), v, null);
+                if (span == null) {
+                    return null;
+                }
+                spans.add(span);
+            }
+            return anyValue(c, x -> "(" + String.join(" OR ", spans.stream().map(s -> s.apply(x)).distinct().toList()) + ")");
         }
         List<String> lits = new ArrayList<>();
         for (Object v : values) {

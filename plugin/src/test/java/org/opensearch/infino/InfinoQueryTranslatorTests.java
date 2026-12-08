@@ -120,6 +120,29 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"@timestamp\" > '2026-10-23T23:59:59.999Z')", t.where());
     }
 
+    public void testATermOnADateCoversEveryInstantTheValueNames() {
+        // As stock's date field reads a term: from the value rounded down to the value rounded up.
+        String day = "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')";
+        assertEquals(day, translate(QueryBuilders.termQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.matchQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24")).where());
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T10:00:00Z' AND \"@timestamp\" <= '2026-10-24T10:59:59.999Z')",
+            translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10")).where()
+        );
+        // A value to the millisecond is that instant alone.
+        assertEquals("\"@timestamp\" = '2026-10-24T10:00:00.250Z'", translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10:00:00.250Z")).where());
+        assertEquals(
+            "\"@timestamp\" IN ('2026-10-24T10:00:00.250Z', '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24T10:00:00.250Z", 1000L)).where()
+        );
+        // A terms query with a day among its values: each value its own span.
+        assertEquals(
+            "(" + day + " OR \"@timestamp\" = '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24", 1000L)).where()
+        );
+    }
+
     public void testPhrasesOnExactColumnsAreEqualities() {
         // A match_phrase on a keyword column is the value as given (Dashboards' filter pills), never a quoted query.
         assertEquals("\"level\" = 'error'", translate(QueryBuilders.matchPhraseQuery("level", "error")).where());
@@ -1954,7 +1977,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         // A number is a value of a number field too, and a date of a date field: the whole day it names.
         assertEquals(
-            "((\"@timestamp\" >= '1970-01-01T00:00:00.500Z' AND \"@timestamp\" <= '1970-01-01T00:00:00.500Z') OR \"level\" = '500' OR \"status\" = 500 "
+            "(\"@timestamp\" = '1970-01-01T00:00:00.500Z' OR \"level\" = '500' OR \"status\" = 500 "
                 + "OR \"host.name\" = '500' OR text_match(\"message\", '500', 'or'))",
             translate(QueryBuilders.multiMatchQuery("500")).where()
         );
@@ -2095,7 +2118,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String id = translate(QueryBuilders.multiMatchQuery("1234567890123456789")).where();
         assertTrue(id, id.contains("\"status\" = 1234567890123456789"));
         // Read as epoch milliseconds it is a date past 2262, compared as the milliseconds the column holds.
-        assertTrue(id, id.contains("\"@timestamp\" >= arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        assertTrue(id, id.contains("\"@timestamp\" = arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
         // So is a date word past 2262, and a range reaching there.
         String far = translate(QueryBuilders.multiMatchQuery("3000-01-01")).where();
         assertTrue(far, far.contains("\"@timestamp\" >= arrow_cast(32503680000000, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
@@ -2106,7 +2129,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", "1234567890123456789")).where());
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", 1234567890123456789L)).where());
         // A date the table compares is still read as one.
-        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" >="));
+        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" = "));
     }
 
     /**
