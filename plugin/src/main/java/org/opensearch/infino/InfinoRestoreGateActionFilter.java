@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.support.ActionFilter;
@@ -17,6 +19,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -87,7 +90,33 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
             chain.proceed(task, action, request, listener);
             return;
         }
-        judge(create, System.nanoTime() + waitForRead.nanos(), listener, () -> chain.proceed(task, action, request, listener));
+        // A refusal from the manager reaches another node wrapped, and the client would get the 503
+        // without its Retry-After header: it is lifted back to the top.
+        ActionListener<Response> relayed = ActionListener.wrap(listener::onResponse, e -> listener.onFailure(withRetryAfter(e)));
+        judge(create, System.nanoTime() + waitForRead.nanos(), relayed, () -> chain.proceed(task, action, request, relayed));
+    }
+
+    /**
+     * {@code e}, or, when it wraps a 503 that carries a {@link InfinoSearchActionFilter#RETRY_AFTER}
+     * header (the manager's refusal, as it reaches the node a write came to),
+     * that 503 with its header on top, where the REST layer reads response
+     * headers from.
+     */
+    static Exception withRetryAfter(Exception e) {
+        if (e instanceof OpenSearchException top && top.getHeader(InfinoSearchActionFilter.RETRY_AFTER) != null) {
+            return e;
+        }
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        if (cause == e || !(cause instanceof OpenSearchException inner) || ExceptionsHelper.status(inner) != RestStatus.SERVICE_UNAVAILABLE) {
+            return e;
+        }
+        List<String> after = inner.getHeader(InfinoSearchActionFilter.RETRY_AFTER);
+        if (after == null || after.isEmpty()) {
+            return e;
+        }
+        InfinoNative.InfinoException relayed = new InfinoNative.InfinoException(inner.getMessage(), RestStatus.SERVICE_UNAVAILABLE);
+        relayed.addHeader(InfinoSearchActionFilter.RETRY_AFTER, after);
+        return relayed;
     }
 
     /**

@@ -25,6 +25,7 @@ import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.RemoteTransportException;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -36,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A node that starts with an empty data directory restores its indices from
@@ -182,6 +184,28 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes).build());
         // The registry is unread here, and still the create goes on to the manager, which judges it.
         assertTrue(create(new CreateIndexRequest(INDEX)).proceeded);
+    }
+
+    public void testTheManagersRefusalKeepsItsRetryAfterOnTheNodeTheWriteCameTo() {
+        DiscoveryNode manager = new DiscoveryNode("other-manager", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNodes nodes = DiscoveryNodes.builder(clusterService.state().nodes()).add(manager).clusterManagerNodeId(manager.getId()).build();
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes).build());
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        // The manager refuses; its refusal comes back wrapped, as a transport failure does.
+        new InfinoRestoreGateActionFilter(() -> clusterService).apply(
+            null,
+            "indices:admin/auto_create",
+            new CreateIndexRequest(INDEX),
+            ActionListener.<CreateIndexResponse>wrap(r -> fail("refused"), failure::set),
+            (task, action, req, listener) -> listener.onFailure(
+                new RemoteTransportException("[manager][indices:admin/auto_create]", InfinoRestoreGateActionFilter.retryLater("restoring"))
+            )
+        );
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(failure.get()));
+        assertEquals(
+            List.of(String.valueOf(InfinoRestoreGateActionFilter.RETRY_AFTER_SECONDS)),
+            ((OpenSearchException) failure.get()).getHeader(InfinoSearchActionFilter.RETRY_AFTER)
+        );
     }
 
     /** Run {@code request} through the filter on this thread; the registry must have been read, so nothing waits. */
