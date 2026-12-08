@@ -273,6 +273,8 @@ A `nested` query (Dashboards' `has_reference` on saved objects' `references` is 
 
 **Not supported:** `fuzzy`, `function_score` and geo queries; `suggest`; sliced search (sliced scroll, reindex or update by query); and a search across Infino-backed and other indices together. A request using any of these fails with a 400 that names the clause (`[infino] query not served by the table: ...`); it does not return an empty answer instead.
 
+**Snapshots:** snapshot and restore of Infino-backed indices (default and proxy mode) are not supported yet. Such an index keeps its documents in its table, which a snapshot does not hold, so a restore would bring the index back empty. A snapshot that would include one (named, through a wildcard or an alias, or because it names no indices or `_all`) is refused with a 400 that names the indices; leave them out (`"indices": "*,-my-index"`) to snapshot the rest. A restore of such an index from an older snapshot is refused the same way. Since new indices are Infino-backed by default, a snapshot of the whole cluster is refused unless it leaves them out.
+
 ## Writes
 
 **Default mode.** Writes take OpenSearch's own path: each primary shard indexes the document, writes it to the translog and replicates it as usual, and adds it to the shard's batch. The batch is committed to the table when the translog syncs, on a refresh or a flush, or when it reaches `infino.engine.batch.docs` or `infino.engine.batch.bytes`, after the shard's in-sync copies hold the operations it covers. Until a commit takes them, the translog keeps the writes, so a node that stops replays them.
