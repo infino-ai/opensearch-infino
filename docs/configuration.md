@@ -62,13 +62,7 @@ A table backs one live index. If two indices name the same table (explicitly, or
 
 ## Engine settings (`/etc/infino/config.yaml`)
 
-The engine reads its own tuning, such as the `vector:` block, from `/etc/infino/config.yaml` on each node, over its built-in defaults. A node reads the file once, when it starts, so a change needs a restart. Set the same file on every node.
-
-```yaml
-vector:
-  ivf_router: centroid_graph
-  global_fine_fanout: 1024
-```
+The engine's built-in defaults need no change. To override one, for example while benchmarking, set it in `/etc/infino/config.yaml` on each node; the engine reads that file over its defaults. A node reads the file once, when it starts, so a change needs a restart. Set the same file on every node.
 
 The plugin does not use the file's `storage:` block: where the tables live is `infino.uri` or the account, and the node's cache is `infino.cache.dir` and `infino.cache.size`.
 
