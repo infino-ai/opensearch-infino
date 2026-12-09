@@ -325,7 +325,8 @@ public class InfinoEngine extends InternalEngine {
      * left out of its row. A write the copies need not hold first (a replay
      * of the shard's own history) is not gated. {@code mapped} holds the
      * values OpenSearch's mapper read from the source's date and integer
-     * fields, for a document the table's columns refuse without them
+     * fields, for a document the table's columns refuse without them, or one
+     * with an ignored field that keeps some of its values
      * ({@link InfinoMappedValues}); null for any other.
      */
     record Version(long seq, boolean gated, String source, String routing, long stamp, List<String> ignored, String mapped) {
@@ -2158,17 +2159,30 @@ public class InfinoEngine extends InternalEngine {
         // so it may be tried again. A document the columns refuse is checked
         // again with the values the mapper read from its date and integer
         // fields (a date in a format of the field's own, a fraction an integer
-        // field coerces), which its row then holds. So is one with an ignored
-        // field: of an ignored field's several values (its own malformed one
-        // beside one a copy_to added), the row keeps those the mapper read,
-        // which the columns alone may not read in the field's format.
+        // field coerces), which its row then holds. A document with an ignored
+        // field that keeps some of its values (its own malformed one beside one
+        // a copy_to added) is given them first, a replay too: its row keeps the
+        // values the mapper read of that field, which the columns alone may
+        // not read in the field's format (see InfinoMappedValues#ofIgnored).
         String mapped = null;
+        if (source != null && !ignored.isEmpty()) {
+            try {
+                mapped = InfinoMappedValues.ofIgnored(index.parsedDoc(), config().getMapperService(), ignored);
+            } catch (RuntimeException e) {
+                // Values the mapper's document does not yield are no values: the row reads the source alone.
+                mapped = null;
+            }
+        }
         if (source != null && !index.origin().isRecovery()) {
             String why;
             try {
                 InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
-                why = InfinoNative.checkDoc(table, source, ignored);
-                if (why != null || !ignored.isEmpty()) {
+                why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                if (why != null && mapped != null) {
+                    // Refused with them: the values never cost a document the columns take alone.
+                    mapped = null;
+                    why = InfinoNative.checkDoc(table, source, ignored);
+                } else if (why != null) {
                     try {
                         mapped = InfinoMappedValues.of(index.parsedDoc(), config().getMapperService());
                     } catch (RuntimeException e) {
@@ -2176,13 +2190,7 @@ public class InfinoEngine extends InternalEngine {
                         mapped = null;
                     }
                     if (mapped != null) {
-                        String withValues = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
-                        if (why != null || withValues == null) {
-                            why = withValues;
-                        } else {
-                            // Taken without them: the values never cost a document the columns take.
-                            mapped = null;
-                        }
+                        why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
                     }
                 }
             } catch (InfinoNative.InfinoException e) {
