@@ -552,17 +552,52 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testASortWithAnUnmappedTypeOnAMappedFieldWithNoColumnIsRefused() {
         String table = "os_unmapped_sort_0";
         InfinoNative.keepMapping(table, "{\"properties\":{\"region\":{\"type\":\"integer_range\"}}}", true);
-        org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType("boolean");
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table)
+        try {
+            org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType("boolean");
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("which the table has no column for"));
+            org.opensearch.search.sort.FieldSortBuilder other = org.opensearch.search.sort.SortBuilders.fieldSort("nowhere").unmappedType("boolean");
+            assertEquals(
+                (long) Integer.MAX_VALUE,
+                InfinoSearch.sorts(java.util.List.of(other), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+            );
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+    }
+
+    /**
+     * An object, a nested field and an object with {@code enabled: false}
+     * have no value of their own, and stock has no field type for them: a
+     * sort on one with an {@code unmapped_type} reads it as unmapped, as a
+     * sort on a field the index does not map.
+     */
+    public void testASortWithAnUnmappedTypeOnAnObjectPathReadsItAsUnmapped() {
+        String table = "os_unmapped_sort_objects_0";
+        InfinoNative.keepMapping(
+            table,
+            "{\"properties\":{\"obj\":{\"properties\":{\"a\":{\"type\":\"keyword\"}}},"
+                + "\"nst\":{\"type\":\"nested\",\"properties\":{\"b\":{\"type\":\"keyword\"}}},"
+                + "\"off\":{\"type\":\"object\",\"enabled\":false}}}",
+            true
         );
-        assertTrue(e.getMessage(), e.getMessage().contains("which the table has no column for"));
-        org.opensearch.search.sort.FieldSortBuilder other = org.opensearch.search.sort.SortBuilders.fieldSort("nowhere").unmappedType("boolean");
-        assertEquals(
-            (long) Integer.MAX_VALUE,
-            InfinoSearch.sorts(java.util.List.of(other), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
-        );
+        try {
+            for (String field : List.of("obj", "nst", "off", "off.z")) {
+                org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort(field).unmappedType("boolean");
+                assertEquals(
+                    field,
+                    (long) Integer.MAX_VALUE,
+                    InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+                );
+            }
+            assertFalse(InfinoNative.maps(table, "obj"));
+            assertTrue(InfinoNative.maps(table, "obj.a"));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
     }
 
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {

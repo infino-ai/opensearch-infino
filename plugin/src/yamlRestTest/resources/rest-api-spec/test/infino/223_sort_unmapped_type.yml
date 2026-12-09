@@ -121,7 +121,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: su_luc_a,su_luc_b,su_px_a,su_px_b,su_def_a,su_def_b,su_luc_r,su_px_r,su_def_r
+        index: su_luc_a,su_luc_b,su_px_a,su_px_b,su_def_a,su_def_b,su_luc_r,su_px_r,su_def_r,su_luc_o,su_px_o,su_def_o
         ignore_unavailable: true
 
 ---
@@ -680,3 +680,164 @@ teardown:
       search:
         index: su_def_r
         body: { sort: [ { region: { order: asc, unmapped_type: boolean } }, { ts: asc } ] }
+
+---
+"A sort or an aggregation on an object, a nested field or a disabled object reads it as unmapped, as stock":
+  # None has a value of its own, and stock has no field type for any of them.
+  - do:
+      indices.create:
+        index: su_luc_o
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+  - do:
+      indices.create:
+        index: su_px_o
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+  - do:
+      indices.create:
+        index: su_def_o
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: su_luc_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { index: { _index: su_luc_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+          - { index: { _index: su_px_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { index: { _index: su_px_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+          - { index: { _index: su_def_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { index: { _index: su_def_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }

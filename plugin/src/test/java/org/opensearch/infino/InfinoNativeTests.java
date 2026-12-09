@@ -41,7 +41,7 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     public void testEveryPathAliasAndDateFormatIsRead() {
         Mapping m = Mapping.of(MAPPING);
         assertEquals(
-            Set.of("timestamp", "@timestamp", "when", "agent", "agent.keyword", "geo", "geo.src", "geo.origin"),
+            Set.of("timestamp", "@timestamp", "when", "agent", "agent.keyword", "geo.src", "geo.origin"),
             m.paths()
         );
         assertEquals(Map.of("@timestamp", "timestamp", "geo.origin", "geo.src"), m.aliases());
