@@ -5689,14 +5689,19 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
     Ok(counts)
 }
 
-/// Write documents whose ids hold no row or several: every row under those
-/// ids is deleted, then the documents are appended ([`append_checked`]), so
-/// each id ends with the one row its document brings. Two mutations: until
-/// the append lands a read finds no row under the ids, and a document whose
-/// append fails is reported for a later try, which finds no row and
-/// appends it. A delete that fails reports its documents for a later try,
-/// and one the hosted service could not take ([`ends_the_write`]) ends the
-/// write with that error, as every later delete would meet it.
+/// Write documents whose ids hold no row or several, so each id ends with
+/// the one row its document brings: the rows each id holds are read
+/// ([`row_ids_under`]), the documents appended ([`append_checked`]), and
+/// then the rows read before are deleted by their row ids. An id never
+/// holds no row: a document whose append is refused, for the memory budget
+/// or anything else, deletes nothing, keeps the rows its id held, and is
+/// reported for a later try. Until the delete lands a read may find an id's
+/// old rows beside its new one; a delete that fails reports the documents
+/// it was for, and their later try finds several rows and writes them this
+/// way again. A read, append or delete the hosted service could not take
+/// ([`ends_the_write`]) ends the write with that error, as every later call
+/// would meet it, and the documents it wrote are reported too, so that
+/// their later try deletes the rows this one could not.
 fn rewrite_rows(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
@@ -5713,11 +5718,11 @@ fn rewrite_rows(
     ids.sort_unstable();
     ids.dedup();
     note!(
-        "[capi] replace: {} ids held no row or several; their rows are deleted and the documents appended",
+        "[capi] replace: {} ids held no row or several; the documents are appended and their old rows deleted",
         ids.len()
     );
-    // Each run of ids ([`id_runs`]) is deleted, then its documents appended,
-    // on its own: a run whose delete fails reports its documents alone.
+    // Each run of ids ([`id_runs`]) is written on its own: a run whose read
+    // or delete fails reports its documents alone.
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let groups = rows_by_id_run(rows, &id_refs, id_bytes).unwrap_or_else(|| vec![rows.to_vec()]);
     let groups: Vec<&[(usize, Value)]> = groups.iter().map(Vec::as_slice).collect();
@@ -5729,68 +5734,92 @@ fn rewrite_rows(
             .collect();
         run.sort_unstable();
         run.dedup();
-        let pred = col(OSID).in_list(run.into_iter().map(lit).collect(), false);
-        let deleted = {
-            let _pass = gate.whole();
-            waiting(|| table.delete(pred.clone()))
-        };
-        match deleted {
-            Ok(_) => append_with_room(group, failed, &|rows, failed| {
-                append_checked(table, typed_by, gate, rows, failed)
-            }),
+        let reason = |e: &InfinoError| short_reason(format_args!("replace: {e}"));
+        let old = match row_ids_under(table, &run) {
+            Ok(old) => old,
             Err(e) if ends_the_write(&e) => {
                 untried(group, &e, failed);
+                return Err(e);
+            }
+            Err(e) => {
+                not_taken(group, &reason(&e), &e, failed);
+                return Ok(());
+            }
+        };
+        let before = failed.len();
+        let appended = append_checked(table, typed_by, gate, group, failed);
+        let refused: HashSet<u64> = failed[before..]
+            .iter()
+            .filter_map(|f| f["i"].as_u64())
+            .collect();
+        let (landed, kept): (Vec<_>, Vec<_>) = group
+            .iter()
+            .cloned()
+            .partition(|(i, _)| !refused.contains(&(*i as u64)));
+        // An id one of whose documents was refused keeps its rows.
+        let keep: HashSet<&str> = kept
+            .iter()
+            .filter_map(|(_, v)| v.get(OSID).and_then(Value::as_str))
+            .collect();
+        let stale: Vec<Expr> = old
+            .iter()
+            .filter(|(id, _)| !keep.contains(id.as_str()))
+            .map(|(_, row)| lit(ScalarValue::Decimal128(Some(*row), ID_PRECISION, ID_SCALE)))
+            .collect();
+        if let Err(e) = appended {
+            untried(&landed, &e, failed);
+            return Err(e);
+        }
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let deleted = {
+            let _pass = gate.whole();
+            waiting(|| table.delete(col(ROW_ID).in_list(stale.clone(), false)))
+        };
+        match deleted {
+            Ok(_) => Ok(()),
+            Err(e) if ends_the_write(&e) => {
+                untried(&landed, &e, failed);
                 Err(e)
             }
             Err(e) => {
-                not_taken(
-                    group,
-                    &short_reason(format_args!("replace: {e}")),
-                    &e,
-                    failed,
-                );
+                not_taken(&landed, &reason(&e), &e, failed);
                 Ok(())
             }
         }
     })
 }
 
-/// How long [`append_with_room`] tries again to append documents the memory
-/// budget had no room for.
-const ROOM_WAIT: Duration = Duration::from_secs(2);
-
-/// Append `rows` with `append` ([`append_checked`]) after their ids' rows
-/// were deleted ([`rewrite_rows`]): until the append lands those ids hold no
-/// row, so documents the memory budget had no room for ([`wants_room`]) are
-/// appended again, with a growing pause, for up to [`ROOM_WAIT`], before
-/// they are reported for a later try; one it can never hold
-/// ([`never_fits`]) is reported at once. `append` takes the table's [`Gate`]
-/// around each call, so no pass is held while it pauses: the other appends
-/// to the table go on, and a whole write waits for one append at most.
-fn append_with_room(
-    rows: &[(usize, Value)],
-    failed: &mut Vec<Value>,
-    append: &dyn Fn(&[(usize, Value)], &mut Vec<Value>) -> Result<(), InfinoError>,
-) -> Result<(), InfinoError> {
-    let deadline = Instant::now() + ROOM_WAIT;
-    let mut pause = Duration::from_millis(50);
-    let mut pending = rows.to_vec();
-    loop {
-        let mut refused = Vec::new();
-        let out = append(&pending, &mut refused);
-        let (for_room, other): (Vec<Value>, Vec<Value>) = refused
-            .into_iter()
-            .partition(|f| f["over_budget"] == true && f["never_fits"] != true);
-        failed.extend(other);
-        if out.is_err() || for_room.is_empty() || Instant::now() + pause > deadline {
-            failed.extend(for_room);
-            return out;
+/// The row id ([`ROW_ID`]) of every row under each of `ids`, with that id,
+/// read through the id column's index. A row id is the engine's own and
+/// stays with its row when the table's files are merged.
+fn row_ids_under(table: &Supertable, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+    let mut out = Vec::new();
+    for id in ids {
+        for b in table.exact_match(OSID, id, Some(&[OSID, ROW_ID]))? {
+            let column = |name: &str| {
+                b.column_by_name(name).cloned().ok_or_else(|| {
+                    InfinoError::Backend(format!("a lookup of `{id}` returned no `{name}`"))
+                })
+            };
+            let osids = column(OSID)?;
+            let rows = datafusion::arrow::compute::cast(
+                &column(ROW_ID)?,
+                &DataType::Decimal128(ID_PRECISION, ID_SCALE),
+            )
+            .map_err(|e| InfinoError::Backend(format!("`{ROW_ID}` of `{id}`: {e}")))?;
+            let Some(rows) = rows.as_any().downcast_ref::<Decimal128Array>() else {
+                continue;
+            };
+            for r in 0..b.num_rows() {
+                if rows.is_valid(r) && string_at(osids.as_ref(), r).as_deref() == Some(id.as_str()) {
+                    out.push((id.clone(), rows.value(r)));
+                }
+            }
         }
-        let again: HashSet<u64> = for_room.iter().filter_map(|f| f["i"].as_u64()).collect();
-        pending.retain(|(i, _)| again.contains(&(*i as u64)));
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(500));
     }
+    Ok(out)
 }
 
 /// Index many documents in one append. `osids` and `sources` are parallel
@@ -13707,17 +13736,18 @@ mod tests {
     }
 
     /// The same for a rewrite: after the hosted service could not take one
-    /// run's delete, no later run is deleted or appended, every document is
-    /// reported as not answered (503), and the error is returned.
+    /// run's lookup of its rows, no later run is read, appended or deleted,
+    /// every document is reported as not answered (503), and the error is
+    /// returned.
     #[test]
-    fn a_rewrite_stops_at_the_first_delete_the_service_could_not_take() {
+    fn a_rewrite_stops_at_the_first_call_the_service_could_not_take() {
         let rows = fake_rows();
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_UNAVAILABLE), usize::MAX);
         let mut failed = Vec::new();
         let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
         assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
-        assert_eq!(ops(&calls), vec!["delete"]);
+        assert_eq!(ops(&calls), vec!["exact_match"]);
         assert_unanswered(&failed, 0..FAKE_ROWS as u64);
     }
 
@@ -13752,13 +13782,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let options = ConnectOptions::new().with_connection_memory_budget_bytes(TIGHT_BUDGET_BYTES);
-        let conn = connect_with(&format!("file://{}", root.display()), options).unwrap();
+        let conn = connect_with(format!("file://{}", root.display()), options).unwrap();
         let fields = vec![
             Field::new(OSID, DataType::LargeUtf8, false),
             Field::new(SOURCE, DataType::LargeUtf8, true),
             Field::new("level", DataType::LargeUtf8, true),
         ];
-        conn.create_table("logs", Arc::new(Schema::new(fields)), IndexSpec::new())
+        // The id column's index, as the bridge declares it, which a rewrite
+        // reads rows by ([`row_ids_under`]).
+        let spec = IndexSpec::new().fts(FtsField::new(OSID.to_string()));
+        conn.create_table("logs", Arc::new(Schema::new(fields)), spec)
             .unwrap();
         (conn.open_table("logs").unwrap(), root)
     }
@@ -13871,68 +13904,39 @@ mod tests {
         assert_eq!(calls.get(), 7);
     }
 
-    /// A replace whose delete landed tries its append again while the
-    /// budget has no room for it, for about [`ROOM_WAIT`], then reports its
-    /// documents for a later try. It holds no pass of the table's gate while
-    /// it pauses, so a whole write started meanwhile waits for one append at
-    /// most, far less than a pause. A document the budget can never hold is
-    /// reported at once.
+    /// A rewrite appends before it deletes, so an id never ends with no row:
+    /// one holding two rows whose new document the budget refuses keeps both,
+    /// and the document is reported for a later try; one whose new document
+    /// lands ends with that row alone.
     #[test]
-    fn a_replace_tries_its_append_again_without_holding_the_gate() {
-        let rows: Vec<(usize, Value)> = (0..2)
-            .map(|i| (i, json!({ OSID: i.to_string() })))
-            .collect();
+    fn a_rewrite_the_budget_refuses_keeps_the_rows_its_id_held() {
+        let (table, root) = over_budget_table();
+        let doc = |level: &str| json!({ OSID: "x", SOURCE: "{}", "level": level });
+        for _ in 0..2 {
+            table.append_rows(&[doc("old")], None).unwrap();
+        }
         let gate = Gate::default();
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let (gate_ref, calls_ref) = (&gate, &calls);
-        let full = |refusal: fn() -> InfinoError| {
-            move |rows: &[(usize, Value)], failed: &mut Vec<Value>| {
-                calls_ref.fetch_add(1, Ordering::SeqCst);
-                write_checked(rows, failed, &|_| {
-                    let _pass = gate_ref.append();
-                    thread::sleep(Duration::from_millis(5));
-                    Err(refusal())
-                })
-            }
-        };
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let started = Instant::now();
-        let (failed, longest) = thread::scope(|scope| {
-            let whole = scope.spawn(|| {
-                let mut longest = Duration::ZERO;
-                while !done.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(30));
-                    let asked = Instant::now();
-                    drop(gate.whole());
-                    longest = longest.max(asked.elapsed());
-                }
-                longest
-            });
-            let mut failed = Vec::new();
-            append_with_room(&rows, &mut failed, &full(|| over_budget(10, 100))).unwrap();
-            done.store(true, Ordering::SeqCst);
-            (failed, whole.join().unwrap())
-        });
-        let took = started.elapsed();
-        assert!(took >= ROOM_WAIT / 2, "{took:?}");
-        assert!(calls.load(Ordering::SeqCst) > 2, "{calls:?}");
-        // A pass held across a pause (50 to 500 ms) would show here.
-        assert!(
-            longest < Duration::from_millis(400),
-            "a whole write waited {longest:?}"
-        );
-        assert_eq!(failed.len(), rows.len(), "{failed:?}");
-        assert!(
-            failed
-                .iter()
-                .all(|f| f["status"] == STATUS_TOO_MANY_REQUESTS),
-            "{failed:?}"
-        );
-        calls.store(0, Ordering::SeqCst);
+        let held = |table: &Supertable| rows_under(table, &["x"]).unwrap()[0];
+        assert_eq!(held(&table), 2);
+
+        let big = json!({ OSID: "x", SOURCE: "{}", "level": "x".repeat(BIG_TEXT_BYTES) });
         let mut failed = Vec::new();
-        append_with_room(&rows[..1], &mut failed, &full(|| over_budget(1000, 100))).unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(failed[0]["never_fits"], true, "{failed:?}");
+        rewrite_rows(&table, None, &gate, &[(0, big)], &mut failed, usize::MAX).unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["over_budget"], true, "{failed:?}");
+        assert_eq!(held(&table), 2, "the refused rewrite deleted rows");
+
+        let mut failed = Vec::new();
+        rewrite_rows(&table, None, &gate, &[(0, doc("new"))], &mut failed, usize::MAX).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(held(&table), 1);
+        let rows = table.exact_match(OSID, "x", Some(&["level"])).unwrap();
+        let levels: Vec<String> = rows
+            .iter()
+            .flat_map(|b| (0..b.num_rows()).filter_map(move |r| string_at(b.column(0).as_ref(), r)))
+            .collect();
+        assert_eq!(levels, vec!["new".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The index-time check refuses a document the budget could never hold,
@@ -14123,9 +14127,10 @@ mod tests {
     }
 
     /// A fake hosted service on a local port serving one table: it answers
-    /// `list_tables` and `schema`, every `update` and `delete` with `answer`,
-    /// or with 413 when its request target is longer than `max_target`, and
-    /// anything else with 404. Returns the table, opened through the
+    /// `list_tables` and `schema`, every `exact_match`, `update` and
+    /// `delete` with `answer` (a lookup that lands finds no row), or with 413
+    /// when its request target is longer than `max_target`, and anything
+    /// else with 404. Returns the table, opened through the
     /// engine's hosted client, and the calls taken after it opened.
     fn fake_hosted(answer: Answer, max_target: usize) -> (Supertable, Calls) {
         let schema = Schema::new(vec![
@@ -14160,9 +14165,14 @@ mod tests {
                 let (status, body) = match op.as_str() {
                     "list_tables" => (200, json!([FAKE_TABLE]).to_string().into_bytes()),
                     "schema" => (200, ipc.clone()),
-                    "update" | "delete" if target.len() > max_target => {
+                    "exact_match" | "update" | "delete" if target.len() > max_target => {
                         (STATUS_PAYLOAD_TOO_LARGE, b"too large".to_vec())
                     }
+                    "exact_match" => match answer {
+                        Answer::Lands => (200, ipc.clone()),
+                        Answer::Status(code) => (code, b"failing".to_vec()),
+                        Answer::Hangup => continue,
+                    },
                     "update" | "delete" => match answer {
                         Answer::Lands => (200, lands.to_string().into_bytes()),
                         Answer::Status(code) => (code, b"failing".to_vec()),
@@ -16249,7 +16259,7 @@ mod tests {
         let mut failed = Vec::new();
         let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
-        assert_eq!(ops(&calls), vec!["delete"]);
+        assert_eq!(ops(&calls), vec!["exact_match"]);
         assert_rate_limited(&failed, all);
     }
 
