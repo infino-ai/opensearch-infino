@@ -12,16 +12,21 @@ import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotActi
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.opensearch.action.support.ActionFilterChain;
+import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.IndexUtils;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.repositories.IndexId;
 import org.opensearch.repositories.IndexMetaDataGenerations;
 import org.opensearch.repositories.RepositoriesService;
@@ -31,14 +36,19 @@ import org.opensearch.repositories.RepositoryException;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.ShardGenerations;
 import org.opensearch.snapshots.SnapshotId;
+import org.opensearch.snapshots.SnapshotInfo;
 import org.opensearch.snapshots.SnapshotState;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -144,33 +154,135 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         assertFalse(few, few.contains("leave all"));
     }
 
-    /** The indices of a snapshot a restore selects: every one by default, by name or wildcard, minus exclusions, a data stream with its backing indices. */
-    public void testTheIndicesARestoreSelects() {
-        List<String> held = List.of("a", "b", "logs-1", ".ds-events-000001");
-        assertEquals(held, InfinoSnapshotActionFilter.selected(held, new String[0]));
-        assertEquals(held, InfinoSnapshotActionFilter.selected(held, null));
-        assertEquals(held, InfinoSnapshotActionFilter.selected(held, new String[] { "_all" }));
-        assertEquals(List.of("a"), InfinoSnapshotActionFilter.selected(held, new String[] { "a" }));
-        assertEquals(List.of("logs-1"), InfinoSnapshotActionFilter.selected(held, new String[] { "logs-*" }));
-        assertEquals(List.of("b", "logs-1", ".ds-events-000001"), InfinoSnapshotActionFilter.selected(held, new String[] { "*", "-a" }));
-        assertEquals(List.of("a", "b", ".ds-events-000001"), InfinoSnapshotActionFilter.selected(held, new String[] { "-logs-*" }));
-        assertEquals(List.of(".ds-events-000001"), InfinoSnapshotActionFilter.selected(held, new String[] { "events" }));
-        assertEquals(List.of(), InfinoSnapshotActionFilter.selected(held, new String[] { "none" }));
+    /** The indices of the snapshot the restore tests select from: three plain ones, two data streams' backing indices, and {@code x}. */
+    private static final List<String> SNAPSHOT_INDICES = List.of("logs-1", "logs-2", "app", ".ds-logs-000001", ".ds-metrics-000002", "x");
+
+    /** The data streams of that snapshot, with their backing indices. */
+    private static final Map<String, DataStream> SNAPSHOT_DATA_STREAMS = Map.of(
+        "logs",
+        new DataStream("logs", new DataStream.TimestampField("@timestamp"), List.of(new Index(".ds-logs-000001", "logs-uuid"))),
+        "metrics",
+        new DataStream("metrics", new DataStream.TimestampField("@timestamp"), List.of(new Index(".ds-metrics-000002", "metrics-uuid")))
+    );
+
+    /** What {@link InfinoSnapshotActionFilter#selected} reads a data stream's backing indices from. */
+    private static List<String> backing(List<String> streams) {
+        List<String> out = new ArrayList<>();
+        for (String stream : streams) {
+            for (Index index : SNAPSHOT_DATA_STREAMS.get(stream).getIndices()) {
+                out.add(index.getName());
+            }
+        }
+        return out;
     }
 
-    /** A restore that selects an index snapshotted Infino-backed is refused, naming it; one that leaves every such index out goes on. */
+    /** The indices of the test snapshot ({@code withDataStreams} or not) that {@code patterns} select, as a set. */
+    private static Set<String> selected(boolean withDataStreams, IndicesOptions options, String... patterns) throws Exception {
+        List<String> streams = withDataStreams ? new ArrayList<>(SNAPSHOT_DATA_STREAMS.keySet()) : List.of();
+        return new HashSet<>(
+            InfinoSnapshotActionFilter.selected(SNAPSHOT_INDICES, streams, InfinoSnapshotActionFilterTests::backing, patterns, options)
+        );
+    }
+
+    /**
+     * The indices the stock restore of OpenSearch 3.9 brings back, written
+     * out as {@code RestoreService.restoreSnapshot} selects them, to check
+     * the filter against.
+     */
+    private static Set<String> stock(boolean withDataStreams, IndicesOptions options, String... patterns) {
+        List<String> streams = withDataStreams ? new ArrayList<>(SNAPSHOT_DATA_STREAMS.keySet()) : List.of();
+        List<String> requestIndices = new ArrayList<>(Arrays.asList(patterns));
+        List<String> requestedDataStreams = IndexUtils.filterIndices(
+            streams,
+            requestIndices.toArray(new String[0]),
+            IndicesOptions.fromOptions(true, true, true, true)
+        );
+        Map<String, DataStream> dataStreams = new HashMap<>();
+        for (String requested : requestedDataStreams) {
+            dataStreams.put(requested, SNAPSHOT_DATA_STREAMS.get(requested));
+        }
+        requestIndices.removeAll(dataStreams.keySet());
+        for (DataStream ds : dataStreams.values()) {
+            for (Index index : ds.getIndices()) {
+                requestIndices.add(index.getName());
+            }
+        }
+        return new HashSet<>(IndexUtils.filterIndices(SNAPSHOT_INDICES, requestIndices.toArray(new String[0]), options));
+    }
+
+    /** The indices a restore selects: every one by default, by name, {@code +} or wildcard, minus exclusions, a data stream as its backing indices. */
+    public void testTheIndicesARestoreSelects() throws Exception {
+        IndicesOptions strict = IndicesOptions.strictExpandOpen();
+        Set<String> all = new HashSet<>(SNAPSHOT_INDICES);
+        assertEquals(all, selected(true, strict));
+        assertEquals(all, selected(true, strict, "_all"));
+        assertEquals(all, selected(true, strict, "*"));
+        assertEquals(Set.of("app"), selected(false, strict, "app"));
+        assertEquals(Set.of("app"), selected(false, strict, "+app"));
+        assertEquals(Set.of("logs-1", "logs-2"), selected(false, strict, "+logs*"));
+        assertEquals(Set.of("app", "x", ".ds-logs-000001", ".ds-metrics-000002"), selected(false, strict, "-logs*"));
+        assertEquals(Set.of("app", "x", ".ds-logs-000001", ".ds-metrics-000002"), selected(false, strict, "*", "-logs*"));
+        assertEquals(Set.of(".ds-logs-000001"), selected(true, strict, "logs"));
+        assertEquals(Set.of(), selected(true, IndicesOptions.lenientExpandOpen(), "none"));
+        expectThrows(IndexNotFoundException.class, () -> selected(true, strict, "none"));
+    }
+
+    /** Pattern pieces the restore selection is checked with, alone and in pairs and threes. */
+    private static final String[] PATTERN_PIECES = {
+        "app", "+app", "-app", "x", "+x", "-x", "logs-1", "-logs-1", "logs*", "+logs*", "-logs*", "*", "-*", "_all",
+        ".ds-*", "-.ds-*", "logs", "-logs", "metrics", "+metrics", "none", "none*", "" };
+
+    /**
+     * The filter selects the very indices the stock restore brings back,
+     * over many pattern lists, with and without data streams in the
+     * snapshot, strict and lenient: an index the restore brings back is
+     * always checked. Where the stock restore fails on a pattern, so does
+     * the selection.
+     */
+    public void testTheIndicesARestoreSelectsAreTheStockRestores() throws Exception {
+        List<String[]> lists = new ArrayList<>();
+        lists.add(new String[0]);
+        for (String a : PATTERN_PIECES) {
+            lists.add(new String[] { a });
+            for (String b : PATTERN_PIECES) {
+                lists.add(new String[] { a, b });
+            }
+        }
+        lists.add(new String[] { "*", "-logs*", "+app" });
+        lists.add(new String[] { "-x", "logs", "-.ds-logs-000001" });
+        lists.add(new String[] { "+app", "logs", "-metrics" });
+        int compared = 0;
+        for (String[] patterns : lists) {
+            for (boolean withDataStreams : new boolean[] { false, true }) {
+                for (IndicesOptions options : List.of(IndicesOptions.strictExpandOpen(), IndicesOptions.lenientExpandOpen())) {
+                    String what = Arrays.toString(patterns) + " data streams=" + withDataStreams + " " + options;
+                    Set<String> expected;
+                    try {
+                        expected = stock(withDataStreams, options, patterns);
+                    } catch (IndexNotFoundException e) {
+                        expectThrows(IndexNotFoundException.class, what, () -> selected(withDataStreams, options, patterns));
+                        continue;
+                    }
+                    assertEquals(what, expected, selected(withDataStreams, options, patterns));
+                    compared++;
+                }
+            }
+        }
+        assertTrue("compared " + compared, compared > lists.size());
+    }
+
+    /** A restore that selects an index snapshotted Infino-backed is refused, naming it; one that selects none goes on. */
     public void testARestoreOfAnInfinoBackedIndexIsRefused() throws Exception {
-        List<String> held = List.of(PROXY, DEFAULT, PLAIN);
         InfinoSnapshotActionFilter.SnapshotSettings snapshotted = name -> PLAIN.equals(name)
             ? Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build()
             : Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build();
-        OpenSearchStatusException refused = InfinoSnapshotActionFilter.restoreRefusal(held, new String[0], snapshotted);
+        OpenSearchStatusException refused = InfinoSnapshotActionFilter.restoreRefusal(List.of(PROXY, DEFAULT, PLAIN), snapshotted);
         assertNotNull(refused);
         assertEquals(RestStatus.BAD_REQUEST, refused.status());
         assertTrue(refused.getMessage(), refused.getMessage().contains("[" + PROXY + ", " + DEFAULT + "]"));
-        assertNotNull(InfinoSnapshotActionFilter.restoreRefusal(held, new String[] { PROXY }, snapshotted));
-        assertNull(InfinoSnapshotActionFilter.restoreRefusal(held, new String[] { PLAIN }, snapshotted));
-        assertNull(InfinoSnapshotActionFilter.restoreRefusal(held, new String[] { "*", "-" + PROXY, "-" + DEFAULT }, snapshotted));
+        assertNotNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(PROXY), snapshotted));
+        assertNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(PLAIN), snapshotted));
+        assertNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(), snapshotted));
     }
 
     /** Both modes are Infino-backed; an index with the plugin turned off is not. */
@@ -189,9 +301,9 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         final AtomicReference<Exception> failed = new AtomicReference<>();
         final AtomicInteger answers = new AtomicInteger();
 
-        /** Send a restore of every index of {@link #SNAP} through the filter; {@code proceed} is what the stock action does. */
-        Restore run(RepositoriesService repositories, Runnable proceed) throws Exception {
-            RestoreSnapshotRequest restore = new RestoreSnapshotRequest(REPO, SNAP);
+        /** Send a restore of the {@code indices} of {@link #SNAP} (none: every one) through the filter; {@code proceed} is what the stock action does. */
+        Restore run(RepositoriesService repositories, Runnable proceed, String... indices) throws Exception {
+            RestoreSnapshotRequest restore = new RestoreSnapshotRequest(REPO, SNAP).indices(indices);
             ActionListener<RestoreSnapshotResponse> listener = new ActionListener<>() {
                 @Override
                 public void onResponse(RestoreSnapshotResponse response) {
@@ -231,6 +343,9 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
             IndexMetaDataGenerations.EMPTY
         );
         Repository repository = mock(Repository.class);
+        when(repository.getSnapshotInfo(snapshot)).thenReturn(
+            new SnapshotInfo(snapshot, new ArrayList<>(indices.keySet()), List.of(), SnapshotState.SUCCESS)
+        );
         for (IndexId id : held.keySet()) {
             when(repository.getSnapshotIndexMetaData(data, snapshot, id)).thenReturn(
                 index(id.getName(), Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), indices.get(id.getName())).build())
@@ -254,6 +369,20 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         assertEquals(RestStatus.BAD_REQUEST, ((OpenSearchStatusException) r.failed.get()).status());
         // One that holds none goes on.
         assertEquals(1, new Restore().run(repositoryHolding(Map.of(PLAIN, false)), () -> {}).proceeded.get());
+    }
+
+    /**
+     * A restore naming an Infino-backed index with a leading {@code +},
+     * which the stock restore strips, is refused too, and so is one whose
+     * exclusions leave it in.
+     */
+    public void testARestoreThroughTheFilterOfAnIndexNamedWithAPlusIsRefused() throws Exception {
+        Restore r = new Restore().run(repositoryHolding(Map.of(PROXY, true, PLAIN, false)), () -> {}, "+" + PROXY);
+        assertEquals(0, r.proceeded.get());
+        assertTrue(String.valueOf(r.failed.get()), r.failed.get() instanceof OpenSearchStatusException);
+        assertEquals(RestStatus.BAD_REQUEST, ((OpenSearchStatusException) r.failed.get()).status());
+        assertEquals(0, new Restore().run(repositoryHolding(Map.of(PROXY, true, PLAIN, false)), () -> {}, "-" + PLAIN).proceeded.get());
+        assertEquals(1, new Restore().run(repositoryHolding(Map.of(PROXY, true, PLAIN, false)), () -> {}, "+" + PLAIN).proceeded.get());
     }
 
     /**

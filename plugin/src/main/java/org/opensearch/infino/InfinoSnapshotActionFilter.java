@@ -14,29 +14,33 @@ import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotActi
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
+import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
-import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.IndexUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.repositories.IndexId;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.RepositoryData;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.snapshots.SnapshotId;
+import org.opensearch.snapshots.SnapshotInfo;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -49,8 +53,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>A snapshot's indices are the ones the cluster would put in it (its
  * names, wildcards, aliases and exclusions resolved as the snapshot resolves
  * them; none, or {@code _all}, is every index). A snapshot that leaves every
- * Infino-backed index out goes on as it came. A restore reads the settings
- * each index it would restore was snapshotted with, from the repository. A
+ * Infino-backed index out goes on as it came. A restore selects the indices
+ * it would bring back with the stock restore's own calls, and reads the
+ * settings each one was snapshotted with, from the repository. A
  * restore whose repository or snapshot does not exist goes on, and the stock
  * action reports it; one whose repository cannot be read is refused with a
  * 503, since the stock restore could read it a moment later and bring an
@@ -63,8 +68,8 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
     /** The most indices a refusal names one by one; the rest are counted. */
     static final int NAMED_IN_REFUSAL = 20;
 
-    /** The prefix of a data stream's backing indices, as the cluster names them. */
-    private static final String BACKING_PREFIX = ".ds-";
+    /** The options the stock restore selects a snapshot's data streams with: lenient, every match. */
+    private static final IndicesOptions DATA_STREAM_OPTIONS = IndicesOptions.fromOptions(true, true, true, true);
 
     @Override
     public int order() {
@@ -261,7 +266,12 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
         );
     }
 
-    /** {@link #checkRestore} once the repository's data is read; reads each selected index's metadata. */
+    /**
+     * {@link #checkRestore} once the repository's data is read: selects the
+     * indices the restore would bring back, as the stock restore selects
+     * them ({@link #selected}), and reads each one's snapshotted settings.
+     * Patterns the stock restore would fail on are left to it to report.
+     */
     private static OpenSearchStatusException restoreRefusal(Repository repository, RepositoryData data, RestoreSnapshotRequest restore) throws Exception {
         SnapshotId snapshot = null;
         for (SnapshotId id : data.getSnapshotIds()) {
@@ -273,34 +283,47 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
         if (snapshot == null) {
             return null;
         }
-        List<String> held = new ArrayList<>();
-        for (Map.Entry<String, IndexId> e : data.getIndices().entrySet()) {
-            if (data.getSnapshots(e.getValue()).contains(snapshot)) {
-                held.add(e.getKey());
-            }
-        }
         SnapshotId id = snapshot;
-        return restoreRefusal(held, restore.indices(), name -> {
+        SnapshotInfo info = repository.getSnapshotInfo(id);
+        List<String> indices;
+        try {
+            indices = selected(info.indices(), info.dataStreams(), streams -> {
+                Map<String, DataStream> held = repository.getSnapshotGlobalMetadata(id).dataStreams();
+                List<String> backing = new ArrayList<>();
+                for (String stream : streams) {
+                    DataStream ds = held.get(stream);
+                    if (ds != null) {
+                        for (Index index : ds.getIndices()) {
+                            backing.add(index.getName());
+                        }
+                    }
+                }
+                return backing;
+            }, restore.indices(), restore.indicesOptions());
+        } catch (IndexNotFoundException e) {
+            log.debug("[infino] the indices of the restore of snapshot [{}] do not resolve; the restore reports it", restore.snapshot(), e);
+            return null;
+        }
+        return restoreRefusal(indices, name -> {
             IndexMetadata md = repository.getSnapshotIndexMetaData(data, id, data.resolveIndexId(name));
             return md == null ? Settings.EMPTY : md.getSettings();
         });
     }
 
-    /** How {@link #restoreRefusal(List, String[], SnapshotSettings)} reads the settings an index was snapshotted with. */
+    /** How {@link #restoreRefusal(List, SnapshotSettings)} reads the settings an index was snapshotted with. */
     @FunctionalInterface
     interface SnapshotSettings {
         Settings of(String index) throws Exception;
     }
 
     /**
-     * Why a restore of the {@code patterns} selected from the indices a
-     * snapshot {@code held} is refused, reading each selected index's
-     * snapshotted settings by {@code settings}; null when none was
-     * Infino-backed.
+     * Why a restore of the {@code indices} it selects is refused, reading
+     * each one's snapshotted settings by {@code settings}; null when none
+     * was Infino-backed.
      */
-    static OpenSearchStatusException restoreRefusal(List<String> held, String[] patterns, SnapshotSettings settings) throws Exception {
+    static OpenSearchStatusException restoreRefusal(List<String> indices, SnapshotSettings settings) throws Exception {
         List<String> infino = new ArrayList<>();
-        for (String name : selected(held, patterns)) {
+        for (String name : indices) {
             if (infinoBacked(settings.of(name))) {
                 infino.add(name);
             }
@@ -308,48 +331,31 @@ public class InfinoSnapshotActionFilter implements ActionFilter {
         return infino.isEmpty() ? null : refusal("restore", infino);
     }
 
-    /**
-     * The indices of {@code held} that {@code patterns} select, as a
-     * restore selects them: none, {@code _all} or {@code *} is every one; a
-     * name or wildcard adds what it matches, and one led by {@code -} takes
-     * away what it matches (a first such pattern starts from every index). A
-     * pattern also selects the backing indices of a data stream it names.
-     * This may select more than the restore would, never less, so an index
-     * the restore brings back is always checked.
-     */
-    static List<String> selected(List<String> held, String[] patterns) {
-        if (patterns == null || patterns.length == 0 || (patterns.length == 1 && "_all".equals(patterns[0]))) {
-            return held;
-        }
-        Set<String> out = new LinkedHashSet<>();
-        for (int i = 0; i < patterns.length; i++) {
-            String pattern = patterns[i];
-            boolean exclude = pattern.startsWith("-") && pattern.length() > 1;
-            if (exclude && i == 0) {
-                out.addAll(held);
-            }
-            String match = exclude ? pattern.substring(1) : pattern;
-            for (String name : held) {
-                if (matches(match, name)) {
-                    if (exclude) {
-                        out.remove(name);
-                    } else {
-                        out.add(name);
-                    }
-                }
-            }
-        }
-        return new ArrayList<>(out);
+    /** How {@link #selected} reads the backing indices of the data streams a restore selects, from the snapshot. */
+    @FunctionalInterface
+    interface BackingIndices {
+        List<String> of(List<String> dataStreams) throws Exception;
     }
 
-    /** Whether {@code pattern} names {@code index}, or the data stream it backs ({@code .ds-<stream>-<generation>}). */
-    private static boolean matches(String pattern, String index) {
-        if (Regex.simpleMatch(pattern, index)) {
-            return true;
+    /**
+     * The indices of a snapshot (its {@code indices} and {@code dataStreams})
+     * that a restore of {@code patterns} with {@code options} brings back,
+     * selected the way the stock restore selects them, with the same calls:
+     * the data streams the patterns name are swapped for their
+     * {@code backing} indices, and the indices are then filtered by
+     * {@link IndexUtils#filterIndices}. Our own matcher once differed from
+     * stock's (a leading {@code +}, exclusions of a data stream's backing
+     * indices) and let an Infino-backed index through. Throws
+     * {@link IndexNotFoundException} where the stock restore does.
+     */
+    static List<String> selected(List<String> indices, List<String> dataStreams, BackingIndices backing, String[] patterns, IndicesOptions options)
+        throws Exception {
+        List<String> requested = new ArrayList<>(Arrays.asList(patterns));
+        List<String> streams = IndexUtils.filterIndices(dataStreams, patterns, DATA_STREAM_OPTIONS);
+        if (!streams.isEmpty()) {
+            requested.removeAll(streams);
+            requested.addAll(backing.of(streams));
         }
-        if (index.startsWith(BACKING_PREFIX) && index.lastIndexOf('-') > BACKING_PREFIX.length()) {
-            return Regex.simpleMatch(pattern, index.substring(BACKING_PREFIX.length(), index.lastIndexOf('-')));
-        }
-        return false;
+        return IndexUtils.filterIndices(indices, requested.toArray(new String[0]), options);
     }
 }
