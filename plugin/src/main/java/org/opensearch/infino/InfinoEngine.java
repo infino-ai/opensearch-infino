@@ -2622,13 +2622,21 @@ public class InfinoEngine extends InternalEngine {
     /**
      * The status a document an append did not take was turned away with,
      * when it tells the client to send it again: 429 when the hosted service
-     * turned it away for the account's request rate, 503 when the service or
-     * a gateway could not serve it (502, 503, 504). Null for a refusal of
-     * the document itself. Read off the reason here; #301 carries it on the
-     * failure itself ({@code PreparedFailure.status}).
+     * turned it away for the account's request rate or the engine had no
+     * room for it in the node's memory budget, 503 when the service or a
+     * gateway could not serve it (502, 503, 504). Null for a refusal of the
+     * document itself. The status the bridge sets on the failure
+     * ({@link InfinoNative.PreparedFailure#status}) when it has one, else
+     * read off the reason.
      */
     static RestStatus retryStatus(InfinoNative.PreparedFailure f) {
-        if (f.permanent() || f.reason() == null) {
+        if (f.permanent()) {
+            return null;
+        }
+        if (f.status() != null) {
+            return f.status();
+        }
+        if (f.reason() == null) {
             return null;
         }
         int at = f.reason().indexOf(SERVICE_STATUS_MARKER);
@@ -3232,7 +3240,7 @@ public class InfinoEngine extends InternalEngine {
         }
         if (again > 0) {
             log.warn(
-                "[infino] table {} did not take {} documents of a commit ({} turned away for the account's request rate); the next commit tries again: {}",
+                "[infino] table {} did not take {} documents of a commit ({} turned away for now, for the account's request rate or the node's memory budget); the next commit tries again: {}",
                 table,
                 again,
                 limited,

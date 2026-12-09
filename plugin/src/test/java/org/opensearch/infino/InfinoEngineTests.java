@@ -1491,7 +1491,8 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     /**
      * A document an append did not take tells the client to send it again
      * when the hosted service turned it away for the rate (429) or could not
-     * serve it (502, 503, 504); a refusal of the document does not.
+     * serve it (502, 503, 504), or the engine had no room for it in the
+     * node's memory budget (429); a refusal of the document does not.
      */
     public void testADocumentTurnedAwayForNowHasARetryStatus() {
         assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoEngine.retryStatus(failure(RATE_LIMITED, false)));
@@ -1499,6 +1500,18 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertNull(InfinoEngine.retryStatus(failure("append: server returned 400: update error: bad value", false)));
         assertNull("refused for what it carries", InfinoEngine.retryStatus(failure(RATE_LIMITED, true)));
         assertNull(InfinoEngine.retryStatus(failure("the table refused it", false)));
+        // The status the bridge sets wins over the reason's text: a memory-budget refusal carries no service status in its reason.
+        InfinoNative.PreparedFailure overBudget = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "during ingest, over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            false
+        );
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoEngine.retryStatus(overBudget));
     }
 
     /**
@@ -1581,7 +1594,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
 
     /** A document an append did not take, with {@code reason}. */
     private static InfinoNative.PreparedFailure failure(String reason, boolean permanent) {
-        return new InfinoNative.PreparedFailure(0, 0, reason, permanent, null, false);
+        return new InfinoNative.PreparedFailure(0, 0, reason, permanent, null, false, false, false);
     }
 
     /** A replay waiting for the hosted service stops once the engine closes. */

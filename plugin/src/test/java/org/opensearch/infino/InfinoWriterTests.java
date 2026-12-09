@@ -700,7 +700,9 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             "column `@timestamp` was added since the batch was typed",
             false,
             RestStatus.SERVICE_UNAVAILABLE,
-            true
+            true,
+            false,
+            false
         );
         InfinoNative.PreparedFailure limited = new InfinoNative.PreparedFailure(
             0,
@@ -708,6 +710,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             RATE_LIMITED,
             false,
             RestStatus.TOO_MANY_REQUESTS,
+            false,
+            false,
             false
         );
         assertNull(InfinoWriter.endedBy(Map.of("a", stale)));
@@ -715,6 +719,42 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         both.put("a", stale);
         both.put("b", limited);
         assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoWriter.endedBy(both));
+    }
+
+    /**
+     * A document the engine had no room for in the node's memory budget is
+     * a 429 the client sends again, named for the budget's setting and not
+     * for the hosted service's rate limit, and it ends nothing: the rest of
+     * the append went on, so the bulk's deletes are still sent.
+     */
+    public void testAMemoryBudgetRefusalIs429AndDoesNotEndTheAppend() {
+        InfinoNative.PreparedFailure overBudget = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "during ingest, over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            false
+        );
+        assertNull(InfinoWriter.endedBy(Map.of("a", overBudget)));
+        BulkItemResponse.Failure answered = InfinoWriter.notTaken("i", "a", overBudget);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, answered.getStatus());
+        assertTrue(answered.getMessage(), answered.getMessage().contains("infino.connection.memory_budget"));
+        assertFalse(answered.getMessage(), answered.getMessage().contains("request rate"));
+        // One that asks more than the budget's whole limit never passes: a 400, which the client does not send again.
+        InfinoNative.PreparedFailure tooBig = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "this document alone needs more memory than infino.connection.memory_budget allows; raise the setting to index it",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            true
+        );
+        assertEquals(RestStatus.BAD_REQUEST, InfinoWriter.notTaken("i", "a", tooBig).getStatus());
     }
 
     /**
@@ -819,6 +859,9 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(unavailable));
         assertTrue(((InfinoNative.InfinoException) unavailable).unavailable());
         assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(InfinoNative.deleteFailed("t", 2, -2)));
+        RuntimeException overBudget = InfinoNative.deleteFailed("t", 2, InfinoNative.DELETE_OVER_BUDGET);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(overBudget));
+        assertTrue(overBudget.getMessage(), overBudget.getMessage().contains("infino.connection.memory_budget"));
     }
 
     /** The bridge's reason for a document with a field its table's mapping does not hold yet. */

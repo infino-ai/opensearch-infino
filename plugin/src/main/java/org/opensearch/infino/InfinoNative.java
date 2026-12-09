@@ -1929,11 +1929,17 @@ public final class InfinoNative {
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
-     * try types it afresh. A document the bridge refused because its
-     * table's mapping does not hold one of its fields yet carries no status
-     * and is found by its reason ({@link #notMappedYet}).
+     * try types it afresh. {@code overBudget} marks a 429 for a document the
+     * engine had no room for in the node's memory budget
+     * ({@code infino.connection.memory_budget}): nothing of it was written,
+     * the rest of the write went on, and a later try may pass.
+     * {@code neverFits} marks one of those that asks more than the budget's
+     * whole limit, so no try passes until the setting is raised. A document
+     * the bridge refused because its table's mapping does not hold one of
+     * its fields yet carries no status and is found by its reason
+     * ({@link #notMappedYet}).
      */
-    public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema) {}
+    public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {}
 
     /**
      * How the bridge starts the reason it refuses a document with when the
@@ -2098,7 +2104,9 @@ public final class InfinoNative {
                     (String) f.get("reason"),
                     Boolean.TRUE.equals(f.get("permanent")),
                     f.get("status") instanceof Number n ? RestStatus.fromCode(n.intValue()) : null,
-                    Boolean.TRUE.equals(f.get("stale_schema"))
+                    Boolean.TRUE.equals(f.get("stale_schema")),
+                    Boolean.TRUE.equals(f.get("over_budget")),
+                    Boolean.TRUE.equals(f.get("never_fits"))
                 )
             );
         }
@@ -2158,11 +2166,14 @@ public final class InfinoNative {
     static final int DELETE_RATE_LIMITED = -3;
     /** What {@link #deleteOsids} returns for a delete the hosted service could not be reached for, or did not answer. */
     static final int DELETE_UNAVAILABLE = -4;
+    /** What {@link #deleteOsids} returns for a delete the engine had no room for in the node's memory budget. */
+    static final int DELETE_OVER_BUDGET = -5;
 
     /**
      * Why a delete of {@code ids} ids from {@code table} failed with the code
      * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
-     * again when the hosted service turned it away or did not answer, else
+     * again when the hosted service turned it away or did not answer, a 429
+     * when the engine had no room for it in the node's memory budget, else
      * an internal error.
      */
     public static RuntimeException deleteFailed(String table, int ids, int rc) {
@@ -2170,6 +2181,10 @@ public final class InfinoNative {
         return switch (rc) {
             case DELETE_RATE_LIMITED -> new InfinoException(
                 what + " was turned away for the account's request rate; try again later",
+                RestStatus.TOO_MANY_REQUESTS
+            );
+            case DELETE_OVER_BUDGET -> new InfinoException(
+                what + " found no room in the node's memory budget (infino.connection.memory_budget); try again later",
                 RestStatus.TOO_MANY_REQUESTS
             );
             case DELETE_UNAVAILABLE -> new InfinoException(
