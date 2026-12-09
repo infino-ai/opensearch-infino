@@ -485,6 +485,39 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * A query string's range on a date field, bracketed or a comparison, is
+     * read in its time_zone too, as stock reads it: so one string reads all
+     * its dates in one zone.
+     */
+    public void testAQueryStringRangeOnADateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").lt("2026-10-24").timeZone("America/New_York")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:<2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").lte("2026-10-25").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:[2026-10-24 TO 2026-10-25]").timeZone("+05:00")).where()
+        );
+        // With none set, UTC, and on a number field the zone changes nothing.
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("status").gte(500)).where(),
+            translate(QueryBuilders.queryStringQuery("status:>=500").timeZone("+05:00")).where()
+        );
+        assertNotEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+    }
+
     /** The sort on a field the table has no column for, asc, with {@code unmappedType} and {@code missing} (null for none). */
     private static InfinoSearch.SortSpec unmappedSort(String unmappedType, Object missing) {
         org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType(unmappedType);

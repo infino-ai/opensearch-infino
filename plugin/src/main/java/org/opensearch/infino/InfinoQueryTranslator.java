@@ -5235,6 +5235,10 @@ final class InfinoQueryTranslator {
             if (r.to() != null) {
                 rb.to(r.to(), r.includeTo());
             }
+            if (fieldZone != null && c.element().isTimestamp()) {
+                // As stock: a range on a date field is read in the query string's time_zone, as its day word is.
+                rb.timeZone(fieldZone.getId());
+            }
             return range(rb);
         }
         return null;

@@ -393,3 +393,88 @@ teardown:
   - match: { hits.hits.1._source.k: morning }
   - match: { hits.hits.2._source.k: last }
   - match: { hits.hits.3._source.k: next }
+
+---
+"A query string range on a date field is read in its time zone":
+  # As its day word is: one string reads all its dates in one zone.
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"query_string": {"query": "@timestamp:>=2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
+  - match: { hits.hits.4._source.k: "last" }
+  - match: { hits.hits.5._source.k: "next" }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"query_string": {"query": "@timestamp:>=2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
+  - match: { hits.hits.4._source.k: "last" }
+  - match: { hits.hits.5._source.k: "next" }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"query_string": {"query": "@timestamp:>=2024-03-03", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 6 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
+  - match: { hits.hits.4._source.k: "last" }
+  - match: { hits.hits.5._source.k: "next" }
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"query_string": {"query": "@timestamp:<2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"query_string": {"query": "@timestamp:<2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"query_string": {"query": "@timestamp:<2024-03-03", "time_zone": "America/New_York"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - do:
+      search:
+        index: dt_luc
+        body: {"query": {"query_string": {"query": "@timestamp:[2024-03-03 TO 2024-03-03]", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
+  - do:
+      search:
+        index: dt_px
+        body: {"query": {"query_string": {"query": "@timestamp:[2024-03-03 TO 2024-03-03]", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
+  - do:
+      search:
+        index: dt_def
+        body: {"query": {"query_string": {"query": "@timestamp:[2024-03-03 TO 2024-03-03]", "time_zone": "+05:00"}}, "sort": [{"@timestamp": "asc"}], "_source": ["k"], "size": 10}
+  - length: { hits.hits: 4 }
+  - match: { hits.hits.0._source.k: "before" }
+  - match: { hits.hits.1._source.k: "midnight" }
+  - match: { hits.hits.2._source.k: "exact" }
+  - match: { hits.hits.3._source.k: "morning" }
