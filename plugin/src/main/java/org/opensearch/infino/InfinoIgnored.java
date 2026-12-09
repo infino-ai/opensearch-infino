@@ -147,10 +147,20 @@ final class InfinoIgnored {
      * in a field that does not ignore one.
      */
     static List<String> parse(MapperService mappers, String index, String id, String source, String routing) {
+        return of(parsed(mappers, index, id, source, routing));
+    }
+
+    /**
+     * {@code source} (JSON) parsed as the shard would parse it, for
+     * {@link #of} and for the values the mapper read
+     * ({@link InfinoMappedValues#ofIgnored}) from the same pass; null when
+     * {@code mappers} is null. Throws as {@link #parse} does.
+     */
+    static ParsedDocument parsed(MapperService mappers, String index, String id, String source, String routing) {
         if (mappers == null || source == null) {
-            return List.of();
+            return null;
         }
         DocumentMapper mapper = mappers.documentMapperWithAutoCreate().getDocumentMapper();
-        return of(mapper.parse(new SourceToParse(index, id, new BytesArray(source), MediaTypeRegistry.JSON, routing)));
+        return mapper.parse(new SourceToParse(index, id, new BytesArray(source), MediaTypeRegistry.JSON, routing));
     }
 }

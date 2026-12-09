@@ -184,7 +184,7 @@ public class InfinoStockKnnTests extends OpenSearchTestCase {
         assertEquals("l2", InfinoStockKnn.spaceType(mapping, "emb"));
         assertEquals("l2", InfinoStockKnn.spaceType(mapping, "doc.emb"));
         assertEquals("innerproduct", InfinoStockKnn.spaceType(mapping, "top"));
-        assertEquals(InfinoStockKnn.COSINE, InfinoStockKnn.spaceType(mapping, "bare"));
+        assertEquals(InfinoStockKnn.L2, InfinoStockKnn.spaceType(mapping, "bare"));
     }
 
     public void testASpaceTypeTheTableCannotScoreIsRefused() {

@@ -916,6 +916,120 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A phrase on a text field some documents give several values (a list
+     * column beside its own) holds within one value, as stock keeps a gap of
+     * positions between two: the index finds the candidates, and a document
+     * with several values is kept only where one of them holds the words in
+     * order. A field no document gives several values reads as before.
+     */
+    public void testAPhraseOnAFieldOfSeveralValuesHoldsWithinOneValue() {
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), cols, TABLE, NOW);
+        assertNotNull(t.principal());
+        assertTrue(t.where(), t.where().contains("\"message[]\" IS NULL OR osid IN (SELECT list_rows.list_id FROM "));
+        assertTrue(t.where(), t.where().contains("regexp_like(list_rows.list_value, "));
+        String alone = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), columns(), TABLE, NOW).where();
+        assertFalse(alone, alone.contains("regexp_like"));
+        // One word is no phrase across values.
+        String one = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk"), cols, TABLE, NOW).where();
+        assertFalse(one, one.contains("regexp_like"));
+        // The same through a query string's quoted field term.
+        String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
+        assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
+        // A phrase among other clauses: each clause read as its own predicate, the phrase held
+        // within one value; served sorted by a field, refused when read by its score.
+        for (String query : List.of("\"disk full\" OR error", "+\"disk full\" +error", "\"disk full\" -error")) {
+            Translation mixed = InfinoQueryTranslator.translate(
+                QueryBuilders.queryStringQuery(query).defaultField("message"),
+                cols,
+                TABLE,
+                NOW,
+                InfinoQueryTranslatorTests::aRowMatches
+            );
+            assertTrue(mixed.where(), mixed.where().contains("regexp_like(list_rows.list_value, "));
+            String refused = mixed.scoring().refused();
+            assertTrue(query + ": " + refused, refused != null && refused.contains("holds a phrase among other clauses"));
+            assertTrue(refused, refused.startsWith("[infino] query_string ["));
+        }
+        // A simple_query_string is refused under its own name.
+        String simple = InfinoQueryTranslator.translate(
+            QueryBuilders.simpleQueryStringQuery("\"disk full\" | error").field("message"),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        ).scoring().refused();
+        assertTrue(simple, simple != null && simple.startsWith("[infino] simple_query_string [\"disk full\" | error]"));
+        // Required clauses under AND are one ranked clause: served whether sorted or scored.
+        Translation required = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" error").defaultField("message").defaultOperator(Operator.AND),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertTrue(required.where(), required.where().contains("regexp_like(list_rows.list_value, "));
+        assertNull(required.scoring().refused());
+        // A field no document gives several values composes one engine query, as before.
+        Translation composed = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"),
+            columns(),
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertFalse(composed.where(), composed.where().contains("regexp_like"));
+        assertNull(composed.scoring().refused());
+        // A word the exact pattern cannot read as Lucene does is served, held within one value by the loose pattern.
+        for (String text : List.of("café full", "東京")) {
+            String loose = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", text), cols, TABLE, NOW).where();
+            assertTrue(loose, loose.contains("regexp_like(list_rows.list_value, ") && loose.contains("(?i)"));
+        }
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseLooselyInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testTheLoosePatternOfAPhraseWithinOneValue() {
+        Pattern cafe = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(List.of("café", "crème")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(cafe.matcher("café crème").find());
+        assertTrue(cafe.matcher("un CAFÉ, CRÈME glacée").find());
+        assertFalse(cafe.matcher("café au crème").find());
+        assertFalse(cafe.matcher("crème café").find());
+        // Chinese letters are words of their own, with no space between them.
+        Pattern tokyo = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(InfinoQueryTranslator.standardWords("東京")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(tokyo.matcher("東京都").find());
+        assertFalse(tokyo.matcher("東 大 京").find());
+        assertFalse(tokyo.matcher("京都").find());
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testThePatternOfAPhraseWithinOneValue() {
+        // Java names the emoji property otherwise than the engine's regex does.
+        Pattern standard = Pattern.compile(
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(standard.matcher("the Brown  Fox!").find());
+        assertTrue(standard.matcher("brown fox").find());
+        assertTrue(standard.matcher("brown fox.10").find());
+        assertFalse(standard.matcher("brown foxes").find());
+        assertFalse(standard.matcher("brown fox.trot").find());
+        assertFalse(standard.matcher("brownfox").find());
+        assertFalse(standard.matcher("abrown fox").find());
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        assertTrue(pattern.matcher("www.Google.com").find());
+        assertTrue(pattern.matcher("google--com:443").find());
+        assertFalse(pattern.matcher("google.community").find());
+        assertFalse(pattern.matcher("xgoogle.com").find());
+    }
+
+    /**
      * A query_string atom on a keyword field reads the field's list column as
      * the query DSL does: a document that gave the field several values holds
      * them there, its own column null, so "has a value", a wildcard and a

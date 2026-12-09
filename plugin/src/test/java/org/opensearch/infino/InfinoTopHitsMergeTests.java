@@ -43,6 +43,7 @@ public class InfinoTopHitsMergeTests extends OpenSearchTestCase {
             List.of(),
             Map.of(),
             null,
+            InfinoSearch.CopyTargets.NONE,
             rows,
             rows.size(),
             null
