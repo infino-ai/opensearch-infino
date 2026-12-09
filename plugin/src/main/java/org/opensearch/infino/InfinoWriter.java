@@ -747,9 +747,12 @@ public final class InfinoWriter {
                     log.debug("[infino] {} bulks to {} were not written: the primary moved to another node", staged.size(), table);
                     retry = RestStatus.SERVICE_UNAVAILABLE;
                 } else if (noteFenced(batch, e)) {
-                    // Another node writes the table now: nothing of these bulks was
-                    // committed, and each write is answered 503 for the client to
-                    // send again, to the node that writes the table now.
+                    // Another node writes the table now: each write is answered 503
+                    // for the client to send again, to the node that writes the table
+                    // now. Their new documents were not committed, but the replace of
+                    // ids that already exist can land before the takeover and the
+                    // append after it be refused; a retried index op then writes those
+                    // documents again, as after an index op that timed out.
                     log.warn("[infino] {} bulks to {} were refused: another node has taken over the table's writes", staged.size(), table, e);
                     retry = RestStatus.SERVICE_UNAVAILABLE;
                 } else {
