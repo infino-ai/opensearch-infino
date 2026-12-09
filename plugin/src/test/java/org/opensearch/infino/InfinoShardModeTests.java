@@ -157,7 +157,8 @@ public class InfinoShardModeTests extends OpenSearchTestCase {
     /** A node may still create its new indices in shard mode, with {@code infino.index.mode: shard}. */
     public void testANodeAskedForShardModeCreatesNewIndicesInShardMode() {
         Settings node = Settings.builder().put(InfinoPlugin.INFINO_INDEX_MODE.getKey(), InfinoPlugin.MODE_SHARD).build();
-        assertEquals(InfinoPlugin.MODE_SHARD, stamped(node, Settings.EMPTY).get(InfinoPlugin.INFINO_MODE.getKey()));
+        // Stamped under shard mode's former name, which a node of an earlier release reads too.
+        assertEquals(InfinoPlugin.MODE_SHARD_FORMER_NAME, stamped(node, Settings.EMPTY).get(InfinoPlugin.INFINO_MODE.getKey()));
         assertTrue(InfinoPlugin.inShardMode(created(node, Settings.EMPTY)));
         // An index's own setting still wins.
         Settings proxy = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY).build();
