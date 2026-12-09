@@ -57,6 +57,12 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final TimeValue WAIT_IN_TESTS = TimeValue.timeValueMillis(300);
     /** How long a test waits for something it expects to happen. */
     private static final long BUSY_SECONDS = 10;
+    /** The token of this node's storage. */
+    private static final String OWN_TOKEN = "mine";
+    /** Where this node's storage is. */
+    private static final String OWN_STORAGE = "file:///data/infino";
+    /** The cluster's token, when this node does not see the cluster's storage. */
+    private static final String CLUSTER_TOKEN = "theirs";
 
     private ThreadPool threadPool;
     private ClusterService clusterService;
@@ -83,6 +89,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         InfinoRestoreGateActionFilter.waitForRead(InfinoRestoreGateActionFilter.WAIT_FOR_READ);
         InfinoRegistry.creator(null);
         InfinoRegistry.unrestore();
+        InfinoStorageIdentity.reset();
         InfinoServices.bind(null, null);
         InfinoNative.useLib(null);
         clusterService.close();
@@ -152,6 +159,34 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         bridge.failing = false;
         // Read again after the first retry delay.
         assertBusy(() -> assertTrue(create(new CreateIndexRequest(OTHER)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * The elected manager does not see the cluster's storage, so its read of
+     * the registry is refused, and will be until an administrator fixes its
+     * storage: a create does not wait for that read, or no index could be
+     * created on such a cluster. Once the storage is fixed, creates wait for
+     * the read again, and the restore holds back the registry's names.
+     */
+    public void testAManagerThatDoesNotSeeTheClustersStorageLetsCreatesOnUntilItIsFixed() throws Exception {
+        InfinoRestoreGateActionFilter.waitForRead(TimeValue.timeValueSeconds(BUSY_SECONDS));
+        bridge.rows.put(INDEX, registeredRow());
+        InfinoStorageIdentity.Seen mine = new InfinoStorageIdentity.Seen(OWN_TOKEN, OWN_STORAGE);
+        InfinoStorageIdentity.assume(mine, CLUSTER_TOKEN);
+        InfinoRegistry.rebuild(clusterService.state());
+
+        // The read was refused before this create came; the create is not held for the next one.
+        Answer answer = createAsync(new CreateIndexRequest(OTHER));
+        assertTrue("a create goes on without the registry read", answer.proceeded);
+        assertTrue("the refused read restores nothing", restoreCreates.isEmpty());
+
+        // The storage is fixed: the next read of the registry (a retry) restores, and a create waits for it.
+        InfinoStorageIdentity.assume(mine, OWN_TOKEN);
+        Answer registered = createAsync(new CreateIndexRequest(INDEX));
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertBusy(() -> assertTrue(registered.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertFalse(registered.proceeded);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(registered.failure));
     }
 
     public void testAnIndexTheRestoreCouldNotCreateIsRefusedWith400() throws Exception {

@@ -750,7 +750,12 @@ final class InfinoRegistry {
         }, e -> {
             int failed = failedBefore + 1;
             TimeValue delay = retryDelay(failed);
-            log.warn("[infino] the registry could not be read; the indices are not rebuilt and index creation waits; reading it again in {}", delay, e);
+            log.warn(
+                "[infino] the registry could not be read; the indices are not rebuilt and index creation {}; reading it again in {}",
+                InfinoStorageIdentity.unshared() ? "goes on, as this node does not see the cluster's storage" : "waits",
+                delay,
+                e
+            );
             ThreadPool threadPool = InfinoServices.threadPool();
             ClusterService clusterService = InfinoServices.clusterService();
             if (threadPool == null || clusterService == null) {
@@ -772,7 +777,10 @@ final class InfinoRegistry {
     enum Admission {
         /** Create it: the restore has nothing to say against it. */
         PASS,
-        /** Wait: this node has not read the registry yet, so it cannot tell whether the name is the registry's. */
+        /**
+         * Wait: this node has not read the registry yet, so it cannot tell whether the name is the registry's.
+         * Never while this node does not see the cluster's storage, which it cannot read the registry from.
+         */
         WAIT,
         /** Refuse it for now (503): the restore under way is about to create an index or alias of that name. */
         RESTORING,
@@ -791,7 +799,11 @@ final class InfinoRegistry {
             return Admission.PASS;
         }
         if (!restoreRead.get()) {
-            return Admission.WAIT;
+            // A manager that does not see the cluster's storage cannot read the registry until an
+            // administrator fixes its storage: to hold creates until then would refuse every one. They go
+            // on, and the storage checks answer them (an index's copies go only to nodes that see the
+            // cluster's storage). Once the storage is fixed, creates wait for the read again.
+            return InfinoStorageIdentity.unshared() ? Admission.PASS : Admission.WAIT;
         }
         String name = request.index();
         if (restoring.containsKey(name)) {

@@ -38,7 +38,10 @@ import java.util.function.Supplier;
  * an update) runs on the elected manager, and is judged there:
  * <ul>
  *   <li>before the manager has read the registry, it waits for that read, at
- *       most {@link #WAIT_FOR_READ}, then is answered 503;</li>
+ *       most {@link #WAIT_FOR_READ}, then is answered 503; but a manager that
+ *       does not see the cluster's storage cannot read the registry until an
+ *       administrator fixes it, so there the create goes on, and the storage
+ *       checks answer it;</li>
  *   <li>for a name the restore under way is about to create (an index or one
  *       of its aliases), it is answered 503 with a {@code Retry-After}
  *       header, as OpenSearch answers a request the cluster's state is not
