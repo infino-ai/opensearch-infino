@@ -772,7 +772,8 @@ public class InfinoEngine extends InternalEngine {
     /**
      * When a table's next commit may call, after the hosted service turned
      * commits away for the account's request rate (or, in
-     * {@link #budgetPause}, the memory budget had no room for one): each
+     * {@link #budgetPause}, the memory budget had no room for a commit that
+     * then took none of its writes): each
      * commit turned away in a row doubles the pause, from
      * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
      * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, and the pause taken is a random
@@ -1007,9 +1008,10 @@ public class InfinoEngine extends InternalEngine {
     /** When the next commit may call the hosted service, after a rate limit. */
     private final RateLimit rateLimit = new RateLimit();
     /**
-     * Commits held back, as {@link #rateLimit} does, after the node's memory
-     * budget had no room for one ({@link #forRoom}): each try would convert
-     * its rows and be refused again while the budget is full.
+     * Commits held back, as {@link #rateLimit} does, after a commit the
+     * node's memory budget had no room for took none of its writes
+     * ({@link #pausesForRoom}): each try would convert its rows and be
+     * refused again while the budget is full.
      */
     private final RateLimit budgetPause = new RateLimit();
     /** Whether the shard's checkpoints could not be read, already logged. */
@@ -2627,9 +2629,9 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * Whether the node's memory budget had no room for a document beside
-     * what else the engine held, which pauses the next commits
-     * ({@link #budgetPause}); not one that can never fit, which no pause
-     * lets in.
+     * what else the engine held, which pauses the next commits when the
+     * commit took none of its writes ({@link #pausesForRoom}); not one that
+     * can never fit, which no pause lets in.
      */
     static boolean forRoom(InfinoNative.PreparedFailure f) {
         return f.overBudget() && f.neverFits() == false;
@@ -2638,9 +2640,10 @@ public class InfinoEngine extends InternalEngine {
     /**
      * Whether a commit of {@code sent} pauses the next ones for room: only
      * when the budget had no room and it took none of its writes, which is
-     * then a stall a replay is held for ({@link Stalls#hold}). One that took
-     * some goes on committing, so a replay is never left unheld while its
-     * commits wait.
+     * then a stall a replay is held for ({@link Stalls#hold}) once enough
+     * come in a row. One that took some goes on committing. A replay is not
+     * held during the first pause, since a paused commit makes no call and
+     * notes no stall, as with the hosted service's rate pause.
      */
     static boolean pausesForRoom(Batch sent, Written w) {
         return w.noRoom() && tookNone(sent, w.retry());
