@@ -7,26 +7,26 @@
   # Lucene and the scores agree.
   - do:
       indices.create:
-        index: sm_luc
+        index: sr_luc
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
   - do:
       indices.create:
-        index: sm_proxy
+        index: sr_proxy
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
   - do:
       indices.create:
-        index: sm_default
+        index: sr_default
         body:
           settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
   - do:
       bulk:
         refresh: true
-        index: sm_luc
+        index: sr_luc
         body:
           - index: { _id: "d01" }
           - {"message": "disk error", "title": "disk"}
@@ -52,7 +52,7 @@
   - do:
       bulk:
         refresh: true
-        index: sm_proxy
+        index: sr_proxy
         body:
           - index: { _id: "d01" }
           - {"message": "disk error", "title": "disk"}
@@ -78,7 +78,7 @@
   - do:
       bulk:
         refresh: true
-        index: sm_default
+        index: sr_default
         body:
           - index: { _id: "d01" }
           - {"message": "disk error", "title": "disk"}
@@ -104,7 +104,7 @@
   # Two should matches on one field: d01 has both words, d05 two disks and an error, d09 a lone disk.
   - do:
       search:
-        index: sm_luc
+        index: sr_luc
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -124,7 +124,7 @@
   - lt: { hits.hits.4._score: 0.3621 }
   - do:
       search:
-        index: sm_proxy
+        index: sr_proxy
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -144,7 +144,7 @@
   - lt: { hits.hits.4._score: 0.3621 }
   - do:
       search:
-        index: sm_default
+        index: sr_default
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -165,7 +165,7 @@
   # The same with minimum_should_match 1 ranks the same.
   - do:
       search:
-        index: sm_luc
+        index: sr_luc
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -185,7 +185,7 @@
   - lt: { hits.hits.4._score: 0.3621 }
   - do:
       search:
-        index: sm_proxy
+        index: sr_proxy
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -205,7 +205,7 @@
   - lt: { hits.hits.4._score: 0.3621 }
   - do:
       search:
-        index: sm_default
+        index: sr_default
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
   - match: { hits.total.value: 8 }
   - match: { hits.hits.0._id: "d01" }
@@ -226,7 +226,7 @@
   # One word on two fields: d02 has it in both, d03 only in a short title.
   - do:
       search:
-        index: sm_luc
+        index: sr_luc
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 9 }
   - match: { hits.hits.0._id: "d02" }
@@ -237,7 +237,7 @@
   - lt: { hits.hits.1._score: 0.4370 }
   - do:
       search:
-        index: sm_proxy
+        index: sr_proxy
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 9 }
   - match: { hits.hits.0._id: "d02" }
@@ -248,7 +248,7 @@
   - lt: { hits.hits.1._score: 0.4370 }
   - do:
       search:
-        index: sm_default
+        index: sr_default
         body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
   - match: { hits.total.value: 9 }
   - match: { hits.hits.0._id: "d02" }
