@@ -689,33 +689,33 @@ teardown:
         index: su_luc_o
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
   - do:
       indices.create:
         index: su_px_o
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
   - do:
       indices.create:
         index: su_def_o
         body:
           settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, off: { type: object, enabled: false } } }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
   - do:
       bulk:
         refresh: true
         body:
           - { index: { _index: su_luc_o, _id: o1 } }
-          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
           - { index: { _index: su_luc_o, _id: o2 } }
           - { n: 2, obj: { a: w } }
           - { index: { _index: su_px_o, _id: o1 } }
-          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
           - { index: { _index: su_px_o, _id: o2 } }
           - { n: 2, obj: { a: w } }
           - { index: { _index: su_def_o, _id: o1 } }
-          - { n: 1, obj: { a: x }, nst: [ { b: y } ], off: { z: 1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
           - { index: { _index: su_def_o, _id: o2 } }
           - { n: 2, obj: { a: w } }
   - do:
@@ -737,7 +737,7 @@ teardown:
   - do:
       search:
         index: su_luc_o
-        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - match: { hits.hits.0.sort.0: 2147483647 }
@@ -745,7 +745,7 @@ teardown:
   - do:
       search:
         index: su_luc_o
-        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - is_false: hits.hits.0.sort.0
@@ -753,7 +753,7 @@ teardown:
   - do:
       search:
         index: su_luc_o
-        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
   - length: { aggregations.t.buckets: 0 }
   - length: { aggregations.m.buckets: 1 }
   - match: { aggregations.m.buckets.0.key: none }
@@ -778,7 +778,7 @@ teardown:
   - do:
       search:
         index: su_px_o
-        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - match: { hits.hits.0.sort.0: 2147483647 }
@@ -786,7 +786,7 @@ teardown:
   - do:
       search:
         index: su_px_o
-        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - is_false: hits.hits.0.sort.0
@@ -794,7 +794,7 @@ teardown:
   - do:
       search:
         index: su_px_o
-        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
   - length: { aggregations.t.buckets: 0 }
   - length: { aggregations.m.buckets: 1 }
   - match: { aggregations.m.buckets.0.key: none }
@@ -819,7 +819,7 @@ teardown:
   - do:
       search:
         index: su_def_o
-        body: { sort: [ { off: { unmapped_type: boolean } }, { n: asc } ] }
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - match: { hits.hits.0.sort.0: 2147483647 }
@@ -827,7 +827,7 @@ teardown:
   - do:
       search:
         index: su_def_o
-        body: { sort: [ { off.z: { unmapped_type: keyword } }, { n: asc } ] }
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: o1 }
   - is_false: hits.hits.0.sort.0
@@ -835,7 +835,7 @@ teardown:
   - do:
       search:
         index: su_def_o
-        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: off } } } }
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
   - length: { aggregations.t.buckets: 0 }
   - length: { aggregations.m.buckets: 1 }
   - match: { aggregations.m.buckets.0.key: none }
