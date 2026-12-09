@@ -195,6 +195,57 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A delete of a deleted index's row that the service turns away (its
+     * request rate) returns a code rather than throwing. It is logged and
+     * tried again until the row is gone: a row left behind would bring the
+     * index back at the next boot or change of manager.
+     */
+    public void testARemovalTheServiceTurnsAwayIsLoggedAndTriedAgain() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(InfinoRegistry.class))) {
+            bind(clusterService, threadPool, bridge);
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "the turned-away removal",
+                    InfinoRegistry.class.getName(),
+                    Level.WARN,
+                    "[infino] index turned_away could not be removed from the registry (1 tries); trying again in *"
+                )
+            );
+            bridge.deleteRc = InfinoNative.DELETE_RATE_LIMITED;
+            InfinoRegistry.forget("turned_away");
+            appender.assertAllExpectationsMatched();
+            bridge.deleteRc = 0;
+            assertBusy(() -> assertEquals(2, bridge.deletedIds.size()), 10, TimeUnit.SECONDS);
+            // Removed: no further try.
+            Thread.sleep(NO_REMOVAL_WAIT_MILLIS);
+            assertEquals(List.of(List.of("turned_away"), List.of("turned_away")), bridge.deletedIds);
+        } finally {
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    /** A retry of a failed removal leaves the row of an index created again under the name meanwhile. */
+    public void testARetriedRemovalLeavesTheRowOfAnIndexCreatedAgainUnderTheName() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            bind(clusterService, threadPool, bridge);
+            bridge.deleteRc = InfinoNative.DELETE_UNAVAILABLE;
+            InfinoRegistry.forget("reborn");
+            bridge.deleteRc = 0;
+            ClusterServiceUtils.setState(clusterService, withIndices(clusterService.state(), index("reborn", "reborn-new-uuid", 1)));
+            Thread.sleep(InfinoRegistry.retryDelay(1).millis() + NO_REMOVAL_WAIT_MILLIS);
+            assertEquals(List.of(List.of("reborn")), bridge.deletedIds);
+        } finally {
+            unbind(clusterService, threadPool);
+        }
+    }
+
     public void testANodeThatLosesTheElectionMidDrainWritesNoFurtherRow() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
@@ -764,12 +815,15 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
      * A bridge that answers the registry's calls, failing each write while
      * {@link #failing}, and keeps the source of every row it appends. Its
      * table is read only once a declaration of it has succeeded; each
-     * declaration fails while {@link #declareFailing}. It counts as held the
+     * declaration fails while {@link #declareFailing}. Each delete returns
+     * {@link #deleteRc}. It counts as held the
      * rows {@link #held} names, and refuses a row whose id {@link #refused} names.
      */
     private static final class StubBridge implements InvocationHandler {
         volatile boolean failing;
         volatile boolean declareFailing;
+        /** What each delete returns: 0 for done, else the bridge's code for why not. */
+        volatile int deleteRc;
         final AtomicInteger declarations = new AtomicInteger();
         private volatile boolean declared;
         volatile Runnable onAppend = () -> {};
@@ -866,7 +920,7 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
                 }
                 case "infino_delete_osids":
                     deletedIds.add(List.of((String[]) args[2]).subList(0, (int) args[3]));
-                    return 0;
+                    return deleteRc;
                 default:
                     return null; // the frees
             }
