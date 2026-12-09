@@ -2362,8 +2362,8 @@ public final class InfinoNative {
     /**
      * The documents of these ids, by id, in one statement, narrowed by
      * {@code where} (null for none): an id the table does not hold, or the
-     * predicate drops, is absent. The table has no index on ids, so this
-     * scans the id column, as {@link #prefetchSources} does.
+     * predicate drops, is absent. The engine looks the {@code IN} list up
+     * through the id column's term index, as {@link #prefetchSources} does.
      */
     public static Map<String, Doc> docs(String name, Collection<String> osids, String where) {
         return docs(name, osids, where, false);
@@ -2723,10 +2723,11 @@ public final class InfinoNative {
 
     /**
      * Sources for one page of ids in one statement, kept for the fetch phase
-     * that follows the query phase. The table has no index on ids, so this
-     * scans the id column; the SQL hit paths carry the source in the hit
-     * statement instead and call {@link #keepSources}. Used by the vector
-     * paths, whose entry points return ids and scores only.
+     * that follows the query phase. The engine looks the {@code IN} list
+     * up through the id column's term index; the SQL hit paths carry the
+     * source in the hit statement instead and call {@link #keepSources}.
+     * Used by the vector paths, whose entry points return ids and scores
+     * only.
      */
     public static void prefetchSources(String name, List<String> osids) {
         if (osids.isEmpty()) {
