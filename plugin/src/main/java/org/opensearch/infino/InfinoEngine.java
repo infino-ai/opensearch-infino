@@ -2584,10 +2584,12 @@ public class InfinoEngine extends InternalEngine {
             }
             Batch retry = null;
             String unavailable = null;
+            String neverFits = null;
             try {
                 Written w = commit(b);
                 retry = w.retry();
                 unavailable = w.unavailable();
+                neverFits = w.neverFits();
             } catch (RuntimeException e) {
                 stalls.noteStall(unanswered(e), "the commit failed: " + e.getMessage());
                 throw e;
@@ -2601,7 +2603,7 @@ public class InfinoEngine extends InternalEngine {
                     }
                 }
             }
-            noteCommit(stalls, b, retry, unavailable);
+            noteCommit(stalls, b, retry, unavailable, neverFits);
             // Every write through `through` is in the table now, but for those
             // to retry and those a later take carries, which wait in the batch.
             long covered = through;
@@ -2634,18 +2636,31 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * Whether a commit of {@code sent} pauses the next ones for room: only
+     * when the budget had no room and it took none of its writes, which is
+     * then a stall a replay is held for ({@link Stalls#hold}). One that took
+     * some goes on committing, so a replay is never left unheld while its
+     * commits wait.
+     */
+    static boolean pausesForRoom(Batch sent, Written w) {
+        return w.noRoom() && tookNone(sent, w.retry());
+    }
+
+    /**
      * Note what a commit of {@code sent} did in {@code stalls}: a stall when
      * it took none of its writes ({@link #tookNone}), one that passes when
      * it was turned away for now or not answered ({@code unavailable}, the
      * reason {@link #write} gives, else null), and progress when it took any.
+     * A stall that is a document that can never fit the memory budget
+     * ({@code neverFits}, else null) names the setting.
      */
-    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable) {
+    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable, String neverFits) {
         if (!tookNone(sent, retry)) {
             stalls.noteProgress();
         } else if (unavailable != null) {
             stalls.noteStall(true, "it was turned away for now or not answered: " + unavailable);
         } else {
-            stalls.noteStall(false, "the table took none of the " + sent.entries.size() + " ids it was sent");
+            stalls.noteStall(false, neverFits != null ? neverFits : "the table took none of the " + sent.entries.size() + " ids it was sent");
         }
     }
 
@@ -2937,7 +2952,7 @@ public class InfinoEngine extends InternalEngine {
         );
         long now = System.nanoTime();
         rateLimit.after(w.rateLimited(), now);
-        budgetPause.after(w.noRoom(), now);
+        budgetPause.after(pausesForRoom(b, w), now);
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
             // misses its writes. A batch returned whole goes back to wait, as it is.
@@ -3017,10 +3032,11 @@ public class InfinoEngine extends InternalEngine {
      * What {@link #write} did: the writes to retry, the ids it wrote or
      * deleted, how many of each, whether the hosted service turned any call
      * away for the account's request rate, and whether the node's memory
-     * budget had no room for any; and, when the commit was turned away for
-     * now or not answered, why (null otherwise).
+     * budget had no room for any; when the commit was turned away for now
+     * or not answered, why; and when a document can never fit the budget,
+     * that (null otherwise, each).
      */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable) {}
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable, String neverFits) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -3090,6 +3106,7 @@ public class InfinoEngine extends InternalEngine {
         Batch retry = new Batch();
         boolean rateLimited = false;
         boolean noRoom = false;
+        String neverFits = null;
         // Whether the lookup answered: then `replaced` says which looked-up ids hold a row.
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
@@ -3139,6 +3156,9 @@ public class InfinoEngine extends InternalEngine {
                 for (InfinoNative.PreparedFailure f : result.failed()) {
                     rateLimited |= forTheRate(f);
                     noRoom |= forRoom(f);
+                    if (f.neverFits() && neverFits == null) {
+                        neverFits = "a document cannot be written until [" + InfinoPlugin.MEMORY_BUDGET_KEY + "] is raised: " + f.reason();
+                    }
                 }
                 // Every document it did not take was turned away for the moment (a 429 for the
                 // account's request rate, say): the service did not take the commit, as when it
@@ -3183,7 +3203,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable);
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable, neverFits);
     }
 
     /**

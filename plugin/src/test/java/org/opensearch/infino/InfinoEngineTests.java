@@ -552,6 +552,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             batch.add("old", InfinoEngine.Base.PRESENT, new InfinoEngine.Version(1, true, "{\"n\":1}", null, -1, null));
             InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
             assertTrue(written.noRoom());
+            assertTrue("it took none, so the next commits pause", InfinoEngine.pausesForRoom(batch, written));
             assertFalse(written.rateLimited());
             assertNotNull(written.unavailable());
             assertEquals(Set.of("new", "old"), written.retry().entries.keySet());
@@ -560,6 +561,69 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         } finally {
             InfinoNative.useLib(null);
         }
+    }
+
+    /**
+     * A commit that took some of its writes while the budget had no room for
+     * others does not pause the next ones: a replay is held only for
+     * commits that take none, so a paused one would leave it unheld.
+     */
+    public void testACommitThatTookSomeDoesNotPauseForRoom() {
+        String each = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":1,\"reason\":\"over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true}]}";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+            case "infino_sql_latest" -> throw new AssertionError("a write whose base is known was looked up");
+            case "infino_append_prepared" -> string(each);
+            case "infino_check_doc" -> throw new AssertionError("a document turned away for room was checked");
+            default -> null;
+        }));
+        try {
+            InfinoEngine.Batch batch = new InfinoEngine.Batch();
+            batch.add("a", InfinoEngine.Base.ABSENT, new InfinoEngine.Version(0, true, "{\"n\":0}", null, -1, null));
+            batch.add("b", InfinoEngine.Base.ABSENT, new InfinoEngine.Version(1, true, "{\"n\":1}", null, -1, null));
+            InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+            assertTrue(written.noRoom());
+            assertEquals(Set.of("b"), written.retry().entries.keySet());
+            assertFalse(InfinoEngine.pausesForRoom(batch, written));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A replay that stops at a document that can never fit says which
+     * setting to raise: it is what a failed recovery shows.
+     */
+    public void testAReplayStoppedByADocumentThatCanNeverFitNamesTheSetting() {
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(() -> 0L, nanos -> fail("an answered stall waited"));
+        InfinoEngine.Batch sent = new InfinoEngine.Batch();
+        sent.add("big", InfinoEngine.Base.ABSENT, write(0, "{}"));
+        String why = "a document cannot be written until [" + InfinoPlugin.MEMORY_BUDGET_KEY + "] is raised: alone over budget";
+        InfinoEngine.noteCommit(stalls, sent, sent, null, why);
+        InfinoEngine.noteCommit(stalls, sent, sent, null, why);
+        InfinoEngine.Replay replay = new InfinoEngine.Replay() {
+            @Override
+            public String name() {
+                return "a test replay";
+            }
+
+            @Override
+            public String backlog() {
+                return "many writes";
+            }
+
+            @Override
+            public void commit() {
+                fail("an answered stall tried again");
+            }
+
+            @Override
+            public boolean closing() {
+                return false;
+            }
+        };
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> stalls.hold(replay));
+        assertTrue(e.getMessage(), e.getMessage().contains(InfinoPlugin.MEMORY_BUDGET_KEY));
     }
 
     /**
@@ -585,6 +649,8 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             assertFalse(written.noRoom());
             assertFalse(written.rateLimited());
             assertNull(written.unavailable());
+            // A replay that stops at it says which setting to raise.
+            assertTrue(written.neverFits(), written.neverFits().contains(InfinoPlugin.MEMORY_BUDGET_KEY));
         } finally {
             InfinoNative.useLib(null);
         }
@@ -1685,7 +1751,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                     sent.add("a", InfinoEngine.Base.ABSENT, write(0, "{}"));
                     sent.add("b", InfinoEngine.Base.ABSENT, write(1, "{}"));
                     InfinoEngine.Written w = InfinoEngine.write("t", 1, sent, held -> {}, () -> {}, (id, v) -> null);
-                    InfinoEngine.noteCommit(stalls, sent, w.retry(), w.unavailable());
+                    InfinoEngine.noteCommit(stalls, sent, w.retry(), w.unavailable(), w.neverFits());
                     if (w.retry().isEmpty()) {
                         waiting.addAndGet(-Math.min(waiting.get(), BATCH_DOCS));
                     }

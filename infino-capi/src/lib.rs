@@ -1507,7 +1507,7 @@ static MEMORY_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 /// answers it with a 429 ([`refused_status`]), where without a bound the
 /// process grows until the kernel kills it. 0 measures and never refuses.
 /// The connection that reads every commit ([`Bridge::latest`]) takes none.
-/// The plugin sets it once, before the first open.
+/// The plugin sets it before each open, to the same value.
 #[no_mangle]
 pub extern "C" fn infino_set_memory_budget_bytes(bytes: u64) {
     MEMORY_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
@@ -8654,6 +8654,9 @@ pub unsafe extern "C" fn infino_value_counts(
             Err(e) => match conn.conn.query_sql(&grouped_count(name, column, Some(max))) {
                 Ok(b) if past_value_counts_bound(&b, max) => out_string("null".to_string()),
                 Ok(b) => out_string(batches_to_json(&b)),
+                // The statement's refusal for the memory budget is the answer
+                // (a 429); else the engine's own count's error.
+                Err(f) if refused_status(&f).is_some() => query_err_json(&f),
                 Err(_) => query_err_json(&e),
             },
         }

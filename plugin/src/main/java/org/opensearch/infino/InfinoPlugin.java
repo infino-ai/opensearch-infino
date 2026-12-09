@@ -266,15 +266,16 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     static final ByteSizeValue JVM_OVERHEAD = new ByteSizeValue(1, ByteSizeUnit.GB);
 
     /**
-     * The share of the node's memory the engine keeps as file metadata
-     * between queries, as a divisor: the engine sizes that cache at a quarter
-     * of the memory it sees at most, outside the budget.
+     * The share of the node's memory left for the files a search has open at
+     * once, as a divisor: the engine sizes how many it opens together so
+     * that their footers, indexes and reads take a quarter of the memory it
+     * sees.
      */
     static final long ENGINE_METADATA_DIVISOR = 4;
 
     /**
      * The share {@link #MEMORY_BUDGET}'s default takes of what the JVM and the
-     * engine's metadata leave of the node's memory, as a divisor. The other
+     * files a search has open leave of the node's memory, as a divisor. The other
      * half is for what the engine holds outside the budget: a compaction's
      * merges, the batches a SQL statement streams between its steps, the
      * files it maps from disk, and memory it has freed but not yet returned
@@ -308,7 +309,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * ({@link #defaultMemoryBudget}); {@code 0} sets no bound;
      * any other value is at least {@link #MEMORY_BUDGET_MIN}.
      *
-     * <p>The engine's file metadata, the files it maps from disk, memory it
+     * <p>The files a search has open, the files it maps from disk, memory it
      * has freed but not returned, and compaction are not counted against it,
      * so it does not bound the node's memory.
      */
@@ -344,7 +345,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * {@code totalBytes} of memory (its container's limit where it has one,
      * else the machine's) and whose JVM may take {@code heapBytes} of heap.
      * From the node's memory it takes away the JVM's (its heap and
-     * {@link #JVM_OVERHEAD}) and the engine's file metadata
+     * {@link #JVM_OVERHEAD}) and the files a search has open
      * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's), and gives the
      * budget 1/{@link #MEMORY_BUDGET_DIVISOR} of the rest. At least
      * {@link #MEMORY_BUDGET_FLOOR}, which also stands where the node's memory
@@ -438,7 +439,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             long heap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
             log.info(
                 "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: half of the node's {} less a heap of {}, "
-                    + "{} for the rest of the JVM and a quarter for the engine's file metadata, and at least {})",
+                    + "{} for the rest of the JVM and a quarter for the files a search has open, and at least {})",
                 memoryBudget,
                 MEMORY_BUDGET_KEY,
                 new ByteSizeValue(OsProbe.getInstance().getTotalPhysicalMemorySize()),
