@@ -90,6 +90,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -967,22 +968,39 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         Runnable again
     ) {
         TimeValue timeout = bulk.timeout();
-        Runnable giveUp = () -> {
+        // Observed from the state the names were missing from, so one applied since is seen at once.
+        awaitState(seen, clusters, timeout, state -> notApplied(state, resolver, names, bulk, answered).isEmpty(), again, () -> {
             for (String name : notApplied(clusters.state(), resolver, names, bulk, answered)) {
                 failItemsOf(name, notAppliedYet(name, timeout), bulk, answered);
             }
             again.run();
-        };
+        }, onFailure);
+    }
+
+    /**
+     * Wait up to {@code timeout} for a cluster state newer than {@code seen}
+     * that {@code ready} accepts, then run {@code next}. Past the timeout, or
+     * with none to wait, run {@code timedOut}; when the node closes, fail
+     * with {@code onFailure}.
+     */
+    private static void awaitState(
+        ClusterState seen,
+        ClusterService clusters,
+        TimeValue timeout,
+        Predicate<ClusterState> ready,
+        Runnable next,
+        Runnable timedOut,
+        Consumer<Exception> onFailure
+    ) {
         if (timeout.nanos() <= 0) {
-            giveUp.run();
+            timedOut.run();
             return;
         }
-        // Observed from the state the names were missing from, so one applied since is seen at once.
         ClusterStateObserver observer = new ClusterStateObserver(seen, clusters, timeout, log, InfinoServices.threadContext());
         observer.waitForNextChange(new ClusterStateObserver.Listener() {
             @Override
             public void onNewClusterState(ClusterState state) {
-                again.run();
+                next.run();
             }
 
             @Override
@@ -992,9 +1010,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
 
             @Override
             public void onTimeout(TimeValue waited) {
-                giveUp.run();
+                timedOut.run();
             }
-        }, state -> notApplied(state, resolver, names, bulk, answered).isEmpty());
+        }, ready);
     }
 
     /**
@@ -1295,30 +1313,15 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * does.
      */
     private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
-        if (timeout.nanos() <= 0) {
-            listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout));
-            return;
-        }
-        ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
-        observer.waitForNextChange(new ClusterStateObserver.Listener() {
-            @Override
-            public void onNewClusterState(ClusterState state) {
-                retry.run();
-            }
-
-            @Override
-            public void onClusterServiceClose() {
-                listener.onFailure(new NodeClosedException(clusters.localNode()));
-            }
-
-            @Override
-            public void onTimeout(TimeValue timeout) {
-                listener.onFailure(
-                    new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout)
-                );
-            }
-        }, state -> writerNode(state, shard) != null);
+        awaitState(
+            clusters.state(),
+            clusters,
+            timeout,
+            state -> writerNode(state, shard) != null,
+            retry,
+            () -> listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout)),
+            listener::onFailure
+        );
     }
 
     /**
