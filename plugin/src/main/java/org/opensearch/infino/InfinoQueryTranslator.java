@@ -207,6 +207,8 @@ final class InfinoQueryTranslator {
      * every matching id before the outer query starts nor joins on them.
      */
     private static final String TEXT_PREDICATE = "text_match(";
+    /** How every id subquery over the token index reads it ({@link #TEXT_SUBQUERY}, {@link #idsOf}). */
+    private static final String TOKEN_LOOKUP = " FROM token_match(";
     /** {@link #groupKey} tag of clauses that are one term on one field each, read as one IN list. */
     private static final String IN_GROUP = "in";
     /** {@link #groupKey} tag of clauses that are a term on each of the same columns, read as one IN list of tuples. */
@@ -1397,7 +1399,6 @@ final class InfinoQueryTranslator {
         } else if (qb instanceof MultiMatchQueryBuilder mm) {
             MultiMatchQueryBuilder.Type type = mm.type();
             if ((type == MultiMatchQueryBuilder.Type.BEST_FIELDS || type == MultiMatchQueryBuilder.Type.MOST_FIELDS || type == MultiMatchQueryBuilder.Type.PHRASE)
-                && mm.minimumShouldMatch() == null
                 && mm.analyzer() == null
                 && mm.slop() == 0
                 && mm.cutoffFrequency() == null
@@ -2394,7 +2395,12 @@ final class InfinoQueryTranslator {
                 String value = String.valueOf(mm.value());
                 // A phrase is one clause to stock, so minimum_should_match has nothing to count.
                 String atLeast = asPhrase ? null : wordsAtLeast(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
-                return withWordsAtLeast(textOnFields(searched, value, mm.operator(), positive, asPhrase, true), atLeast);
+                String matched = withWordsAtLeast(textOnFields(searched, value, mm.operator(), positive, asPhrase, true), atLeast);
+                if (onFields != null && atLeast != null) {
+                    // The count only narrows the hits: each one left scores as it would without it.
+                    onFields = new ValueRanking(onFields.text(), onFields.values(), onFields.columns(), matched, onFields.best());
+                }
+                return matched;
             } finally {
                 lenient = was;
             }
@@ -2756,22 +2762,62 @@ final class InfinoQueryTranslator {
         return "NOT COALESCE((" + predicate + "), FALSE)";
     }
 
-    /** At least {@code required} of the predicates true: a plain OR for one, a count of the true ones past that. */
-    private static String atLeast(List<String> predicates, int required) {
+    /**
+     * At least {@code required} of the predicates true, and none when they are fewer, as stock reads it: an OR for
+     * one, an AND for all. A count over text predicates groups the ids each one's own lookup finds, because the token
+     * index answers a text predicate only as a scan's filter; inside a CASE the engine reads and splits every row's text.
+     */
+    private String atLeast(List<String> predicates, int required) {
         if (required <= 1) {
             return "(" + String.join(" OR ", predicates) + ")";
         }
-        List<String> counted = new ArrayList<>();
+        int needed = required;
+        List<String> open = new ArrayList<>();
         for (String p : predicates) {
-            counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
+            if (ALL.equals(p)) {
+                needed--;
+            } else if (!NONE.equals(p)) {
+                open.add(p);
+            }
         }
-        return "((" + String.join(" + ", counted) + ") >= " + Math.min(required, predicates.size()) + ")";
+        if (needed <= 0) {
+            return ALL;
+        }
+        if (needed > open.size()) {
+            return NONE;
+        }
+        if (needed == 1 || needed == open.size()) {
+            return "(" + String.join(needed == 1 ? " OR " : " AND ", open) + ")";
+        }
+        List<String> counted = new ArrayList<>();
+        if (open.stream().noneMatch(InfinoQueryTranslator::readsTextIndex)) {
+            for (String p : open) {
+                counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
+            }
+            return "((" + String.join(" + ", counted) + ") >= " + needed + ")";
+        }
+        for (String p : open) {
+            counted.add(idsOf(p));
+        }
+        // The union is named so its ids stay apart from the outer statement's when the subquery sits under an OR.
+        return OSID
+            + ID_SUBQUERY
+            + "counted."
+            + OSID
+            + " FROM ("
+            + String.join(" UNION ALL ", counted)
+            + ") AS counted GROUP BY counted."
+            + OSID
+            + " HAVING count(*) >= "
+            + needed
+            + ")";
     }
 
     /**
      * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
-     * field, as stock counts per field when the query has two or more words; a field read whole is one term it
-     * leaves alone. Null when the count changes nothing; refused where the table may count otherwise than stock.
+     * field, as stock counts per field when the query has two or more words, or matching a field read whole, one
+     * term the count leaves alone. Null when the count changes nothing; refused where the table may count otherwise
+     * than stock.
      */
     private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
         if (spec == null) {
@@ -2779,7 +2825,7 @@ final class InfinoQueryTranslator {
         }
         String asked = "[infino] minimum_should_match [" + spec + "] on [" + value + "]";
         List<String> text = new ArrayList<>();
-        String whole = null;
+        List<String> whole = new ArrayList<>();
         for (String f : fields) {
             Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (c != null && c.fts()) {
@@ -2788,7 +2834,7 @@ final class InfinoQueryTranslator {
                 }
                 text.add(f);
             } else if (c != null || InfinoIndexField.NAME.equals(f)) {
-                whole = f;
+                whole.add(f);
             }
         }
         List<String> words = standardWords(value);
@@ -2812,23 +2858,21 @@ final class InfinoQueryTranslator {
         if (required <= 1) {
             return null;
         }
-        if (whole != null) {
-            throw new IllegalArgumentException(
-                asked + " is not served: [" + whole + "] reads the value whole beside the text fields the count applies to"
-            );
-        }
-        if (required > words.size()) {
-            return NONE;
-        }
         List<String> perField = new ArrayList<>();
-        for (String f : text) {
-            List<String> each = new ArrayList<>();
-            for (String w : words) {
-                each.add(text(f, w, Operator.OR, false));
-            }
-            perField.add(atLeast(each, required));
+        if (!whole.isEmpty()) {
+            perField.add(textOnFields(whole, value, op, false, false, true));
         }
-        return "(" + String.join(" OR ", perField) + ")";
+        if (required <= words.size()) {
+            for (String f : text) {
+                List<String> each = new ArrayList<>();
+                for (String w : words) {
+                    each.add(text(f, w, Operator.OR, false));
+                }
+                perField.add(atLeast(each, required));
+            }
+        }
+        perField.removeIf(NONE::equals);
+        return perField.isEmpty() ? NONE : "(" + String.join(" OR ", perField) + ")";
     }
 
     /** {@code matched} narrowed to {@code atLeast} ({@link #wordsAtLeast}), when that is not null. */
@@ -3688,7 +3732,18 @@ final class InfinoQueryTranslator {
     static boolean readsTextIndex(String predicate) {
         // text_match is a predicate the scan answers from the index; inside an
         // aggregate's expression it would be evaluated row by row instead.
-        return predicate.contains(TEXT_SUBQUERY) || predicate.contains(TEXT_PREDICATE);
+        return predicate.contains(TOKEN_LOOKUP) || predicate.contains(TEXT_PREDICATE);
+    }
+
+    /** The ids of the rows {@code predicate} keeps: from the token index for one text lookup, else from a scan it filters. */
+    private String idsOf(String predicate) {
+        java.util.regex.Matcher m = TEXT_MATCH_CALL.matcher(predicate);
+        if (!m.matches()) {
+            return "SELECT " + OSID + " FROM " + quoteIdent(table) + " WHERE " + predicate;
+        }
+        String column = m.group(1).replace("\"\"", "\"");
+        String words = m.group(2).replace("''", "'");
+        return "SELECT " + OSID + " FROM token_match(" + literal(table) + ", " + literal(column) + ", " + literal(words) + ", " + literal(m.group(3)) + ")";
     }
 
     /** One {@code text_match} call exactly as {@link #textPredicate} writes it: column, plain words, mode. */

@@ -544,20 +544,6 @@
           query: { match: { body: { query: "solar café storage", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
   - do:
-      catch: bad_request
-      search:
-        index: msm_defr
-        body:
-          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [ body, k ], minimum_should_match: 2 } }
-  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
-  - do:
-      catch: bad_request
-      search:
-        index: msm_defr
-        body:
-          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], minimum_should_match: 2 } }
-  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
-  - do:
       indices.create:
         index: msm_prxr
         body:
@@ -579,17 +565,238 @@
         body:
           query: { match: { body: { query: "solar café storage", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+---
+"A keyword field beside the text fields matches the whole value, which minimum_should_match leaves alone, as a Lucene twin does":
   - do:
-      catch: bad_request
-      search:
-        index: msm_prxr
+      indices.create:
+        index: msmk_luc
         body:
-          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [ body, k ], minimum_should_match: 2 } }
-  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+              k: { type: keyword }
   - do:
-      catch: bad_request
+      bulk:
+        refresh: true
+        index: msmk_luc
+        body:
+          - index: { _id: "d1" }
+          - { k: "solar wind storage", body: "unit" }
+          - index: { _id: "d2" }
+          - { k: "d2", body: "solar wind storage" }
+          - index: { _id: "d3" }
+          - { k: "d3", body: "solar unit" }
+          - index: { _id: "d4" }
+          - { k: "d4", body: "wind" }
+  - do:
+      indices.create:
+        index: msmk_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+              k: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        index: msmk_def
+        body:
+          - index: { _id: "d1" }
+          - { k: "solar wind storage", body: "unit" }
+          - index: { _id: "d2" }
+          - { k: "d2", body: "solar wind storage" }
+          - index: { _id: "d3" }
+          - { k: "d3", body: "solar unit" }
+          - index: { _id: "d4" }
+          - { k: "d4", body: "wind" }
+  - do:
+      indices.create:
+        index: msmk_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+              k: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        index: msmk_prx
+        body:
+          - index: { _id: "d1" }
+          - { k: "solar wind storage", body: "unit" }
+          - index: { _id: "d2" }
+          - { k: "d2", body: "solar wind storage" }
+          - index: { _id: "d3" }
+          - { k: "d3", body: "solar unit" }
+          - index: { _id: "d4" }
+          - { k: "d4", body: "wind" }
+  - do:
       search:
-        index: msm_prxr
+        index: msmk_luc
         body:
           query: { multi_match: { query: "solar wind storage", fields: [ body, k ], minimum_should_match: 2 } }
-  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [ body, k ], minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [ body, k ], minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [ body, k ], minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          query: { multi_match: { query: "solar wind storage", minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { multi_match: { query: "solar wind storage", minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { multi_match: { query: "solar wind storage", minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "d2" }
+  - match: { hits.hits.1._id: "d1" }
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], operator: and, minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d1" }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], operator: and, minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d1" }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { multi_match: { query: "solar wind storage", fields: [ body, k ], operator: and, minimum_should_match: 2 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "d1" }
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          query: { multi_match: { query: "solar wind", fields: [ body, k ], minimum_should_match: 3 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { multi_match: { query: "solar wind", fields: [ body, k ], minimum_should_match: 3 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { multi_match: { query: "solar wind", fields: [ body, k ], minimum_should_match: 3 } }
+          sort: [ { k: asc } ]
+  - match: { hits.total.value: 0 }
+
+  # Bool should: a count past the clauses matches nothing; inside a filter aggregation the count still reads the token index.
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          query: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } } ], minimum_should_match: 3 } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: msmk_luc
+        body:
+          size: 0
+          aggs: { f: { filter: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } }, { match: { body: storage } } ], minimum_should_match: 2 } } } }
+  - match: { aggregations.f.doc_count: 1 }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          query: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } } ], minimum_should_match: 3 } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: msmk_def
+        body:
+          size: 0
+          aggs: { f: { filter: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } }, { match: { body: storage } } ], minimum_should_match: 2 } } } }
+  - match: { aggregations.f.doc_count: 1 }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          query: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } } ], minimum_should_match: 3 } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: msmk_prx
+        body:
+          size: 0
+          aggs: { f: { filter: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } }, { match: { body: storage } } ], minimum_should_match: 2 } } } }
+  - match: { aggregations.f.doc_count: 1 }
