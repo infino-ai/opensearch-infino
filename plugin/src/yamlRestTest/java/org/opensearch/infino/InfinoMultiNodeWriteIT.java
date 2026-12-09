@@ -94,6 +94,8 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final String FIRST_WRITE_TIMEOUT = "10ms";
     /** The status of an item written as a new document. */
     private static final int CREATED = 201;
+    /** The statuses of a bulk refused whole while its index is not ready (503), or under load (429): any other fails the test. */
+    private static final Set<Integer> BULK_REFUSED_WHOLE = Set.of(503, 429);
 
     /** A client per node, each reaching that node alone. */
     private final List<RestClient> nodeClients = new ArrayList<>();
@@ -481,7 +483,12 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
                         try {
                             answer = entityAsMap(performOn(writer % NODES, bulk));
                         } catch (ResponseException e) {
-                            return null;
+                            int status = e.getResponse().getStatusLine().getStatusCode();
+                            if (BULK_REFUSED_WHOLE.contains(status)) {
+                                // Refused whole, nothing acknowledged: allowed, the index was not ready in time.
+                                return null;
+                            }
+                            throw e;
                         }
                         for (Object item : (List<Object>) answer.get("items")) {
                             Map<String, Object> written = (Map<String, Object>) ((Map<String, Object>) item).get("index");
@@ -499,6 +506,11 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
         } finally {
             pool.shutdownNow();
         }
+        // Each index's count below must equal what it acknowledged; with nothing acknowledged
+        // anywhere that holds trivially, and the test would test nothing.
+        int ackedTotal = acked.values().stream().mapToInt(Set::size).sum();
+        assertTrue("some first writes are acknowledged", ackedTotal > 0);
+        int storedTotal = 0;
         for (Map.Entry<String, Set<String>> e : acked.entrySet()) {
             String index = e.getKey();
             // Every create may have failed: the index is made now, so the checks below can read it.
@@ -512,6 +524,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
                 Map<String, Object> counted = entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_count")));
                 assertEquals(index + ": the table holds every acknowledged document and no other", e.getValue().size(), ((Number) counted.get("count")).intValue());
             }, STALENESS_WAIT_SECONDS, TimeUnit.SECONDS);
+            storedTotal += ((Number) entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_count"))).get("count")).intValue();
             if (!e.getValue().isEmpty()) {
                 Request byIds = new Request("GET", "/" + index + "/_count");
                 byIds.setJsonEntity("{\"query\":{\"ids\":{\"values\":[\"" + String.join("\",\"", e.getValue()) + "\"]}}}");
@@ -521,6 +534,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
             Map<String, Object> indexing = (Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) entityAsMap(client().performRequest(stats)).get("indices")).get(index)).get("primaries")).get("indexing"));
             assertEquals(index + ": the shard of a proxy index indexes nothing", 0, ((Number) indexing.get("index_total")).intValue());
         }
+        assertEquals("every acknowledged document is stored, and no other", ackedTotal, storedTotal);
         client().performRequest(new Request("DELETE", "/_index_template/first_write_" + run));
         client().performRequest(new Request("DELETE", "/" + prefix + "*"));
     }
