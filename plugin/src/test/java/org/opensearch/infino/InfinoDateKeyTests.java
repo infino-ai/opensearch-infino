@@ -23,6 +23,10 @@ import java.util.Map;
 public class InfinoDateKeyTests extends OpenSearchTestCase {
 
     private static final long HOUR = 3_600_000L;
+    /** A day in milliseconds, for an offset longer than the window around a change. */
+    private static final long DAY = 24 * HOUR;
+    /** More runs of one key than the hours around one change hold, whatever the offset. */
+    private static final int MOST_RUNS_PER_CHANGE = 10;
     /** The source as UTC milliseconds, floored, which both branches read. */
     private static final String MILLIS = "arrow_cast(date_trunc('millisecond', (ts)), 'Timestamp(Millisecond, Some(\"UTC\"))')";
     private static final String KOLKATA = "'Timestamp(Millisecond, Some(\"Asia/Kolkata\"))'";
@@ -191,6 +195,41 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
     }
 
     /**
+     * A span over more of a zone's changes than one key spells out keeps the
+     * newest: a span that ends now (Dashboards' "last N days") has its dates
+     * next to the newest change. From April 2025 to October 2026,
+     * Pacific/Chatham changes four times; the newest three are spelled out,
+     * and around the newest each hour takes stock's key.
+     */
+    public void testASpanOverMoreChangesThanAKeySpellsOutKeepsTheNewest() {
+        ZoneId tz = ZoneId.of("Pacific/Chatham");
+        long from = Instant.parse("2025-04-01T00:00:00Z").toEpochMilli();
+        long to = Instant.parse("2026-10-15T00:00:00Z").toEpochMilli();
+        List<InfinoAggregationProcessor.Grouped.Steady> stretches = InfinoAggregationProcessor.Grouped.steady(tz, from, to);
+        long newest = tz.getRules().previousTransition(Instant.ofEpochMilli(to)).getInstant().toEpochMilli();
+        assertEquals(4, stretches.size());
+        assertEquals(Long.valueOf(newest), stretches.get(stretches.size() - 1).from());
+        for (int i = 1; i < stretches.size(); i++) {
+            assertEquals(stretches.get(i - 1).until(), stretches.get(i).from());
+        }
+        DateIntervalWrapper wrapper = new DateIntervalWrapper();
+        wrapper.calendarInterval(DateHistogramInterval.HOUR);
+        Rounding rounding = wrapper.createRounding(tz, 0);
+        Rounding.Prepared stock = rounding.prepare(from, to);
+        List<InfinoAggregationProcessor.Grouped.Exact> exact = InfinoAggregationProcessor.Grouped.exactNear(stretches, rounding, HOUR, 0);
+        for (long u = newest - HOUR; u <= newest + 2 * HOUR; u += 60_000L) {
+            InfinoAggregationProcessor.Grouped.Exact in = null;
+            for (InfinoAggregationProcessor.Grouped.Exact e : exact) {
+                if (u >= e.from() && u <= e.to()) {
+                    in = e;
+                }
+            }
+            assertNotNull(Instant.ofEpochMilli(u) + " takes a key spelled out", in);
+            assertEquals(Instant.ofEpochMilli(u).toString(), stock.round(u), in.key());
+        }
+    }
+
+    /**
      * Around each clock change in the request's span, a calendar hour takes
      * stock's own key, minute by minute for three hours on each side: where
      * the clocks skip a whole hour from 02:45 (Pacific/Chatham, both ways),
@@ -207,7 +246,7 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
             { "America/St_Johns", "2010-11-07T02:31:00Z" },
             { "Australia/Lord_Howe", "2026-10-03T15:30:00Z" },
             { "Australia/Lord_Howe", "2026-04-04T15:00:00Z" } };
-        long[] offsets = { 0, HOUR / 4, -HOUR / 4, HOUR / 2 };
+        long[] offsets = { 0, HOUR / 4, -HOUR / 4, HOUR / 2, 30 * DAY, -30 * DAY };
         for (String[] change : changes) {
             ZoneId tz = ZoneId.of(change[0]);
             // The change as this JVM's zone data has it: the instants above only place the window.
@@ -216,7 +255,7 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
                 DateIntervalWrapper wrapper = new DateIntervalWrapper();
                 wrapper.calendarInterval(DateHistogramInterval.HOUR);
                 Rounding rounding = wrapper.createRounding(tz, offset);
-                Rounding.Prepared stock = rounding.prepare(at - 50 * HOUR, at + 50 * HOUR);
+                Rounding.Prepared stock = rounding.prepare(at + offset - 50 * HOUR, at + offset + 50 * HOUR);
                 List<InfinoAggregationProcessor.Grouped.Exact> exact = InfinoAggregationProcessor.Grouped.exactNear(
                     InfinoAggregationProcessor.Grouped.steady(tz, at - 48 * HOUR, at + 48 * HOUR),
                     rounding,
@@ -226,8 +265,10 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
                 for (int i = 1; i < exact.size(); i++) {
                     assertEquals("the runs follow one another", exact.get(i - 1).to() + 1, exact.get(i).from());
                 }
-                long shift = offset < 0 ? -offset : offset;
-                for (long u = at - HOUR - shift; u <= at + 2 * HOUR + shift; u += 60_000L) {
+                // A long offset moves the window, and does not widen it.
+                assertTrue(change[0] + " offset " + offset + ": " + exact.size() + " runs", exact.size() < MOST_RUNS_PER_CHANGE);
+                // Stock rounds the date less the offset, so the dates near the change are near it plus the offset.
+                for (long u = at + offset - HOUR; u <= at + offset + 2 * HOUR; u += 60_000L) {
                     String what = change[0] + " " + Instant.ofEpochMilli(u) + " offset " + offset;
                     InfinoAggregationProcessor.Grouped.Exact in = null;
                     for (InfinoAggregationProcessor.Grouped.Exact e : exact) {

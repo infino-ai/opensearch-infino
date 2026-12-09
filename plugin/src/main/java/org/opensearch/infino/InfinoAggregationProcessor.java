@@ -3136,8 +3136,10 @@ public class InfinoAggregationProcessor {
 
         /**
          * The stretches of {@code tz} that {@link #steadyBin} spells out.
-         * With a span given, the ones it touches, earliest first, up to
-         * {@link #MAX_STEADY}. With none, the stretch that runs on from the
+         * With a span given, the ones it touches, earliest first: the newest
+         * {@link #MAX_STEADY} when it touches more, since a span that ends
+         * now (Dashboards' "last N days") has its dates next to the newest
+         * change. With none, the stretch that runs on from the
          * zone's last change, for a zone that no longer changes its clocks;
          * a zone that still does has no such stretch, and gets none.
          */
@@ -3145,18 +3147,20 @@ public class InfinoAggregationProcessor {
             ZoneRules rules = tz.getRules();
             List<Steady> out = new ArrayList<>();
             if (from != null && to != null && from <= to) {
-                Instant at = Instant.ofEpochMilli(from);
+                // From the span's end back, so the newest are kept, and a span
+                // over centuries reads no more than MAX_STEADY of them.
+                Instant at = Instant.ofEpochMilli(to);
                 while (out.size() < MAX_STEADY) {
                     // previousTransition reads strictly before, so a change at this very instant is found from a millisecond on.
                     ZoneOffsetTransition before = rules.previousTransition(at.plusMillis(1));
                     ZoneOffsetTransition after = rules.nextTransition(at);
                     Long start = before == null ? null : before.getInstant().toEpochMilli();
                     Long end = after == null ? null : after.getInstant().toEpochMilli();
-                    out.add(new Steady(start, end, rules.getOffset(at).getTotalSeconds() * 1000L));
-                    if (end == null || end > to) {
+                    out.add(0, new Steady(start, end, rules.getOffset(at).getTotalSeconds() * 1000L));
+                    if (start == null || start <= from) {
                         break;
                     }
-                    at = after.getInstant();
+                    at = before.getInstant().minusMillis(1);
                 }
                 return out;
             }
@@ -3250,15 +3254,15 @@ public class InfinoAggregationProcessor {
         /**
          * The dates around each change of offset between {@code stretches}
          * (each change where one stretch ends), with the key stock's
-         * {@code rounding} gives them: from two intervals and the offset
-         * before the change to two intervals, the offset and the size of the
-         * change after it. A date truncated across the change lies in there.
+         * {@code rounding} gives them: from two intervals before the change
+         * to two intervals and the size of the change after it, moved by the
+         * request's {@code offset}, as stock rounds the date less the offset.
+         * A date truncated across the change lies in there.
          * Stock's keys never go down as the date goes up, so each run of one
          * key is found by halving.
          */
         static List<Exact> exactNear(List<Steady> stretches, Rounding rounding, long ms, long offset) {
             List<Exact> out = new ArrayList<>();
-            long shift = offset < 0 ? -offset : offset;
             for (int i = 0; i + 1 < stretches.size(); i++) {
                 Long at = stretches.get(i).until();
                 if (at == null) {
@@ -3266,8 +3270,8 @@ public class InfinoAggregationProcessor {
                 }
                 long change = stretches.get(i + 1).offsetMillis() - stretches.get(i).offsetMillis();
                 long moved = change < 0 ? -change : change;
-                long lo = at - 2 * ms - shift;
-                long hi = at + 2 * ms + shift + moved;
+                long lo = at + offset - 2 * ms;
+                long hi = at + offset + 2 * ms + moved;
                 Rounding.Prepared r = rounding.prepare(lo, hi);
                 long t = lo;
                 while (t <= hi) {
