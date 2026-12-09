@@ -276,8 +276,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * The share {@link #MEMORY_BUDGET}'s default takes of what the JVM and the
      * engine's metadata leave of the node's memory, as a divisor. The other
      * half is for what the engine holds outside the budget: a compaction's
-     * merges, the files it maps from disk, and memory it has freed but not
-     * yet returned to the system.
+     * merges, the batches a SQL statement streams between its steps, the
+     * files it maps from disk, and memory it has freed but not yet returned
+     * to the system.
      */
     static final long MEMORY_BUDGET_DIVISOR = 2;
 
