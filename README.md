@@ -265,7 +265,7 @@ A `nested` query (Dashboards' `has_reference` on saved objects' `references` is 
 
 - **Results.** The engine returns the k nearest documents, and the page is a window over them.
 - **Filters.** A `filter` is applied before the k nearest are picked, as the k-NN plugin's filtered search does. When too few of the nearest documents match, the engine searches within exactly the documents the filter keeps. A filter takes the term-level queries above; a full-text query inside one is refused.
-- **Scoring.** Hits are scored as the k-NN plugin scores them for the field's `space_type`: `l2`, `innerproduct` or `cosinesimil`. Any other space type is refused. Name the `space_type` in the mapping: a vector field mapped without one is treated as cosine.
+- **Scoring.** Hits are scored as the k-NN plugin scores them for the field's `space_type`: `l2`, `innerproduct` or `cosinesimil`. Any other space type is refused. A vector field mapped without one is `l2`, as in the k-NN plugin.
 - **Where `knn` goes.** `knn` is the whole query, not a clause inside `bool`.
 - **Refused, with the parameter named:** radial search (`max_distance`, `min_score`), `method_parameters`, `rescore`, `expand_nested_docs`, `ignore_unmapped`, a boost or query name. With a `knn` query, aggregations, field sorts, `post_filter`, `collapse`, `search_after` and scroll are refused too.
 
