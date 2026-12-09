@@ -2271,13 +2271,16 @@ fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
     None
 }
 
+/// The metric a `knn_vector` field's column is declared with: the method's
+/// `space_type`, else the field's own, else `l2`, which is what the k-NN
+/// plugin uses for a field mapped without one.
 fn vector_metric(def: &Map<String, Value>) -> Metric {
     let space = def
         .get("method")
         .and_then(|m| m.get("space_type"))
         .and_then(|s| s.as_str())
         .or_else(|| def.get("space_type").and_then(|s| s.as_str()))
-        .unwrap_or("cosinesimil");
+        .unwrap_or("l2");
     match space {
         "l2" => Metric::L2Sq,
         "innerproduct" => Metric::NegDot,
@@ -8558,6 +8561,23 @@ mod tests {
         assert!(unset.contains("cache_budget_bytes: None"), "{unset}");
         let set = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 1 << 30));
         assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
+    }
+
+    #[test]
+    fn a_vector_field_mapped_without_a_space_type_is_l2_as_in_the_knn_plugin() {
+        let metric = |def: Value| vector_metric(def.as_object().unwrap());
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4})),
+            Metric::L2Sq
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "space_type": "cosinesimil"})),
+            Metric::Cosine
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})),
+            Metric::NegDot
+        );
     }
 
     /// A directory its owner may read and enter but not write.
