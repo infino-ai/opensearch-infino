@@ -135,6 +135,18 @@ public final class InfinoWriter {
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
     private static final long UNREAD = -1L;
+    /**
+     * How long an append waits before each read again of a table this node
+     * declared that the backend answered it does not hold
+     * ({@link #onceSeen}): about 9 s in all, over 9 reads.
+     */
+    static final long[] UNSEEN_TABLE_DELAYS_MS = { 100, 200, 400, 800, 1_600, 2_000, 2_000, 2_000 };
+
+    /** A wait between reads, {@link Thread#sleep} but in tests. */
+    @FunctionalInterface
+    interface Pause {
+        void pause(long millis) throws InterruptedException;
+    }
 
     /**
      * One write a bulk item asks for: the source to append (null for a
@@ -356,6 +368,57 @@ public final class InfinoWriter {
      */
     static long nextSeq(long current, long read, boolean sameIndex) {
         return current == UNREAD || !sameIndex ? read : Math.max(read, current);
+    }
+
+    /** {@link #onceSeen(String, Supplier, long[], Pause)} over {@link #UNSEEN_TABLE_DELAYS_MS}, sleeping between reads. */
+    static <T> T onceSeen(String table, Supplier<T> read) {
+        return onceSeen(table, read, UNSEEN_TABLE_DELAYS_MS, Thread::sleep);
+    }
+
+    /**
+     * {@code read} of {@code table}, the read an append makes before it
+     * writes, read again after each of {@code delaysMs} while the backend
+     * answers that it holds no such table although this node declared it
+     * ({@link InfinoNative#declaredHere}). A node's first write to a table
+     * it had just declared once failed so, its first read made a second
+     * after the declaration; a bulk a client sends once at start, as the
+     * security plugin sends its default users and roles, was then lost.
+     * Nothing of the append is written before these reads, so reading again
+     * writes nothing twice. Any other failure, or a table this node did not
+     * declare, is thrown at once. When the table is still unseen after the
+     * last delay, or the wait is interrupted, the append fails with 503, so
+     * a client sends its writes again: none of them was written.
+     */
+    static <T> T onceSeen(String table, Supplier<T> read, long[] delaysMs, Pause pause) {
+        for (int tries = 1;; tries++) {
+            try {
+                return read.get();
+            } catch (InfinoNative.InfinoException e) {
+                if (!InfinoNative.tableNotFound(e, table) || !InfinoNative.declaredHere(table)) {
+                    throw e;
+                }
+                if (tries > delaysMs.length) {
+                    throw unseen(table, tries, e);
+                }
+                long delay = delaysMs[tries - 1];
+                log.info("[infino] table {} this node declared is not found yet; reading it again in {} ms ({} of {} reads)", table, delay, tries, delaysMs.length + 1);
+                try {
+                    pause.pause(delay);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw unseen(table, tries, e);
+                }
+            }
+        }
+    }
+
+    /** The failure of an append whose table this node declared but {@code tries} reads did not find ({@link #onceSeen}): 503, nothing written. */
+    static InfinoNative.InfinoException unseen(String table, int tries, InfinoNative.InfinoException last) {
+        return new InfinoNative.InfinoException(
+            "table " + table + " was declared but " + tries + " reads did not find it; nothing was written: " + last.getMessage(),
+            RestStatus.SERVICE_UNAVAILABLE,
+            true
+        );
     }
 
     /** Where a table's appends run: the plugin's append pool ({@link InfinoPlugin#APPEND_POOL}), never the {@code write} pool. */
@@ -874,7 +937,7 @@ public final class InfinoWriter {
                     // as caught up while the allocation changes.
                     batch.readLatest();
                     batch.deletedVersions.clear();
-                    batch.nextSeq = nextSeq(batch.nextSeq, InfinoNative.maxSeq(table) + 1, !newIndex);
+                    batch.nextSeq = nextSeq(batch.nextSeq, onceSeen(table, () -> InfinoNative.maxSeq(table)) + 1, !newIndex);
                     batch.reads = new Reads(allocation, true);
                     if (index != null) {
                         batch.seqIndex = index;
@@ -886,7 +949,8 @@ public final class InfinoWriter {
             // Which ids the table holds, with the sequence number (a conditioned write
             // is checked against it) and version (each write counts on from it) of
             // each, in one probe.
-            stored = InfinoNative.stored(table, lookups, latest);
+            final boolean readLatest = latest;
+            stored = onceSeen(table, () -> InfinoNative.stored(table, lookups, readLatest));
             existed = stored.keySet();
             List<Write> writes = new ArrayList<>();
             for (Staged s : staged) {
@@ -896,8 +960,7 @@ public final class InfinoWriter {
                     }
                 }
             }
-            final boolean readLatest = latest;
-            bases = updateBases(writes, existed, ids -> InfinoNative.docsOf(table, ids, readLatest));
+            bases = updateBases(writes, existed, ids -> onceSeen(table, () -> InfinoNative.docsOf(table, ids, readLatest)));
         } catch (RuntimeException e) {
             // The handles never reached the engine: released here, once.
             for (Staged s : staged) {
