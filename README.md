@@ -116,6 +116,8 @@ bin/opensearch-plugin install -b file:///path/infino-engine.zip
 -Dinfino.lib=/path/libinfino_capi.so
 ```
 
+**Memory beyond the heap.** The bridge's memory is native: it is not in the JVM heap, and `-Xmx` does not bound it, so leave room for it beside the heap on the machine or in the container's limit. Measured on the engine the bridge is built on, without OpenSearch around it, bulk loads at 8 concurrent writers, at mimalloc's default purge delay, peaked at 5 to 9 GB and kept 1.8 to 2.3 GB once idle. The bridge sets its allocator's purge delay to 1 ms instead of mimalloc's default of 10, so freed memory goes back to the system ten times sooner (memory held for the allocator's shared arenas waits ten times the delay: 10 ms instead of 100). In the same loads, that kept 29 to 49% less memory once idle and lowered the peak 11 to 13%, for 2 to 5% of ingest speed and more system CPU. `MIMALLOC_PURGE_DELAY` in the node's environment, a whole number of milliseconds, overrides it (a value that is not one is ignored with a warning, and 1 applies): `0` keeps the least (61 to 79% less once idle, peaks 21 to 49% lower) but costs 11 to 19% of ingest speed and up to three and a half times the system CPU, and `10` restores mimalloc's default. It must be set before `java` starts, since a `-D` property does not reach the allocator; under systemd, put it in `/etc/default/opensearch` (deb) or `/etc/sysconfig/opensearch` (rpm), or a unit drop-in.
+
 **3. Choose where the tables live.** Every option serves the same OpenSearch APIs, and none writes anything to Lucene.
 
 | Where | How | |
