@@ -2316,7 +2316,11 @@ final class InfinoQueryTranslator {
                 return patternTerm(c, p.value(), false, p.caseInsensitive());
             }
             if (c != null && c.fts()) {
-                return unanalyzedTermPattern(c, p.value(), wildcardToRegex(p.value()), true, p.caseInsensitive());
+                // A prefix is literal: its * and ? are characters, which no word holds.
+                Wildcard literal = new Wildcard(p.fieldName(), InfinoLuceneQuery.escapeWildcard(p.value()), true);
+                return inNoWord(literal)
+                    ? NONE
+                    : unanalyzedTermPattern(c, p.value(), wildcardToRegex(literal.pattern(), true), true, p.caseInsensitive());
             }
             if (p.caseInsensitive() && c != null) {
                 return caselessLike(caseless(c, "prefix"), escapeLike(p.value()) + "%");
@@ -2329,8 +2333,10 @@ final class InfinoQueryTranslator {
                 return patternTerm(c, w.value(), true, w.caseInsensitive());
             }
             if (c != null && c.fts()) {
-                boolean openEnd = w.value().endsWith("*") && !w.value().endsWith("\\*");
-                return unanalyzedTermPattern(c, w.value(), wildcardToRegex(w.value(), true), openEnd, w.caseInsensitive());
+                Wildcard dsl = new Wildcard(w.fieldName(), w.value(), true);
+                return inNoWord(dsl)
+                    ? NONE
+                    : unanalyzedTermPattern(c, w.value(), wildcardToRegex(w.value(), true), openEnd(dsl), w.caseInsensitive());
             }
             // A backslash escapes the character after it, as Lucene's wildcard reads it.
             String pattern = escapedWildcardToLike(w.value());

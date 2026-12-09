@@ -255,7 +255,7 @@ final class InfinoLuceneQuery {
     }
 
     /** {@code text} as a wildcard pattern that matches it literally: each backslash, star and question mark escaped. */
-    private static String escapeWildcard(String text) {
+    static String escapeWildcard(String text) {
         StringBuilder out = new StringBuilder(text.length() + 1);
         for (int i = 0; i < text.length(); i++) {
             char ch = text.charAt(i);

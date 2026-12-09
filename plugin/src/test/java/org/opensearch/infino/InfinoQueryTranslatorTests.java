@@ -2643,6 +2643,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
         assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
         assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+        // A prefix is literal, so its * and ? are characters no word holds: stock finds nothing.
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis?")).where());
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis*")).where());
+        // A wildcard whose own characters hold one no word has matches nothing, as on stock.
+        assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "#ab*")).where());
+        assertEquals("regexp_like(\"message\", '\\bab[^\\s]*', 'i')", translate(QueryBuilders.wildcardQuery("message", "ab*")).where());
     }
 
     /**
