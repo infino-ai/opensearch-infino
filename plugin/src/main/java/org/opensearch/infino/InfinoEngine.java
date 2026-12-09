@@ -734,11 +734,11 @@ public class InfinoEngine extends InternalEngine {
                 }
                 if (replay.closing()) {
                     throw new IllegalStateException(
-                        "[infino] " + replay.name() + " stopped: the engine is closing while the hosted service has not answered the last " + count + " commits (" + last + "), and " + backlog + " wait in memory"
+                        "[infino] " + replay.name() + " stopped: the engine is closing while the last " + count + " commits were turned away for now or not answered (" + last + "), and " + backlog + " wait in memory"
                     );
                 }
                 if (!waited) {
-                    log.warn("[infino] {} waits for the hosted service, which has not answered the last {} commits ({}); {} wait in memory", replay.name(), count, last, backlog);
+                    log.warn("[infino] {} waits: the last {} commits were turned away for now or not answered ({}); {} wait in memory", replay.name(), count, last, backlog);
                     waited = true;
                 }
                 long left = dueNanos - clock.getAsLong();
@@ -755,6 +755,10 @@ public class InfinoEngine extends InternalEngine {
                         noteStall(unanswered(e), "the commit failed: " + e.getMessage());
                     }
                     log.debug("[infino] a commit {} waits for failed", replay.name(), e);
+                }
+                if (count == before) {
+                    // Held back by a pause, it made no call: wait before the next try.
+                    park.accept(HOLD_POLL_NANOS);
                 }
             }
             if (waited) {
@@ -999,6 +1003,12 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean closing = false;
     /** When the next commit may call the hosted service, after a rate limit. */
     private final RateLimit rateLimit = new RateLimit();
+    /**
+     * Commits held back, as {@link #rateLimit} does, after the node's memory
+     * budget had no room for one ({@link #forRoom}): each try would convert
+     * its rows and be refused again while the budget is full.
+     */
+    private final RateLimit budgetPause = new RateLimit();
     /** Whether the shard's checkpoints could not be read, already logged. */
     private final AtomicBoolean untrackedLogged = new AtomicBoolean();
 
@@ -2516,7 +2526,8 @@ public class InfinoEngine extends InternalEngine {
                     return true;
                 }
             }
-            if (!closing && rateLimit.waits(System.nanoTime())) {
+            long now = System.nanoTime();
+            if (!closing && (rateLimit.waits(now) || budgetPause.waits(now))) {
                 return false;
             }
             try {
@@ -2609,11 +2620,26 @@ public class InfinoEngine extends InternalEngine {
      * hosted service did not take it ({@code unavailable}, the reason
      * {@link #write} gives, else null), and progress when it took any.
      */
+    /** Whether a document was turned away for the hosted service's request rate, which backs the next commits off ({@link RateLimit}). */
+    static boolean forTheRate(InfinoNative.PreparedFailure f) {
+        return f.overBudget() == false && f.status() == RestStatus.TOO_MANY_REQUESTS;
+    }
+
+    /**
+     * Whether the node's memory budget had no room for a document beside
+     * what else the engine held, which pauses the next commits
+     * ({@link #budgetPause}); not one that can never fit, which no pause
+     * lets in.
+     */
+    static boolean forRoom(InfinoNative.PreparedFailure f) {
+        return f.overBudget() && f.neverFits() == false;
+    }
+
     static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable) {
         if (!tookNone(sent, retry)) {
             stalls.noteProgress();
         } else if (unavailable != null) {
-            stalls.noteStall(true, "the hosted service did not take it: " + unavailable);
+            stalls.noteStall(true, "it was turned away for now or not answered: " + unavailable);
         } else {
             stalls.noteStall(false, "the table took none of the " + sent.entries.size() + " ids it was sent");
         }
@@ -2625,16 +2651,16 @@ public class InfinoEngine extends InternalEngine {
      * turned it away for the account's request rate or the engine had no
      * room for it in the node's memory budget, 503 when the service or a
      * gateway could not serve it (502, 503, 504). Null for a refusal of the
-     * document itself. The status the bridge sets on the failure
-     * ({@link InfinoNative.PreparedFailure#status}) when it has one, else
-     * read off the reason.
+     * document itself. A budget refusal is marked by the bridge
+     * ({@link InfinoNative.PreparedFailure#overBudget}); the service's
+     * statuses are read off the reason.
      */
     static RestStatus retryStatus(InfinoNative.PreparedFailure f) {
         if (f.permanent()) {
             return null;
         }
-        if (f.status() != null) {
-            return f.status();
+        if (f.overBudget()) {
+            return RestStatus.TOO_MANY_REQUESTS;
         }
         if (f.reason() == null) {
             return null;
@@ -2905,7 +2931,9 @@ public class InfinoEngine extends InternalEngine {
             () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
             this::withMapped
         );
-        rateLimit.after(w.rateLimited(), System.nanoTime());
+        long now = System.nanoTime();
+        rateLimit.after(w.rateLimited(), now);
+        budgetPause.after(w.noRoom(), now);
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
             // misses its writes. A batch returned whole goes back to wait, as it is.
@@ -2988,7 +3016,7 @@ public class InfinoEngine extends InternalEngine {
      * could not be reached or did not answer, why (null otherwise), the
      * whole batch being the writes to retry then.
      */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, String unavailable) {}
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -3057,6 +3085,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Batch retry = new Batch();
         boolean rateLimited = false;
+        boolean noRoom = false;
         // Whether the lookup answered: then `replaced` says which looked-up ids hold a row.
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
@@ -3104,9 +3133,8 @@ public class InfinoEngine extends InternalEngine {
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
-                    // The account's request rate backs commits off; a refusal for the node's
-                    // memory budget is waited out as a stall instead (unavailable, below).
-                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS && f.overBudget() == false;
+                    rateLimited |= forTheRate(f);
+                    noRoom |= forRoom(f);
                 }
                 // Every document it did not take was turned away for the moment (a 429 for the
                 // account's request rate, say): the service did not take the commit, as when it
@@ -3121,6 +3149,7 @@ public class InfinoEngine extends InternalEngine {
             }
             boolean turnedAway = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
             rateLimited = turnedAway && e.overBudget() == false;
+            noRoom = turnedAway && e.overBudget();
             // The hosted service could not be reached or did not answer (a 502, 503
             // or 504, or no answer at all: the bridge marks each alike), or turned a
             // call away for the account's request rate (429). The whole batch is kept
@@ -3149,7 +3178,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, unavailable);
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable);
     }
 
     /**

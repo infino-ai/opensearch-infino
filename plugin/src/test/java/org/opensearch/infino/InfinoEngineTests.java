@@ -1512,6 +1512,73 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             false
         );
         assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoEngine.retryStatus(overBudget));
+        // A document the hosted service could not re-type has a status from the bridge, but is not turned away for now.
+        InfinoNative.PreparedFailure stale = new InfinoNative.PreparedFailure(0, 0, "stale schema", false, RestStatus.SERVICE_UNAVAILABLE, true, false, false);
+        assertNull(InfinoEngine.retryStatus(stale));
+    }
+
+    /**
+     * Only the hosted service's request rate backs commits off as a rate; a
+     * budget refusal pauses them for room, unless the document can never fit,
+     * which no pause lets in.
+     */
+    public void testABudgetRefusalPausesForRoomAndNotForTheRate() {
+        InfinoNative.PreparedFailure rate = new InfinoNative.PreparedFailure(0, 0, RATE_LIMITED, false, RestStatus.TOO_MANY_REQUESTS, false, false, false);
+        InfinoNative.PreparedFailure room = new InfinoNative.PreparedFailure(0, 0, "over budget", false, RestStatus.TOO_MANY_REQUESTS, false, true, false);
+        InfinoNative.PreparedFailure never = new InfinoNative.PreparedFailure(0, 0, "alone over budget", false, RestStatus.TOO_MANY_REQUESTS, false, true, true);
+        assertTrue(InfinoEngine.forTheRate(rate));
+        assertFalse(InfinoEngine.forRoom(rate));
+        assertFalse(InfinoEngine.forTheRate(room));
+        assertTrue(InfinoEngine.forRoom(room));
+        assertFalse(InfinoEngine.forTheRate(never));
+        assertFalse(InfinoEngine.forRoom(never));
+    }
+
+    /**
+     * A held replay whose commits are held back by a pause, making no call,
+     * waits between tries instead of calling them in a loop.
+     */
+    public void testAHeldReplayWaitsWhileItsCommitsArePaused() {
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger parks = new AtomicInteger();
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, nanos -> {
+            parks.incrementAndGet();
+            clock.addAndGet(nanos);
+        });
+        stalls.noteStall(true, "no room");
+        stalls.noteStall(true, "no room");
+        AtomicInteger tries = new AtomicInteger();
+        List<Integer> parksAtTry = new ArrayList<>();
+        InfinoEngine.Replay replay = new InfinoEngine.Replay() {
+            @Override
+            public String name() {
+                return "a paused replay";
+            }
+
+            @Override
+            public String backlog() {
+                return "many writes";
+            }
+
+            @Override
+            public void commit() {
+                // Paused for the first ten tries: no call, nothing noted.
+                parksAtTry.add(parks.get());
+                if (tries.incrementAndGet() > 10) {
+                    stalls.noteProgress();
+                }
+            }
+
+            @Override
+            public boolean closing() {
+                return false;
+            }
+        };
+        stalls.hold(replay);
+        assertEquals(11, tries.get());
+        for (int i = 1; i < parksAtTry.size(); i++) {
+            assertTrue("it waited between paused tries: " + parksAtTry, parksAtTry.get(i) > parksAtTry.get(i - 1));
+        }
     }
 
     /**
