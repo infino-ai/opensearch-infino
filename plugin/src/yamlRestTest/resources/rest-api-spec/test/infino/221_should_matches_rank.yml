@@ -1,0 +1,259 @@
+---
+"A bool of should match clauses ranks by their summed BM25, as a Lucene twin ranks it":
+  # With no must clause, stock still sums the BM25 of the should clauses each
+  # hit matches, so the hits rank. Proxy and default mode rank the same way,
+  # with or without minimum_should_match 1, on one field or across two. Every
+  # document is under 16 tokens, so the engine keeps the same lengths as
+  # Lucene and the scores agree.
+  - do:
+      indices.create:
+        index: sm_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
+  - do:
+      indices.create:
+        index: sm_proxy
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
+  - do:
+      indices.create:
+        index: sm_default
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { message: { type: text }, title: { type: text } } }
+  - do:
+      bulk:
+        refresh: true
+        index: sm_luc
+        body:
+          - index: { _id: "d01" }
+          - {"message": "disk error", "title": "disk"}
+          - index: { _id: "d02" }
+          - {"message": "error error error", "title": "error"}
+          - index: { _id: "d03" }
+          - {"message": "disk full now", "title": "error"}
+          - index: { _id: "d04" }
+          - {"message": "error", "title": "disk"}
+          - index: { _id: "d05" }
+          - {"message": "disk disk error log", "title": "log"}
+          - index: { _id: "d06" }
+          - {"message": "log rotated", "title": "disk error"}
+          - index: { _id: "d07" }
+          - {"message": "error on the disk sector seven", "title": "sector"}
+          - index: { _id: "d08" }
+          - {"message": "cpu error", "title": "cpu"}
+          - index: { _id: "d09" }
+          - {"message": "disk", "title": "error report"}
+          - index: { _id: "d10" }
+          - {"message": "fan noise", "title": "fan"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: sm_proxy
+        body:
+          - index: { _id: "d01" }
+          - {"message": "disk error", "title": "disk"}
+          - index: { _id: "d02" }
+          - {"message": "error error error", "title": "error"}
+          - index: { _id: "d03" }
+          - {"message": "disk full now", "title": "error"}
+          - index: { _id: "d04" }
+          - {"message": "error", "title": "disk"}
+          - index: { _id: "d05" }
+          - {"message": "disk disk error log", "title": "log"}
+          - index: { _id: "d06" }
+          - {"message": "log rotated", "title": "disk error"}
+          - index: { _id: "d07" }
+          - {"message": "error on the disk sector seven", "title": "sector"}
+          - index: { _id: "d08" }
+          - {"message": "cpu error", "title": "cpu"}
+          - index: { _id: "d09" }
+          - {"message": "disk", "title": "error report"}
+          - index: { _id: "d10" }
+          - {"message": "fan noise", "title": "fan"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: sm_default
+        body:
+          - index: { _id: "d01" }
+          - {"message": "disk error", "title": "disk"}
+          - index: { _id: "d02" }
+          - {"message": "error error error", "title": "error"}
+          - index: { _id: "d03" }
+          - {"message": "disk full now", "title": "error"}
+          - index: { _id: "d04" }
+          - {"message": "error", "title": "disk"}
+          - index: { _id: "d05" }
+          - {"message": "disk disk error log", "title": "log"}
+          - index: { _id: "d06" }
+          - {"message": "log rotated", "title": "disk error"}
+          - index: { _id: "d07" }
+          - {"message": "error on the disk sector seven", "title": "sector"}
+          - index: { _id: "d08" }
+          - {"message": "cpu error", "title": "cpu"}
+          - index: { _id: "d09" }
+          - {"message": "disk", "title": "error report"}
+          - index: { _id: "d10" }
+          - {"message": "fan noise", "title": "fan"}
+  - match: { errors: false }
+  # Two should matches on one field: d01 has both words, d05 two disks and an error, d09 a lone disk.
+  - do:
+      search:
+        index: sm_luc
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  - do:
+      search:
+        index: sm_proxy
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  - do:
+      search:
+        index: sm_default
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  # The same with minimum_should_match 1 ranks the same.
+  - do:
+      search:
+        index: sm_luc
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  - do:
+      search:
+        index: sm_proxy
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  - do:
+      search:
+        index: sm_default
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "error"}}], "minimum_should_match": 1}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.6110 }
+  - lt: { hits.hits.0._score: 0.6130 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.5712 }
+  - lt: { hits.hits.1._score: 0.5732 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.4201 }
+  - lt: { hits.hits.2._score: 0.4221 }
+  - match: { hits.hits.3._id: "d02" }
+  - gt: { hits.hits.3._score: 0.3628 }
+  - lt: { hits.hits.3._score: 0.3648 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.3601 }
+  - lt: { hits.hits.4._score: 0.3621 }
+  # One word on two fields: d02 has it in both, d03 only in a short title.
+  - do:
+      search:
+        index: sm_luc
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 9 }
+  - match: { hits.hits.0._id: "d02" }
+  - gt: { hits.hits.0._score: 0.7988 }
+  - lt: { hits.hits.0._score: 0.8008 }
+  - match: { hits.hits.1._id: "d03" }
+  - gt: { hits.hits.1._score: 0.4350 }
+  - lt: { hits.hits.1._score: 0.4370 }
+  - do:
+      search:
+        index: sm_proxy
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 9 }
+  - match: { hits.hits.0._id: "d02" }
+  - gt: { hits.hits.0._score: 0.7988 }
+  - lt: { hits.hits.0._score: 0.8008 }
+  - match: { hits.hits.1._id: "d03" }
+  - gt: { hits.hits.1._score: 0.4350 }
+  - lt: { hits.hits.1._score: 0.4370 }
+  - do:
+      search:
+        index: sm_default
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"title": "error"}}, {"match": {"message": "error"}}]}}}
+  - match: { hits.total.value: 9 }
+  - match: { hits.hits.0._id: "d02" }
+  - gt: { hits.hits.0._score: 0.7988 }
+  - lt: { hits.hits.0._score: 0.8008 }
+  - match: { hits.hits.1._id: "d03" }
+  - gt: { hits.hits.1._score: 0.4350 }
+  - lt: { hits.hits.1._score: 0.4370 }
