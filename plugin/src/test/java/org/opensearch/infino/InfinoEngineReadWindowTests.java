@@ -225,6 +225,25 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
     }
 
     /**
+     * While the memory budget has no room and commits pause, a refresh asked
+     * for tries the commit once, and a scheduled one makes no call: a search
+     * after {@code refresh=true} finds the writes once the table takes them.
+     */
+    public void testARefreshAskedForTriesOnceWhileCommitsPause() throws Exception {
+        service.noRoom = true;
+        writeAndSync("1", 1);
+        int paused = service.appends.get();
+        assertTrue("the sync tried the commit", paused > 0);
+        infino.maybeRefresh("schedule");
+        assertEquals("a scheduled refresh keeps to the pause", paused, service.appends.get());
+        service.noRoom = false;
+        infino.refresh("api");
+        assertEquals("the refresh asked for tried once", paused + 1, service.appends.get());
+        TimeUnit.NANOSECONDS.sleep(WINDOW);
+        assertTrue(read("1").source().contains("\"n\":1"));
+    }
+
+    /**
      * A fake of the hosted service over the node's own bridge: each read by
      * id of a table within {@code window} of a write to it answers as the
      * table was before that write (the last answer read before it, or
@@ -238,6 +257,9 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
         private final Map<String, Long> wroteAt = new ConcurrentHashMap<>();
         /** The last answer each read gave before the latest write, by call, table and ids. */
         private final Map<String, String> before = new ConcurrentHashMap<>();
+        /** Whether appends are refused whole for the memory budget, and how many were made. */
+        volatile boolean noRoom;
+        final java.util.concurrent.atomic.AtomicInteger appends = new java.util.concurrent.atomic.AtomicInteger();
 
         LaggingService(InfinoLib real, long window) {
             this.real = real;
@@ -263,6 +285,12 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
                     }
                     break;
                 case "infino_append_prepared", "infino_index_batch", "infino_index_batch_buf", "infino_delete_osids": {
+                    if (method.getName().equals("infino_append_prepared")) {
+                        appends.incrementAndGet();
+                        if (noRoom) {
+                            return cString("{\"error\":\"over budget\",\"status\":429,\"over_budget\":true}");
+                        }
+                    }
                     Object answer = call(method, args);
                     wroteAt.put((String) args[1], System.nanoTime());
                     return answer;

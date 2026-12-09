@@ -2523,6 +2523,15 @@ public class InfinoEngine extends InternalEngine {
      * writes wait, but at a close, which tries once.
      */
     private boolean commitBatch() {
+        return commitBatch(false);
+    }
+
+    /**
+     * {@link #commitBatch()}, past a pause when {@code pastPause}: a refresh
+     * asked for ({@link #refresh}) tries once, so a search after it finds
+     * the writes when the table takes them.
+     */
+    private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
             if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites()) {
                 fillAfterHandOff();
@@ -2533,7 +2542,7 @@ public class InfinoEngine extends InternalEngine {
                 }
             }
             long now = System.nanoTime();
-            if (!closing && (rateLimit.waits(now) || budgetPause.waits(now))) {
+            if (!closing && !pastPause && (rateLimit.waits(now) || budgetPause.waits(now))) {
                 return false;
             }
             try {
@@ -2898,10 +2907,18 @@ public class InfinoEngine extends InternalEngine {
      * hold every sync and refresh for the whole wait.
      */
     private boolean commitThrough(long through) {
+        return commitThrough(through, false);
+    }
+
+    /** {@link #commitThrough(long)}, its first commit past a pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private boolean commitThrough(long through, boolean pastPause) {
         long deadline = System.nanoTime() + COPIES_WAIT_NANOS;
         long pause = COPIES_POLL_MIN_NANOS;
+        boolean first = pastPause;
         while (waiting(through)) {
-            if (!commitBatch()) {
+            boolean took = commitBatch(first);
+            first = false;
+            if (!took) {
                 return false;
             }
             if (!waiting(through)) {
@@ -3343,8 +3360,13 @@ public class InfinoEngine extends InternalEngine {
      * later commit takes.
      */
     private void commitBeforeLucene(String why, long through) {
+        commitBeforeLucene(why, through, false);
+    }
+
+    /** {@link #commitBeforeLucene(String, long)}, its first commit past a pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private void commitBeforeLucene(String why, long through, boolean pastPause) {
         try {
-            if (!commitThrough(through)) {
+            if (!commitThrough(through, pastPause)) {
                 log.debug("[infino] {} holds operations through {} that {} does not yet at its {}", shardId, through, table, why);
             }
         } catch (RuntimeException e) {
@@ -3367,7 +3389,9 @@ public class InfinoEngine extends InternalEngine {
             super.refresh(source); // from within the base engine's constructor: nothing is pending or recorded yet
             return;
         }
-        commitBeforeLucene("refresh", getProcessedLocalCheckpoint());
+        // Asked for (refresh=true, _refresh), it tries once while commits pause;
+        // a scheduled refresh (maybeRefresh) keeps to the pause.
+        commitBeforeLucene("refresh", getProcessedLocalCheckpoint(), true);
         long covered = getProcessedLocalCheckpoint();
         super.refresh(source);
         rememberCovered(covered);
