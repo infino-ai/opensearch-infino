@@ -31,6 +31,7 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.tasks.Task;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
@@ -45,7 +46,9 @@ import java.util.function.Supplier;
  * with no error. A {@code knn_vector} field of a dimension the engine does
  * not index is refused the same way ({@link InfinoVectorMapping#refusal}):
  * without it the index would be made, and every write and search on it
- * would fail.
+ * would fail. A {@code copy_to} from or into a field the table does not
+ * hold value by value is refused the same way too
+ * ({@link InfinoNative.Mapping#copyRefusal}).
  *
  * <p>Judged here: an index creation (one a write auto-creates too) and a
  * data stream's, each with its templates' settings and mappings under the
@@ -138,7 +141,9 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         if (!enabled) {
             return null;
         }
-        return refusal(InfinoNative.object(made.mapping()), settings);
+        Map<String, Object> mapping = InfinoNative.object(made.mapping());
+        String why = refusal(mapping, settings);
+        return why != null ? why : InfinoNative.Mapping.of(mapping, true).copyRefusal();
     }
 
     /**
@@ -221,12 +226,40 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
             names = r == null ? put.indices() : r.concreteIndexNames(state, put);
         }
         for (IndexMetadata md : infinoIndices(state, names)) {
-            String why = refusal(InfinoNative.object(put.source()), md.getSettings());
+            Map<String, Object> update = InfinoNative.object(put.source());
+            String why = refusal(update, md.getSettings());
+            if (why == null) {
+                why = copyRefusal(md, update);
+            }
             if (why != null) {
                 return why;
             }
         }
         return null;
+    }
+
+    /**
+     * {@link InfinoNative.Mapping#copyRefusal} of the mapping {@code md}'s
+     * index has with {@code update} applied: a copy the update adds may name
+     * a field the index maps already, and the other way around. An update
+     * that drops a copy is refused too ({@link InfinoNative.Mapping#droppedCopyRefusal}).
+     */
+    private static String copyRefusal(IndexMetadata md, Map<String, Object> update) {
+        InfinoNative.Mapping added = InfinoNative.Mapping.of(update, true);
+        MappingMetadata current = md.mapping();
+        if (current == null) {
+            return added.copyRefusal();
+        }
+        InfinoNative.Mapping existing = InfinoNative.Mapping.of(current.sourceAsMap(), true);
+        String dropped = existing.droppedCopyRefusal(added);
+        if (dropped != null) {
+            return dropped;
+        }
+        Map<String, List<String>> copies = new LinkedHashMap<>(existing.copies());
+        copies.putAll(added.copies());
+        Map<String, String> types = new LinkedHashMap<>(existing.types());
+        types.putAll(added.types());
+        return InfinoNative.Mapping.copyRefusal(copies, types);
     }
 
     /**
