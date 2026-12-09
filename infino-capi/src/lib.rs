@@ -5705,21 +5705,24 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
 }
 
 /// Write documents whose ids hold no row or several, so each id ends with
-/// the one row its document brings. On the node's own storage the rows
-/// each id holds are read (`old_rows`, [`rows_under_ids`]), the documents
-/// appended ([`append_checked`]), and then the rows read before are deleted
-/// by their row ids ([`delete_row_ids`]). A hosted table, which takes no
-/// predicate on its row ids, has no `old_rows`: its ids' rows are deleted
-/// first and the documents appended after ([`delete_then_append`]). An id never
-/// holds no row: a document whose append is refused, for the memory budget
-/// or anything else, deletes nothing, keeps the rows its id held, and is
-/// reported for a later try. Until the delete lands a read may find an id's
-/// old rows beside its new one; a delete that fails reports the documents
-/// it was for, and their later try finds several rows and writes them this
-/// way again. A read, append or delete the hosted service could not take
+/// the one row its document brings.
+///
+/// On the node's own storage the rows each id holds are read (`old_rows`,
+/// [`rows_under_ids`]), the documents appended ([`append_checked`]), and
+/// then the rows read before are deleted by their row ids
+/// ([`delete_row_ids`]). There an id never holds no row: a document whose
+/// append is refused, for the memory budget or anything else, deletes
+/// nothing, keeps the rows its id held, and is reported for a later try.
+/// Until the delete lands a read may find an id's old rows beside its new
+/// one; a delete that fails reports the documents it was for, and their
+/// later try finds several rows and writes them this way again.
+///
+/// A hosted table takes no predicate on its row ids, so it has no
+/// `old_rows`: its ids' rows are deleted first and the documents appended
+/// after ([`delete_then_append`]), and until the append lands a read finds
+/// no row under them. A call the hosted service could not take
 /// ([`ends_the_write`]) ends the write with that error, as every later call
-/// would meet it, and the documents it wrote are reported too, so that
-/// their later try deletes the rows this one could not.
+/// would meet it.
 fn rewrite_rows(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
@@ -7683,7 +7686,7 @@ fn row_by_osid_sql(name: &str, osid: &str, columns: &[&str]) -> String {
     )
 }
 
-/// Most ids one statement of [`hosted_rows`] asks for. A sorted page of
+/// Most ids one statement of [`hosted_rows`], or of [`rows_under_ids`], asks for. A sorted page of
 /// 500 hits, the size Dashboards Discover asks for, is read in one call,
 /// and a page of 1,000 in two.
 const HOSTED_ROWS_PER_STATEMENT: usize = 500;
@@ -13967,7 +13970,7 @@ mod tests {
         let gate = Gate::default();
         let mut appended = Vec::new();
         append_checked(&table, None, &gate, &rows, &mut appended).unwrap();
-        // The ids hold no row, so the replace deletes and appends them ([`rewrite_rows`]).
+        // The ids hold no row, so the replace appends them ([`rewrite_rows`]), and has no old row to delete.
         let mut replaced = Vec::new();
         replace_rows_checked(&table, None, &gate, Some(&no_old_rows), &rows, &mut replaced, usize::MAX).unwrap();
         for failed in [&appended, &replaced] {
