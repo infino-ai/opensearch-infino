@@ -2349,7 +2349,9 @@ final class InfinoQueryTranslator {
         if (qb instanceof MatchQueryBuilder m) {
             unfuzzy("match", m.fieldName(), m.fuzziness());
             refuseOwnAnalyzer(m.fieldName(), m.analyzer());
-            return text(m.fieldName(), String.valueOf(m.value()), m.operator(), positive);
+            String value = String.valueOf(m.value());
+            String atLeast = wordsAtLeast(List.of(m.fieldName()), value, m.operator(), m.minimumShouldMatch(), m.analyzer());
+            return withWordsAtLeast(text(m.fieldName(), value, m.operator(), positive), atLeast);
         }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
             refuseOwnAnalyzer(mp.fieldName(), mp.analyzer());
@@ -2372,6 +2374,12 @@ final class InfinoQueryTranslator {
                 // Stock needs each word in some field; each field matching all of them keeps fewer rows.
                 throw crossFieldsRefused(mm);
             }
+            if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS && mm.minimumShouldMatch() != null && textColumns(mm) >= 2) {
+                // Stock counts each word once across the fields; the count here is per field.
+                throw new IllegalArgumentException(
+                    "[infino] multi_match of type [cross_fields] with minimum_should_match over several text fields is not served"
+                );
+            }
             boolean asPhrase = mm.type() == MultiMatchQueryBuilder.Type.PHRASE;
             // No fields: the index's default ones (index.query.default_field), as stock reads it.
             List<String> named = mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet());
@@ -2383,7 +2391,10 @@ final class InfinoQueryTranslator {
             boolean was = lenient;
             lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
             try {
-                return textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                String value = String.valueOf(mm.value());
+                // A phrase is one clause to stock, so minimum_should_match has nothing to count.
+                String atLeast = asPhrase ? null : wordsAtLeast(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
+                return withWordsAtLeast(textOnFields(searched, value, mm.operator(), positive, asPhrase, true), atLeast);
             } finally {
                 lenient = was;
             }
@@ -2755,6 +2766,86 @@ final class InfinoQueryTranslator {
             counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
         }
         return "((" + String.join(" + ", counted) + ") >= " + Math.min(required, predicates.size()) + ")";
+    }
+
+    /**
+     * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
+     * field, as stock counts per field when the query has two or more words; a field read whole is one term it
+     * leaves alone. Null when the count changes nothing; refused where the table may count otherwise than stock.
+     */
+    private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
+        if (spec == null) {
+            return null;
+        }
+        String asked = "[infino] minimum_should_match [" + spec + "] on [" + value + "]";
+        List<String> text = new ArrayList<>();
+        String whole = null;
+        for (String f : fields) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c != null && c.fts()) {
+                if (pattern(c)) {
+                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's pattern analyzer splits words otherwise");
+                }
+                text.add(f);
+            } else if (c != null || InfinoIndexField.NAME.equals(f)) {
+                whole = f;
+            }
+        }
+        List<String> words = standardWords(value);
+        if (text.isEmpty() || words.size() <= 1) {
+            return null;
+        }
+        if (analyzer != null && !STANDARD_ANALYZER.equals(analyzer)) {
+            throw new IllegalArgumentException(asked + " with analyzer [" + analyzer + "] is not served");
+        }
+        int required;
+        if (op == Operator.AND) {
+            required = countedShouldMatch(0, spec) > 0 ? Integer.MAX_VALUE : 0;
+        } else {
+            for (String w : words) {
+                if (!oneToken(w)) {
+                    throw new IllegalArgumentException(asked + " is not served: the table may split the word [" + w + "] otherwise than stock counts it");
+                }
+            }
+            required = countedShouldMatch(words.size(), spec);
+        }
+        if (required <= 1) {
+            return null;
+        }
+        if (whole != null) {
+            throw new IllegalArgumentException(
+                asked + " is not served: [" + whole + "] reads the value whole beside the text fields the count applies to"
+            );
+        }
+        if (required > words.size()) {
+            return NONE;
+        }
+        List<String> perField = new ArrayList<>();
+        for (String f : text) {
+            List<String> each = new ArrayList<>();
+            for (String w : words) {
+                each.add(text(f, w, Operator.OR, false));
+            }
+            perField.add(atLeast(each, required));
+        }
+        return "(" + String.join(" OR ", perField) + ")";
+    }
+
+    /** {@code matched} narrowed to {@code atLeast} ({@link #wordsAtLeast}), when that is not null. */
+    private static String withWordsAtLeast(String matched, String atLeast) {
+        if (matched == null || atLeast == null) {
+            return matched;
+        }
+        return NONE.equals(atLeast) ? NONE : "(" + matched + " AND " + atLeast + ")";
+    }
+
+    /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
+    private static int countedShouldMatch(int optional, String spec) {
+        try {
+            return Queries.calculateMinShouldMatch(optional, spec);
+        } catch (RuntimeException e) {
+            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
+        }
     }
 
     /**
@@ -4361,14 +4452,7 @@ final class InfinoQueryTranslator {
         if (counted.size() < b.should().size()) {
             b = new Bool(b.must(), counted, b.mustNot());
         }
-        int required;
-        try {
-            required = Queries.calculateMinShouldMatch(b.should().size(), minimumShouldMatch);
-        } catch (RuntimeException e) {
-            // Stock's reader fails on a malformed form such as "2<" or "two", and
-            // stock reports that as it reports any query it cannot build.
-            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
-        }
+        int required = countedShouldMatch(b.should().size(), minimumShouldMatch);
         if (required > b.should().size()) {
             // More than there are, or any where none is optional (default_operator
             // AND, or only prohibited clauses): stock matches nothing. Stock builds
