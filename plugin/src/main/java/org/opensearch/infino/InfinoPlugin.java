@@ -274,16 +274,6 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     static final long ENGINE_METADATA_DIVISOR = 4;
 
     /**
-     * The share {@link #MEMORY_BUDGET}'s default takes of what the JVM and the
-     * files a search has open leave of the node's memory, as a divisor. The other
-     * half is for what the engine holds outside the budget: a compaction's
-     * merges, the batches a SQL statement streams between its steps, the
-     * files it maps from disk, and memory it has freed but not yet returned
-     * to the system.
-     */
-    static final long MEMORY_BUDGET_DIVISOR = 2;
-
-    /**
      * The least {@link #MEMORY_BUDGET} may be set to, other than 0: within it
      * the engine still builds a full commit of 64 MB of text, which it charges
      * about six and a half times over, its row's copy of the source included.
@@ -348,7 +338,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * From the node's memory it takes away the JVM's (its heap and
      * {@link #JVM_OVERHEAD}) and the files a search has open
      * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's), and gives the
-     * budget 1/{@link #MEMORY_BUDGET_DIVISOR} of the rest. At least
+     * budget the rest. What the engine holds outside the budget (a
+     * compaction's merges, the batches a SQL statement streams between its
+     * steps, files it maps from disk, memory it has freed but not yet
+     * returned) is left no share of its own. At least
      * {@link #MEMORY_BUDGET_FLOOR}, which also stands where the node's memory
      * cannot be read (0 or less). In whole megabytes, so the size the node
      * logs can be set as it reads: the setting, as every size OpenSearch
@@ -357,7 +350,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     static ByteSizeValue defaultMemoryBudget(long totalBytes, long heapBytes) {
         long jvm = Math.max(0, heapBytes) + JVM_OVERHEAD.getBytes();
         long rest = totalBytes - jvm - totalBytes / ENGINE_METADATA_DIVISOR;
-        long bytes = Math.max(rest / MEMORY_BUDGET_DIVISOR, MEMORY_BUDGET_FLOOR.getBytes());
+        long bytes = Math.max(rest, MEMORY_BUDGET_FLOOR.getBytes());
         return new ByteSizeValue(bytes / ByteSizeUnit.MB.toBytes(1), ByteSizeUnit.MB);
     }
 
@@ -446,7 +439,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         } else {
             long heap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
             log.info(
-                "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: half of the node's {} less a heap of {}, "
+                "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: the node's {} less a heap of {}, "
                     + "{} for the rest of the JVM and a quarter for the files a search has open, and at least {})",
                 memoryBudget.getStringRep(),
                 MEMORY_BUDGET_KEY,

@@ -722,6 +722,43 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A document whose row landed but whose id's old rows the bridge could
+     * not delete is a 503 the client sends again, and it ends nothing: the
+     * bulk's deletes are still sent, and no hosted service is blamed. A 503
+     * for a call the hosted service did not answer still ends the append.
+     */
+    public void testADocumentWhoseOldRowsWereNotDeletedDoesNotEndTheAppend() {
+        InfinoNative.PreparedFailure landed = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "replace: appended, but the old rows were not deleted: conflict",
+            false,
+            RestStatus.SERVICE_UNAVAILABLE,
+            false,
+            false,
+            false,
+            true
+        );
+        assertNull(InfinoWriter.endedBy(Map.of("a", landed)));
+        BulkItemResponse.Failure answered = InfinoWriter.notTaken("i", "a", landed);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, answered.getStatus());
+        InfinoNative.PreparedFailure unanswered = new InfinoNative.PreparedFailure(
+            0,
+            1,
+            "append: server returned 503",
+            false,
+            RestStatus.SERVICE_UNAVAILABLE,
+            false,
+            false,
+            false
+        );
+        Map<String, InfinoNative.PreparedFailure> both = new LinkedHashMap<>();
+        both.put("a", landed);
+        both.put("b", unanswered);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, InfinoWriter.endedBy(both));
+    }
+
+    /**
      * A document the engine had no room for in the node's memory budget is
      * a 429 the client sends again, named for the budget's setting and not
      * for the hosted service's rate limit, and it ends nothing: the rest of

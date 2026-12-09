@@ -1419,7 +1419,11 @@ public final class InfinoWriter {
      * budget, is a 429, as a stock shard answers a write it has no room for,
      * which a client sends again. Nothing of it was written, so the write
      * sent again is stored once. A document whose call the service did not
-     * answer is a 503, which a client sends again too.
+     * answer is a 503, which a client sends again too, and so is one the
+     * bridge appended but whose id's old rows it could not delete: sent
+     * again, it finds several rows and replaces them with one, unless it is
+     * sent with a version or sequence number to match, which several rows
+     * answer with a conflict, keeping them.
      */
     static BulkItemResponse.Failure notTaken(String index, String id, InfinoNative.PreparedFailure f) {
         if (InfinoNative.notMappedYet(f.reason())) {
@@ -1445,13 +1449,15 @@ public final class InfinoWriter {
      * first a document of it carries; null when the append ran to its end.
      * A document refused for a column its batch was typed without carries a
      * 503 for a later try ({@link InfinoNative.PreparedFailure#staleSchema}),
-     * and one the engine had no room for in the node's memory budget a 429
-     * ({@link InfinoNative.PreparedFailure#overBudget}), but neither ended
+     * one the engine had no room for in the node's memory budget a 429
+     * ({@link InfinoNative.PreparedFailure#overBudget}), and one whose row
+     * landed but whose id's old rows could not be deleted a 503
+     * ({@link InfinoNative.PreparedFailure#landed}), but none of them ended
      * the append: the rest of it went on.
      */
     static RestStatus endedBy(Map<String, InfinoNative.PreparedFailure> notTaken) {
         for (InfinoNative.PreparedFailure f : notTaken.values()) {
-            if (f.status() != null && !f.staleSchema() && !f.overBudget()) {
+            if (f.status() != null && !f.staleSchema() && !f.overBudget() && !f.landed()) {
                 return f.status();
             }
         }

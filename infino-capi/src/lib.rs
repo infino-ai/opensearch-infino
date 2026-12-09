@@ -5395,6 +5395,26 @@ fn not_taken(rows: &[(usize, Value)], reason: &str, e: &InfinoError, failed: &mu
     }
 }
 
+/// Report each of `rows`, whose documents a rewrite appended but whose ids'
+/// old rows it could not delete ([`rewrite_rows`]), as not taken, so a
+/// client sends them again and their later try deletes the extra rows: a
+/// refusal for the memory budget keeps its 429 ([`refused_status`]), and any
+/// other failure is a 503, which a client sends again too, where a 400 would
+/// leave the id with its old rows beside the new one.
+fn not_deleted(rows: &[(usize, Value)], reason: &str, e: &InfinoError, failed: &mut Vec<Value>) {
+    let budget = refused_status(e);
+    for (i, _) in rows {
+        failed.push(json!({
+            "i": i,
+            "reason": reason,
+            "permanent": false,
+            "status": budget.unwrap_or(SERVICE_UNAVAILABLE),
+            "over_budget": budget.is_some(),
+            "landed": true,
+        }));
+    }
+}
+
 /// The status a call the engine refused with `e` is answered with when a
 /// later try may pass: 429 for a refusal for the connection's memory budget
 /// ([`InfinoError::OverBudget`]), which the engine makes before it writes or
@@ -5714,8 +5734,10 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
 /// append is refused, for the memory budget or anything else, deletes
 /// nothing, keeps the rows its id held, and is reported for a later try.
 /// Until the delete lands a read may find an id's old rows beside its new
-/// one; a delete that fails reports the documents it was for, and their
-/// later try finds several rows and writes them this way again.
+/// one; a delete that fails reports the documents it was for, though their
+/// rows are in the table beside the old ones, and their later try finds
+/// several rows and writes them this way again (a client that does not send
+/// them again keeps the extra rows).
 ///
 /// A hosted table takes no predicate on its row ids, so it has no
 /// `old_rows`: its ids' rows are deleted first and the documents appended
@@ -5802,7 +5824,8 @@ fn rewrite_rows(
                 Err(e)
             }
             Err(e) => {
-                not_taken(&landed, &reason(&e), &e, failed);
+                let why = short_reason(format_args!("replace: appended, but the old rows were not deleted: {e}"));
+                not_deleted(&landed, &why, &e, failed);
                 Ok(())
             }
         }
@@ -5852,10 +5875,10 @@ type OldRows<'a> = dyn Fn(&[String]) -> Result<Vec<(String, i128)>, InfinoError>
 /// `name`, with that id, read through `sql` (the connection the table is
 /// on) by one statement for each [`HOSTED_ROWS_PER_STATEMENT`] ids
 /// ([`rows_by_osids_sql`]), which reads a table declared before its id
-/// column carried an index as well. A statement is held to the limits every
-/// SQL statement is, the process's share of a cgroup limit among them. A row
-/// id is the engine's own, and stays with its row when the table's files are
-/// merged.
+/// column carried an index as well, by a scan of the table. A statement is
+/// held to the limits every SQL statement is, the process's share of a
+/// cgroup limit among them. A row id is the engine's own, and stays with its
+/// row when the table's files are merged.
 fn rows_under_ids(sql: &Connection, name: &str, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut out = Vec::new();
@@ -6432,6 +6455,10 @@ struct NotTaken {
     /// budget is raised. Still not permanent, as OpenSearch may have
     /// acknowledged it; a caller that has not answers it as a refusal.
     never_fits: bool,
+    /// Whether its row is in the table and only its id's old rows could not
+    /// be deleted ([`not_deleted`]): its status ended nothing, and the
+    /// others of the write went on.
+    landed: bool,
 }
 
 impl NotTaken {
@@ -6453,6 +6480,7 @@ impl NotTaken {
             stale_schema: false,
             over_budget: false,
             never_fits: false,
+            landed: false,
         }
     }
 
@@ -6466,6 +6494,7 @@ impl NotTaken {
             "stale_schema": self.stale_schema,
             "over_budget": self.over_budget,
             "never_fits": self.never_fits,
+            "landed": self.landed,
         });
         if batched {
             out["b"] = json!(self.batch);
@@ -6989,6 +7018,7 @@ fn append_prepared(
                 mismatched: r["mismatched"].as_str().map(str::to_string),
                 over_budget: r["over_budget"].as_bool().unwrap_or(false),
                 never_fits: r["never_fits"].as_bool().unwrap_or(false),
+                landed: r["landed"].as_bool().unwrap_or(false),
                 ..NotTaken::new(
                     b,
                     i,
@@ -7147,7 +7177,7 @@ fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
 /// `versions_count` versions, as many as `seqs` holds and only beside them:
 /// the `_version` each document is written at, kept in [`VER`]; any other
 /// count writes nothing. Returns
-/// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..,"over_budget":..,"never_fits":..}]}`,
+/// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..,"over_budget":..,"never_fits":..,"landed":..}]}`,
 /// where `b` indexes `prepared`, `i` the documents of that batch,
 /// `permanent` says every later try is refused the same way ([`NotTaken`]),
 /// `status` is 429 for a document the hosted service turned away for the
@@ -14051,6 +14081,30 @@ mod tests {
         .unwrap();
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(calls.get(), 7);
+    }
+
+    /// A rewrite whose append lands but whose delete of the old rows fails
+    /// for anything but the memory budget reports its document with a 503,
+    /// which a client sends again, not a 400, which would leave the id with
+    /// its old rows beside the new one. The delete fails here on a row id
+    /// too wide for the row id column's type.
+    #[test]
+    fn a_rewrite_whose_delete_fails_is_sent_again() {
+        let (table, root) = over_budget_table();
+        for _ in 0..2 {
+            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+        }
+        let old = |_: &[String]| -> Result<Vec<(String, i128)>, InfinoError> { Ok(vec![("x".to_string(), i128::MAX)]) };
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "x", "level": "new" });
+        rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["status"], STATUS_UNAVAILABLE, "{failed:?}");
+        assert_eq!(failed[0]["over_budget"], false, "{failed:?}");
+        assert_eq!(failed[0]["landed"], true, "{failed:?}");
+        assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("old rows were not deleted")), "{failed:?}");
+        assert_eq!(rows_under(&table, &["x"]).unwrap(), vec![3], "the append landed beside the old rows");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A table declared before its id column carried an index is rewritten

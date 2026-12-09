@@ -1977,12 +1977,29 @@ public final class InfinoNative {
      * ({@code infino.connection.memory_budget}): nothing of it was written,
      * the rest of the write went on, and a later try may pass.
      * {@code neverFits} marks one of those that asks more than the budget's
-     * whole limit, so no try passes until the setting is raised. A document
-     * the bridge refused because its table's mapping does not hold one of
-     * its fields yet carries no status and is found by its reason
-     * ({@link #notMappedYet}).
+     * whole limit, so no try passes until the setting is raised.
+     * {@code landed} marks a document whose row the bridge appended but
+     * whose id's old rows it could not delete: its status ended nothing, and
+     * a later try replaces the rows with one. A document the bridge refused
+     * because its table's mapping does not hold one of its fields yet carries
+     * no status and is found by its reason ({@link #notMappedYet}).
      */
-    public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {}
+    public record PreparedFailure(
+        int batch,
+        int index,
+        String reason,
+        boolean permanent,
+        RestStatus status,
+        boolean staleSchema,
+        boolean overBudget,
+        boolean neverFits,
+        boolean landed
+    ) {
+        /** A failure whose row did not land ({@code landed} false). */
+        public PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {
+            this(batch, index, reason, permanent, status, staleSchema, overBudget, neverFits, false);
+        }
+    }
 
     /**
      * How the bridge starts the reason it refuses a document with when the
@@ -2149,7 +2166,8 @@ public final class InfinoNative {
                     f.get("status") instanceof Number n ? RestStatus.fromCode(n.intValue()) : null,
                     Boolean.TRUE.equals(f.get("stale_schema")),
                     Boolean.TRUE.equals(f.get("over_budget")),
-                    Boolean.TRUE.equals(f.get("never_fits"))
+                    Boolean.TRUE.equals(f.get("never_fits")),
+                    Boolean.TRUE.equals(f.get("landed"))
                 )
             );
         }
