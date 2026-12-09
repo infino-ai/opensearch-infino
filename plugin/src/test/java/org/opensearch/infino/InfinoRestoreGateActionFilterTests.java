@@ -15,6 +15,7 @@ import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -22,6 +23,7 @@ import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.test.ClusterServiceUtils;
@@ -40,6 +42,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -71,6 +74,11 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final String PLAIN_PATTERN = "plain-*";
     /** An index {@link #PLAIN_TEMPLATE} matches. */
     private static final String PLAIN_BY_TEMPLATE = "plain-logs";
+    /** A date-math name for today's index of {@link #DATED_PREFIX}, as a client's create gives it. */
+    private static final String DATED_PREFIX = "rb-";
+    private static final String DATED_EXPRESSION = "<" + DATED_PREFIX + "{now/d}>";
+    /** Resolves date-math index names, as the node's resolver does. */
+    private static final IndexNameExpressionResolver RESOLVER = new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY));
     /** Longer than the registry's first retry delay, so a retry scheduled before it has run. */
     private static final long PAST_FIRST_RETRY_MILLIS = InfinoRegistry.FIRST_RETRY_DELAY.millis() * 2;
 
@@ -210,25 +218,72 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         ClusterState asManager = clusterService.state();
         bridge.failing = true;
         InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", asManager, asManager));
+        assertBusy(() -> assertEquals(1, bridge.reads.get()), BUSY_SECONDS, TimeUnit.SECONDS);
         Answer refused = createAsync(new CreateIndexRequest(OTHER));
         assertBusy(() -> assertTrue(refused.done()), BUSY_SECONDS, TimeUnit.SECONDS);
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(refused.failure));
 
         // Another node is elected before the retry is due; the registry can be read again meanwhile.
-        DiscoveryNode other = new DiscoveryNode("other-manager", buildNewFakeTransportAddress(), Version.CURRENT);
-        DiscoveryNodes elsewhere = DiscoveryNodes.builder(asManager.nodes()).add(other).clusterManagerNodeId(other.getId()).build();
-        ClusterState follower = ClusterState.builder(asManager).nodes(elsewhere).incrementVersion().build();
-        ClusterServiceUtils.setState(clusterService, follower);
+        ClusterState follower = managedElsewhere(asManager);
         InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", follower, asManager));
         bridge.failing = false;
         Thread.sleep(PAST_FIRST_RETRY_MILLIS);
+        assertEquals("the retry is let go on a node that is not the manager", 1, bridge.reads.get());
 
         // Elected again.
-        DiscoveryNodes back = DiscoveryNodes.builder(elsewhere).clusterManagerNodeId(asManager.nodes().getLocalNodeId()).build();
-        ClusterState again = ClusterState.builder(follower).nodes(back).incrementVersion().build();
-        ClusterServiceUtils.setState(clusterService, again);
+        ClusterState again = electedAgain(follower);
         InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", again, follower));
         assertBusy(() -> assertTrue(create(new CreateIndexRequest(OTHER)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals("the registry is read again on re-election", 2, bridge.reads.get());
+    }
+
+    /**
+     * The restore could not create the registered index, so a create of its
+     * name is refused. The node loses the election, which forgets that, and
+     * is elected again: it reads the registry again, and the name is still
+     * not created over the table that keeps its rows.
+     */
+    public void testAManagerElectedAgainStillRefusesAnIndexItsRestoreCouldNotCreate() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        ClusterState asManager = clusterService.state();
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", asManager, asManager));
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        restoreCreates.get(0).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(create(new CreateIndexRequest(INDEX)).failure));
+
+        ClusterState follower = managedElsewhere(asManager);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", follower, asManager));
+        ClusterState again = electedAgain(follower);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", again, follower));
+
+        // Read again: the restore tries the index again, and holds its name back meanwhile.
+        assertBusy(() -> assertEquals(2, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        Answer restoring = create(new CreateIndexRequest(INDEX));
+        assertFalse("not created while it is restored", restoring.proceeded);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(restoring.failure));
+        restoreCreates.get(1).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+        Answer refused = create(new CreateIndexRequest(INDEX));
+        assertFalse("not created over its table", refused.proceeded);
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(refused.failure));
+    }
+
+    /**
+     * A create names today's index of the registry by date math, while the
+     * restore brings that index back: it is refused as a create of the
+     * resolved name is, not let through to become that index.
+     */
+    public void testADateMathCreateOfAnIndexBeingRestoredIsRefused() throws Exception {
+        String today = RESOLVER.resolveDateMathExpression(DATED_EXPRESSION);
+        assertTrue(today, today.startsWith(DATED_PREFIX));
+        bridge.rows.put(today, registeredRow(today));
+        InfinoRegistry.rebuild(clusterService.state());
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+
+        for (String name : List.of(today, DATED_EXPRESSION)) {
+            Answer answer = create(new CreateIndexRequest(name));
+            assertFalse(name + " is not created over the table", answer.proceeded);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
+        }
     }
 
     /**
@@ -296,7 +351,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes).build());
         AtomicReference<Exception> failure = new AtomicReference<>();
         // The manager refuses; its refusal comes back wrapped, as a transport failure does.
-        new InfinoRestoreGateActionFilter(() -> clusterService, () -> defaultEnabled).apply(
+        new InfinoRestoreGateActionFilter(() -> clusterService, () -> RESOLVER, () -> defaultEnabled).apply(
             null,
             "indices:admin/auto_create",
             new CreateIndexRequest(INDEX),
@@ -321,7 +376,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
 
     private Answer createAsync(CreateIndexRequest request) {
         Answer answer = new Answer();
-        new InfinoRestoreGateActionFilter(() -> clusterService, () -> defaultEnabled).apply(
+        new InfinoRestoreGateActionFilter(() -> clusterService, () -> RESOLVER, () -> defaultEnabled).apply(
             null,
             "indices:admin/create",
             request,
@@ -348,12 +403,34 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         }
     }
 
+    /** {@code from} with another node elected manager, applied on this node. */
+    private ClusterState managedElsewhere(ClusterState from) {
+        DiscoveryNode other = new DiscoveryNode("other-manager", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNodes elsewhere = DiscoveryNodes.builder(from.nodes()).add(other).clusterManagerNodeId(other.getId()).build();
+        ClusterState follower = ClusterState.builder(from).nodes(elsewhere).incrementVersion().build();
+        ClusterServiceUtils.setState(clusterService, follower);
+        return follower;
+    }
+
+    /** {@code from} with this node elected manager again, applied on this node. */
+    private ClusterState electedAgain(ClusterState from) {
+        DiscoveryNodes back = DiscoveryNodes.builder(from.nodes()).clusterManagerNodeId(from.nodes().getLocalNodeId()).build();
+        ClusterState again = ClusterState.builder(from).nodes(back).incrementVersion().build();
+        ClusterServiceUtils.setState(clusterService, again);
+        return again;
+    }
+
     /** The registry row of {@link #INDEX}, as the cluster records it. */
     private static String registeredRow() {
+        return registeredRow(INDEX);
+    }
+
+    /** The registry row of the index {@code name}, with {@link #ALIAS} and {@link #MAPPING}. */
+    private static String registeredRow(String name) {
         return "{\"name\":\""
-            + INDEX
+            + name
             + "\",\"table\":\""
-            + INDEX
+            + name
             + "\",\"version\":3,\"settings\":{\"index.number_of_shards\":\"1\",\"index.infino.enabled\":\"true\"},\"mappings\":"
             + quote(MAPPING)
             + ",\"aliases\":{\""
@@ -378,6 +455,8 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final class StubRegistry implements InvocationHandler {
         final Map<String, String> rows = new ConcurrentHashMap<>();
         volatile boolean failing;
+        /** How many times the registry has been read, failed reads included. */
+        final AtomicInteger reads = new AtomicInteger();
 
         InfinoLib lib() {
             return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, this);
@@ -391,6 +470,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
                 case "infino_ensure_table":
                     return string("{}");
                 case "infino_sql": {
+                    reads.incrementAndGet();
                     if (failing) {
                         return string("{\"error\":\"the service is down\"}");
                     }

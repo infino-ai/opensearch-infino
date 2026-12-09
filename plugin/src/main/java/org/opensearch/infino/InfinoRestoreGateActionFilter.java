@@ -11,6 +11,7 @@ import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
@@ -60,10 +61,11 @@ import java.util.function.Supplier;
  * A node with its indices in its data directory finds every registered
  * index present, so only the short wait for the first read applies.
  *
- * <p>Only a {@link CreateIndexRequest} is judged. A data stream's backing
- * index, the target of a shrink, split or clone, and a date-math name (which
- * reaches the filter unresolved) are not; the issue this guards against is a
- * write to a plain index name.
+ * <p>Only a {@link CreateIndexRequest} is judged, by the name it creates: a
+ * date-math name ({@code <logs-{now/d}>}) is resolved first, as the manager
+ * resolves it when it creates the index. A data stream's backing index, and
+ * the target of a shrink, split or clone, are not judged; the issue this
+ * guards against is a write to an index name.
  */
 public class InfinoRestoreGateActionFilter implements ActionFilter {
 
@@ -81,11 +83,18 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
     private static volatile TimeValue waitForRead = WAIT_FOR_READ;
 
     private final Supplier<ClusterService> clusterService;
+    /** Resolves a date-math index name ({@code <logs-{now/d}>}) to the name the create makes. */
+    private final Supplier<IndexNameExpressionResolver> resolver;
     /** Whether an index created without {@link InfinoPlugin#INFINO_ENABLED} is Infino-backed on this node. */
     private final BooleanSupplier defaultEnabled;
 
-    public InfinoRestoreGateActionFilter(Supplier<ClusterService> clusterService, BooleanSupplier defaultEnabled) {
+    public InfinoRestoreGateActionFilter(
+        Supplier<ClusterService> clusterService,
+        Supplier<IndexNameExpressionResolver> resolver,
+        BooleanSupplier defaultEnabled
+    ) {
         this.clusterService = clusterService;
+        this.resolver = resolver;
         this.defaultEnabled = defaultEnabled;
     }
 
@@ -149,12 +158,12 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
         ClusterState state = clusters.state();
         // Only the elected manager restores and judges; another node sends the create on to it.
         // A name the cluster holds is answered by the create itself, as stock answers it.
-        String name = create.index();
+        String name = resolved(create.index());
         if (!state.nodes().isLocalNodeElectedClusterManager() || name == null || state.metadata().getIndicesLookup().containsKey(name)) {
             proceed.run();
             return;
         }
-        switch (InfinoRegistry.admission(create)) {
+        switch (InfinoRegistry.admission(name, create.cause())) {
             case PASS -> proceed.run();
             case RESTORING -> listener.onFailure(retryLater("[infino] index [" + name + "] is being restored from the registry; try again shortly"));
             case UNRESTORED -> listener.onFailure(
@@ -187,6 +196,23 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
                     () -> judge(create, deadline, listener, proceed)
                 );
             }
+        }
+    }
+
+    /**
+     * The index name {@code given} creates: its date math resolved, as the
+     * manager resolves it when it creates the index. Null for no name, or for
+     * date math that does not parse, which the create itself refuses.
+     */
+    private String resolved(String given) {
+        IndexNameExpressionResolver names = resolver.get();
+        if (given == null || names == null) {
+            return given;
+        }
+        try {
+            return names.resolveDateMathExpression(given);
+        } catch (RuntimeException notParsed) {
+            return null;
         }
     }
 
