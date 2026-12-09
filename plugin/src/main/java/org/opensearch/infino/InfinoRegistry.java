@@ -163,8 +163,13 @@ final class InfinoRegistry {
     private static final AtomicBoolean declared = new AtomicBoolean();
     /** Whether a call that reads the registry back has waited out the read window since the table was declared. */
     private static final AtomicBoolean settled = new AtomicBoolean();
-    /** Whether this node has rebuilt the indices from the registry since it started. */
-    private static final AtomicBoolean rebuilt = new AtomicBoolean();
+    /**
+     * Whether this node's read of the registry to restore the indices is
+     * under way, or failed and waits to be tried again. A node that stops
+     * being the elected manager while its read waits lets it go, and reads
+     * again when it is elected again ({@link #onClusterChanged}).
+     */
+    private static final AtomicBoolean reading = new AtomicBoolean();
     /**
      * Whether this node has read the registry to restore the indices it
      * names since it started. Until then, the elected manager cannot tell
@@ -198,8 +203,10 @@ final class InfinoRegistry {
 
     /**
      * Every state the elected manager applies: once the state is recovered,
-     * rebuild what the registry names and the cluster lacks (once per node
-     * life), then record every Infino-backed index whose metadata moved.
+     * rebuild what the registry names and the cluster lacks (until this node
+     * has read the registry once, and not while a read is under way or waits
+     * to be tried again), then record every Infino-backed index whose
+     * metadata moved.
      * The engine is written on the generic pool, never on the applier.
      */
     static void onClusterChanged(ClusterChangedEvent event) {
@@ -217,7 +224,9 @@ final class InfinoRegistry {
         if (threadPool == null) {
             return;
         }
-        boolean first = rebuilt.compareAndSet(false, true);
+        // Not once per node life: a manager whose read failed, and that lost the election before
+        // its retry, must read again when it is elected again, or it holds every create back.
+        boolean first = !restoreRead.get() && reading.compareAndSet(false, true);
         if (first) {
             threadPool.generic().execute(() -> rebuild(state));
         } else if (!event.metadataChanged()) {
@@ -733,14 +742,18 @@ final class InfinoRegistry {
      * another: once per node life, at boot. A registry that cannot be read is
      * read again later ({@link #retryDelay}), as long as this node is the
      * elected manager: until it is, the manager holds back every index create
-     * ({@link #admission}), and the indices are not back.
+     * of an Infino-backed index ({@link #admission}), and the indices are not
+     * back. A node that is no longer the manager when the read is due lets it
+     * go, and reads again once it is elected again.
      */
     static void rebuild(ClusterState state) {
+        reading.set(true);
         rebuild(state, 0);
     }
 
     private static void rebuild(ClusterState state, int failedBefore) {
         restore(state, null, ActionListener.wrap(restored -> {
+            reading.set(false);
             long created = restored.stream().filter(r -> r.outcome() == Outcome.CREATED).count();
             if (created == 0 && restored.stream().noneMatch(r -> r.outcome() == Outcome.FAILED)) {
                 log.info("[infino] the registry names {} indices, all present", restored.size());
@@ -759,18 +772,35 @@ final class InfinoRegistry {
             ThreadPool threadPool = InfinoServices.threadPool();
             ClusterService clusterService = InfinoServices.clusterService();
             if (threadPool == null || clusterService == null) {
+                reading.set(false);
                 return;
             }
             try {
-                threadPool.schedule(() -> {
-                    if (electedManager()) {
-                        rebuild(clusterService.state(), failed);
-                    }
-                }, delay, ThreadPool.Names.GENERIC);
+                threadPool.schedule(() -> readAgain(clusterService, failed), delay, ThreadPool.Names.GENERIC);
             } catch (RuntimeException notScheduled) {
+                // Not scheduled (the node is stopping, say): the next state this node applies as manager reads again.
+                reading.set(false);
                 log.debug("[infino] the registry read could not be scheduled again", notScheduled);
             }
         }));
+    }
+
+    /**
+     * Read the registry again after {@code failed} failed reads, if this node
+     * is still the elected manager. Otherwise let the read go: the node that
+     * is the manager reads it, and this node reads it again on its first
+     * state as manager, should it be elected again ({@link #onClusterChanged}).
+     */
+    private static void readAgain(ClusterService clusterService, int failed) {
+        if (electedManager()) {
+            rebuild(clusterService.state(), failed);
+            return;
+        }
+        reading.set(false);
+        // Elected again while the read was let go: that state found the read under way and did not start one.
+        if (electedManager() && !restoreRead.get() && reading.compareAndSet(false, true)) {
+            rebuild(clusterService.state(), failed);
+        }
     }
 
     /** What the elected manager does with a client's request to create an index, while the registry's indices come back. */
@@ -780,6 +810,7 @@ final class InfinoRegistry {
         /**
          * Wait: this node has not read the registry yet, so it cannot tell whether the name is the registry's.
          * Never while this node does not see the cluster's storage, which it cannot read the registry from.
+         * The filter lets a create of an index that is not Infino-backed go on all the same.
          */
         WAIT,
         /** Refuse it for now (503): the restore under way is about to create an index or alias of that name. */
@@ -1001,7 +1032,7 @@ final class InfinoRegistry {
 
     /** For tests: the restore's state as on a node that has just started, before it has read the registry. */
     static void unrestore() {
-        rebuilt.set(false);
+        reading.set(false);
         restoreRead.set(false);
         restoring.clear();
         unrestored.clear();

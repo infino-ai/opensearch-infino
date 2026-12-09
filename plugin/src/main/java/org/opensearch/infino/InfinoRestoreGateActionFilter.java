@@ -20,6 +20,7 @@ import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -37,11 +38,16 @@ import java.util.function.Supplier;
  * <p>Every index create (an explicit one, and the auto-create of a write or
  * an update) runs on the elected manager, and is judged there:
  * <ul>
- *   <li>before the manager has read the registry, it waits for that read, at
- *       most {@link #WAIT_FOR_READ}, then is answered 503; but a manager that
+ *   <li>before the manager has read the registry, a create of an
+ *       Infino-backed index waits for that read, at most
+ *       {@link #WAIT_FOR_READ}, then is answered 503; but a manager that
  *       does not see the cluster's storage cannot read the registry until an
  *       administrator fixes it, so there the create goes on, and the storage
- *       checks answer it;</li>
+ *       checks answer it. A create of an index that is not Infino-backed (by
+ *       its request, its templates, or the node's default) goes on: the
+ *       registry holds only Infino-backed indices, and a plugin's own index
+ *       (the security plugin's, say) must not wait on a registry that cannot
+ *       be read;</li>
  *   <li>for a name the restore under way is about to create (an index or one
  *       of its aliases), it is answered 503 with a {@code Retry-After}
  *       header, as OpenSearch answers a request the cluster's state is not
@@ -53,6 +59,11 @@ import java.util.function.Supplier;
  * </ul>
  * A node with its indices in its data directory finds every registered
  * index present, so only the short wait for the first read applies.
+ *
+ * <p>Only a {@link CreateIndexRequest} is judged. A data stream's backing
+ * index, the target of a shrink, split or clone, and a date-math name (which
+ * reaches the filter unresolved) are not; the issue this guards against is a
+ * write to a plain index name.
  */
 public class InfinoRestoreGateActionFilter implements ActionFilter {
 
@@ -70,9 +81,12 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
     private static volatile TimeValue waitForRead = WAIT_FOR_READ;
 
     private final Supplier<ClusterService> clusterService;
+    /** Whether an index created without {@link InfinoPlugin#INFINO_ENABLED} is Infino-backed on this node. */
+    private final BooleanSupplier defaultEnabled;
 
-    public InfinoRestoreGateActionFilter(Supplier<ClusterService> clusterService) {
+    public InfinoRestoreGateActionFilter(Supplier<ClusterService> clusterService, BooleanSupplier defaultEnabled) {
         this.clusterService = clusterService;
+        this.defaultEnabled = defaultEnabled;
     }
 
     @Override
@@ -156,6 +170,12 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
                 )
             );
             case WAIT -> {
+                InfinoExplicitTableActionFilter.Made made = InfinoExplicitTableActionFilter.withTemplates(create, create.settings(), clusters);
+                if (!made.infinoBacked(defaultEnabled.getAsBoolean())) {
+                    // The registry holds only Infino-backed indices: this one is none of its business.
+                    proceed.run();
+                    return;
+                }
                 if (System.nanoTime() - deadline >= 0) {
                     listener.onFailure(retryLater("[infino] the indices are not yet restored from the registry; try again shortly"));
                     return;

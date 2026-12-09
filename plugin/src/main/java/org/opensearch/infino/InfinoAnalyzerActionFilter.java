@@ -128,14 +128,10 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
 
     /** Why an index made with {@code made}'s settings and mapping is refused: null unless it is Infino-backed. */
     private String madeRefusal(InfinoExplicitTableActionFilter.Made made) {
-        Settings settings = made.settings();
-        boolean enabled = settings.hasValue(InfinoPlugin.INFINO_ENABLED.getKey())
-            ? settings.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)
-            : defaultEnabled.getAsBoolean();
-        if (!enabled) {
+        if (!made.infinoBacked(defaultEnabled.getAsBoolean())) {
             return null;
         }
-        return refusal(InfinoNative.object(made.mapping()), settings);
+        return refusal(InfinoNative.object(made.mapping()), made.settings());
     }
 
     /**

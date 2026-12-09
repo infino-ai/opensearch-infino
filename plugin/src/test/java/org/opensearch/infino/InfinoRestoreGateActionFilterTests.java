@@ -12,12 +12,15 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
@@ -63,10 +66,19 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final String OWN_STORAGE = "file:///data/infino";
     /** The cluster's token, when this node does not see the cluster's storage. */
     private static final String CLUSTER_TOKEN = "theirs";
+    /** A legacy template that makes the indices it matches plain Lucene ones, and the pattern it matches. */
+    private static final String PLAIN_TEMPLATE = "plain";
+    private static final String PLAIN_PATTERN = "plain-*";
+    /** An index {@link #PLAIN_TEMPLATE} matches. */
+    private static final String PLAIN_BY_TEMPLATE = "plain-logs";
+    /** Longer than the registry's first retry delay, so a retry scheduled before it has run. */
+    private static final long PAST_FIRST_RETRY_MILLIS = InfinoRegistry.FIRST_RETRY_DELAY.millis() * 2;
 
     private ThreadPool threadPool;
     private ClusterService clusterService;
     private StubRegistry bridge;
+    /** Whether an index created without the setting is Infino-backed, as the node's default says. */
+    private volatile boolean defaultEnabled = true;
     /** The restore's own create requests, each with its listener, unanswered until a test answers it. */
     private final List<Map.Entry<CreateIndexRequest, ActionListener<Void>>> restoreCreates = new CopyOnWriteArrayList<>();
 
@@ -189,6 +201,63 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(registered.failure));
     }
 
+    /**
+     * The manager's read fails, and it loses the election before the read is
+     * tried again. Elected again, it reads the registry again: it does not
+     * hold every create back until the node restarts.
+     */
+    public void testAManagerElectedAgainAfterAFailedReadReadsTheRegistryAgain() throws Exception {
+        ClusterState asManager = clusterService.state();
+        bridge.failing = true;
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", asManager, asManager));
+        Answer refused = createAsync(new CreateIndexRequest(OTHER));
+        assertBusy(() -> assertTrue(refused.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(refused.failure));
+
+        // Another node is elected before the retry is due; the registry can be read again meanwhile.
+        DiscoveryNode other = new DiscoveryNode("other-manager", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNodes elsewhere = DiscoveryNodes.builder(asManager.nodes()).add(other).clusterManagerNodeId(other.getId()).build();
+        ClusterState follower = ClusterState.builder(asManager).nodes(elsewhere).incrementVersion().build();
+        ClusterServiceUtils.setState(clusterService, follower);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", follower, asManager));
+        bridge.failing = false;
+        Thread.sleep(PAST_FIRST_RETRY_MILLIS);
+
+        // Elected again.
+        DiscoveryNodes back = DiscoveryNodes.builder(elsewhere).clusterManagerNodeId(asManager.nodes().getLocalNodeId()).build();
+        ClusterState again = ClusterState.builder(follower).nodes(back).incrementVersion().build();
+        ClusterServiceUtils.setState(clusterService, again);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", again, follower));
+        assertBusy(() -> assertTrue(create(new CreateIndexRequest(OTHER)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * The registry holds only Infino-backed indices: while it is unread, a
+     * create of an index that is not one (by its request, its template, or
+     * the node's default) goes on at once, and only an Infino-backed one waits.
+     */
+    public void testACreateOfAnIndexThatIsNotInfinoBackedDoesNotWaitForTheRead() throws Exception {
+        IndexTemplateMetadata plain = IndexTemplateMetadata.builder(PLAIN_TEMPLATE)
+            .patterns(List.of(PLAIN_PATTERN))
+            .settings(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false))
+            .build();
+        ClusterState state = clusterService.state();
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(plain)).build());
+        bridge.failing = true;
+        InfinoRegistry.rebuild(clusterService.state());
+
+        CreateIndexRequest byRequest = new CreateIndexRequest(OTHER).settings(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false));
+        assertTrue("plain by its request", createAsync(byRequest).proceeded);
+        assertTrue("plain by its template", createAsync(new CreateIndexRequest(PLAIN_BY_TEMPLATE)).proceeded);
+        Answer backed = createAsync(new CreateIndexRequest(OTHER));
+        assertFalse("an Infino-backed index waits for the read", backed.done());
+        assertBusy(() -> assertTrue(backed.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(backed.failure));
+
+        defaultEnabled = false;
+        assertTrue("plain by the node's default", createAsync(new CreateIndexRequest(OTHER)).proceeded);
+    }
+
     public void testAnIndexTheRestoreCouldNotCreateIsRefusedWith400() throws Exception {
         bridge.rows.put(INDEX, registeredRow());
         InfinoRegistry.rebuild(clusterService.state());
@@ -227,7 +296,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes).build());
         AtomicReference<Exception> failure = new AtomicReference<>();
         // The manager refuses; its refusal comes back wrapped, as a transport failure does.
-        new InfinoRestoreGateActionFilter(() -> clusterService).apply(
+        new InfinoRestoreGateActionFilter(() -> clusterService, () -> defaultEnabled).apply(
             null,
             "indices:admin/auto_create",
             new CreateIndexRequest(INDEX),
@@ -252,7 +321,7 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
 
     private Answer createAsync(CreateIndexRequest request) {
         Answer answer = new Answer();
-        new InfinoRestoreGateActionFilter(() -> clusterService).apply(
+        new InfinoRestoreGateActionFilter(() -> clusterService, () -> defaultEnabled).apply(
             null,
             "indices:admin/create",
             request,
