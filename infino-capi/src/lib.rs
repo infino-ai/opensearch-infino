@@ -41,6 +41,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::ffi::{c_char, CStr, CString};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -74,7 +75,7 @@ use infino::{
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
     MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
 };
-use libmimalloc_sys::{mi_option_set_default, mi_option_t};
+use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
 use rayon::prelude::*;
 
@@ -1353,8 +1354,7 @@ fn is_hosted(uri: &str) -> bool {
 fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bridge, InfinoError> {
     // Once, at the first open; a value in the environment, read when
     // the library loaded, wins.
-    PURGE_DELAY_SET
-        .call_once(|| unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) });
+    PURGE_DELAY_SET.call_once(set_purge_delay);
     let mut options = ConnectOptions::new();
     if let Some(key) = api_key {
         options = options.with_api_key(key);
@@ -1423,8 +1423,39 @@ const PURGE_DELAY_MS: c_long = 1;
 /// fails if this names another option.
 const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
 
+/// mimalloc 2.x's own default for its purge delay, in milliseconds: what
+/// [`MI_OPTION_PURGE_DELAY`] reads before the bridge sets it, when no
+/// variable sets it.
+const MIMALLOC_DEFAULT_PURGE_DELAY_MS: c_long = 10;
+
+/// The variables mimalloc reads its purge delay from: the name and the
+/// older name it still takes.
+const PURGE_DELAY_VARS: [&str; 2] = ["MIMALLOC_PURGE_DELAY", "MIMALLOC_RESET_DELAY"];
+
 /// Whether an open has set [`PURGE_DELAY_MS`] as the allocator's default.
 static PURGE_DELAY_SET: Once = Once::new();
+
+/// Sets [`PURGE_DELAY_MS`] as the allocator's default purge delay. The
+/// option is named by its number, which a mimalloc update could give to
+/// another option; so with no variable set, the option must read mimalloc's
+/// own default first, or the bridge leaves it alone and says why, rather
+/// than change an option it does not know.
+fn set_purge_delay() {
+    if PURGE_DELAY_VARS.iter().any(|v| env::var_os(v).is_some()) {
+        return;
+    }
+    // SAFETY: reading and setting a mimalloc option takes no pointer and is
+    // safe from any thread.
+    let before = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+    if before != MIMALLOC_DEFAULT_PURGE_DELAY_MS {
+        note!(
+            "[infino] allocator option {MI_OPTION_PURGE_DELAY} reads {before}, not mimalloc's purge delay default of {MIMALLOC_DEFAULT_PURGE_DELAY_MS}; leaving it unchanged, so freed memory goes back to the system on mimalloc's own schedule"
+        );
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
+}
 
 /// The most each table's disk cache keeps on the connections opened from
 /// here on, in bytes ([`infino_set_cache_budget_bytes`]); 0 for the engine's
