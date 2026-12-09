@@ -4203,10 +4203,21 @@ fn source_charge(source_bytes: u64) -> u64 {
     (CHARGE_SCALAR + CHARGE_TEXT) * source_bytes / CHARGE_DENOM
 }
 
+/// The share of a memory budget, in percent, past which the engine refuses
+/// a call.
+const BUDGET_REFUSED_PAST_PERCENT: u128 = 90;
+
+/// What the engine lets the calls under a memory budget of `budget` bytes
+/// hold at once ([`BUDGET_REFUSED_PAST_PERCENT`] of it).
+fn budget_ceiling(budget: u64) -> u64 {
+    (u128::from(budget) * BUDGET_REFUSED_PAST_PERCENT / 100) as u64
+}
+
 /// Why the engine could never write the document `row` alone within a
 /// memory budget of `budget` bytes ([`infino_set_memory_budget_bytes`]): its
 /// charge ([`build_charge`] of its row, and [`source_charge`] of the source
-/// the write adds to it) passes the 90% the engine refuses at, so every
+/// the write adds to it) passes the share the engine refuses at
+/// ([`BUDGET_REFUSED_PAST_PERCENT`]), so every
 /// commit would refuse it. None when it fits, when no budget is set, or when
 /// it cannot be measured. Only a document whose `source_bytes` could pass
 /// ([`CHARGE_PER_SOURCE_BYTE`]) is converted, against the table's schema
@@ -4217,7 +4228,7 @@ fn past_budget(
     budget: u64,
     schema: impl FnOnce() -> Result<TableSchema, InfinoError>,
 ) -> Option<String> {
-    let ceiling = (u128::from(budget) * 9 / 10) as u64;
+    let ceiling = budget_ceiling(budget);
     if budget == 0 || (source_bytes as u64).saturating_mul(CHARGE_PER_SOURCE_BYTE) <= ceiling {
         return None;
     }
@@ -13774,6 +13785,12 @@ mod tests {
     /// [`big_rows`] document for the budget. On disk, as a replace needs
     /// durable storage. Returns the directory too, for the caller to remove.
     fn over_budget_table() -> (Supertable, std::path::PathBuf) {
+        let (conn, root) = over_budget_connection();
+        (conn.open_table("logs").unwrap(), root)
+    }
+
+    /// The connection [`over_budget_table`] opens its table on, and the directory.
+    fn over_budget_connection() -> (Connection, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "infino-capi-budget-{}-{:?}",
             std::process::id(),
@@ -13793,7 +13810,36 @@ mod tests {
         let spec = IndexSpec::new().fts(FtsField::new(OSID.to_string()));
         conn.create_table("logs", Arc::new(Schema::new(fields)), spec)
             .unwrap();
-        (conn.open_table("logs").unwrap(), root)
+        (conn, root)
+    }
+
+    /// The check before acknowledgement ([`past_budget`]) refuses every
+    /// document the engine itself can never write within the budget: it
+    /// copies the engine's charge, and a new engine that charges more fails
+    /// here rather than acknowledging documents it then refuses on every
+    /// commit. Sizes run from ones both take to ones both refuse.
+    #[test]
+    fn the_check_refuses_every_document_the_engine_can_never_write() {
+        let (conn, root) = over_budget_connection();
+        let table = conn.open_table("logs").unwrap();
+        let (mut engine_refused, mut engine_took) = (0, 0);
+        for kib in [1usize, 4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128, 256] {
+            let level = "x".repeat(kib * 1024);
+            let source = json!({ "level": level }).to_string();
+            let doc = json!({ OSID: format!("d{kib}"), SOURCE: source, "level": level });
+            let Value::Object(row) = doc.clone() else { unreachable!() };
+            let check = past_budget(row, source.len(), TIGHT_BUDGET_BYTES, || conn.schema("logs"));
+            match table.append_rows(&[doc], None) {
+                Err(e) if never_fits(&e) => {
+                    engine_refused += 1;
+                    assert!(check.is_some(), "{kib} KiB: the engine can never write it, the check took it: {e}");
+                }
+                Err(e) => panic!("{kib} KiB: {e}"),
+                Ok(()) => engine_took += 1,
+            }
+        }
+        assert!(engine_refused > 0 && engine_took > 0, "{engine_took} taken, {engine_refused} refused");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A write the engine refuses for the connection's memory budget did
@@ -13844,7 +13890,7 @@ mod tests {
         let rows = big_rows(1);
         let refused = table.append_rows(&[rows[0].1.clone()], None).unwrap_err();
         let (asked, limit) = budget_figures(&refused).unwrap();
-        assert_eq!(limit, TIGHT_BUDGET_BYTES * 9 / 10, "{refused}");
+        assert_eq!(limit, budget_ceiling(TIGHT_BUDGET_BYTES), "{refused}");
         assert!(asked > limit, "{refused}");
         assert!(never_fits(&refused) && !wants_room(&refused));
         let mut failed = Vec::new();
