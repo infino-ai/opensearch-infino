@@ -725,6 +725,120 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A phrase on a text field some documents give several values (a list
+     * column beside its own) holds within one value, as stock keeps a gap of
+     * positions between two: the index finds the candidates, and a document
+     * with several values is kept only where one of them holds the words in
+     * order. A field no document gives several values reads as before.
+     */
+    public void testAPhraseOnAFieldOfSeveralValuesHoldsWithinOneValue() {
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), cols, TABLE, NOW);
+        assertNotNull(t.principal());
+        assertTrue(t.where(), t.where().contains("\"message[]\" IS NULL OR osid IN (SELECT list_rows.list_id FROM "));
+        assertTrue(t.where(), t.where().contains("regexp_like(list_rows.list_value, "));
+        String alone = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), columns(), TABLE, NOW).where();
+        assertFalse(alone, alone.contains("regexp_like"));
+        // One word is no phrase across values.
+        String one = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk"), cols, TABLE, NOW).where();
+        assertFalse(one, one.contains("regexp_like"));
+        // The same through a query string's quoted field term.
+        String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
+        assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
+        // A phrase among other clauses: each clause read as its own predicate, the phrase held
+        // within one value; served sorted by a field, refused when read by its score.
+        for (String query : List.of("\"disk full\" OR error", "+\"disk full\" +error", "\"disk full\" -error")) {
+            Translation mixed = InfinoQueryTranslator.translate(
+                QueryBuilders.queryStringQuery(query).defaultField("message"),
+                cols,
+                TABLE,
+                NOW,
+                InfinoQueryTranslatorTests::aRowMatches
+            );
+            assertTrue(mixed.where(), mixed.where().contains("regexp_like(list_rows.list_value, "));
+            String refused = mixed.scoring().refused();
+            assertTrue(query + ": " + refused, refused != null && refused.contains("holds a phrase among other clauses"));
+            assertTrue(refused, refused.startsWith("[infino] query_string ["));
+        }
+        // A simple_query_string is refused under its own name.
+        String simple = InfinoQueryTranslator.translate(
+            QueryBuilders.simpleQueryStringQuery("\"disk full\" | error").field("message"),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        ).scoring().refused();
+        assertTrue(simple, simple != null && simple.startsWith("[infino] simple_query_string [\"disk full\" | error]"));
+        // Required clauses under AND are one ranked clause: served whether sorted or scored.
+        Translation required = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" error").defaultField("message").defaultOperator(Operator.AND),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertTrue(required.where(), required.where().contains("regexp_like(list_rows.list_value, "));
+        assertNull(required.scoring().refused());
+        // A field no document gives several values composes one engine query, as before.
+        Translation composed = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"),
+            columns(),
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertFalse(composed.where(), composed.where().contains("regexp_like"));
+        assertNull(composed.scoring().refused());
+        // A word the exact pattern cannot read as Lucene does is served, held within one value by the loose pattern.
+        for (String text : List.of("café full", "東京")) {
+            String loose = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", text), cols, TABLE, NOW).where();
+            assertTrue(loose, loose.contains("regexp_like(list_rows.list_value, ") && loose.contains("(?i)"));
+        }
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseLooselyInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testTheLoosePatternOfAPhraseWithinOneValue() {
+        Pattern cafe = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(List.of("café", "crème")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(cafe.matcher("café crème").find());
+        assertTrue(cafe.matcher("un CAFÉ, CRÈME glacée").find());
+        assertFalse(cafe.matcher("café au crème").find());
+        assertFalse(cafe.matcher("crème café").find());
+        // Chinese letters are words of their own, with no space between them.
+        Pattern tokyo = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(InfinoQueryTranslator.standardWords("東京")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(tokyo.matcher("東京都").find());
+        assertFalse(tokyo.matcher("東 大 京").find());
+        assertFalse(tokyo.matcher("京都").find());
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testThePatternOfAPhraseWithinOneValue() {
+        // Java names the emoji property otherwise than the engine's regex does.
+        Pattern standard = Pattern.compile(
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(standard.matcher("the Brown  Fox!").find());
+        assertTrue(standard.matcher("brown fox").find());
+        assertTrue(standard.matcher("brown fox.10").find());
+        assertFalse(standard.matcher("brown foxes").find());
+        assertFalse(standard.matcher("brown fox.trot").find());
+        assertFalse(standard.matcher("brownfox").find());
+        assertFalse(standard.matcher("abrown fox").find());
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        assertTrue(pattern.matcher("www.Google.com").find());
+        assertTrue(pattern.matcher("google--com:443").find());
+        assertFalse(pattern.matcher("google.community").find());
+        assertFalse(pattern.matcher("xgoogle.com").find());
+    }
+
+    /**
      * A query_string atom on a keyword field reads the field's list column as
      * the query DSL does: a document that gave the field several values holds
      * them there, its own column null, so "has a value", a wildcard and a
@@ -2627,6 +2741,116 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("regexp_like(\"message\", '\\bd[^\\s]sk\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?sk")).where());
         assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.regexpQuery("message", "d.sk")).where());
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
+    }
+
+    /**
+     * A regexp on a pattern field reads token characters only, so it matches
+     * a whole term and never the separators between two: {@code .}, a class
+     * and a class escape are narrowed to them, and a separator in the
+     * expression is a class that holds nothing.
+     */
+    public void testARegexpOnAPatternFieldReadsTokenCharactersOnly() {
+        Pattern crossing = Pattern.compile(InfinoQueryTranslator.tokenRegex("foo.*bar"));
+        assertTrue(crossing.matcher("foo_x9bar").matches());
+        assertFalse(crossing.matcher("foo.bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo[^a-z]bar")).matcher("foo.bar").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo[^a-z]bar")).matcher("foo1bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\Wbar")).matcher("foo.bar").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("bass").matches());
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("443").matches());
+        for (String operator : List.of("foo~bar", "foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(operator));
+            assertTrue(e.getMessage(), e.getMessage().contains("on a pattern field is not served"));
+        }
+    }
+
+    /**
+     * As in Lucene, a backslash before a letter that names no class escape
+     * fails the regexp, in a character class or out of one, while a
+     * backslash before any other character is that character.
+     */
+    public void testARegexpOnAPatternFieldFailsAnUnknownLetterEscape() {
+        for (String bad : List.of("\\f+oo", "\\Z", "fo[\\q]", "\\b")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(bad));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("invalid character class \\"));
+        }
+        assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\1[\\_x]")).matcher("1_").matches());
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\.bar")).matcher("foo.bar").matches());
+    }
+
+    /** A table whose {@code p} the mapping lists as a pattern field, beside the plain text {@code message}. */
+    private static Map<String, Column> patternTable(String table) {
+        InfinoNative.keepMapping(table, "{\"_pattern_analyzer\":[\"p\"],\"properties\":{\"p\":{\"type\":\"text\"},\"message\":{\"type\":\"text\"}}}", true);
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("osid", new Column("osid", "str", false, false));
+        cols.put("p", new Column("p", "str", true, false));
+        cols.put("message", new Column("message", "str", true, false));
+        return cols;
+    }
+
+    private static String patternWhere(String table, org.opensearch.index.query.QueryBuilder qb) {
+        return InfinoQueryTranslator.translate(qb, patternTable(table), table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
+    }
+
+    /**
+     * A prefix or wildcard on a pattern field reads the value's tokens, split
+     * at ASCII non-word characters and then lowercased, with no case folding
+     * of the expression: under Unicode case folding U+017F and U+212A would
+     * read as s and k, where Java's \W splits on them.
+     */
+    public void testAPrefixOnAPatternFieldFoldsNoCaseOfItsOwn() {
+        String table = "os_pattern_fold_0";
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.prefixQuery("p", "s"),
+            QueryBuilders.prefixQuery("p", "S").caseInsensitive(true),
+            QueryBuilders.wildcardQuery("p", "s*p"),
+            QueryBuilders.queryStringQuery("p:k*")
+        )) {
+            String where = patternWhere(table, qb);
+            assertTrue(where, where.contains("regexp_like(lower(btrim(regexp_replace(\"p\", '[^A-Za-z0-9_]+', ' ', 'g'))), "));
+            assertFalse(where, where.contains(", 'i')"));
+        }
+    }
+
+    /**
+     * A query_string or simple_query_string naming an analyzer of its own
+     * over a pattern field is refused, as match is: stock reads the field's
+     * words with that analyzer, the table with the field's.
+     */
+    public void testAQueryStringWithAnAnalyzerOfItsOwnOnAPatternFieldIsRefused() {
+        String table = "os_pattern_qs_0";
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.queryStringQuery("p:www.google.com").analyzer("standard"),
+            QueryBuilders.queryStringQuery("p:\"www.google.com\"").quoteAnalyzer("standard"),
+            QueryBuilders.queryStringQuery("www.google.com").defaultField("p").analyzer("standard"),
+            QueryBuilders.simpleQueryStringQuery("www.google.com").field("p").analyzer("standard")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> patternWhere(table, qb));
+            assertTrue(e.getMessage(), e.getMessage().contains("a query on [p] with analyzer [standard] is not served"));
+        }
+        // On a plain text field, or naming the built-in pattern analyzer, it is read as before.
+        assertNotNull(patternWhere(table, QueryBuilders.queryStringQuery("message:google").analyzer("standard")));
+        assertNotNull(patternWhere(table, QueryBuilders.queryStringQuery("p:google").analyzer("pattern")));
+    }
+
+    /**
+     * Under analyze_wildcard a prefix term on a pattern field is split as
+     * stock splits it: every token but the last a term, the last a prefix,
+     * joined under the default operator. Without the flag no term holds
+     * the dot.
+     */
+    public void testAnAnalyzedPrefixOnAPatternFieldIsATermAndAPrefix() {
+        String table = "os_pattern_aw_0";
+        String or = patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*").analyzeWildcard(true));
+        assertTrue(or, or.contains("text_match(\"p\", 'www', 'and') OR regexp_like("));
+        assertTrue(or, or.contains("'(^| )goo[A-Za-z0-9_]*($| )'"));
+        String and = patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*").analyzeWildcard(true).defaultOperator(Operator.AND));
+        assertTrue(and, and.contains("text_match(\"p\", 'www', 'and') AND regexp_like("));
+        String simple = patternWhere(table, QueryBuilders.simpleQueryStringQuery("www.goo*").field("p").analyzeWildcard(true));
+        assertTrue(simple, simple.contains("text_match(\"p\", 'www', 'and') OR regexp_like("));
+        assertEquals("1=0", patternWhere(table, QueryBuilders.queryStringQuery("p:www.goo*")));
+        assertEquals("1=0", patternWhere(table, QueryBuilders.simpleQueryStringQuery("www.goo*").field("p")));
     }
 
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {

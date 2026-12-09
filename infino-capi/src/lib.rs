@@ -41,18 +41,19 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::ffi::{c_char, CStr, CString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::iter;
 use std::net::IpAddr;
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_long};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
@@ -64,8 +65,9 @@ use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::prelude::{col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
-    LargeStringArray, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+    LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt64Array,
 };
 use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use infino::serde_json::{self, json, Map, Value};
@@ -74,6 +76,7 @@ use infino::{
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
     MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
 };
+use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
 use rayon::prelude::*;
 
@@ -130,6 +133,10 @@ const ENGINE_COLUMNS: &str = "_engine_columns";
 /// has no column for and the mapping would map is refused for a later try
 /// ([`not_mapped_yet`]) instead of the path being typed by the engine.
 const MAPPED_FIRST: &str = "_mapped_first";
+/// The key at a table mapping's root that lists the text fields the table
+/// indexes with the engine's `pattern` analyzer: those OpenSearch analyzes
+/// with its default pattern analyzer (the plugin's `InfinoPatternAnalyzer`).
+const PATTERN_FIELDS: &str = "_pattern_analyzer";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -716,10 +723,15 @@ impl Bridge {
 
     /// Record how the fields `mapped` declares keep their values for
     /// `name`, replacing the mapping's earlier ones.
-    fn keep_rules(&self, name: &str, mapped: &[MappedField]) {
+    fn keep_rules(&self, name: &str, mapped: &[MappedField], pattern: &HashSet<String>) {
         let kept: HashMap<String, Kept> = mapped
             .iter()
-            .filter_map(|f| f.kept().map(|k| (f.path.clone(), k)))
+            .filter_map(|f| {
+                if pattern.contains(&f.path) {
+                    return Some((f.path.clone(), Kept::Pattern(f.multi.clone())));
+                }
+                f.kept().map(|k| (f.path.clone(), k))
+            })
             .collect();
         if let Ok(mut all) = self.kept.write() {
             all.insert(name.to_string(), Arc::new(kept));
@@ -1215,6 +1227,13 @@ impl Bridge {
         !self.hosted
     }
 
+    /// Whether a text field may be indexed with the engine's `pattern`
+    /// analyzer ([`PATTERN_FIELDS`]). Not on the hosted service, which
+    /// refuses a table that declares it, so such a mapping is refused there.
+    fn pattern_analyzer(&self) -> bool {
+        !self.hosted
+    }
+
     /// The [`Gate`] of `name`'s writes on this node.
     fn gate(&self, name: &str) -> Arc<Gate> {
         let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1334,6 +1353,9 @@ fn is_hosted(uri: &str) -> bool {
 /// held it in memory, so the cost shows only after a restart. A hosted
 /// connection keeps nothing locally and takes none.
 fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bridge, InfinoError> {
+    // Once, at the first open; a value in the environment, read when
+    // the library loaded, wins.
+    PURGE_DELAY_SET.call_once(set_purge_delay);
     let mut options = ConnectOptions::new();
     if let Some(key) = api_key {
         options = options.with_api_key(key);
@@ -1389,6 +1411,51 @@ fn with_cache(options: ConnectOptions, dir: &str, budget_bytes: u64) -> ConnectO
     } else {
         options.with_cache_budget_bytes(budget_bytes)
     }
+}
+
+/// How long the allocator waits before it returns freed memory to the
+/// system, in milliseconds, unless `MIMALLOC_PURGE_DELAY` sets it. Its own
+/// default of 10 keeps far more resident once a load ends; 1 costs a few
+/// percent of ingest speed.
+const PURGE_DELAY_MS: c_long = 1;
+
+/// mimalloc 2.x's `mi_option_purge_delay` (its `mimalloc.h`), which the
+/// binding names no constant for. The test that sets the variable to 37
+/// fails if this names another option.
+const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+
+/// mimalloc 2.x's own default for its purge delay, in milliseconds: what
+/// [`MI_OPTION_PURGE_DELAY`] reads before the bridge sets it, when no
+/// variable sets it.
+const MIMALLOC_DEFAULT_PURGE_DELAY_MS: c_long = 10;
+
+/// The variables mimalloc reads its purge delay from: the name and the
+/// older name it still takes.
+const PURGE_DELAY_VARS: [&str; 2] = ["MIMALLOC_PURGE_DELAY", "MIMALLOC_RESET_DELAY"];
+
+/// Whether an open has set [`PURGE_DELAY_MS`] as the allocator's default.
+static PURGE_DELAY_SET: Once = Once::new();
+
+/// Sets [`PURGE_DELAY_MS`] as the allocator's default purge delay. The
+/// option is named by its number, which a mimalloc update could give to
+/// another option; so with no variable set, the option must read mimalloc's
+/// own default first, or the bridge leaves it alone and says why, rather
+/// than change an option it does not know.
+fn set_purge_delay() {
+    if PURGE_DELAY_VARS.iter().any(|v| env::var_os(v).is_some()) {
+        return;
+    }
+    // SAFETY: reading and setting a mimalloc option takes no pointer and is
+    // safe from any thread.
+    let before = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
+    if before != MIMALLOC_DEFAULT_PURGE_DELAY_MS {
+        note!(
+            "[infino] allocator option {MI_OPTION_PURGE_DELAY} reads {before}, not mimalloc's purge delay default of {MIMALLOC_DEFAULT_PURGE_DELAY_MS}; leaving it unchanged, so freed memory goes back to the system on mimalloc's own schedule"
+        );
+        return;
+    }
+    // SAFETY: as above.
+    unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) };
 }
 
 /// The most each table's disk cache keeps on the connections opened from
@@ -1906,6 +1973,11 @@ enum Kept {
     /// multi-fields index its values: a value one of them indexes is refused
     /// past [`MAX_TERM_BYTES`]. The field's own column keeps every value.
     MultiFields(Vec<TermView>),
+    /// A `text` field indexed with the `pattern` analyzer ([`PATTERN_FIELDS`]):
+    /// each run of word characters is one term, of any length, so a value
+    /// holding a run past [`MAX_TERM_BYTES`] is refused, as Lucene refuses
+    /// it; as is one its keyword multi-fields (`0`) index past it.
+    Pattern(Vec<TermView>),
     /// An `ip` or narrow integer value, which its column takes beyond what
     /// OpenSearch accepts.
     Valid(Valid),
@@ -2219,6 +2291,21 @@ fn no_timestamp(field: &str) -> String {
     format!("documents must contain a single-valued timestamp field '{field}' of date type")
 }
 
+/// The fields a table mapping lists under [`PATTERN_FIELDS`].
+fn pattern_fields(mapping: &Value) -> HashSet<String> {
+    mapping
+        .get(PATTERN_FIELDS)
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The `properties` object of a mapping, whether the caller passed the
 /// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
 fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
@@ -2235,13 +2322,16 @@ fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
     None
 }
 
+/// The metric a `knn_vector` field's column is declared with: the method's
+/// `space_type`, else the field's own, else `l2`, which is what the k-NN
+/// plugin uses for a field mapped without one.
 fn vector_metric(def: &Map<String, Value>) -> Metric {
     let space = def
         .get("method")
         .and_then(|m| m.get("space_type"))
         .and_then(|s| s.as_str())
         .or_else(|| def.get("space_type").and_then(|s| s.as_str()))
-        .unwrap_or("cosinesimil");
+        .unwrap_or("l2");
     match space {
         "l2" => Metric::L2Sq,
         "innerproduct" => Metric::NegDot,
@@ -2447,6 +2537,9 @@ struct Indexed {
     /// At the root: the mapping maps every new field before its document is
     /// written ([`MAPPED_FIRST`]).
     mapped_first: bool,
+    /// At the root: each field with a `copy_to`, by its dotted path, and the
+    /// paths it copies its values to ([`copied`]).
+    copies: Vec<(String, Vec<String>)>,
 }
 
 /// One property of an object of a mapping ([`Indexed`]).
@@ -2524,6 +2617,71 @@ enum Rule<'a> {
     In(&'a Indexed, Dynamic),
 }
 
+/// The paths a field's mapping copies its values to: its `copy_to`, one
+/// path or a list of them. None for a field without one.
+fn copy_targets(field: &Map<String, Value>) -> Vec<String> {
+    match field.get("copy_to") {
+        Some(Value::String(path)) => vec![path.clone()],
+        Some(Value::Array(paths)) => paths
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Add to a flattened document the values its fields copy elsewhere
+/// (`copy_to`), as OpenSearch's mapper copies them: each value the source
+/// field gives, as written (an array's at any depth, a null left out), is
+/// added to every field the source names, after the values that field
+/// holds itself. The target's own mapping then reads them, as it reads its
+/// own: its type, `ignore_above`, `ignore_malformed` and keyword
+/// multi-fields. A copy is never copied on: the values a target receives
+/// are only those its sources hold themselves, so they are all read before
+/// any is added. A target the mapping does not index (a new field under
+/// `dynamic: false`) gets nothing, as in stock; under `dynamic: true` it is
+/// a new field the document's mapping update maps first. The source keeps
+/// none of this: the row's source is the document as sent.
+fn copied(flat: &mut Map<String, Value>, indexed: &Indexed, columns: &Columns) {
+    if indexed.copies.is_empty() || indexed.disabled {
+        return;
+    }
+    let mut adds: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (source, targets) in &indexed.copies {
+        let Some(value) = flat.get(source) else {
+            continue;
+        };
+        let mut values = Vec::new();
+        array_values(vec![value.clone()], &mut values);
+        if values.is_empty() {
+            continue;
+        }
+        for target in targets {
+            let receives = match indexed.step(target, indexed.dynamic.unwrap_or(Dynamic::Kept)) {
+                Step::Into(_) | Step::New => true,
+                Step::Held => columns.has(target),
+                Step::Drop | Step::Whole(_) | Step::Range(_) => false,
+            };
+            if receives {
+                adds.push((target, values.clone()));
+            }
+        }
+    }
+    for (target, values) in adds {
+        let mut all = Vec::new();
+        if let Some(own) = flat.remove(target) {
+            array_values(vec![own], &mut all);
+        }
+        all.extend(values);
+        let value = match all.len() {
+            1 => all.pop().unwrap_or(Value::Null),
+            _ => Value::Array(all),
+        };
+        flat.insert(target.to_string(), value);
+    }
+}
+
 /// What [`flatten`] does with one key ([`Indexed::step`]).
 enum Step<'a> {
     /// Not indexed: left out of the row.
@@ -2546,13 +2704,23 @@ enum Step<'a> {
 impl Indexed {
     /// What `mapping` indexes, from its root object ([`root_of`]).
     fn of(mapping: &Value) -> Self {
-        let mut rule: Self = root_of(mapping).map(Self::object).unwrap_or_default();
+        let mut copies = Vec::new();
+        let mut rule: Self = root_of(mapping)
+            .map(|root| Self::object(root, "", &mut copies))
+            .unwrap_or_default();
         rule.mapped_first = mapping.get(MAPPED_FIRST).and_then(Value::as_bool) == Some(true);
+        rule.copies = copies;
         rule
     }
 
-    /// The rule of one object of the mapping, or of its root.
-    fn object(def: &Map<String, Value>) -> Self {
+    /// The rule of one object of the mapping, or of its root, at the dotted
+    /// path `prefix`; each field under it with a `copy_to` is added to
+    /// `copies` ([`Indexed::copies`]).
+    fn object(
+        def: &Map<String, Value>,
+        prefix: &str,
+        copies: &mut Vec<(String, Vec<String>)>,
+    ) -> Self {
         let disabled = mapping_flag(def.get("enabled")) == Some(false);
         let dynamic = mapping_flag(def.get("dynamic")).map(Dynamic::of);
         let mut properties = HashMap::new();
@@ -2561,8 +2729,19 @@ impl Indexed {
                 let Some(field) = field.as_object() else {
                     continue;
                 };
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let targets = copy_targets(field);
+                if !targets.is_empty() && !disabled {
+                    copies.push((path.clone(), targets));
+                }
                 let property = match field.get("type").and_then(Value::as_str) {
-                    None | Some("object") | Some("nested") => Property::Object(Self::object(field)),
+                    None | Some("object") | Some("nested") => {
+                        Property::Object(Self::object(field, &path, copies))
+                    }
                     Some(ty) if range_field::is_range_type(ty) => {
                         Property::Range(RangeKind::of(ty, field))
                     }
@@ -2580,6 +2759,7 @@ impl Indexed {
             properties,
             acts: false,
             mapped_first: false,
+            copies: Vec::new(),
         };
         rule.acts = rule.acting();
         rule
@@ -2801,15 +2981,30 @@ fn declare_table(
         walk_properties(props, "", &mut engine);
     }
     let engine_columns: Vec<String> = engine.iter().map(|f| f.path.clone()).collect();
+    // The text fields the `pattern` analyzer indexes, by their columns.
+    let listed = pattern_fields(mapping);
+    let mut pattern: HashSet<String> = HashSet::new();
     for f in &mut mapped {
+        let in_pattern = f.fts && listed.contains(&f.path);
         if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
+        if in_pattern {
+            pattern.insert(f.path.clone());
+        }
     }
     mapped.extend(engine);
+    if !pattern.is_empty() && !bridge.pattern_analyzer() {
+        let mut fields: Vec<&str> = pattern.iter().map(String::as_str).collect();
+        fields.sort_unstable();
+        return Err(format!(
+            "the mapping of {name} indexes [{}] with the pattern analyzer, which hosted tables do not serve yet",
+            fields.join(", ")
+        ));
+    }
     let conn = &bridge.conn;
     if !check_only {
-        bridge.keep_rules(name, &mapped);
+        bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
         bridge.stamp_rule(name, mapping);
         bridge.index_rule(name, mapping);
@@ -2861,6 +3056,24 @@ fn declare_table(
                 }
                 exact
             });
+            // The index a text field the `pattern` analyzer indexes gets when
+            // it is added now: the text index above, under that analyzer.
+            let pattern_index = text_index.as_ref().map(|index| {
+                let mut split = with_positions(ColumnIndex::fts(Analyzer::Pattern), true);
+                if let (
+                    ColumnIndex::Fts { stored, bm25, .. },
+                    ColumnIndex::Fts {
+                        stored: from_stored,
+                        bm25: from_bm25,
+                        ..
+                    },
+                ) = (&mut split, index)
+                {
+                    *stored = *from_stored;
+                    *bm25 = *from_bm25;
+                }
+                split
+            });
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
                 let present = schema.field_with_name(&f.path).is_ok();
@@ -2878,6 +3091,36 @@ fn declare_table(
                 if f.fts && present && !indexed {
                     conflicts.push(format!(
                         "[{}] is mapped as text but the table holds it without a text index",
+                        f.path
+                    ));
+                }
+                // The analyzer is part of the index too, both ways: a field
+                // the `pattern` analyzer now reads that the table indexed
+                // under another (as a build before pattern fields did), or a
+                // column the `pattern` analyzer indexed that the mapping now
+                // reads as plain text (an attached index, or a second index
+                // on an explicit table), would match other terms than the
+                // query reads. A table indexed one way is not re-indexed the
+                // other: its rows must be written again, into a new index.
+                let split = table_schema.fields().iter().any(|c| {
+                    c.name == f.path
+                        && matches!(
+                            c.index,
+                            Some(ColumnIndex::Fts {
+                                analyzer: Analyzer::Pattern,
+                                ..
+                            })
+                        )
+                });
+                if present && pattern.contains(&f.path) && !split {
+                    conflicts.push(format!(
+                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
+                        f.path
+                    ));
+                }
+                if present && f.fts && split && !pattern.contains(&f.path) {
+                    conflicts.push(format!(
+                        "[{}] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it",
                         f.path
                     ));
                 }
@@ -2990,8 +3233,11 @@ fn declare_table(
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
                         .with_nullable(true);
+                    let split = pattern_index.as_ref().filter(|_| pattern.contains(&f.path));
                     if f.range {
                         patch.with_index(ColumnIndex::Range)
+                    } else if let Some(index) = split {
+                        patch.with_index(index.clone())
                     } else {
                         match (&text_index, &exact_index, f.fts, f.exact) {
                             (Some(index), _, true, _) => patch.with_index(index.clone()),
@@ -3053,7 +3299,12 @@ fn declare_table(
                 if f.fts {
                     // Positions let a quoted phrase match adjacent terms in
                     // order (match_phrase, quoted atoms of a query_string).
-                    spec = spec.fts(FtsField::new(f.path.clone()).positions(true));
+                    let field = FtsField::new(f.path.clone()).positions(true);
+                    spec = spec.fts(if pattern.contains(&f.path) {
+                        field.analyzer("pattern")
+                    } else {
+                        field
+                    });
                 } else if f.exact {
                     // One term per value where the connection can declare
                     // it (see `exact_index` above).
@@ -3901,9 +4152,10 @@ fn ignored_paths(paths: &str) -> Vec<&str> {
 /// length refuses the document as well; the field's own column keeps it.
 fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -> Result<(), String> {
     for (path, value) in flat.iter_mut() {
-        let (own, multi) = match kept.get(path) {
-            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice()),
-            Some(Kept::MultiFields(multi)) => (None, multi.as_slice()),
+        let (own, multi, pattern) = match kept.get(path) {
+            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice(), false),
+            Some(Kept::MultiFields(multi)) => (None, multi.as_slice(), false),
+            Some(Kept::Pattern(multi)) => (None, multi.as_slice(), true),
             _ => continue,
         };
         // Whether the field's own column keeps `v`; an error when the field
@@ -3922,6 +4174,11 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
                 _ => return Ok(true),
             };
             let mut keeps = true;
+            if pattern {
+                if let Some(run) = immense_pattern_run(text) {
+                    return Err(immense_term(path, &run.to_ascii_lowercase()));
+                }
+            }
             if let Some(own) = own {
                 if own.skips(text) {
                     keeps = false;
@@ -3973,6 +4230,15 @@ fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>)
         }
     }
     Ok(())
+}
+
+/// The first run of the `pattern` analyzer's word characters
+/// (`[A-Za-z0-9_]`) in `text` longer than [`MAX_TERM_BYTES`]: the first
+/// immense term it would index, the one Lucene's reason names; `None` when
+/// every run fits.
+fn immense_pattern_run(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|run| run.len() > MAX_TERM_BYTES)
 }
 
 /// The reason Lucene gives, word for word, for a document whose `field`
@@ -4066,6 +4332,7 @@ fn conform_doc(
         // `enabled: false` at the root: the document is source only.
     } else {
         flatten_by(obj, "", indexed.rule(), &mut flat, &mut f);
+        copied(&mut flat, indexed, columns);
         // A field kept whole goes in as a string, or as a list of strings in
         // an array of objects, whose first commit gives it a list column.
         // A table written before keeps any column an earlier document typed
@@ -5289,6 +5556,13 @@ pub unsafe extern "C" fn infino_index_batch(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Whether the hosted service left a document of a write unanswered (503,
+/// [`untried`]): then it is not asked for the schema after the write, which
+/// would wait on a service that just did not answer.
+fn unanswered(failed: &[NotTaken]) -> bool {
+    failed.iter().any(|f| f.status == Some(SERVICE_UNAVAILABLE))
+}
+
 /// Index many documents from one buffer, in one append. The buffer holds
 /// `id0 source0 id1 source1 ...` as UTF-8; `id_ends[i]` is where row i's id
 /// ends (its source starts there) and `src_ends[i]` where its source ends,
@@ -5351,11 +5625,13 @@ pub unsafe extern "C" fn infino_index_batch_buf(
             Err(e) => return engine_err_json(&e),
         };
         let failed = recheck.retry_stale_refusals(failed);
-        let failed: Vec<Value> = failed.iter().map(|f| f.to_json(false)).collect();
         let ok = n - failed.len();
-        if adds_columns && ok > 0 {
+        // As in [`infino_append_prepared`]: a service that stopped answering
+        // is not asked for the schema too.
+        if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
+        let failed: Vec<Value> = failed.iter().map(|f| f.to_json(false)).collect();
         out_json(json!({ "ok": ok, "failed": failed }))
     }))
     .unwrap_or(ptr::null_mut())
@@ -6479,8 +6755,7 @@ pub unsafe extern "C" fn infino_append_prepared(
         // a service that stopped answering asked for the schema. A document
         // refused for a column its batch's schemas lacked had the schema
         // read again already ([`Recheck`]).
-        let unanswered = failed.iter().any(|f| f.status == Some(SERVICE_UNAVAILABLE));
-        if adds_columns && ok > 0 && !unanswered {
+        if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
         let failed: Vec<Value> = failed.iter().map(|f| f.to_json(true)).collect();
@@ -8411,11 +8686,26 @@ fn cell_json(col: &dyn Array, r: usize) -> String {
     if let Some(a) = any.downcast_ref::<Decimal128Array>() {
         return json_str(&a.value_as_string(r));
     }
+    // A list column ([`LIST_SUFFIX`]): the values a document gave a field,
+    // each as its element type is handed over.
+    if let Some(a) = any.downcast_ref::<ListArray>() {
+        return list_json(a.value(r).as_ref());
+    }
+    if let Some(a) = any.downcast_ref::<LargeListArray>() {
+        return list_json(a.value(r).as_ref());
+    }
     // The types only a table made outside the plugin holds.
     if let Some(value) = attached::narrow_cell_json(col, r) {
         return value;
     }
     "\"<unsupported>\"".into()
+}
+
+/// The values of one list cell as a JSON array, each as [`cell_json`] hands
+/// it over (a null value as `null`).
+fn list_json(values: &dyn Array) -> String {
+    let items: Vec<String> = (0..values.len()).map(|i| cell_json(values, i)).collect();
+    format!("[{}]", items.join(","))
 }
 
 #[cfg(test)]
@@ -8429,6 +8719,57 @@ mod tests {
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
+    use infino::arrow_array::builder::{LargeStringBuilder, ListBuilder};
+    use infino::arrow_array::types::Int64Type;
+
+    /// The purge delay a child of this test binary reads after an open, with
+    /// `value` as its `MIMALLOC_PURGE_DELAY` (None: unset). A child, because
+    /// mimalloc reads the environment once, when the binary loads.
+    fn purge_delay_in_child(value: Option<&str>) -> String {
+        let mut child = process::Command::new(env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "tests::purge_delay_after_open",
+            "--ignored",
+            "--nocapture",
+        ]);
+        match value {
+            Some(v) => child.env("MIMALLOC_PURGE_DELAY", v),
+            None => child
+                .env_remove("MIMALLOC_PURGE_DELAY")
+                .env_remove("MIMALLOC_RESET_DELAY"),
+        };
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Anywhere in its line: run on one thread, libtest prints the test's name before it.
+        let delay = stdout
+            .lines()
+            .find_map(|l| l.split_once("purge_delay=").map(|(_, v)| v.trim()));
+        delay.unwrap_or_else(|| panic!("{stdout}")).to_string()
+    }
+
+    #[test]
+    #[ignore = "run in a child by an_open_sets_the_purge_delay_unless_the_environment_does"]
+    fn purge_delay_after_open() {
+        let h = unsafe { infino_open(c(MEMORY_SCHEME).as_ptr()) };
+        assert!(!h.is_null());
+        close(h);
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        println!("purge_delay={delay}");
+    }
+
+    #[test]
+    fn an_open_sets_the_purge_delay_unless_the_environment_does() {
+        assert_eq!(purge_delay_in_child(None), PURGE_DELAY_MS.to_string());
+        assert_eq!(purge_delay_in_child(Some("0")), "0");
+        // A value no option defaults to: the constant names the option the variable sets.
+        assert_eq!(purge_delay_in_child(Some("37")), "37");
+    }
 
     #[test]
     fn a_cache_budget_of_zero_leaves_the_engines_default() {
@@ -8436,6 +8777,23 @@ mod tests {
         assert!(unset.contains("cache_budget_bytes: None"), "{unset}");
         let set = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 1 << 30));
         assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
+    }
+
+    #[test]
+    fn a_vector_field_mapped_without_a_space_type_is_l2_as_in_the_knn_plugin() {
+        let metric = |def: Value| vector_metric(def.as_object().unwrap());
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4})),
+            Metric::L2Sq
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "space_type": "cosinesimil"})),
+            Metric::Cosine
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})),
+            Metric::NegDot
+        );
     }
 
     /// A directory its owner may read and enter but not write.
@@ -8465,6 +8823,25 @@ mod tests {
 
     fn c(s: &str) -> CString {
         CString::new(s).unwrap()
+    }
+
+    /// A list column's cell is handed over as a JSON array of its values,
+    /// each as its element type is, so a reader gets every value a
+    /// document gave the field; a null cell is `null`.
+    #[test]
+    fn a_list_cell_is_a_json_array_of_its_values() {
+        let numbers = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(10), None, Some(2)]),
+            None,
+        ]);
+        assert_eq!(cell_json(&numbers, 0), "[10,null,2]");
+        assert_eq!(cell_json(&numbers, 1), "null");
+        let mut words = ListBuilder::new(LargeStringBuilder::new());
+        words.values().append_value("x \"y\"");
+        words.values().append_value("z");
+        words.append(true);
+        let words = words.finish();
+        assert_eq!(cell_json(&words, 0), r#"["x \"y\"","z"]"#);
     }
 
     #[test]
@@ -10391,6 +10768,88 @@ mod tests {
         close(h);
     }
 
+    /// A text field the mapping lists under [`PATTERN_FIELDS`] is added with
+    /// the `pattern` analyzer, and declaring it again is accepted. A text
+    /// field the table already indexes with the standard analyzer, as a
+    /// build before pattern fields left it, is refused when the mapping
+    /// lists it: its terms are not those the pattern analyzer reads.
+    #[test]
+    fn a_pattern_field_the_table_indexes_otherwise_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        index(h, &[("p1", r#"{"host":"www.Example.com"}"#)]);
+        let hits = bm25(h, "host", "example");
+        assert!(hits.contains("\"p1\""), "{hits}");
+        let out = ensure(h, r#"{"properties":{"url":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        close(h);
+    }
+
+    /// The other way round: a column the table indexes with the `pattern`
+    /// analyzer is refused when a mapping reads the field as plain text (an
+    /// attached index, or a second index on the same explicit table), since
+    /// the query would read `www.Example.com` as one term the column never
+    /// indexed. A mapping that lists it again is served.
+    #[test]
+    fn a_pattern_column_the_mapping_reads_as_plain_text_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"properties":{"host":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[host] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        close(h);
+    }
+
+    /// A pattern field's value is refused in Lucene's words when one of its
+    /// runs of word characters is one term past [`MAX_TERM_BYTES`]: a run of
+    /// exactly 32,766 bytes is stored and found, one of 32,767 refused. Of
+    /// two runs past the limit, the reason names the first, as Lucene's
+    /// does, even when a later one is longer.
+    #[test]
+    fn a_pattern_field_refuses_its_first_immense_run() {
+        let h = open_logs();
+        let out = ensure(h, r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let fits = format!("x.{}.y", "A".repeat(MAX_TERM_BYTES));
+        let out = index(h, &[("fits", &format!(r#"{{"host":"{fits}"}}"#))]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let hits = bm25(h, "host", &"a".repeat(MAX_TERM_BYTES));
+        assert!(hits.contains("\"fits\""), "{hits}");
+        let past = format!(r#"{{"host":"x.{}.y"}}"#, "A".repeat(MAX_TERM_BYTES + 1));
+        let why = check(h, &past);
+        let lower_a = vec!["97"; IMMENSE_TERM_PREFIX_BYTES].join(", ");
+        assert_eq!(why, immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)), "{why}");
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
+        let out = index(h, &[("past", &past)]);
+        assert_eq!(out["ok"], 0, "{out}");
+        // Two immense runs, the first shorter: Lucene names the first.
+        let two = format!(
+            r#"{{"host":"{}-{}"}}"#,
+            "a".repeat(MAX_TERM_BYTES + 1),
+            "b".repeat(MAX_TERM_BYTES + 2)
+        );
+        let why = check(h, &two);
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
+        close(h);
+    }
+
     /// A table whose mapping maps every new field before its document is
     /// written ([`MAPPED_FIRST`]) never types a column from a document: a
     /// document giving a value to a field the declared mapping lacks is
@@ -11645,6 +12104,93 @@ mod tests {
         assert_eq!(given(json!(null)), 0);
         assert_eq!(given(json!([null, 1, [2, null, [3]]])), 3);
         assert_eq!(given(json!("x")), 1);
+        close(h);
+    }
+
+    /// A `copy_to` fills its targets' columns with each value its source
+    /// gives, after any the target gives itself, and never chains on; the
+    /// source kept for the document is the one sent.
+    #[test]
+    fn a_copy_to_fills_its_targets_and_leaves_the_source_as_sent() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"properties":{
+                "a":{"type":"text","copy_to":"all"},
+                "b":{"type":"text","copy_to":["all","chain"]},
+                "chain":{"type":"text","copy_to":"end"},
+                "end":{"type":"text"},
+                "all":{"type":"text"},
+                "k":{"type":"keyword","copy_to":"kall"},
+                "n":{"type":"long","copy_to":"kall"},
+                "kall":{"type":"keyword"},
+                "obj":{"properties":{"x":{"type":"keyword","copy_to":"kall"}}}
+            }}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        let one = r#"{"a":"hello","b":"world"}"#;
+        let two = r#"{"a":["red fox",null,["blue whale"]],"all":"own","k":["x","y"],"n":7,"obj":[{"x":"o1"},{"x":"o2"}]}"#;
+        let three = r#"{"chain":"own chain","k":null}"#;
+        let out = index(h, &[("1", one), ("2", two), ("3", three)]);
+        assert_eq!(out["ok"], 3, "{out}");
+        assert_eq!(get(h, "1"), one);
+        assert_eq!(get(h, "2"), two);
+        let rows = sql(
+            h,
+            r#"SELECT osid, "all", array_to_string("all[]", '|') AS all_list, "kall", array_to_string("kall[]", '|') AS kall_list, "chain", "end" FROM "logs" ORDER BY osid"#,
+        );
+        let row = |i: usize| &rows[i];
+        assert_eq!(row(0)["all_list"], "hello|world", "{rows}");
+        assert_eq!(row(0)["all"], "hello world", "{rows}");
+        assert_eq!(row(0)["chain"], "world", "{rows}");
+        // A copy is not copied on: `end` gets nothing from `b` through `chain`.
+        assert!(row(0)["end"].is_null(), "{rows}");
+        // The target's own value first, then the copies, nulls left out.
+        assert_eq!(row(1)["all_list"], "own|red fox|blue whale", "{rows}");
+        assert_eq!(row(1)["kall_list"], "x|y|7|o1|o2", "{rows}");
+        // `chain`'s own value is copied on to `end`; a null copies nothing.
+        assert_eq!(row(2)["end"], "own chain", "{rows}");
+        assert!(
+            row(2)["kall"].is_null() && row(2)["kall_list"].is_null(),
+            "{rows}"
+        );
+        close(h);
+    }
+
+    /// A target the mapping does not index gets nothing: a new field under
+    /// `dynamic: false`; and a value the target cannot take refuses the
+    /// document, as the target's own mapper refuses it.
+    #[test]
+    fn a_copy_to_reads_the_target_by_its_own_mapping() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"dynamic":"false","properties":{
+                "s":{"type":"keyword","copy_to":["count","nowhere"]},
+                "count":{"type":"long"}
+            }}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        assert_eq!(check(h, r#"{"s":"12"}"#), "");
+        let why = check(h, r#"{"s":"twelve"}"#);
+        assert!(why.contains("count"), "{why}");
+        assert_eq!(index(h, &[("1", r#"{"s":"12"}"#)])["ok"], 1);
+        let rows = sql(h, r#"SELECT "count" FROM "logs""#);
+        assert_eq!(rows[0]["count"], 12, "{rows}");
+        assert!(columns(h).get("nowhere").is_none(), "{}", columns(h));
+        let copies = Indexed::of(&json!({"properties":{
+            "a":{"type":"text","copy_to":"t"},
+            "o":{"properties":{"b":{"type":"keyword","copy_to":["t","u"]}}},
+            "off":{"enabled":false,"properties":{"c":{"type":"keyword","copy_to":"t"}}}
+        }}))
+        .copies;
+        assert_eq!(
+            copies,
+            vec![
+                ("a".to_string(), vec!["t".to_string()]),
+                ("o.b".to_string(), vec!["t".to_string(), "u".to_string()]),
+            ]
+        );
         close(h);
     }
 
@@ -14725,6 +15271,16 @@ mod tests {
     fn logs_service(
         write: impl Fn(&str) -> Option<(u16, Vec<u8>)> + Send + 'static,
     ) -> *mut Bridge {
+        logs_service_counting_schema_reads(write).0
+    }
+
+    /// [`logs_service`], with how many times the bridge has read the table's
+    /// schema document from it.
+    fn logs_service_counting_schema_reads(
+        write: impl Fn(&str) -> Option<(u16, Vec<u8>)> + Send + 'static,
+    ) -> (*mut Bridge, Arc<AtomicUsize>) {
+        let schema_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&schema_reads);
         let local = open_logs();
         let bridge = unsafe { &*local };
         let document = bridge.conn.schema("logs").unwrap().to_json().to_string();
@@ -14748,6 +15304,7 @@ mod tests {
                     Some((200, "application/json", b"[]".to_vec()))
                 } else if request.contains("/v1/schema/") {
                     if String::from_utf8_lossy(&body).contains("\"document\"") {
+                        reads.fetch_add(1, Ordering::SeqCst);
                         Some((200, "application/json", document.clone().into_bytes()))
                     } else {
                         Some((200, "application/vnd.apache.arrow.stream", ipc.clone()))
@@ -14769,7 +15326,7 @@ mod tests {
         let key = c("ik_test");
         let h = unsafe { infino_open_with(uri.as_ptr(), key.as_ptr(), ptr::null()) };
         assert!(!h.is_null(), "the open lists the tables");
-        h
+        (h, schema_reads)
     }
 
     /// A prepared batch of `ids` for `logs`, each document `{"level":"info"}`.
@@ -15142,6 +15699,70 @@ mod tests {
         unsafe { infino_close(h) };
     }
 
+    /// An append from one buffer whose documents add a column reads the
+    /// schema document again once the service has answered it, but not
+    /// when the service left part of it unanswered: a service that just did
+    /// not answer is not asked for the schema too, as with a prepared append.
+    #[test]
+    fn an_append_from_a_buffer_left_unanswered_does_not_read_the_schema_again() {
+        let name = c("logs");
+        let ids = ["a", "b", "c", "d"];
+        // "un" is a path the mapping does not declare, so the append adds its column.
+        let doc = br#"{"level":"info","un":7}"#;
+        let mut buf = Vec::new();
+        let mut id_ends = Vec::new();
+        let mut src_ends = Vec::new();
+        for id in ids {
+            buf.extend_from_slice(id.as_bytes());
+            id_ends.push(buf.len() as u32);
+            buf.extend_from_slice(doc);
+            src_ends.push(buf.len() as u32);
+        }
+        // The joined batch is refused for its content and goes in halves; the
+        // first half lands and the second is answered with `last`.
+        let schema_reads_during = |last: u16| -> (Value, usize) {
+            let answers: &'static [u16] = if last == SERVICE_UNAVAILABLE {
+                &[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, SERVICE_UNAVAILABLE]
+            } else {
+                &[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, 200]
+            };
+            let appends = Arc::new(AtomicUsize::new(0));
+            let (h, reads) = logs_service_counting_schema_reads(move |request| {
+                if !request.contains("/v1/append/") {
+                    return None;
+                }
+                let n = appends.fetch_add(1, Ordering::SeqCst);
+                Some((answers[n], b"append error: failing".to_vec()))
+            });
+            let before = reads.load(Ordering::SeqCst);
+            let out = take(unsafe {
+                infino_index_batch_buf(
+                    h,
+                    name.as_ptr(),
+                    buf.as_ptr(),
+                    buf.len(),
+                    id_ends.as_ptr(),
+                    src_ends.as_ptr(),
+                    ids.len() as c_int,
+                )
+            });
+            let during = reads.load(Ordering::SeqCst) - before;
+            unsafe { infino_close(h) };
+            (serde_json::from_str(&out).unwrap(), during)
+        };
+
+        let (answered, reads_answered) = schema_reads_during(200);
+        assert_eq!(answered["ok"], 4, "{answered}");
+        let (unanswered, reads_unanswered) = schema_reads_during(SERVICE_UNAVAILABLE);
+        assert_eq!(unanswered["ok"], 2, "{unanswered}");
+        assert_unanswered(unanswered["failed"].as_array().unwrap(), 2..4);
+        assert_eq!(
+            reads_unanswered + 1,
+            reads_answered,
+            "only the answered append reads the schema again"
+        );
+    }
+
     /// A delete the hosted service turns away for the account's request rate,
     /// or does not answer, returns its own code, so the plugin answers 429 or
     /// 503 rather than an internal error; any other failure returns the
@@ -15331,6 +15952,55 @@ mod tests {
         // At a field not ignored, fewer values than the source gives stand in for none.
         let fewer = format!(r#"{{"n": [1, 2.5]}}{MAPPED_VALUES}{{"n": [1]}}"#);
         assert!(row(fewer, &[]).is_err());
+    }
+
+    /// A target that ignores malformed values keeps the values copied into
+    /// it that it reads, when its own value is malformed, as OpenSearch
+    /// indexes them: the copy leaves the field several values, and the
+    /// mapper ignored the field for its own. A format the columns read
+    /// themselves keeps them as they are; one they do not (`yyyy-MM-dd`)
+    /// keeps the values the mapper read, which the plugin sends for every
+    /// document with an ignored field.
+    #[test]
+    fn a_target_keeps_the_copied_values_it_reads_beside_its_own_malformed_one() {
+        let list = |dt: DataType| DataType::List(Arc::new(Field::new(LIST_ITEM, dt, true)));
+        let schema = Schema::new(vec![
+            Field::new("day", DataType::LargeUtf8, true),
+            Field::new("dall", date_type(), true),
+            Field::new(format!("dall{LIST_SUFFIX}"), list(date_type()), true),
+        ]);
+        let indexed = Indexed::of(&json!({"properties": {
+            "day": {"type": "keyword", "copy_to": "dall"},
+            "dall": {"type": "date", "format": "yyyy-MM-dd||epoch_millis", "ignore_malformed": true}
+        }}));
+        let source = r#"{"day": "2024-05-06", "dall": "garbage"}"#;
+        for (format, doc) in [
+            ("strict_date_optional_time", source.to_string()),
+            (
+                "yyyy-MM-dd||epoch_millis",
+                format!(r#"{source}{MAPPED_VALUES}{{"dall": [1714953600000]}}"#),
+            ),
+        ] {
+            let kept = HashMap::from([(
+                "dall".to_string(),
+                Kept::Date(DateFormat::parse_all(format)),
+            )]);
+            let flat = conform_doc(
+                &doc,
+                &Columns::of(&schema),
+                &kept,
+                &[],
+                None,
+                &["dall"],
+                &indexed,
+            )
+            .unwrap();
+            assert_eq!(
+                flat.get("dall"),
+                Some(&json!(1_714_953_600_000i64)),
+                "{format}: {flat:?}"
+            );
+        }
     }
 
     /// What a mapping indexes ([`Indexed`]): nothing at or under an object
