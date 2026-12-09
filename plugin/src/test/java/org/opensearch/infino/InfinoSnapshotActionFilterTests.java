@@ -162,7 +162,7 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         "logs",
         new DataStream("logs", new DataStream.TimestampField("@timestamp"), List.of(new Index(".ds-logs-000001", "logs-uuid"))),
         "metrics",
-        new DataStream("metrics", new DataStream.TimestampField("@timestamp"), List.of(new Index(".ds-metrics-000002", "metrics-uuid")))
+        new DataStream("metrics", new DataStream.TimestampField("@timestamp"), List.of(new Index(".ds-metrics-000002", "metrics-uuid")), 2)
     );
 
     /** What {@link InfinoSnapshotActionFilter#selected} reads a data stream's backing indices from. */
