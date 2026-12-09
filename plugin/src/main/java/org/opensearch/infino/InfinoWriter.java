@@ -31,6 +31,7 @@ import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.threadpool.ThreadPool;
 
@@ -417,8 +418,11 @@ public final class InfinoWriter {
      * a format of the field's own mapping, or a fractional number an integer
      * field coerces. A write the mapper refuses too is answered with what the
      * mapper throws, as stock answers it (a fractional number in an integer
-     * field with {@code coerce: false}). Only refused rows pay for the parse.
-     * Whether any write changed, so the bulk must be prepared again.
+     * field with {@code coerce: false}). Only refused rows pay for the parse;
+     * a write with an ignored field that needs them got them as it was staged,
+     * from the parse that found the field ignored
+     * ({@link InfinoMappedValues#ofIgnored}). Whether any write changed, so
+     * the bulk must be prepared again.
      */
     private static boolean withMapperValues(Waiter waiter, Pointer prepared) {
         List<InfinoNative.Failure> failed = InfinoNative.preparedFailed(prepared);
@@ -1008,15 +1012,22 @@ public final class InfinoWriter {
                                         id -> Optional.ofNullable(InfinoIgnored.ignoring(id.getIndex()))
                                     ).orElse(null);
                                     List<String> ignored = null;
+                                    String values = null;
                                     try {
-                                        ignored = InfinoIgnored.parse(mappers, shardId.getIndexName(), w.id(), document, w.update().routing());
+                                        ParsedDocument parsed = InfinoIgnored.parsed(mappers, shardId.getIndexName(), w.id(), document, w.update().routing());
+                                        ignored = InfinoIgnored.of(parsed);
+                                        // An ignored field that keeps some of its values keeps those the mapper read, as an index write does.
+                                        values = InfinoMappedValues.ofIgnored(parsed, mappers, ignored);
                                     } catch (RuntimeException e) {
                                         // The mapper refuses the merged document, as a shard's would: this update alone fails.
                                         rejection = e;
                                     }
-                                    String why = ignored == null ? null : InfinoNative.checkDoc(table, document, ignored);
-                                    String values = null;
-                                    if (why != null) {
+                                    String why = ignored == null ? null : InfinoNative.checkDoc(table, InfinoMappedValues.framed(document, values), ignored);
+                                    if (why != null && values != null) {
+                                        // Refused with them: the values never cost a document the columns take alone.
+                                        values = null;
+                                        why = InfinoNative.checkDoc(table, document, ignored);
+                                    } else if (why != null) {
                                         try {
                                             MapperService reading = InfinoMappedValues.mappers(shardId.getIndex());
                                             values = InfinoMappedValues.parse(reading, s.waiter().indexName(), w.id(), document, w.update().routing());

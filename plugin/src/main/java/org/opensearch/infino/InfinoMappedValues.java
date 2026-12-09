@@ -48,7 +48,9 @@ import java.util.Map;
  *
  * <p>Reading them costs a document a pass through the mapper in proxy mode
  * (shard mode has the parsed document at hand), so only a document the
- * bridge refuses without them is given them.
+ * bridge refuses without them is given them, and one whose ignored field
+ * keeps some of its values ({@link #ofIgnored}), read from the parse that
+ * found that field ignored.
  */
 final class InfinoMappedValues {
 
@@ -106,6 +108,46 @@ final class InfinoMappedValues {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * The values of {@code doc} ({@link #of}) when the row needs them for a
+     * field the mapper ignored, null otherwise. An ignored date, integer or
+     * range field the mapper still read a value of had several values, its
+     * malformed one beside others (an array, or a value a {@code copy_to}
+     * added); the row keeps those the mapper read, which the columns alone
+     * may not read in the field's format. An ignored field with no value
+     * read keeps none, so the values would change nothing in its row: the
+     * usual document with an ignored field (one malformed value) is not
+     * given them.
+     */
+    static String ofIgnored(ParsedDocument doc, MapperService mappers, List<String> ignored) {
+        return keepsSomeOfIgnored(doc, mappers, ignored) ? of(doc, mappers) : null;
+    }
+
+    /**
+     * Whether the mapper read a value of a date, integer or range field that
+     * {@code ignored} names, in {@code doc} or one of its nested documents.
+     */
+    static boolean keepsSomeOfIgnored(ParsedDocument doc, MapperService mappers, List<String> ignored) {
+        if (doc == null || mappers == null || ignored.isEmpty()) {
+            return false;
+        }
+        for (String path : ignored) {
+            MappedFieldType type = mappers.fieldType(path);
+            boolean read = type instanceof DateFieldMapper.DateFieldType
+                || type instanceof NumberFieldMapper.NumberFieldType number && integral(number.numberType())
+                || type instanceof RangeFieldMapper.RangeFieldType;
+            if (!read) {
+                continue;
+            }
+            for (ParseContext.Document d : doc.docs()) {
+                if (d.getField(path) != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

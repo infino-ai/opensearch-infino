@@ -1,0 +1,876 @@
+# A terms aggregation on a script that returns a list of values buckets
+# each value once per document, and a document whose list is empty in no
+# bucket, on a stock index, in proxy mode and in shard mode, as an
+# application's address and address-and-port graphs read it. A list of
+# numbers is refused: stock keys a script's values as their text. So is one
+# of strings on one path and of dates on another, and so is a
+# list from a value script beside a field, which stock keys as the list's text,
+# and so are top hits under a level nested under a script returning a list,
+# and so is a list read with a value_type other than string. Only an entry
+# that is null itself (an ip doc value a document lacks among them) keys the
+# empty string; another doc value a document lacks keys nothing, as the same
+# script returning one value keys nothing, where stock throws.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: sl_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: sl_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: sl_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: sl_def2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: sl_luc2
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: sl_px2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ip: { type: ip }, dst: { type: ip }, port: { type: long }, g: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sl_luc, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_luc, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_luc, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_luc, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+          - index: { _index: sl_px, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_px, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_px, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_px, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+          - index: { _index: sl_def, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_def, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_def, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_def, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+          - index: { _index: sl_def2, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_def2, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_def2, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_def2, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+          - index: { _index: sl_luc2, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_luc2, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_luc2, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_luc2, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+          - index: { _index: sl_px2, _id: "1" }
+          - { ip: "10.0.0.1", dst: "10.0.0.9", port: 80, g: a }
+          - index: { _index: sl_px2, _id: "2" }
+          - { ip: "10.0.0.2", g: a }
+          - index: { _index: sl_px2, _id: "3" }
+          - { ip: "10.0.0.1", dst: "10.0.0.2", port: 443, g: b }
+          - index: { _index: sl_px2, _id: "4" }
+          - { ip: "10.0.0.3", dst: "10.0.0.3", port: 80, g: b }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: sl_luc,sl_px,sl_def,sl_def2,sl_luc2,sl_px2
+        ignore_unavailable: true
+
+---
+"A script returning a list, or an empty one, keys each value in both modes":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_80 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_80 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_80 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  # Two values a document gives once each; a value it gives twice counts once.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.p.value: 523.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.p.value: 443.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.3.doc_count: 1 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.p.value: 523.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.p.value: 443.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.3.doc_count: 1 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.p.value: 523.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.p.value: 443.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.3.doc_count: 1 }
+  # Under a parent terms level.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } } } }
+  - length: { aggregations.g.buckets: 2 }
+  - match: { aggregations.g.buckets.0.key: a }
+  - length: { aggregations.g.buckets.0.t.buckets: 1 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.g.buckets.1.key: b }
+  - length: { aggregations.g.buckets.1.t.buckets: 2 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } } } }
+  - length: { aggregations.g.buckets: 2 }
+  - match: { aggregations.g.buckets.0.key: a }
+  - length: { aggregations.g.buckets.0.t.buckets: 1 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.g.buckets.1.key: b }
+  - length: { aggregations.g.buckets.1.t.buckets: 2 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } } } }
+  - length: { aggregations.g.buckets: 2 }
+  - match: { aggregations.g.buckets.0.key: a }
+  - length: { aggregations.g.buckets.0.t.buckets: 1 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.g.buckets.1.key: b }
+  - length: { aggregations.g.buckets.1.t.buckets: 2 }
+  # Under a parent level on the same script: each level reads every value of the document.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { p: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { c: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } } } } } } }
+  - length: { aggregations.p.buckets: 2 }
+  - match: { aggregations.p.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.doc_count: 4 }
+  - length: { aggregations.p.buckets.0.c.buckets: 2 }
+  - match: { aggregations.p.buckets.0.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.0.c.buckets.0.doc_count: 4 }
+  - match: { aggregations.p.buckets.0.c.buckets.1.key: y }
+  - match: { aggregations.p.buckets.0.c.buckets.1.doc_count: 4 }
+  - match: { aggregations.p.buckets.1.key: y }
+  - length: { aggregations.p.buckets.1.c.buckets: 2 }
+  - match: { aggregations.p.buckets.1.c.buckets.0.key: x }
+  - match: { aggregations.p.buckets.1.c.buckets.1.key: y }
+
+---
+"A filter under a script returning a list reads each bucket's documents":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['dst'].size() == 0 ? ['x'] : ['x', doc['dst'].value]" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { u: { terms: { field: port } } } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - length: { aggregations.t.buckets.0.f.u.buckets: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: 443 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.1.f.u.buckets.0.key: 80 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.9 }
+  - match: { aggregations.t.buckets.2.f.doc_count: 0 }
+  - length: { aggregations.t.buckets.2.f.u.buckets: 0 }
+  - match: { aggregations.t.buckets.3.key: x }
+  - match: { aggregations.t.buckets.3.doc_count: 4 }
+  - match: { aggregations.t.buckets.3.f.doc_count: 2 }
+  - length: { aggregations.t.buckets.3.f.u.buckets: 2 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.3.f.u.buckets.1.doc_count: 1 }
+
+---
+"A null entry of a list of strings keys the empty string, as stock keys it":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', null]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : 'has'; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: has }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.2.key: x }
+  - match: { aggregations.t.buckets.2.doc_count: 4 }
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : null; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : null; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "def d = doc['dst'].size() == 0 ? null : null; return [d, 'x'];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: x }
+  - match: { aggregations.t.buckets.1.doc_count: 4 }
+
+---
+"Only an entry null itself keys the empty string; another doc value a document lacks keys nothing":
+  # Stock reads an ip field a document lacks as null, which a list keys as the empty string.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['dst'].value]" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: "" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.3.key: 10.0.0.9 }
+  # A long a document lacks: stock throws, the plugin leaves the document out
+  # of every bucket, as it does for the same script returning one value.
+  - do:
+      catch: /A document doesn't have a value for a field/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: "80" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['port'].value + '']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.key: "80" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].value + ''" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "443" }
+  # An unmapped field: stock throws, the plugin keys nothing.
+  - do:
+      catch: /No field found for \[nofield\] in mapping/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[doc['nofield'].value]" } } } } }
+  - length: { aggregations.t.buckets: 0 }
+  # A null joined to a string reads "null", as Painless joins it.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "[params.missing + 'z']" } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: nullz }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+
+---
+"A value a document's list repeats counts the document once in its bucket":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'x']" } }, aggs: { p: { sum: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.p.value: 603.0 }
+  - match: { aggregations.t.sum_other_doc_count: 0 }
+
+---
+"A script returning a list read with a value_type other than string is refused":
+  # Stock reads the values as numbers and fails on the strings.
+  - do:
+      catch: /Unsupported script value \[1\], expected a number, date, or boolean/
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  - do:
+      catch: /returns a list read as value_type \[long\]; a list is served as strings only/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  - do:
+      catch: /returns a list read as value_type \[long\]; a list is served as strings only/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: long } } } }
+  # With value_type string the values are keyed as text, as with none.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['1', '2']" }, value_type: string, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "1" }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.1.key: "2" }
+
+---
+"A script returning a list over no hits and over several indices":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } }
+  - match: { hits.total.value: 0 }
+  - length: { aggregations.t.buckets: 0 }
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } }
+  - match: { hits.total.value: 0 }
+  - length: { aggregations.t.buckets: 0 }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, query: { term: { g: zzz } }, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" } } } } }
+  - match: { hits.total.value: 0 }
+  - length: { aggregations.t.buckets: 0 }
+  # Two indices at once (each with another index of its own mode): twice each count.
+  - do:
+      search:
+        index: sl_luc,sl_luc2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - do:
+      search:
+        index: sl_px,sl_px2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - do:
+      search:
+        index: sl_luc,sl_luc2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { u: { cardinality: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.u.value: 2 }
+  - do:
+      search:
+        index: sl_px,sl_px2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { u: { cardinality: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.u.value: 2 }
+  - do:
+      search:
+        index: sl_def,sl_def2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['ip'].value + '_' + doc['port'].value];" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_443 }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - do:
+      search:
+        index: sl_def,sl_def2
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['dst'].size() == 0) { return [doc['ip'].value]; } return [doc['ip'].value, doc['dst'].value];" } }, aggs: { u: { cardinality: { field: port } } } } } }
+  - length: { aggregations.t.buckets: 4 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.u.value: 2 }
+
+---
+"A script returning a list of numbers is refused, not keyed as numbers":
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [doc['port'].value]" } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "80" }
+  - do:
+      catch: /returns a list of int values; a list of strings is served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [doc['port'].value]" } } } } }
+  - do:
+      catch: /returns a list of int values; a list of strings is served/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [doc['port'].value]" } } } } }
+
+---
+"A script returning a list of strings on one path and of dates on another is refused in either order":
+  # Stock keys both as text: x for the document without a port, the date's text for the other three.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" }, order: { _key: desc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - do:
+      catch: /returns a list of string and date values/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" } } } } }
+  - do:
+      catch: /returns a list of string and date values/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? ['x'] : [new Date(0)]" } } } } }
+  - do:
+      catch: /returns a list of date and string values/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() != 0 ? [new Date(0)] : ['x']" } } } } }
+  - do:
+      catch: /returns a list of date and string values/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() != 0 ? [new Date(0)] : ['x']" } } } } }
+  # A list of dates beside an empty one is refused as a list of dates, as before.
+  - do:
+      catch: /returns a list of date values; a list of strings is served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "doc['port'].size() == 0 ? [] : [new Date(0)]" } } } } }
+
+---
+"A value script beside a field returning a list is refused, not keyed per entry":
+  # Stock keys the list as its text, once per field value: [a, x] and [b, x].
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "[a, x]" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: "[b, x]" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - do:
+      catch: /beside \[g\] returns a list; a value script's list is not served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" } } } } }
+  - do:
+      catch: /beside \[g\] returns a list; a value script's list is not served/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "[_value, 'x']" } } } } }
+  # A value script returning one value is still served.
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "_value + '_x'" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a_x }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: b_x }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { field: g, script: { source: "_value + '_x'" }, order: { _key: asc } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: a_x }
+  - match: { aggregations.t.buckets.1.key: b_x }
+
+---
+"Top hits nested under a script returning a list are refused, not read from the documents":
+  # Stock buckets each value, then g under it, with the documents' hits.
+  - do:
+      search:
+        index: sl_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { u: { terms: { field: g, order: { _key: asc } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc, missing: _last } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.u.buckets.0.h.hits.hits.0._id: "1" }
+  - match: { aggregations.t.buckets.1.u.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.u.buckets.1.h.hits.hits.0._id: "3" }
+  - do:
+      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+  - do:
+      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+  # Top hits under a filter of each value read the bucket's documents, and are served.
+  - do:
+      search:
+        index: sl_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.f.h.hits.hits.0._id: "3" }
+  - match: { aggregations.t.buckets.1.f.h.hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: sl_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { f: { filter: { term: { g: b } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.f.h.hits.hits.0._id: "3" }
+  - match: { aggregations.t.buckets.1.f.h.hits.hits.0._id: "3" }
+
+---
+"A nested aggregation under a script returning a list runs the script on the query's documents only":
+  # Stock runs the script on the documents the query matches: the one with n 0, which the query leaves out, divides by zero in no bucket.
+  - do:
+      indices.create:
+        index: sz_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: sz_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: sz_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sz_luc, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_luc, _id: "2" }
+          - { g: b, n: 0 }
+          - index: { _index: sz_px, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_px, _id: "2" }
+          - { g: b, n: 0 }
+          - index: { _index: sz_def, _id: "1" }
+          - { g: a, n: 1 }
+          - index: { _index: sz_def, _id: "2" }
+          - { g: b, n: 0 }
+  - do:
+      search:
+        index: sz_luc
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: sz_px
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: sz_def
+        body: { size: 0, query: { term: { g: a } }, aggs: { t: { terms: { script: { source: "[(10 / doc['n'].value).toString()]" } }, aggs: { f: { filter: { match_all: {} }, aggs: { u: { terms: { field: g } } } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: "10" }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.f.u.buckets.0.doc_count: 1 }

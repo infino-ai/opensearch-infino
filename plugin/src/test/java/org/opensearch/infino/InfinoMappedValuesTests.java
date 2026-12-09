@@ -12,6 +12,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.MapperServiceTestCase;
+import org.opensearch.index.mapper.ParsedDocument;
 
 import java.io.IOException;
 import java.util.List;
@@ -50,6 +51,38 @@ public class InfinoMappedValuesTests extends MapperServiceTestCase {
         assertEquals(List.of(1_795_429_815_000L), v.get("s"));
         assertEquals(List.of(1_795_429_815_123L), v.get("n"));
         assertEquals(Set.of("status", "t", "plain", "s", "n"), v.keySet());
+    }
+
+    /**
+     * The values a document with an ignored field is given ({@link InfinoMappedValues#ofIgnored}):
+     * only when an ignored date or integer field keeps some of its values, beside its malformed
+     * one, from an array or from a copy_to. A lone malformed value, or an ignored field of
+     * another type, keeps none, so the document is not given them.
+     */
+    public void testOnlyAnIgnoredFieldThatKeepsSomeValuesGetsThem() throws IOException {
+        MapperService m = createMapperService(mapping(b -> {
+            b.startObject("day").field("type", "keyword").field("copy_to", "dall").endObject();
+            b.startObject("dall").field("type", "date").field("format", "yyyy-MM-dd").field("ignore_malformed", true).endObject();
+            b.startObject("n").field("type", "long").field("ignore_malformed", true).endObject();
+            b.startObject("ip").field("type", "ip").field("ignore_malformed", true).endObject();
+        }));
+        String[] keeps = { "{\"day\":\"2024-05-06\",\"dall\":\"garbage\"}", "{\"n\":[\"bad\",5]}" };
+        for (String source : keeps) {
+            ParsedDocument doc = InfinoIgnored.parsed(m, "logs", "1", source, null);
+            List<String> ignored = InfinoIgnored.of(doc);
+            assertFalse(source, ignored.isEmpty());
+            assertNotNull(source, InfinoMappedValues.ofIgnored(doc, m, ignored));
+        }
+        String[] keepsNone = { "{\"n\":\"bad\",\"dall\":\"2024-05-06\"}", "{\"dall\":\"garbage\"}", "{\"ip\":[\"bad\",\"10.0.0.1\"],\"n\":1}" };
+        for (String source : keepsNone) {
+            ParsedDocument doc = InfinoIgnored.parsed(m, "logs", "1", source, null);
+            List<String> ignored = InfinoIgnored.of(doc);
+            assertFalse(source, ignored.isEmpty());
+            assertNull(source, InfinoMappedValues.ofIgnored(doc, m, ignored));
+        }
+        // No ignored field: none, whatever the document holds.
+        ParsedDocument clean = InfinoIgnored.parsed(m, "logs", "1", "{\"n\":[1,2],\"day\":\"2024-05-06\"}", null);
+        assertNull(InfinoMappedValues.ofIgnored(clean, m, InfinoIgnored.of(clean)));
     }
 
     /** An array keeps each value, in the order the source gives them. */
