@@ -62,7 +62,7 @@ use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::Operator;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
-use datafusion::prelude::{col, lit, Expr, SessionContext};
+use datafusion::prelude::{cast, col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
     LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
@@ -5244,11 +5244,12 @@ fn replace_rows_checked(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     gate: &Gate,
+    old_rows: &OldRows,
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
     id_bytes: usize,
 ) -> Result<(), InfinoError> {
-    replace_halving(table, typed_by, gate, rows, failed, id_bytes, false)
+    replace_halving(table, typed_by, gate, old_rows, rows, failed, id_bytes, false)
 }
 
 /// [`replace_rows_checked`], where `halved_for_room` says `rows` are half of
@@ -5257,6 +5258,7 @@ fn replace_halving(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     gate: &Gate,
+    old_rows: &OldRows,
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
     id_bytes: usize,
@@ -5274,7 +5276,7 @@ fn replace_halving(
     ids.dedup();
     let replace_each = |runs: &[&[(usize, Value)]], failed: &mut Vec<Value>, for_room: bool| {
         each_run(runs, failed, |run, failed| {
-            replace_halving(table, typed_by, gate, run, failed, id_bytes, for_room)
+            replace_halving(table, typed_by, gate, old_rows, run, failed, id_bytes, for_room)
         })
     };
     // More ids than one call may name: each run of them replaces on its own.
@@ -5326,12 +5328,14 @@ fn replace_halving(
                     });
                 if !miscounted.is_empty() {
                     if let Err(stop) =
-                        rewrite_rows(table, typed_by, gate, &miscounted, failed, id_bytes)
+                        rewrite_rows(table, typed_by, gate, old_rows, &miscounted, failed, id_bytes)
                     {
                         untried(&once, &stop, failed);
                         return Err(stop);
                     }
-                    return replace_rows_checked(table, typed_by, gate, &once, failed, id_bytes);
+                    return replace_rows_checked(
+                        table, typed_by, gate, old_rows, &once, failed, id_bytes,
+                    );
                 }
             }
             Err(count) if ends_the_write(&count) => {
@@ -5702,8 +5706,9 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
 
 /// Write documents whose ids hold no row or several, so each id ends with
 /// the one row its document brings: the rows each id holds are read
-/// ([`row_ids_under`]), the documents appended ([`append_checked`]), and
-/// then the rows read before are deleted by their row ids. An id never
+/// (`old_rows`, [`rows_under_ids`]), the documents appended
+/// ([`append_checked`]), and then the rows read before are deleted by their
+/// row ids ([`delete_row_ids`]). An id never
 /// holds no row: a document whose append is refused, for the memory budget
 /// or anything else, deletes nothing, keeps the rows its id held, and is
 /// reported for a later try. Until the delete lands a read may find an id's
@@ -5717,6 +5722,7 @@ fn rewrite_rows(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     gate: &Gate,
+    old_rows: &OldRows,
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
     id_bytes: usize,
@@ -5746,7 +5752,7 @@ fn rewrite_rows(
         run.sort_unstable();
         run.dedup();
         let reason = |e: &InfinoError| short_reason(format_args!("replace: {e}"));
-        let old = match row_ids_under(table, &run) {
+        let old = match old_rows(&run) {
             Ok(old) => old,
             Err(e) if ends_the_write(&e) => {
                 untried(group, &e, failed);
@@ -5772,24 +5778,17 @@ fn rewrite_rows(
             .iter()
             .filter_map(|(_, v)| v.get(OSID).and_then(Value::as_str))
             .collect();
-        let stale: Vec<Expr> = old
+        let stale: Vec<i128> = old
             .iter()
             .filter(|(id, _)| !keep.contains(id.as_str()))
-            .map(|(_, row)| lit(ScalarValue::Decimal128(Some(*row), ID_PRECISION, ID_SCALE)))
+            .map(|(_, row)| *row)
             .collect();
         if let Err(e) = appended {
             untried(&landed, &e, failed);
             return Err(e);
         }
-        if stale.is_empty() {
-            return Ok(());
-        }
-        let deleted = {
-            let _pass = gate.whole();
-            waiting(|| table.delete(col(ROW_ID).in_list(stale.clone(), false)))
-        };
-        match deleted {
-            Ok(_) => Ok(()),
+        match delete_row_ids(table, gate, &stale, id_bytes) {
+            Ok(()) => Ok(()),
             Err(e) if ends_the_write(&e) => {
                 untried(&landed, &e, failed);
                 Err(e)
@@ -5802,16 +5801,25 @@ fn rewrite_rows(
     })
 }
 
-/// The row id ([`ROW_ID`]) of every row under each of `ids`, with that id,
-/// read through the id column's index. A row id is the engine's own and
-/// stays with its row when the table's files are merged.
-fn row_ids_under(table: &Supertable, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+/// What reads the rows a rewrite replaces ([`rewrite_rows`]): each of the
+/// given ids, with the row id ([`ROW_ID`]) of every row under it.
+type OldRows<'a> = dyn Fn(&[String]) -> Result<Vec<(String, i128)>, InfinoError> + 'a;
+
+/// The row id ([`ROW_ID`]) of every row under each of `ids` in the table
+/// `name`, with that id, read through `sql` (the connection the table is
+/// on) by one statement for each [`HOSTED_ROWS_PER_STATEMENT`] ids
+/// ([`rows_by_osids_sql`]): one request a run on a hosted table, and on a
+/// table declared before its id column carried an index as well. A row id
+/// is the engine's own, and stays with its row when the table's files are
+/// merged.
+fn rows_under_ids(sql: &Connection, name: &str, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut out = Vec::new();
-    for id in ids {
-        for b in table.exact_match(OSID, id, Some(&[OSID, ROW_ID]))? {
+    for chunk in ids.chunks(HOSTED_ROWS_PER_STATEMENT) {
+        for b in &sql.query_sql(&rows_by_osids_sql(name, chunk, &[OSID, ROW_ID]))? {
             let column = |name: &str| {
                 b.column_by_name(name).cloned().ok_or_else(|| {
-                    InfinoError::Backend(format!("a lookup of `{id}` returned no `{name}`"))
+                    InfinoError::Backend(format!("a read of rows by id returned no `{name}`"))
                 })
             };
             let osids = column(OSID)?;
@@ -5819,18 +5827,58 @@ fn row_ids_under(table: &Supertable, ids: &[String]) -> Result<Vec<(String, i128
                 &column(ROW_ID)?,
                 &DataType::Decimal128(ID_PRECISION, ID_SCALE),
             )
-            .map_err(|e| InfinoError::Backend(format!("`{ROW_ID}` of `{id}`: {e}")))?;
+            .map_err(|e| InfinoError::Backend(format!("`{ROW_ID}`: {e}")))?;
             let Some(rows) = rows.as_any().downcast_ref::<Decimal128Array>() else {
                 continue;
             };
             for r in 0..b.num_rows() {
-                if rows.is_valid(r) && string_at(osids.as_ref(), r).as_deref() == Some(id.as_str()) {
-                    out.push((id.clone(), rows.value(r)));
+                if let (true, Some(id)) = (rows.is_valid(r), string_at(osids.as_ref(), r)) {
+                    out.push((id, rows.value(r)));
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// What one row id adds to a delete's URL at most: its digits, as an id
+/// adds them ([`id_cost`]), and the cast around them ([`row_id_lit`]).
+fn row_id_cost(digits: &str) -> usize {
+    id_cost(digits) + "CAST( AS DECIMAL(38,0))".len() * ENCODED_BYTE
+}
+
+/// Row id `row` as a predicate names it: its digits, cast to the row id
+/// column's type. A hosted delete travels as SQL, where a bare number past
+/// what 64 bits hold reads back as a float and matches no row; the cast
+/// reads back exactly.
+fn row_id_lit(row: i128) -> Expr {
+    cast(lit(row.to_string()), DataType::Decimal128(ID_PRECISION, ID_SCALE))
+}
+
+/// Delete the rows whose row ids are `rows`, in runs whose
+/// [`row_id_cost`] sums to at most `budget`, each under the table's whole
+/// [`Gate`]. Stops at the first delete that fails, with its error.
+fn delete_row_ids(table: &Supertable, gate: &Gate, rows: &[i128], budget: usize) -> Result<(), InfinoError> {
+    let mut runs: Vec<&[i128]> = Vec::new();
+    let (mut start, mut cost) = (0, 0usize);
+    for (i, row) in rows.iter().enumerate() {
+        let c = row_id_cost(&row.to_string());
+        if i > start && cost.saturating_add(c) > budget {
+            runs.push(&rows[start..i]);
+            start = i;
+            cost = 0;
+        }
+        cost = cost.saturating_add(c);
+    }
+    if start < rows.len() {
+        runs.push(&rows[start..]);
+    }
+    for run in runs {
+        let pred = col(ROW_ID).in_list(run.iter().map(|r| row_id_lit(*r)).collect(), false);
+        let _pass = gate.whole();
+        waiting(|| table.delete(pred.clone()))?;
+    }
+    Ok(())
 }
 
 /// Index many documents in one append. `osids` and `sources` are parallel
@@ -5988,6 +6036,7 @@ pub unsafe extern "C" fn infino_index_batch_buf(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
+            &|ids: &[String]| rows_under_ids(&conn.conn, name, ids),
             vec![prepared],
             &[],
             &[],
@@ -6676,6 +6725,7 @@ fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> 
 fn append_prepared(
     table: &Supertable,
     gate: &Gate,
+    old_rows: &OldRows,
     mut prepared: Vec<Prepared>,
     replaced: &[String],
     seqs: &[Vec<i64>],
@@ -6872,6 +6922,7 @@ fn append_prepared(
                 table,
                 typed_by,
                 gate,
+                old_rows,
                 &replacing,
                 &mut refused,
                 id_bytes,
@@ -7130,6 +7181,7 @@ pub unsafe extern "C" fn infino_append_prepared(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
+            &|ids: &[String]| rows_under_ids(&conn.conn, name, ids),
             owned,
             &replaced,
             &per_batch,
@@ -13612,7 +13664,8 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("d{i:02}"), "level": "warn", "message": format!("new {i}") })))
             .collect();
         let mut failed = Vec::new();
-        assert!(replace_rows_checked(&table, None, &gate, &rows, &mut failed, budget).is_ok());
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        assert!(replace_rows_checked(&table, None, &gate, &old, &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let rows_now = sql(h, "SELECT COUNT(*) AS c FROM logs");
         assert_eq!(rows_now[0]["c"], 40, "{rows_now}");
@@ -13637,7 +13690,8 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("t{i:02}"), "level": "one" })))
             .collect();
         let mut failed = Vec::new();
-        assert!(replace_rows_checked(&table, None, &gate, &rows, &mut failed, budget).is_ok());
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        assert!(replace_rows_checked(&table, None, &gate, &old, &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let ones = sql(h, "SELECT COUNT(*) AS c FROM logs WHERE osid LIKE 't%'");
         assert_eq!(ones[0]["c"], 12, "{ones}");
@@ -13682,6 +13736,7 @@ mod tests {
         let failed = append_prepared(
             &table,
             &Gate::default(),
+            &|ids: &[String]| rows_under_ids(&conn.conn, "logs", ids),
             vec![take_prepared()],
             &ids,
             &[],
@@ -13700,6 +13755,7 @@ mod tests {
         let failed = append_prepared(
             &hosted,
             &Gate::default(),
+            &no_old_rows,
             vec![take_prepared()],
             &ids,
             &[],
@@ -13728,7 +13784,7 @@ mod tests {
             let (table, calls) = fake_hosted(answer, usize::MAX);
             let mut failed = Vec::new();
             let out =
-                replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget);
+                replace_rows_checked(&table, None, &Gate::default(), &no_old_rows, &rows, &mut failed, budget);
             assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
             assert_eq!(ops(&calls), vec!["update"]);
             assert_unanswered(&failed, 0..FAKE_ROWS as u64);
@@ -13737,7 +13793,7 @@ mod tests {
         let (table, calls) = fake_hosted(Answer::Status(STATUS_SERVER_ERROR), usize::MAX);
         let mut failed = Vec::new();
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget)
+            replace_rows_checked(&table, None, &Gate::default(), &no_old_rows, &rows, &mut failed, budget)
                 .is_ok(),
             "{failed:?}"
         );
@@ -13754,12 +13810,18 @@ mod tests {
     fn a_rewrite_stops_at_the_first_call_the_service_could_not_take() {
         let rows = fake_rows();
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
-        let (table, calls) = fake_hosted(Answer::Status(STATUS_UNAVAILABLE), usize::MAX);
+        let (conn, table, calls) = fake_hosted_connection(Answer::Status(STATUS_UNAVAILABLE), usize::MAX);
+        let old = |ids: &[String]| rows_under_ids(&conn, FAKE_TABLE, ids);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = rewrite_rows(&table, None, &Gate::default(), &old, &rows, &mut failed, budget);
         assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
-        assert_eq!(ops(&calls), vec!["exact_match"]);
+        assert_eq!(ops(&calls), vec!["query_sql"]);
         assert_unanswered(&failed, 0..FAKE_ROWS as u64);
+    }
+
+    /// An [`OldRows`] for a table whose ids hold no row.
+    fn no_old_rows(_: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+        Ok(Vec::new())
     }
 
     /// A connection memory budget no document of [`big_rows`] fits in.
@@ -13869,7 +13931,7 @@ mod tests {
         append_checked(&table, None, &gate, &rows, &mut appended).unwrap();
         // The ids hold no row, so the replace deletes and appends them ([`rewrite_rows`]).
         let mut replaced = Vec::new();
-        replace_rows_checked(&table, None, &gate, &rows, &mut replaced, usize::MAX).unwrap();
+        replace_rows_checked(&table, None, &gate, &no_old_rows, &rows, &mut replaced, usize::MAX).unwrap();
         for failed in [&appended, &replaced] {
             assert_eq!(failed.len(), rows.len(), "{failed:?}");
             for f in failed {
@@ -13950,13 +14012,101 @@ mod tests {
         assert_eq!(calls.get(), 7);
     }
 
+    /// A table declared before its id column carried an index is rewritten
+    /// as any other: its rows are read by a statement, not by the index.
+    #[test]
+    fn a_table_without_an_id_index_is_rewritten() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-unindexed-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = connect_with(format!("file://{}", root.display()), ConnectOptions::new()).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new("level", DataType::LargeUtf8, true),
+        ];
+        conn.create_table("old", Arc::new(Schema::new(fields)), IndexSpec::new())
+            .unwrap();
+        let table = conn.open_table("old").unwrap();
+        assert!(table.exact_match(OSID, "x", None).is_err(), "the id column has no index");
+        for _ in 0..2 {
+            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+        }
+        let old = |ids: &[String]| rows_under_ids(&conn, "old", ids);
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "x", "level": "new" });
+        rewrite_rows(&table, None, &Gate::default(), &old, &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(rows_under(&table, &["x"]).unwrap(), vec![1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A delete by row id survives the trip a hosted delete takes: the
+    /// engine unparses the predicate to SQL as its hosted transport does, and
+    /// the service parses it back against the table's schema with a plain
+    /// session. Each row id then matches its own row and no neighbour one
+    /// apart, the widest a row id holds and those either side of 64 bits
+    /// included. A bare number past 64 bits reads back as a float and
+    /// matches nothing.
+    #[test]
+    fn a_delete_by_row_id_reads_back_exactly_as_sql() {
+        use datafusion::sql::unparser::Unparser;
+        let widest = ROW_ID_BOUND - 1;
+        let past_u64 = i128::from(u64::MAX) + 1;
+        let rows = vec![widest, widest - 1, past_u64, past_u64 - 1, past_u64 + 1, 1];
+        let schema = Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::Decimal128(ID_PRECISION, ID_SCALE),
+            false,
+        )]);
+        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
+        let ids = Decimal128Array::from(rows.clone())
+            .with_precision_and_scale(ID_PRECISION, ID_SCALE)
+            .unwrap();
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ids)]).unwrap();
+        let ctx = SessionContext::new();
+        let matched = |pred: Expr| -> Vec<i128> {
+            let sql = Unparser::default().with_pretty(true).expr_to_sql(&pred).unwrap().to_string();
+            let Ok(parsed) = ctx.parse_sql_expr(&sql, &df_schema) else {
+                return Vec::new();
+            };
+            let Ok(mask) = ctx
+                .create_physical_expr(parsed, &df_schema)
+                .and_then(|e| e.evaluate(&batch))
+                .and_then(|v| v.into_array(batch.num_rows()))
+            else {
+                return Vec::new();
+            };
+            let mask = mask.as_any().downcast_ref::<BooleanArray>().unwrap();
+            rows.iter()
+                .zip(mask.iter())
+                .filter(|(_, m)| *m == Some(true))
+                .map(|(r, _)| *r)
+                .collect()
+        };
+        for target in [widest, past_u64, past_u64 - 1, 1] {
+            let pred = col(ROW_ID).in_list(vec![row_id_lit(target)], false);
+            assert_eq!(matched(pred), vec![target], "{target}");
+        }
+        let bare = col(ROW_ID).in_list(
+            vec![lit(ScalarValue::Decimal128(Some(widest), ID_PRECISION, ID_SCALE))],
+            false,
+        );
+        assert_ne!(matched(bare), vec![widest]);
+    }
+
     /// A rewrite appends before it deletes, so an id never ends with no row:
     /// one holding two rows whose new document the budget refuses keeps both,
     /// and the document is reported for a later try; one whose new document
     /// lands ends with that row alone.
     #[test]
     fn a_rewrite_the_budget_refuses_keeps_the_rows_its_id_held() {
-        let (table, root) = over_budget_table();
+        let (conn, root) = over_budget_connection();
+        let table = conn.open_table("logs").unwrap();
+        let old = |ids: &[String]| rows_under_ids(&conn, "logs", ids);
         let doc = |level: &str| json!({ OSID: "x", SOURCE: "{}", "level": level });
         for _ in 0..2 {
             table.append_rows(&[doc("old")], None).unwrap();
@@ -13967,13 +14117,13 @@ mod tests {
 
         let big = json!({ OSID: "x", SOURCE: "{}", "level": "x".repeat(BIG_TEXT_BYTES) });
         let mut failed = Vec::new();
-        rewrite_rows(&table, None, &gate, &[(0, big)], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(&table, None, &gate, &old, &[(0, big)], &mut failed, usize::MAX).unwrap();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0]["over_budget"], true, "{failed:?}");
         assert_eq!(held(&table), 2, "the refused rewrite deleted rows");
 
         let mut failed = Vec::new();
-        rewrite_rows(&table, None, &gate, &[(0, doc("new"))], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(&table, None, &gate, &old, &[(0, doc("new"))], &mut failed, usize::MAX).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(held(&table), 1);
         let rows = table.exact_match(OSID, "x", Some(&["level"])).unwrap();
@@ -14070,6 +14220,7 @@ mod tests {
             &table,
             None,
             &Gate::default(),
+            &no_old_rows,
             &rows,
             &mut failed,
             HOSTED_ID_LIST_BYTES
@@ -14086,13 +14237,13 @@ mod tests {
         let (table, calls) = fake_hosted(Answer::Lands, usize::MAX);
         let mut failed = Vec::new();
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), run, &mut failed, usize::MAX)
+            replace_rows_checked(&table, None, &Gate::default(), &no_old_rows, run, &mut failed, usize::MAX)
                 .is_ok()
         );
         let whole = calls.lock().unwrap()[0].1;
         let (table, calls) = fake_hosted(Answer::Lands, whole - 1);
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), run, &mut failed, usize::MAX)
+            replace_rows_checked(&table, None, &Gate::default(), &no_old_rows, run, &mut failed, usize::MAX)
                 .is_ok()
         );
         assert!(failed.is_empty(), "{failed:?}");
@@ -14173,12 +14324,18 @@ mod tests {
     }
 
     /// A fake hosted service on a local port serving one table: it answers
-    /// `list_tables` and `schema`, every `exact_match`, `update` and
-    /// `delete` with `answer` (a lookup that lands finds no row), or with 413
-    /// when its request target is longer than `max_target`, and anything
-    /// else with 404. Returns the table, opened through the
-    /// engine's hosted client, and the calls taken after it opened.
+    /// `list_tables` and `schema`, every `query_sql`, `update` and `delete`
+    /// with `answer` (a statement that lands finds no row), or with 413 when
+    /// its request target is longer than `max_target`, and anything else
+    /// with 404. Returns the table, opened through the engine's hosted
+    /// client, and the calls taken after it opened.
     fn fake_hosted(answer: Answer, max_target: usize) -> (Supertable, Calls) {
+        let (_, table, calls) = fake_hosted_connection(answer, max_target);
+        (table, calls)
+    }
+
+    /// [`fake_hosted`], with the connection the table is open on.
+    fn fake_hosted_connection(answer: Answer, max_target: usize) -> (Connection, Supertable, Calls) {
         let schema = Schema::new(vec![
             Field::new(OSID, DataType::Utf8, true),
             Field::new("level", DataType::Utf8, true),
@@ -14211,10 +14368,10 @@ mod tests {
                 let (status, body) = match op.as_str() {
                     "list_tables" => (200, json!([FAKE_TABLE]).to_string().into_bytes()),
                     "schema" => (200, ipc.clone()),
-                    "exact_match" | "update" | "delete" if target.len() > max_target => {
+                    "query_sql" | "update" | "delete" if target.len() > max_target => {
                         (STATUS_PAYLOAD_TOO_LARGE, b"too large".to_vec())
                     }
-                    "exact_match" => match answer {
+                    "query_sql" => match answer {
                         Answer::Lands => (200, ipc.clone()),
                         Answer::Status(code) => (code, b"failing".to_vec()),
                         Answer::Hangup => continue,
@@ -14238,7 +14395,7 @@ mod tests {
         let conn = connect_with(&uri, ConnectOptions::new().with_api_key(FAKE_KEY)).unwrap();
         let table = conn.open_table(FAKE_TABLE).unwrap();
         calls.lock().unwrap().clear();
-        (table, calls)
+        (conn, table, calls)
     }
 
     /// Read one HTTP request off `stream`, its body included, and return its
@@ -16140,6 +16297,7 @@ mod tests {
             &table,
             None,
             &bridge.gate("logs"),
+            &|ids: &[String]| rows_under_ids(&bridge.conn, "logs", ids),
             &rows,
             &mut failed,
             bridge.id_list_bytes(),
@@ -16296,16 +16454,17 @@ mod tests {
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
         let mut failed = Vec::new();
-        let out = replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = replace_rows_checked(&table, None, &Gate::default(), &no_old_rows, &rows, &mut failed, budget);
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
         assert_eq!(ops(&calls), vec!["update"]);
         assert_rate_limited(&failed, all.clone());
 
-        let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
+        let (conn, table, calls) = fake_hosted_connection(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
+        let old = |ids: &[String]| rows_under_ids(&conn, FAKE_TABLE, ids);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = rewrite_rows(&table, None, &Gate::default(), &old, &rows, &mut failed, budget);
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
-        assert_eq!(ops(&calls), vec!["exact_match"]);
+        assert_eq!(ops(&calls), vec!["query_sql"]);
         assert_rate_limited(&failed, all);
     }
 

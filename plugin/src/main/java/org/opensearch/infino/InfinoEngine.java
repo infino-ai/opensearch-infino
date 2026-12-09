@@ -2527,9 +2527,12 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * {@link #commitBatch()}, past a pause when {@code pastPause}: a refresh
-     * asked for ({@link #refresh}) tries once, so a search after it finds
-     * the writes when the table takes them.
+     * {@link #commitBatch()}, past the memory budget's pause when
+     * {@code pastPause}: a refresh asked for ({@link #refresh}) tries once,
+     * so a search after it finds the writes when the table takes them. The
+     * engine refuses such a try before it builds anything. The hosted
+     * service's rate pause holds even then: a client that refreshes each
+     * write would otherwise call at its own rate.
      */
     private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
@@ -2542,7 +2545,7 @@ public class InfinoEngine extends InternalEngine {
                 }
             }
             long now = System.nanoTime();
-            if (!closing && !pastPause && (rateLimit.waits(now) || budgetPause.waits(now))) {
+            if (!closing && (rateLimit.waits(now) || (!pastPause && budgetPause.waits(now)))) {
                 return false;
             }
             try {
@@ -2910,7 +2913,7 @@ public class InfinoEngine extends InternalEngine {
         return commitThrough(through, false);
     }
 
-    /** {@link #commitThrough(long)}, its first commit past a pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    /** {@link #commitThrough(long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
     private boolean commitThrough(long through, boolean pastPause) {
         long deadline = System.nanoTime() + COPIES_WAIT_NANOS;
         long pause = COPIES_POLL_MIN_NANOS;
@@ -3363,7 +3366,7 @@ public class InfinoEngine extends InternalEngine {
         commitBeforeLucene(why, through, false);
     }
 
-    /** {@link #commitBeforeLucene(String, long)}, its first commit past a pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    /** {@link #commitBeforeLucene(String, long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
     private void commitBeforeLucene(String why, long through, boolean pastPause) {
         try {
             if (!commitThrough(through, pastPause)) {
@@ -3389,8 +3392,8 @@ public class InfinoEngine extends InternalEngine {
             super.refresh(source); // from within the base engine's constructor: nothing is pending or recorded yet
             return;
         }
-        // Asked for (refresh=true, _refresh), it tries once while commits pause;
-        // a scheduled refresh (maybeRefresh) keeps to the pause.
+        // Asked for (refresh=true, _refresh), it tries once while the memory budget
+        // pauses commits; a scheduled refresh (maybeRefresh) keeps to the pause.
         commitBeforeLucene("refresh", getProcessedLocalCheckpoint(), true);
         long covered = getProcessedLocalCheckpoint();
         super.refresh(source);

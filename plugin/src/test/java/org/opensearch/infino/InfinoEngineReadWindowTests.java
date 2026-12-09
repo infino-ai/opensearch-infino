@@ -228,6 +228,7 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
      * While the memory budget has no room and commits pause, a refresh asked
      * for tries the commit once, and a scheduled one makes no call: a search
      * after {@code refresh=true} finds the writes once the table takes them.
+     * The hosted service's rate pause holds for both.
      */
     public void testARefreshAskedForTriesOnceWhileCommitsPause() throws Exception {
         service.noRoom = true;
@@ -241,6 +242,12 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
         assertEquals("the refresh asked for tried once", paused + 1, service.appends.get());
         TimeUnit.NANOSECONDS.sleep(WINDOW);
         assertTrue(read("1").source().contains("\"n\":1"));
+
+        service.rateLimited = true;
+        writeAndSync("2", 2);
+        int limited = service.appends.get();
+        infino.refresh("api");
+        assertEquals("a refresh asked for keeps to the rate pause", limited, service.appends.get());
     }
 
     /**
@@ -257,8 +264,9 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
         private final Map<String, Long> wroteAt = new ConcurrentHashMap<>();
         /** The last answer each read gave before the latest write, by call, table and ids. */
         private final Map<String, String> before = new ConcurrentHashMap<>();
-        /** Whether appends are refused whole for the memory budget, and how many were made. */
+        /** Whether appends are refused whole for the memory budget, or for the request rate, and how many were made. */
         volatile boolean noRoom;
+        volatile boolean rateLimited;
         final java.util.concurrent.atomic.AtomicInteger appends = new java.util.concurrent.atomic.AtomicInteger();
 
         LaggingService(InfinoLib real, long window) {
@@ -289,6 +297,9 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
                         appends.incrementAndGet();
                         if (noRoom) {
                             return cString("{\"error\":\"over budget\",\"status\":429,\"over_budget\":true}");
+                        }
+                        if (rateLimited) {
+                            return cString("{\"error\":\"too many requests\",\"status\":429}");
                         }
                     }
                     Object answer = call(method, args);
