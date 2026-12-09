@@ -298,6 +298,37 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
     }
 
     /**
+     * America/New_York changes on a local hour by a whole hour, and its
+     * offsets are whole hours, so stock's hour key is the hour floored in
+     * UTC on both sides of each change, which truncating local time gives.
+     * A calendar hour over a year spells out no keys there: each would be
+     * one more arm in every row's CASE.
+     */
+    public void testAWholeHourChangeSpellsOutNoKeys() {
+        ZoneId tz = ZoneId.of("America/New_York");
+        long from = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli();
+        long to = Instant.parse("2026-12-31T00:00:00Z").toEpochMilli();
+        List<InfinoAggregationProcessor.Grouped.Steady> stretches = InfinoAggregationProcessor.Grouped.steady(tz, from, to);
+        assertTrue("the year holds a change", stretches.size() > 1);
+        for (long offset : new long[] { 0, HOUR / 4 }) {
+            DateIntervalWrapper wrapper = new DateIntervalWrapper();
+            wrapper.calendarInterval(DateHistogramInterval.HOUR);
+            Rounding rounding = wrapper.createRounding(tz, offset);
+            assertTrue(InfinoAggregationProcessor.Grouped.exactNear(stretches, rounding, HOUR, offset).isEmpty());
+            Rounding.Prepared stock = rounding.prepare(from, to);
+            for (int i = 0; i + 1 < stretches.size(); i++) {
+                long at = stretches.get(i).until();
+                for (long u = at - 3 * HOUR; u <= at + 3 * HOUR; u += 60_000L) {
+                    assertEquals(Instant.ofEpochMilli(u) + " offset " + offset, Math.floorDiv(u - offset, HOUR) * HOUR + offset, stock.round(u));
+                }
+            }
+        }
+        InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
+        String hour = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, tz, null, DateHistogramInterval.HOUR, 0, from, to).keyExpr();
+        assertFalse(hour, hour.matches("(?s).*THEN arrow_cast\\(-?\\d.*"));
+    }
+
+    /**
      * With an offset, a calendar hour truncated into a skipped part of an
      * hour is moved out of it too, as stock's offset rounding rounds the date
      * less the offset; with no span to spell keys out over, that is how

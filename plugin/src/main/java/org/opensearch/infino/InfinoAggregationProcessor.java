@@ -3275,6 +3275,11 @@ public class InfinoAggregationProcessor {
          * A date truncated across the change lies in there.
          * Stock's keys never go down as the date goes up, so each run of one
          * key is found by halving.
+         *
+         * <p>A change that starts on a local hour and moves the clocks a whole
+         * number of hours (America/New_York's) is left out: there a local hour
+         * truncated on either side is one the clocks showed, and is stock's
+         * key, so spelling it out would only add arms to every row's CASE.
          */
         static List<Exact> exactNear(List<Steady> stretches, Rounding rounding, long ms, long offset) {
             List<Exact> out = new ArrayList<>();
@@ -3284,6 +3289,9 @@ public class InfinoAggregationProcessor {
                     continue;
                 }
                 long change = stretches.get(i + 1).offsetMillis() - stretches.get(i).offsetMillis();
+                if (change % HOUR_MILLIS == 0 && Math.floorMod(at + stretches.get(i).offsetMillis(), HOUR_MILLIS) == 0) {
+                    continue;
+                }
                 long moved = change < 0 ? -change : change;
                 long lo = at + offset - 2 * ms;
                 long hi = at + offset + 2 * ms + moved;
