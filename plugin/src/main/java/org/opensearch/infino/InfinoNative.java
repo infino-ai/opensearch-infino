@@ -2450,6 +2450,13 @@ public final class InfinoNative {
         return "null".equals(out) ? null : Long.parseLong(out);
     }
 
+    /** The bytes table {@code n}'s data takes on storage; null on a hosted connection, which has no storage of its own. */
+    public static Long storageBytes(String n) {
+        init();
+        String out = takeOrThrow(lib.infino_storage_bytes(conn, n)).trim();
+        return "null".equals(out) ? null : Long.parseLong(out);
+    }
+
     /** {@code values} as a JSON array of strings. */
     private static String jsonArray(List<String> values) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {
