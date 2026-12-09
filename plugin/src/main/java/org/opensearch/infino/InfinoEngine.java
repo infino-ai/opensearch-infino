@@ -3597,10 +3597,10 @@ public class InfinoEngine extends InternalEngine {
     /**
      * Commit ({@code commit}, false when it left writes behind), and while it
      * leaves them behind and {@code backlogged} holds, wait and commit again:
-     * until the rate limit's pause ends ({@link RateLimit#remaining}), or
-     * until the backoff after the stalls before it ends
-     * ({@link Stalls#remaining}), spread ({@link RateLimit#spread}), so the
-     * commit then calls the service. When neither holds it (the table did
+     * until the rate limit's pause ({@link RateLimit#remaining}) and the
+     * backoff after the stalls before it ({@link Stalls#remaining}) have both
+     * ended, the backoff spread ({@link RateLimit#spread}) when no pause is
+     * pending, so the commit then calls the service. When neither holds it (the table did
      * not take every write) it backs off on its own, from
      * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} doubling up to
      * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, spread too, so a service that
@@ -3657,6 +3657,9 @@ public class InfinoEngine extends InternalEngine {
                         held = backoff;
                     }
                     pause = limit.spread(held);
+                } else {
+                    // The pause is jittered short of the stalls' backoff: a commit before that backoff ends makes no call (see fillCommit).
+                    pause = Math.max(pause, stalls.remaining(now));
                 }
                 long until = now + pause;
                 for (long left = pause; left > 0; left = until - clock.getAsLong()) {

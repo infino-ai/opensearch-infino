@@ -944,6 +944,55 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
+     * A fill under a rate limit that lasts waits for the later of the
+     * limit's pause and the stalls' backoff, so each commit it asks for
+     * calls the hosted service: the pause is jittered short of the backoff,
+     * and a commit before the backoff ends would make no call
+     * ({@link InfinoEngine#fillCommit}).
+     */
+    public void testAHistoryFillUnderALastingRateLimitCallsOnEachCommitItAsksFor() {
+        AtomicLong clock = new AtomicLong();
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, n -> fail("a fill was held as a replay"));
+        // The shortest pause the jitter takes: half, so it ends before the stalls' backoff.
+        InfinoEngine.RateLimit limit = new InfinoEngine.RateLimit(pause -> pause / 2);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger attempts = new AtomicInteger();
+        // As commitBatch: no call while the pause holds; each call is turned away with a 429, noted as a stall.
+        BooleanSupplier commitBatch = () -> {
+            if (limit.waits(clock.get())) {
+                return false;
+            }
+            calls.incrementAndGet();
+            limit.after(true, clock.get());
+            stalls.noteStall(true, "the hosted service did not take it: 429");
+            return false;
+        };
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> InfinoEngine.writeHistory(
+                history(100, new AtomicInteger()),
+                op -> InfinoEngine.Added.FULL,
+                () -> {
+                    attempts.incrementAndGet();
+                    return InfinoEngine.fillCommit(stalls, () -> true, commitBatch, failed -> {});
+                },
+                () -> true,
+                limit,
+                stalls,
+                () -> false,
+                clock::get,
+                clock::addAndGet,
+                InfinoEngine.FILL_WAIT_MAX_NANOS,
+                new ShardId("i", "_na_", 0),
+                "t"
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("to take the history"));
+        assertEquals("every commit the fill asked for called the service", attempts.get(), calls.get());
+        assertTrue("it called again as each wait ended: " + calls.get(), calls.get() > 2);
+    }
+
+    /**
      * A fill backing off on its own spreads each wait by a random part of it,
      * up to half again, as the rate limit spreads its pause, so the fills of
      * shards promoted together do not call again in step; it never calls
