@@ -48,6 +48,22 @@ public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
         assertEquals(floor, InfinoPlugin.defaultMemoryBudget(-1, gb(4)).getBytes());
     }
 
+    /**
+     * The default is in whole megabytes and reads as a value the setting
+     * takes back, as the node logs it; a fraction, which no size OpenSearch
+     * reads takes, is refused.
+     */
+    public void testTheDefaultReadsAsAValueTheSettingTakes() {
+        // 16 GB less 3 bytes: half of what is left is not a whole number of megabytes.
+        ByteSizeValue odd = InfinoPlugin.defaultMemoryBudget(gb(16) - 3, gb(8));
+        assertEquals("1535mb", odd.getStringRep());
+        Settings logged = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, odd.getStringRep()).build();
+        assertEquals(odd.getBytes(), InfinoPlugin.MEMORY_BUDGET.get(logged).getBytes());
+        assertEquals("1536mb", InfinoPlugin.defaultMemoryBudget(gb(16), gb(8)).getStringRep());
+        Settings fraction = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "1.5gb").build();
+        expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.MEMORY_BUDGET.get(fraction));
+    }
+
     public void testAnExplicitBudgetIsTakenAsIs() {
         Settings settings = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "3gb").build();
         assertEquals(gb(3), InfinoPlugin.MEMORY_BUDGET.get(settings).getBytes());

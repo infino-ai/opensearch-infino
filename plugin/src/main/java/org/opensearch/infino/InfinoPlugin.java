@@ -310,8 +310,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * any other value is at least {@link #MEMORY_BUDGET_MIN}.
      *
      * <p>The files a search has open, the files it maps from disk, memory it
-     * has freed but not returned, and compaction are not counted against it,
-     * so it does not bound the node's memory.
+     * has freed but not returned, and compaction past what it has room for (a
+     * merge charges its files while there is room, then runs uncharged) are
+     * not counted against it, so it does not bound the node's memory.
      */
     public static final Setting<ByteSizeValue> MEMORY_BUDGET = new Setting<>(
         MEMORY_BUDGET_KEY,
@@ -349,12 +350,15 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's), and gives the
      * budget 1/{@link #MEMORY_BUDGET_DIVISOR} of the rest. At least
      * {@link #MEMORY_BUDGET_FLOOR}, which also stands where the node's memory
-     * cannot be read (0 or less).
+     * cannot be read (0 or less). In whole megabytes, so the size the node
+     * logs can be set as it reads: the setting, as every size OpenSearch
+     * reads, takes no fraction.
      */
     static ByteSizeValue defaultMemoryBudget(long totalBytes, long heapBytes) {
         long jvm = Math.max(0, heapBytes) + JVM_OVERHEAD.getBytes();
         long rest = totalBytes - jvm - totalBytes / ENGINE_METADATA_DIVISOR;
-        return new ByteSizeValue(Math.max(rest / MEMORY_BUDGET_DIVISOR, MEMORY_BUDGET_FLOOR.getBytes()));
+        long bytes = Math.max(rest / MEMORY_BUDGET_DIVISOR, MEMORY_BUDGET_FLOOR.getBytes());
+        return new ByteSizeValue(bytes / ByteSizeUnit.MB.toBytes(1), ByteSizeUnit.MB);
     }
 
     /**
@@ -434,13 +438,17 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         if (memoryBudget.getBytes() == 0) {
             log.info("[infino] the engine measures its memory for writes and searches and refuses none ([{}] is 0)", MEMORY_BUDGET_KEY);
         } else if (MEMORY_BUDGET.exists(settings)) {
-            log.info("[infino] the engine's writes and searches hold at most {} at once ([{}])", memoryBudget, MEMORY_BUDGET_KEY);
+            log.info(
+                "[infino] the engine's writes and searches hold at most {} at once ([{}])",
+                memoryBudget.getStringRep(),
+                MEMORY_BUDGET_KEY
+            );
         } else {
             long heap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
             log.info(
                 "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: half of the node's {} less a heap of {}, "
                     + "{} for the rest of the JVM and a quarter for the files a search has open, and at least {})",
-                memoryBudget,
+                memoryBudget.getStringRep(),
                 MEMORY_BUDGET_KEY,
                 new ByteSizeValue(OsProbe.getInstance().getTotalPhysicalMemorySize()),
                 new ByteSizeValue(heap),
