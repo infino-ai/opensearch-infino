@@ -3502,6 +3502,10 @@ public class InfinoEngine extends InternalEngine {
                         new InterruptedException("[infino] " + shard + " interrupted while writing its history into " + table + "; the history keeps the rest")
                     );
                 }
+                if (stopped.getAsBoolean()) {
+                    // Looked at before the cap: a close that stops a fill past its cap is a close, not a failure of the fill.
+                    throw new AlreadyClosedException("[infino] " + shard + " closed while writing its history into " + table + "; the history keeps the rest");
+                }
                 if (wait.lasting != null) {
                     throw new IllegalStateException(
                         "[infino] "

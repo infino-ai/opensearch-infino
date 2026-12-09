@@ -993,6 +993,40 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
+     * A fill the engine's close stops after it was held back past its cap
+     * stops as a close does ({@link AlreadyClosedException}), not as a fill
+     * that waited too long: on the hand-off path that would fail an engine
+     * that is closing.
+     */
+    public void testAHistoryFillClosedPastItsCapStopsAsAClose() {
+        AtomicLong clock = new AtomicLong();
+        AtomicBoolean closing = new AtomicBoolean();
+        // The commit hangs past the cap and fails, and the engine closes meanwhile.
+        BooleanSupplier commit = () -> {
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(620));
+            closing.set(true);
+            return false;
+        };
+        expectThrows(
+            AlreadyClosedException.class,
+            () -> InfinoEngine.writeHistory(
+                history(100, new AtomicInteger()),
+                op -> InfinoEngine.Added.FULL,
+                commit,
+                () -> true,
+                new InfinoEngine.RateLimit(pause -> pause),
+                idle(clock),
+                closing::get,
+                clock::get,
+                clock::addAndGet,
+                InfinoEngine.FILL_WAIT_MAX_NANOS,
+                new ShardId("i", "_na_", 0),
+                "t"
+            )
+        );
+    }
+
+    /**
      * A fill backing off on its own spreads each wait by a random part of it,
      * up to half again, as the rate limit spreads its pause, so the fills of
      * shards promoted together do not call again in step; it never calls
