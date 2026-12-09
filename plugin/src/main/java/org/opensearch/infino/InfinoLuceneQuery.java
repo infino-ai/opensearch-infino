@@ -42,7 +42,7 @@ final class InfinoLuceneQuery {
         }
     }
 
-    sealed interface Node permits Term, Wildcard, Regex, Range, All, Bool {}
+    sealed interface Node permits Term, Wildcard, Regex, Range, All, None, Bool {}
 
     /**
      * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
@@ -67,6 +67,9 @@ final class InfinoLuceneQuery {
 
     /** {@code *} or {@code *:*}: everything. */
     record All() implements Node {}
+
+    /** A query with no clauses, such as an empty string; stock's parser makes it match nothing. */
+    record None() implements Node {}
 
     /** A clause list: the required, the optional and the prohibited clauses. */
     record Bool(List<Node> must, List<Node> should, List<Node> mustNot) implements Node {}
@@ -443,6 +446,10 @@ final class InfinoLuceneQuery {
                 boolean paren = tokens.get(at).kind() == Kind.LPAREN;
                 // A run starts at a plain word no operator or sigil comes before.
                 Node value = runs && conj == null && mod == null && plainWord(peek()) && inRun(tokens, pos + 1) ? run() : clauseValue();
+                if (value instanceof None) {
+                    // Stock drops an empty group: it is no clause, required or not.
+                    continue;
+                }
                 // The operator before this clause settles the clause before it.
                 if (!clauses.isEmpty() && conj == Kind.AND) {
                     Clause last = clauses.get(clauses.size() - 1);
@@ -468,7 +475,7 @@ final class InfinoLuceneQuery {
             }
             if (clauses.isEmpty()) {
                 requiredAlone = false;
-                return new All();
+                return new None();
             }
             if (clauses.size() == 1 && clauses.get(0).occur != Occur.MUST_NOT) {
                 Clause only = clauses.get(0);
