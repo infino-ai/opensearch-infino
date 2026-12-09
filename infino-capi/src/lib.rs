@@ -965,8 +965,8 @@ impl Bridge {
             return Ok(conn.clone());
         }
         // No memory budget ([`infino_set_memory_budget_bytes`]): its reads are
-        // id lookups and reads of single documents, held one table at a time,
-        // and a refusal here would only open it again.
+        // id lookups, single documents and a table's highest sequence number,
+        // small and one table at a time, and a refusal would only open it again.
         let mut options = ConnectOptions::new().with_read_consistency(Consistency::Strong);
         if let Some(key) = &from.api_key {
             options = options.with_api_key(key);
@@ -1305,6 +1305,7 @@ fn engine_error_value(e: &InfinoError) -> Value {
         // A 529 is answered as the 429 a client sends a write again for.
         let mut v = error_value(&e.to_string());
         v["status"] = json!(STATUS_TOO_MANY_REQUESTS);
+        v["over_budget"] = json!(refused_status(e).is_some());
         return v;
     }
     if !matches!(e, InfinoError::Unavailable(_)) {
@@ -1497,7 +1498,7 @@ pub extern "C" fn infino_set_cache_budget_bytes(bytes: u64) {
 }
 
 /// The connection memory budget of the node's connection opened from here
-/// on, in bytes ([`infino_set_memory_budget_bytes`]); 0 measures only.
+/// on, in bytes ([`infino_set_memory_budget_bytes`]); 0 sets no bound.
 static MEMORY_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Hold the node's connection, opened from here on, to `bytes` of memory:
@@ -5325,6 +5326,12 @@ fn replace_halving(
             Err(count) if ends_the_write(&count) => {
                 untried(rows, &count, failed);
                 return Err(count);
+            }
+            // The count found no room in the memory budget: tried again later.
+            Err(count) if refused_status(&count).is_some() => {
+                let reason = short_reason(format_args!("replace: {count}"));
+                not_taken(rows, &reason, &count, failed);
+                return Ok(());
             }
             Err(_) => {}
         }
@@ -13774,6 +13781,7 @@ mod tests {
             query_error_value(&refused)["status"],
             STATUS_TOO_MANY_REQUESTS
         );
+        assert_eq!(engine_error_value(&refused)["over_budget"], true);
         let gate = Gate::default();
         let mut appended = Vec::new();
         append_checked(&table, None, &gate, &rows, &mut appended).unwrap();
@@ -13957,7 +13965,7 @@ mod tests {
         // The row the write builds carries the source too: a small row of a large source is past it.
         let quarter = budget as usize / 4;
         assert!(past_budget(row(10), quarter, budget, || Ok(schema.clone())).is_some());
-        // Within the budget once measured: a tenth of it in text is charged four times over.
+        // Within the budget: a tenth of it in text is charged eight times over, its source included.
         let tenth = budget as usize / 10;
         assert_eq!(
             past_budget(row(tenth), tenth, budget, || Ok(schema.clone())),

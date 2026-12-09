@@ -285,6 +285,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * The least {@link #MEMORY_BUDGET} may be set to, other than 0: within it
      * the engine still builds a full commit of 64 MB of text, which it charges
      * about six and a half times over, its row's copy of the source included.
+     * The check before a write is acknowledged counts more generously, so
+     * there a single document of text is taken up to about 57 MB.
      */
     static final ByteSizeValue MEMORY_BUDGET_MIN = new ByteSizeValue(512, ByteSizeUnit.MB);
 
@@ -302,7 +304,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * take it past 90%, and the plugin answers that call with a 429 a client
      * sends again, where without a bound the node's memory grows until the
      * kernel kills it. Unset, it is sized from the node
-     * ({@link #defaultMemoryBudget}); {@code 0} measures and refuses nothing;
+     * ({@link #defaultMemoryBudget}); {@code 0} sets no bound;
      * any other value is at least {@link #MEMORY_BUDGET_MIN}.
      *
      * <p>The engine's file metadata, the files it maps from disk, memory it
@@ -328,7 +330,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                     + MEMORY_BUDGET_KEY
                     + "] is "
                     + budget
-                    + ": it must be 0, to measure only, or at least "
+                    + ": it must be 0, for no bound, or at least "
                     + MEMORY_BUDGET_MIN
                     + ", within which the engine still builds a full commit"
             );

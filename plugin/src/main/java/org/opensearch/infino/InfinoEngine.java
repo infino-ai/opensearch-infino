@@ -3104,7 +3104,9 @@ public class InfinoEngine extends InternalEngine {
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
-                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS;
+                    // The account's request rate backs commits off; a refusal for the node's
+                    // memory budget is waited out as a stall instead (unavailable, below).
+                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS && f.overBudget() == false;
                 }
                 // Every document it did not take was turned away for the moment (a 429 for the
                 // account's request rate, say): the service did not take the commit, as when it
@@ -3117,7 +3119,8 @@ public class InfinoEngine extends InternalEngine {
             if (e.retryStatus() == null) {
                 throw e;
             }
-            rateLimited = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            boolean turnedAway = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            rateLimited = turnedAway && e.overBudget() == false;
             // The hosted service could not be reached or did not answer (a 502, 503
             // or 504, or no answer at all: the bridge marks each alike), or turned a
             // call away for the account's request rate (429). The whole batch is kept
@@ -3125,12 +3128,14 @@ public class InfinoEngine extends InternalEngine {
             // have committed the append and only its answer was lost.
             // The write's sync is not failed for it (see commitBeforeSync): a
             // client that retried an auto-id bulk would get its documents twice.
-            // A call turned away for the rate wrote nothing, so each write keeps
-            // its base, and one this commit looked up takes what the lookup found,
-            // so the next commit does not look it up again; one that was not
-            // answered may have landed, so each is looked up.
-            log.warn("[infino] the hosted service did not take a commit of {} writes and {} deletes to {}; the next commit tries again: {}", ids.size(), deleted.size(), table, e.getMessage());
-            if (!rateLimited) {
+            // A call turned away (a 429, for the rate or the node's memory
+            // budget) wrote nothing, so each write keeps its base, and one
+            // this commit looked up takes what the lookup found, so the next
+            // commit does not look it up again; one that was not answered may
+            // have landed, so each is looked up. Only the rate backs the next
+            // commit off.
+            log.warn("[infino] table {} did not take a commit of {} writes and {} deletes; the next commit tries again: {}", table, ids.size(), deleted.size(), e.getMessage());
+            if (!turnedAway) {
                 for (Entry entry : b.entries.values()) {
                     entry.base = Base.UNKNOWN;
                 }

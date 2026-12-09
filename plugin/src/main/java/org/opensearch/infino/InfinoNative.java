@@ -141,7 +141,7 @@ public final class InfinoNative {
     private static volatile String cacheDir;
     /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
     private static volatile long cacheBudgetBytes;
-    /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 to measure only. */
+    /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 for no bound. */
     private static volatile long memoryBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
@@ -508,6 +508,7 @@ public final class InfinoNative {
     public static final class InfinoException extends OpenSearchException {
         private final RestStatus status;
         private final boolean unavailable;
+        private final boolean overBudget;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -518,9 +519,14 @@ public final class InfinoNative {
         }
 
         InfinoException(String message, RestStatus status, boolean unavailable) {
+            this(message, status, unavailable, false);
+        }
+
+        InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
+            this.overBudget = overBudget;
         }
 
         /**
@@ -529,7 +535,20 @@ public final class InfinoNative {
          * mark.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
-            return new InfinoException(message, statusOf(error, fallback), Boolean.TRUE.equals(error.get("unavailable")));
+            return new InfinoException(
+                message,
+                statusOf(error, fallback),
+                Boolean.TRUE.equals(error.get("unavailable")),
+                Boolean.TRUE.equals(error.get("over_budget"))
+            );
+        }
+
+        /**
+         * Whether the engine refused the call for the node's memory budget: a
+         * 429 that wrote nothing, and no sign of the hosted service's rate.
+         */
+        public boolean overBudget() {
+            return overBudget;
         }
 
         /**
@@ -688,7 +707,7 @@ public final class InfinoNative {
         }
     }
 
-    /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 to measure only. */
+    /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 for no bound. */
     static void memoryBudgetBytes(long bytes) {
         memoryBudgetBytes = bytes;
     }
@@ -2209,7 +2228,9 @@ public final class InfinoNative {
             );
             case DELETE_OVER_BUDGET -> new InfinoException(
                 what + " found no room in the node's memory budget (infino.connection.memory_budget); try again later",
-                RestStatus.TOO_MANY_REQUESTS
+                RestStatus.TOO_MANY_REQUESTS,
+                false,
+                true
             );
             case DELETE_UNAVAILABLE -> new InfinoException(
                 what + ": the hosted service could not be reached or did not answer in time; try again later",

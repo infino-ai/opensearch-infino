@@ -7,7 +7,12 @@ package org.opensearch.infino;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.common.unit.ByteSizeValue;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.monitor.jvm.JvmInfo;
+import org.opensearch.monitor.os.OsProbe;
 import org.opensearch.test.OpenSearchTestCase;
+
+import java.util.Map;
 
 public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
 
@@ -22,8 +27,7 @@ public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
 
     /**
      * At OpenSearch's recommended heap, half the node's memory, the default is
-     * above its floor on any node of 16 GB or more: it must not fall to the
-     * floor, as a budget that counted the direct buffers' cap did.
+     * above its floor on any node of 16 GB or more.
      */
     public void testAtTheRecommendedHeapItIsAboveTheFloor() {
         // 16 GB, less 8 of heap, 1 and 4 of metadata, leaves 3.
@@ -56,7 +60,7 @@ public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
         assertEquals(0, InfinoPlugin.MEMORY_BUDGET.get(settings).getBytes());
     }
 
-    public void testABudgetUnderTheFloorOrUnderZeroIsRefused() {
+    public void testABudgetUnderTheLeastOrUnderZeroIsRefused() {
         Settings small = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "511mb").build();
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.MEMORY_BUDGET.get(small));
         assertTrue(e.getMessage(), e.getMessage().contains(InfinoPlugin.MEMORY_BUDGET_KEY));
@@ -64,7 +68,34 @@ public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.MEMORY_BUDGET.get(negative));
     }
 
-    public void testUnsetTheNodeGetsABound() {
-        assertTrue(InfinoPlugin.MEMORY_BUDGET.get(Settings.EMPTY).getBytes() >= InfinoPlugin.MEMORY_BUDGET_FLOOR.getBytes());
+    /** Unset, the setting takes the default sized from this node's memory and heap. */
+    public void testUnsetItIsTheDefaultSizedFromTheNode() {
+        long expected = InfinoPlugin.defaultMemoryBudget(
+            OsProbe.getInstance().getTotalPhysicalMemorySize(),
+            JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()
+        ).getBytes();
+        assertEquals(expected, InfinoPlugin.MEMORY_BUDGET.get(Settings.EMPTY).getBytes());
     }
+
+    /**
+     * A refusal for the budget is a 429 that the commit path keeps apart from
+     * the hosted service's request rate, which alone backs commits off.
+     */
+    public void testABudgetRefusalIsA429ApartFromTheRequestRate() {
+        InfinoNative.InfinoException budget = InfinoNative.InfinoException.of(
+            "refused",
+            Map.of("status", 429, "over_budget", true),
+            RestStatus.INTERNAL_SERVER_ERROR
+        );
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, budget.retryStatus());
+        assertTrue(budget.overBudget());
+        InfinoNative.InfinoException rate = InfinoNative.InfinoException.of(
+            "slow down",
+            Map.of("status", 429),
+            RestStatus.INTERNAL_SERVER_ERROR
+        );
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, rate.retryStatus());
+        assertFalse(rate.overBudget());
+    }
+
 }
