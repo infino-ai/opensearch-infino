@@ -24,6 +24,7 @@ import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.settings.SecureString;
+import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
@@ -36,6 +37,8 @@ import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexSettingProvider;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.SearchOperationListener;
+import org.opensearch.monitor.jvm.JvmInfo;
+import org.opensearch.monitor.os.OsProbe;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.ClusterPlugin;
 import org.opensearch.plugins.EnginePlugin;
@@ -254,6 +257,103 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     public static final Setting<String> CACHE_DIR = Setting.simpleString("infino.cache.dir", Setting.Property.NodeScope);
 
     /**
+     * What the JVM holds beyond its heap, as {@link #MEMORY_BUDGET}'s default
+     * counts it: direct buffers, class metadata, compiled code, thread stacks
+     * and the collector's own structures. Direct buffers are counted by what
+     * they use, not by their cap ({@code -XX:MaxDirectMemorySize}, half the
+     * heap by OpenSearch's launcher), which they come nowhere near.
+     */
+    static final ByteSizeValue JVM_OVERHEAD = new ByteSizeValue(1, ByteSizeUnit.GB);
+
+    /**
+     * The share of the node's memory the engine keeps as file metadata
+     * between queries, as a divisor: the engine sizes that cache at a quarter
+     * of the memory it sees at most, outside the budget.
+     */
+    static final long ENGINE_METADATA_DIVISOR = 4;
+
+    /**
+     * The share {@link #MEMORY_BUDGET}'s default takes of what the JVM and the
+     * engine's metadata leave of the node's memory, as a divisor. The other
+     * half is for what the engine holds outside the budget: a compaction's
+     * merges, the files it maps from disk, and memory it has freed but not
+     * yet returned to the system.
+     */
+    static final long MEMORY_BUDGET_DIVISOR = 2;
+
+    /**
+     * The least {@link #MEMORY_BUDGET} may be set to, other than 0: within it
+     * the engine still builds a full commit of 64 MB of text, which it charges
+     * about six and a half times over, its row's copy of the source included.
+     */
+    static final ByteSizeValue MEMORY_BUDGET_MIN = new ByteSizeValue(512, ByteSizeUnit.MB);
+
+    /** The least {@link #MEMORY_BUDGET}'s default is: room for two full commits at once. */
+    static final ByteSizeValue MEMORY_BUDGET_FLOOR = new ByteSizeValue(1, ByteSizeUnit.GB);
+
+    /** The key of {@link #MEMORY_BUDGET}. */
+    static final String MEMORY_BUDGET_KEY = "infino.connection.memory_budget";
+
+    /**
+     * The engine's connection memory budget on this node: the native memory
+     * its writes and searches may hold at once, outside the JVM heap, for
+     * building a commit's rows, a SQL statement's sorts, joins and
+     * aggregations, and a vector search. The engine refuses a call that would
+     * take it past 90%, and the plugin answers that call with a 429 a client
+     * sends again, where without a bound the node's memory grows until the
+     * kernel kills it. Unset, it is sized from the node
+     * ({@link #defaultMemoryBudget}); {@code 0} measures and refuses nothing;
+     * any other value is at least {@link #MEMORY_BUDGET_MIN}.
+     *
+     * <p>The engine's file metadata, the files it maps from disk, memory it
+     * has freed but not returned, and compaction are not counted against it,
+     * so it does not bound the node's memory.
+     */
+    public static final Setting<ByteSizeValue> MEMORY_BUDGET = new Setting<>(
+        MEMORY_BUDGET_KEY,
+        settings -> defaultMemoryBudget(
+            OsProbe.getInstance().getTotalPhysicalMemorySize(),
+            JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()
+        ).getStringRep(),
+        InfinoPlugin::parseMemoryBudget,
+        Setting.Property.NodeScope
+    );
+
+    /** {@code value} as {@link #MEMORY_BUDGET}: 0, or a size of at least {@link #MEMORY_BUDGET_MIN}. */
+    static ByteSizeValue parseMemoryBudget(String value) {
+        ByteSizeValue budget = ByteSizeValue.parseBytesSizeValue(value, MEMORY_BUDGET_KEY);
+        if (budget.getBytes() != 0 && budget.getBytes() < MEMORY_BUDGET_MIN.getBytes()) {
+            throw new IllegalArgumentException(
+                "["
+                    + MEMORY_BUDGET_KEY
+                    + "] is "
+                    + budget
+                    + ": it must be 0, to measure only, or at least "
+                    + MEMORY_BUDGET_MIN
+                    + ", within which the engine still builds a full commit"
+            );
+        }
+        return budget;
+    }
+
+    /**
+     * What {@link #MEMORY_BUDGET} takes when unset, on a node that sees
+     * {@code totalBytes} of memory (its container's limit where it has one,
+     * else the machine's) and whose JVM may take {@code heapBytes} of heap.
+     * From the node's memory it takes away the JVM's (its heap and
+     * {@link #JVM_OVERHEAD}) and the engine's file metadata
+     * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's), and gives the
+     * budget 1/{@link #MEMORY_BUDGET_DIVISOR} of the rest. At least
+     * {@link #MEMORY_BUDGET_FLOOR}, which also stands where the node's memory
+     * cannot be read (0 or less).
+     */
+    static ByteSizeValue defaultMemoryBudget(long totalBytes, long heapBytes) {
+        long jvm = Math.max(0, heapBytes) + JVM_OVERHEAD.getBytes();
+        long rest = totalBytes - jvm - totalBytes / ENGINE_METADATA_DIVISOR;
+        return new ByteSizeValue(Math.max(rest / MEMORY_BUDGET_DIVISOR, MEMORY_BUDGET_FLOOR.getBytes()));
+    }
+
+    /**
      * The most the engine's disk cache in {@link #CACHE_DIR} keeps for each
      * index. {@code 0} lets each index's cache grow to 90% of the disk it is
      * on, so set it when the disk is shared with anything else. Not used for a
@@ -326,6 +426,25 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         this.account = new InfinoAccount(PLATFORM_DEFAULT_URL.get(settings));
         InfinoNative.cacheDir(cacheDir(settings));
         InfinoNative.cacheBudgetBytes(CACHE_SIZE.get(settings).getBytes());
+        ByteSizeValue memoryBudget = MEMORY_BUDGET.get(settings);
+        if (memoryBudget.getBytes() == 0) {
+            log.info("[infino] the engine measures its memory for writes and searches and refuses none ([{}] is 0)", MEMORY_BUDGET_KEY);
+        } else if (MEMORY_BUDGET.exists(settings)) {
+            log.info("[infino] the engine's writes and searches hold at most {} at once ([{}])", memoryBudget, MEMORY_BUDGET_KEY);
+        } else {
+            long heap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
+            log.info(
+                "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: half of the node's {} less a heap of {}, "
+                    + "{} for the rest of the JVM and a quarter for the engine's file metadata, and at least {})",
+                memoryBudget,
+                MEMORY_BUDGET_KEY,
+                new ByteSizeValue(OsProbe.getInstance().getTotalPhysicalMemorySize()),
+                new ByteSizeValue(heap),
+                JVM_OVERHEAD,
+                MEMORY_BUDGET_FLOOR
+            );
+        }
+        InfinoNative.memoryBudgetBytes(memoryBudget.getBytes());
         InfinoRequestCache.configure(settings);
         InfinoSql.configure(settings);
         InfinoNative.readWindow(PLATFORM_READ_WINDOW.get(settings));
@@ -748,6 +867,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             PLATFORM_API_KEY,
             PLATFORM_DEFAULT_URL,
             CACHE_DIR,
+            MEMORY_BUDGET,
             CACHE_SIZE,
             PLATFORM_READ_WINDOW,
             SQL_MAX_RESULT_SIZE,

@@ -141,6 +141,8 @@ public final class InfinoNative {
     private static volatile String cacheDir;
     /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
     private static volatile long cacheBudgetBytes;
+    /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 to measure only. */
+    private static volatile long memoryBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -624,6 +626,7 @@ public final class InfinoNative {
             }
             InfinoLib loaded = lib();
             loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
+            loaded.infino_set_memory_budget_bytes(memoryBudgetBytes);
             Pointer p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : cacheDir);
             if (p == null) {
                 throw openFailure(loaded, target);
@@ -683,6 +686,11 @@ public final class InfinoNative {
         if (conn != null) {
             connect();
         }
+    }
+
+    /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 to measure only. */
+    static void memoryBudgetBytes(long bytes) {
+        memoryBudgetBytes = bytes;
     }
 
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
@@ -1843,8 +1851,24 @@ public final class InfinoNative {
      * with a malformed value it ignores.
      */
     public static String checkDoc(String name, String source, List<String> ignored) {
+        return checkDoc(name, source, ignored, false);
+    }
+
+    /**
+     * {@link #checkDoc(String, String, List)}, and also whether the document
+     * alone needs more memory than the node's memory budget lets one write
+     * hold ({@link InfinoPlugin#MEMORY_BUDGET}). Only for a client's write
+     * before it is acknowledged: on the commit path a document OpenSearch
+     * acknowledged is kept and tried again, never refused for the budget.
+     */
+    public static String checkDocFits(String name, String source, List<String> ignored) {
+        return checkDoc(name, source, ignored, true);
+    }
+
+    private static String checkDoc(String name, String source, List<String> ignored, boolean fits) {
         init();
-        Pointer p = lib.infino_check_doc(conn, name, source, ignored.isEmpty() ? null : InfinoIgnored.join(ignored));
+        String paths = ignored.isEmpty() ? null : InfinoIgnored.join(ignored);
+        Pointer p = fits ? lib.infino_check_doc_fits(conn, name, source, paths) : lib.infino_check_doc(conn, name, source, paths);
         if (p == null) {
             throw new InfinoException("the bridge failed while checking the document", RestStatus.SERVICE_UNAVAILABLE);
         }

@@ -2236,11 +2236,11 @@ public class InfinoEngine extends InternalEngine {
             String why;
             try {
                 InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
-                why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
                 if (why != null && mapped != null) {
                     // Refused with them: the values never cost a document the columns take alone.
                     mapped = null;
-                    why = InfinoNative.checkDoc(table, source, ignored);
+                    why = InfinoNative.checkDocFits(table, source, ignored);
                 } else if (why != null) {
                     try {
                         mapped = InfinoMappedValues.of(index.parsedDoc(), config().getMapperService());
@@ -2249,7 +2249,7 @@ public class InfinoEngine extends InternalEngine {
                         mapped = null;
                     }
                     if (mapped != null) {
-                        why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                        why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
                     }
                 }
             } catch (InfinoNative.InfinoException e) {
@@ -3228,6 +3228,17 @@ public class InfinoEngine extends InternalEngine {
                     refused
                 );
                 continue;
+            }
+            if (f.neverFits()) {
+                // OpenSearch acknowledged it, so it is kept and tried again, never dropped.
+                log.error(
+                    "[infino] table {} cannot take document {} (operation {}) until [{}] is raised; it is kept for the next commit: {}",
+                    table,
+                    id,
+                    v.seq(),
+                    InfinoPlugin.MEMORY_BUDGET_KEY,
+                    f.reason()
+                );
             }
             if (f.status() == RestStatus.TOO_MANY_REQUESTS || f.staleSchema()) {
                 retry.add(id, replaced.contains(id) ? Base.PRESENT : Base.ABSENT, v);

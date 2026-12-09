@@ -964,6 +964,9 @@ impl Bridge {
         if let Some(conn) = latest.as_ref() {
             return Ok(conn.clone());
         }
+        // No memory budget ([`infino_set_memory_budget_bytes`]): its reads are
+        // id lookups and reads of single documents, held one table at a time,
+        // and a refusal here would only open it again.
         let mut options = ConnectOptions::new().with_read_consistency(Consistency::Strong);
         if let Some(key) = &from.api_key {
             options = options.with_api_key(key);
@@ -1381,6 +1384,12 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
     if let Some(dir) = cache_dir.filter(|_| !hosted) {
         options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
     }
+    // The node's connection alone takes the budget: the one that reads every
+    // commit ([`Bridge::latest`]) is opened without it, and a hosted one,
+    // whose rows the service builds, charges nothing to it.
+    if !hosted {
+        options = with_memory_budget(options, MEMORY_BUDGET_BYTES.load(Ordering::SeqCst));
+    }
     let staleness = READ_STALENESS_MS.load(Ordering::SeqCst);
     if staleness > 0 && !hosted {
         options = options.with_read_consistency(Consistency::BoundedStaleness(
@@ -1485,6 +1494,32 @@ static CACHE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn infino_set_cache_budget_bytes(bytes: u64) {
     CACHE_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
+}
+
+/// The connection memory budget of the node's connection opened from here
+/// on, in bytes ([`infino_set_memory_budget_bytes`]); 0 measures only.
+static MEMORY_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Hold the node's connection, opened from here on, to `bytes` of memory:
+/// what the engine reserves to build a write's rows and to run a search or a
+/// statement. A call that would pass 90% of it is refused, and the plugin
+/// answers it with a 429 ([`refused_status`]), where without a bound the
+/// process grows until the kernel kills it. 0 measures and never refuses.
+/// The connection that reads every commit ([`Bridge::latest`]) takes none.
+/// The plugin sets it once, before the first open.
+#[no_mangle]
+pub extern "C" fn infino_set_memory_budget_bytes(bytes: u64) {
+    MEMORY_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
+}
+
+/// `options` held to a connection memory budget of `bytes`; 0 leaves them
+/// as they are, measuring only.
+fn with_memory_budget(options: ConnectOptions, bytes: u64) -> ConnectOptions {
+    if bytes == 0 {
+        options
+    } else {
+        options.with_connection_memory_budget_bytes(bytes)
+    }
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -4075,6 +4110,34 @@ pub unsafe extern "C" fn infino_check_doc(
     source: *const c_char,
     ignored: *const c_char,
 ) -> *mut c_char {
+    unsafe { check_doc(h, name, source, ignored, 0) }
+}
+
+/// [`infino_check_doc`], and also why the engine could never write the
+/// document alone within the node's memory budget ([`past_budget`]). For the
+/// check of a client's write before it is acknowledged only: on the commit
+/// path a document OpenSearch acknowledged is kept and tried again, never
+/// refused for the budget ([`NotTaken::never_fits`]).
+#[no_mangle]
+pub unsafe extern "C" fn infino_check_doc_fits(
+    h: *mut Bridge,
+    name: *const c_char,
+    source: *const c_char,
+    ignored: *const c_char,
+) -> *mut c_char {
+    let budget = MEMORY_BUDGET_BYTES.load(Ordering::SeqCst);
+    unsafe { check_doc(h, name, source, ignored, budget) }
+}
+
+/// [`infino_check_doc`], and the check against a memory budget of
+/// `budget` bytes ([`infino_check_doc_fits`]); 0 checks against none.
+unsafe fn check_doc(
+    h: *mut Bridge,
+    name: *const c_char,
+    source: *const c_char,
+    ignored: *const c_char,
+    budget: u64,
+) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(conn), Some(name), Some(source)) =
             (bridge_ref(h), unsafe { cstr(name) }, unsafe {
@@ -4107,12 +4170,85 @@ pub unsafe extern "C" fn infino_check_doc(
                 &ignored,
                 &conn.indexed(name),
             ) {
-                Ok(_) => String::new(),
+                // The hosted service builds the rows, and charges no budget here.
+                Ok(_) if conn.hosted => String::new(),
+                Ok(row) => past_budget(row, source.len(), budget, || conn.table_schema(name))
+                    .unwrap_or_default(),
                 Err(why) => why,
             },
         )
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// What the engine charges a write to its memory budget as it builds the
+/// rows, per byte of each class, over [`CHARGE_DENOM`]: every column but a
+/// vector, a vector, and a text column once more for its index.
+const CHARGE_SCALAR: u64 = 5;
+const CHARGE_VECTOR: u64 = 13;
+const CHARGE_TEXT: u64 = 3;
+const CHARGE_DENOM: u64 = 2;
+
+/// The most the engine charges per byte of a document's JSON source: `0,`
+/// in a vector is two bytes of source and four of the row, at
+/// [`CHARGE_VECTOR`] / [`CHARGE_DENOM`] each, and the row also carries the
+/// source itself ([`source_charge`]).
+const CHARGE_PER_SOURCE_BYTE: u64 = 17;
+
+/// What the engine charges for the copy of a document's source its row
+/// carries, `source_bytes` long, weighted as a text column with an index so
+/// the charge is never below the engine's.
+fn source_charge(source_bytes: u64) -> u64 {
+    (CHARGE_SCALAR + CHARGE_TEXT) * source_bytes / CHARGE_DENOM
+}
+
+/// Why the engine could never write the document `row` alone within a
+/// memory budget of `budget` bytes ([`infino_set_memory_budget_bytes`]): its
+/// charge ([`build_charge`] of its row, and [`source_charge`] of the source
+/// the write adds to it) passes the 90% the engine refuses at, so every
+/// commit would refuse it. None when it fits, when no budget is set, or when
+/// it cannot be measured. Only a document whose `source_bytes` could pass
+/// ([`CHARGE_PER_SOURCE_BYTE`]) is converted, against the table's schema
+/// document (`schema`), to be measured; any other costs one compare.
+fn past_budget(
+    row: Map<String, Value>,
+    source_bytes: usize,
+    budget: u64,
+    schema: impl FnOnce() -> Result<TableSchema, InfinoError>,
+) -> Option<String> {
+    let ceiling = (u128::from(budget) * 9 / 10) as u64;
+    if budget == 0 || (source_bytes as u64).saturating_mul(CHARGE_PER_SOURCE_BYTE) <= ceiling {
+        return None;
+    }
+    let batch = rows_to_batch(&[Value::Object(row)], &schema().ok()?).ok()?;
+    let charge = build_charge(&batch) + source_charge(source_bytes as u64);
+    (charge > ceiling).then(|| {
+        format!(
+            "this document needs about {charge} bytes of memory to index, more than infino.connection.memory_budget ({budget} bytes) lets one write hold; raise the setting to index it"
+        )
+    })
+}
+
+/// What the engine charges to build `batch`'s rows, in bytes, by the
+/// weights of its build-scratch estimate ([`CHARGE_SCALAR`] and the rest).
+/// Every string column is weighted as a text column with an index, so the
+/// charge is never below the engine's.
+fn build_charge(batch: &RecordBatch) -> u64 {
+    let (mut scalar, mut vector, mut text) = (0u64, 0u64, 0u64);
+    for column in batch.columns() {
+        let bytes = column.get_array_memory_size() as u64;
+        match column.data_type() {
+            DataType::FixedSizeList(item, _) if item.data_type() == &DataType::Float32 => {
+                vector += bytes
+            }
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                scalar += bytes;
+                text += bytes;
+            }
+            _ => scalar += bytes,
+        }
+    }
+    (CHARGE_SCALAR * scalar + CHARGE_VECTOR * vector + CHARGE_TEXT * text) / CHARGE_DENOM
 }
 
 /// What separates a document's source from the values OpenSearch's mappers
@@ -9011,6 +9147,22 @@ mod tests {
         );
     }
 
+    /// A memory budget of 0 leaves the connection measuring only; any other
+    /// is set as the connection's.
+    #[test]
+    fn a_memory_budget_of_0_is_none() {
+        let unset = format!("{:?}", with_memory_budget(ConnectOptions::new(), 0));
+        assert!(
+            unset.contains("connection_memory_budget_bytes: None"),
+            "{unset}"
+        );
+        let set = format!("{:?}", with_memory_budget(ConnectOptions::new(), 1 << 30));
+        assert!(
+            set.contains("connection_memory_budget_bytes: Some(1073741824)"),
+            "{set}"
+        );
+    }
+
     /// A directory its owner may read and enter but not write.
     const READ_ONLY_DIR: u32 = 0o555;
     /// A directory its owner may read, enter and write.
@@ -13770,6 +13922,64 @@ mod tests {
         append_with_room(&rows[..1], &mut failed, &full(|| over_budget(1000, 100))).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(failed[0]["never_fits"], true, "{failed:?}");
+    }
+
+    /// The index-time check refuses a document the budget could never hold,
+    /// naming the setting, and converts no document whose source could not
+    /// pass: those, and every document under no budget, cost one compare.
+    #[test]
+    fn a_document_past_the_budget_is_refused_before_it_is_written() {
+        let conn = connect_with(MEMORY_SCHEME, ConnectOptions::new()).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new("level", DataType::LargeUtf8, true),
+        ];
+        conn.create_table("logs", Arc::new(Schema::new(fields)), IndexSpec::new())
+            .unwrap();
+        let schema = conn.schema("logs").unwrap();
+        let row = |bytes: usize| -> Map<String, Value> {
+            json!({ OSID: "a", "level": "x".repeat(bytes) })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let budget = 1 << 20;
+        let why = past_budget(row(budget as usize), budget as usize, budget, || {
+            Ok(schema.clone())
+        });
+        assert!(why.unwrap().contains("infino.connection.memory_budget"));
+        let unread = || -> Result<TableSchema, InfinoError> { panic!("converted") };
+        assert_eq!(past_budget(row(1000), 1000, budget, unread), None);
+        assert_eq!(
+            past_budget(row(budget as usize), budget as usize, 0, unread),
+            None
+        );
+        // The row the write builds carries the source too: a small row of a large source is past it.
+        let quarter = budget as usize / 4;
+        assert!(past_budget(row(10), quarter, budget, || Ok(schema.clone())).is_some());
+        // Within the budget once measured: a tenth of it in text is charged four times over.
+        let tenth = budget as usize / 10;
+        assert_eq!(
+            past_budget(row(tenth), tenth, budget, || Ok(schema.clone())),
+            None
+        );
+    }
+
+    /// Only the check before a write is acknowledged refuses a document for
+    /// the budget: the commit path's check ([`infino_check_doc`]) never does,
+    /// since a document it refuses is dropped, not tried again.
+    #[test]
+    fn only_the_check_before_acknowledgement_refuses_for_the_budget() {
+        let h = open_logs();
+        // Under the longest keyword a document may hold, so only the budget refuses it.
+        let doc = json!({ "level": "x".repeat(20_000) }).to_string();
+        let fits = |budget: u64| {
+            take(unsafe { check_doc(h, c("logs").as_ptr(), c(&doc).as_ptr(), ptr::null(), budget) })
+        };
+        let why = fits(64 << 10);
+        assert!(why.contains("infino.connection.memory_budget"), "{why}");
+        assert_eq!(fits(0), "");
+        assert_eq!(check(h, &doc), "");
     }
 
     /// Over the hosted service, a replace of more ids than

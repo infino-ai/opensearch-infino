@@ -1,0 +1,70 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.opensearch.infino;
+
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.unit.ByteSizeUnit;
+import org.opensearch.core.common.unit.ByteSizeValue;
+import org.opensearch.test.OpenSearchTestCase;
+
+public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
+
+    private static long gb(long n) {
+        return new ByteSizeValue(n, ByteSizeUnit.GB).getBytes();
+    }
+
+    public void testUnsetItIsHalfOfWhatTheJvmAndTheEnginesMetadataLeave() {
+        // 32 GB, less 4 of heap, 1 for the rest of the JVM and 8 of metadata, leaves 19.
+        assertEquals(gb(19) / 2, InfinoPlugin.defaultMemoryBudget(gb(32), gb(4)).getBytes());
+    }
+
+    /**
+     * At OpenSearch's recommended heap, half the node's memory, the default is
+     * above its floor on any node of 16 GB or more: it must not fall to the
+     * floor, as a budget that counted the direct buffers' cap did.
+     */
+    public void testAtTheRecommendedHeapItIsAboveTheFloor() {
+        // 16 GB, less 8 of heap, 1 and 4 of metadata, leaves 3.
+        assertEquals(gb(3) / 2, InfinoPlugin.defaultMemoryBudget(gb(16), gb(8)).getBytes());
+        // 32 GB: 32 - 16 - 1 - 8 = 7.
+        assertEquals(gb(7) / 2, InfinoPlugin.defaultMemoryBudget(gb(32), gb(16)).getBytes());
+        // 64 GB with the largest compressed-pointer heap, 31 GB: 64 - 31 - 1 - 16 = 16.
+        assertEquals(gb(8), InfinoPlugin.defaultMemoryBudget(gb(64), gb(31)).getBytes());
+    }
+
+    public void testUnsetItIsNeverUnderTheFloor() {
+        long floor = InfinoPlugin.MEMORY_BUDGET_FLOOR.getBytes();
+        // 8 GB at half for the heap: 8 - 4 - 1 - 2 leaves 1, half of it under the floor.
+        assertEquals(floor, InfinoPlugin.defaultMemoryBudget(gb(8), gb(4)).getBytes());
+        // A JVM given more than the node has, and memory that cannot be read.
+        assertEquals(floor, InfinoPlugin.defaultMemoryBudget(gb(4), gb(8)).getBytes());
+        assertEquals(floor, InfinoPlugin.defaultMemoryBudget(0, gb(4)).getBytes());
+        assertEquals(floor, InfinoPlugin.defaultMemoryBudget(-1, gb(4)).getBytes());
+    }
+
+    public void testAnExplicitBudgetIsTakenAsIs() {
+        Settings settings = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "3gb").build();
+        assertEquals(gb(3), InfinoPlugin.MEMORY_BUDGET.get(settings).getBytes());
+        Settings least = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "512mb").build();
+        assertEquals(InfinoPlugin.MEMORY_BUDGET_MIN.getBytes(), InfinoPlugin.MEMORY_BUDGET.get(least).getBytes());
+    }
+
+    public void testZeroMeasuresOnly() {
+        Settings settings = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "0b").build();
+        assertEquals(0, InfinoPlugin.MEMORY_BUDGET.get(settings).getBytes());
+    }
+
+    public void testABudgetUnderTheFloorOrUnderZeroIsRefused() {
+        Settings small = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "511mb").build();
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.MEMORY_BUDGET.get(small));
+        assertTrue(e.getMessage(), e.getMessage().contains(InfinoPlugin.MEMORY_BUDGET_KEY));
+        Settings negative = Settings.builder().put(InfinoPlugin.MEMORY_BUDGET_KEY, "-1").build();
+        expectThrows(IllegalArgumentException.class, () -> InfinoPlugin.MEMORY_BUDGET.get(negative));
+    }
+
+    public void testUnsetTheNodeGetsABound() {
+        assertTrue(InfinoPlugin.MEMORY_BUDGET.get(Settings.EMPTY).getBytes() >= InfinoPlugin.MEMORY_BUDGET_FLOOR.getBytes());
+    }
+}
