@@ -3539,6 +3539,11 @@ final class InfinoQueryTranslator {
     /** {@link QueryAnalysis} of the query string being translated; {@link QueryAnalysis#DEFAULTS} outside one. */
     private QueryAnalysis queryAnalysis = QueryAnalysis.DEFAULTS;
 
+    /** The query that names a refusal of the query string being translated: query_string or simple_query_string. */
+    private String queryKind = QUERY_STRING;
+    private static final String QUERY_STRING = "query_string";
+    private static final String SIMPLE_QUERY_STRING = "simple_query_string";
+
     /** How a field clause of a query string reads several tokens of one term: the query's default operator. */
     private String atomMode = "and";
 
@@ -4423,7 +4428,9 @@ final class InfinoQueryTranslator {
         boolean was = lenient;
         ZoneId wasZone = wordZone;
         QueryAnalysis wasAnalysis = queryAnalysis;
+        String wasKind = queryKind;
         queryAnalysis = analysis;
+        queryKind = simple ? SIMPLE_QUERY_STRING : QUERY_STRING;
         lenient = lenient(asked, named, !simple && IndexSettings.QUERY_STRING_LENIENT_SETTING.get(indexSettings()));
         // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
         wordZone = defaultField != null && !org.opensearch.common.regex.Regex.isSimpleMatchPattern(defaultField) ? zone : null;
@@ -4433,6 +4440,7 @@ final class InfinoQueryTranslator {
             lenient = was;
             wordZone = wasZone;
             queryAnalysis = wasAnalysis;
+            queryKind = wasKind;
         }
     }
 
@@ -5447,7 +5455,7 @@ final class InfinoQueryTranslator {
         }
         String word = !valueTargets(targets, query) && engineQuery(b) != null ? splitWord(b, targets, op) : null;
         if (word != null) {
-            splitScored = "[infino] query_string ["
+            splitScored = "[infino] " + queryKind + " ["
                 + query
                 + "] read by its score is not served: its word ["
                 + word
@@ -5494,7 +5502,7 @@ final class InfinoQueryTranslator {
             return;
         }
         if (!valueTargets(targets, query) && engineQuery(b) != null && phraseAmongValues(b, targets)) {
-            splitScored = "[infino] query_string ["
+            splitScored = "[infino] " + queryKind + " ["
                 + query
                 + "] read by its score is not served: it holds a phrase among other clauses on a field some documents give several values,"
                 + " so the table matches its clauses one by one and cannot score them as stock sums them; a request sorted by a field is served";
@@ -5696,7 +5704,7 @@ final class InfinoQueryTranslator {
             return last;
         }
         if (positive && filtering == 0 && splitScored == null) {
-            splitScored = "[infino] query_string ["
+            splitScored = "[infino] " + queryKind + " ["
                 + query
                 + "] read by its score is not served: with analyze_wildcard its prefix ["
                 + pattern

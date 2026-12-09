@@ -1443,9 +1443,9 @@ public final class InfinoSearch {
         boolean tracked = scoresBesideSort(plan, source);
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
-        Map<String, List<String>> copies = InfinoNative.copies(plan.table());
+        CopyTargets copies = CopyTargets.of(plan.table(), docValueFields, fetchFields, plan.cols());
         // What the table indexed of each copy_to target docvalue_fields names: read only when one is named.
-        List<String> targetColumns = targetColumns(requestedTargets(docValueFields, copies, plan.cols()), plan.cols());
+        List<String> targetColumns = targetColumns(copies.docValues(), plan.cols());
         Map<String, Map<String, Object>> indexed = targetColumns.isEmpty()
             ? Map.of()
             : InfinoNative.valuesOf(plan.query().table(), pageIds(rows, end), targetColumns);
@@ -2633,7 +2633,7 @@ public final class InfinoSearch {
         List<FieldAndFormat> fetchFields,
         Map<String, Column> cols,
         InfinoAccess access,
-        Map<String, List<String>> copies,
+        CopyTargets copies,
         List<Map<String, Object>> rows,
         long bucketCount,
         Index index
@@ -2754,12 +2754,12 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         List<String> ignored
     ) {
-        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, Map.of(), Map.of(), InfinoAccess.NONE);
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, CopyTargets.NONE, Map.of(), InfinoAccess.NONE);
     }
 
     /**
      * {@link #fillRequested}, with the fields a {@code copy_to} fills
-     * ({@code copies}: each copying field's targets, by its path) read as
+     * ({@code copies}, resolved once for every hit of a request) read as
      * stock reads them. A target's doc values are what the table indexed for
      * the document ({@code indexed}: the row's values of the target columns
      * {@link #targetColumns} names), its own values and the copied ones, as
@@ -2781,14 +2781,14 @@ public final class InfinoSearch {
         List<FieldAndFormat> fetchFields,
         Map<String, Column> cols,
         List<String> ignored,
-        Map<String, List<String>> copies,
+        CopyTargets copies,
         Map<String, Object> indexed,
         InfinoAccess access
     ) {
         Map<String, Object> flat = null;
         if (!docValueFields.isEmpty()) {
             flat = withoutIgnored(flat(src), ignored);
-            Set<String> targets = requestedTargets(docValueFields, copies, cols);
+            Set<String> targets = copies.docValues();
             Map<String, Object> docValues = flat;
             if (!targets.isEmpty()) {
                 // A copy of its own: the fields option below reads the source, which holds no copied value.
@@ -2805,10 +2805,9 @@ public final class InfinoSearch {
             fillFields(h, docValues, docValueFields, cols, true);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
-            Set<String> fetchedTargets = requestedTargets(fetchFields, copies, cols);
             if (ranges.isEmpty()) {
                 Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
-                fillFields(h, withSourcePaths(fetched, fetchedTargets, copies), fetchFields, cols, false);
+                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -2816,8 +2815,41 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, withSourcePaths(fetched, fetchedTargets, copies), fetchFields, cols, false);
+            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false);
             ranges.fill(h, kept, ignored);
+        }
+    }
+
+    /**
+     * The {@code copy_to} targets a request's hits read, resolved once for all
+     * of them: each field's targets ({@code copies}, by the field's path), how
+     * each target reads a source value ({@code rules}, by its path), and the
+     * targets its {@code docvalue_fields} and {@code fields} name
+     * ({@link #requestedTargets}).
+     */
+    record CopyTargets(
+        Map<String, List<String>> copies,
+        Map<String, InfinoSourceRule> rules,
+        Set<String> docValues,
+        Set<String> fetched
+    ) {
+        /** A table with no copy_to, or a request that names no target. */
+        static final CopyTargets NONE = new CopyTargets(Map.of(), Map.of(), Set.of(), Set.of());
+
+        /** The targets of {@code table}'s mapping that {@code docValueFields} and {@code fetchFields} name. */
+        static CopyTargets of(String table, List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields, Map<String, Column> cols) {
+            Map<String, List<String>> copies = InfinoNative.copies(table);
+            return copies.isEmpty() ? NONE : of(copies, InfinoNative.sourceRules(table), docValueFields, fetchFields, cols);
+        }
+
+        static CopyTargets of(
+            Map<String, List<String>> copies,
+            Map<String, InfinoSourceRule> rules,
+            List<FieldAndFormat> docValueFields,
+            List<FieldAndFormat> fetchFields,
+            Map<String, Column> cols
+        ) {
+            return new CopyTargets(copies, rules, requestedTargets(docValueFields, copies, cols), requestedTargets(fetchFields, copies, cols));
         }
     }
 
@@ -2917,28 +2949,32 @@ public final class InfinoSearch {
     }
 
     /**
-     * {@code flat} with each of {@code targets} read as stock's {@code fields}
-     * option reads a field a {@code copy_to} fills: from the source at its own
-     * path and at the path of each field that copies into it
-     * ({@code copies}), in the order stock's set of those paths gives them
-     * (a {@link HashSet} of the target then its sources). Stock reads nothing
-     * at all when any of those paths is missing from the source, not even the
-     * target's own value, and so neither does this.
+     * {@code flat} with each target {@code copies} names for the
+     * {@code fields} option ({@link CopyTargets#fetched}) read as stock's
+     * {@code fields} option reads a field a {@code copy_to} fills: from the
+     * source at its own path and at the path of each field that copies into
+     * it, in the order stock's set of those paths gives them (a
+     * {@link HashSet} of the target then its sources), each value read by the
+     * target's own mapping ({@link InfinoSourceRule}): a keyword within its
+     * {@code ignore_above}, a number of an integer target as a number. Stock
+     * reads nothing at all when any of those paths is missing from the
+     * source, not even the target's own value, and so neither does this.
      */
-    static Map<String, Object> withSourcePaths(Map<String, Object> flat, Set<String> targets, Map<String, List<String>> copies) {
-        if (targets.isEmpty()) {
+    static Map<String, Object> withSourcePaths(Map<String, Object> flat, CopyTargets copies) {
+        if (copies.fetched().isEmpty()) {
             return flat;
         }
         Map<String, Object> out = new LinkedHashMap<>(flat);
-        for (String target : targets) {
+        for (String target : copies.fetched()) {
             // Built as stock builds it, so its paths come in the same order.
             Set<String> paths = new HashSet<>();
             paths.add(target);
-            copies.forEach((from, to) -> {
+            copies.copies().forEach((from, to) -> {
                 if (to.contains(target)) {
                     paths.add(from);
                 }
             });
+            InfinoSourceRule rule = copies.rules().get(target);
             List<Object> values = new ArrayList<>();
             for (String path : paths) {
                 List<Object> at = valuesAt(flat, path);
@@ -2946,9 +2982,14 @@ public final class InfinoSearch {
                     values = null;
                     break;
                 }
-                values.addAll(at);
+                for (Object v : at) {
+                    Object read = rule == null ? v : rule.read(v);
+                    if (read != null) {
+                        values.add(read);
+                    }
+                }
             }
-            if (values == null) {
+            if (values == null || values.isEmpty()) {
                 out.remove(target);
             } else {
                 out.put(target, values);

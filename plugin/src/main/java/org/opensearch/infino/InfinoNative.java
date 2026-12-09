@@ -1239,7 +1239,9 @@ public final class InfinoNative {
      * never parses and so copies nothing from; and {@code types} each field's declared type by its path, which
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
-     * one of a document's values into the next.
+     * one of a document's values into the next. {@code sourceRules} is how
+     * each typed field reads a value the fields option takes from the source
+     * ({@link InfinoSourceRule}), by its path.
      */
     record Mapping(
         Set<String> paths,
@@ -1257,6 +1259,7 @@ public final class InfinoNative {
         Map<String, List<String>> copies,
         Map<String, String> types,
         Set<String> noValueGap,
+        Map<String, InfinoSourceRule> sourceRules,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1293,6 +1296,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new LinkedHashMap<>(),
                 new HashSet<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1324,6 +1328,7 @@ public final class InfinoNative {
                 }
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
+                    sourceRules.put(path, InfinoSourceRule.of(field));
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
@@ -1458,14 +1463,17 @@ public final class InfinoNative {
 
         /**
          * Why {@code update}, a mapping update to this mapping, cannot be
-         * served for a copy it drops, or null when it drops none: an update
-         * that declares a field again replaces its {@code copy_to}, so one
-         * that leaves out a target the field copied to stops the copy. Stock
-         * keeps the values it copied into the target's index, as the table
-         * keeps them in the target's column, but SQL reads no target only
-         * while the mapping names it one ({@link #copyTargets}): once none
-         * does, SQL would read the column, the copied values with the
-         * target's own, as the target's values.
+         * served for a copy it drops, or null when it drops none that
+         * matters: an update that declares a field again replaces its
+         * {@code copy_to}, so one that leaves out a target the field copied
+         * to stops the copy. Stock keeps the values it copied into the
+         * target's index, as the table keeps them in the target's column, but
+         * SQL reads no target only while the mapping names it one
+         * ({@link #copyTargets}): once none does, SQL would read the column,
+         * the copied values with the target's own, as the target's values.
+         * So the update is refused only when the target loses its last
+         * source; while another field still copies into it, it stays a target
+         * and every read of it is as before, as on stock.
          */
         String droppedCopyRefusal(Mapping update) {
             for (Map.Entry<String, List<String>> e : copies.entrySet()) {
@@ -1474,18 +1482,37 @@ public final class InfinoNative {
                 }
                 List<String> kept = update.copies().getOrDefault(e.getKey(), List.of());
                 for (String target : e.getValue()) {
-                    if (!kept.contains(target)) {
+                    if (!kept.contains(target) && !copiedAfter(update, target)) {
                         return "[infino] a mapping update that drops ["
                             + target
                             + "] from the copy_to of field ["
                             + e.getKey()
-                            + "] is not served: the table keeps the values already copied in ["
+                            + "], the last field that copies into it, is not served: the table keeps the values already copied in ["
                             + target
                             + "]'s column, which SQL would then read as the field's own values";
                     }
                 }
             }
             return null;
+        }
+
+        /**
+         * Whether some field still copies into {@code target} once
+         * {@code update} is applied to this mapping: a field the update
+         * declares, by the update's {@code copy_to}, any other by this one's.
+         */
+        private boolean copiedAfter(Mapping update, String target) {
+            for (Map.Entry<String, List<String>> e : update.copies().entrySet()) {
+                if (e.getValue().contains(target)) {
+                    return true;
+                }
+            }
+            for (Map.Entry<String, List<String>> e : copies.entrySet()) {
+                if (!update.types().containsKey(e.getKey()) && e.getValue().contains(target)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Why field {@code path}, of the type {@code types} gives it, can be no source or target of a copy, or null. */
@@ -1595,6 +1622,16 @@ public final class InfinoNative {
     static Map<String, List<String>> copies(String table) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping == null ? Map.of() : mapping.copies();
+    }
+
+    /**
+     * How each typed field of {@code table}'s mapping reads a value the
+     * fields option takes from the source ({@link InfinoSourceRule}), by its
+     * path; empty for a table no mapping has declared yet.
+     */
+    static Map<String, InfinoSourceRule> sourceRules(String table) {
+        Mapping mapping = MAPPINGS.get(table);
+        return mapping == null ? Map.of() : mapping.sourceRules();
     }
 
     /**

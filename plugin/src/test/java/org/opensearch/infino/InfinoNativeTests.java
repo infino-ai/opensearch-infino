@@ -120,8 +120,9 @@ public class InfinoNativeTests extends OpenSearchTestCase {
 
     /**
      * A mapping update that declares a field again without one of the targets its copy_to
-     * named is refused: the target's column keeps the values copied before. One that keeps
-     * every target, adds one, or leaves the field out is served.
+     * named is refused when no field copies into that target any longer: the target's column
+     * keeps the values copied before. One that keeps every target, adds one, leaves the field
+     * out, or drops a target another field still copies into is served.
      */
     public void testAMappingUpdateThatDropsACopyIsRefused() {
         Mapping m = Mapping.of("""
@@ -129,9 +130,16 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         String dropped = m.droppedCopyRefusal(Mapping.of("""
             {"properties":{"a":{"type":"keyword","copy_to":"t"}}}"""));
         assertNotNull(dropped);
-        assertTrue(dropped, dropped.contains("drops [u] from the copy_to of field [a] is not served"));
-        assertNotNull(m.droppedCopyRefusal(Mapping.of("""
+        assertTrue(dropped, dropped.contains("drops [u] from the copy_to of field [a], the last field that copies into it, is not served"));
+        // b drops t, but a still copies into it: t stays a target.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
             {"properties":{"b":{"type":"keyword"}}}""")));
+        // Both drop t in one update: it loses its last source.
+        assertNotNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"u"},"b":{"type":"keyword"}}}""")));
+        // b drops t while a new field c copies into it.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"},"c":{"type":"keyword","copy_to":"t"}}}""")));
         assertNull(m.droppedCopyRefusal(Mapping.of("""
             {"properties":{"a":{"type":"keyword","copy_to":["u","t","v"]}}}""")));
         assertNull(m.droppedCopyRefusal(Mapping.of("""

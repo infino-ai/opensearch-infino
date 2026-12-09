@@ -236,7 +236,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             List.of(),
             KEYWORDS,
             List.of(),
-            A_TO_TARGET,
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("a"), field("target")), List.of(), KEYWORDS),
             indexed,
             access
         );
@@ -286,7 +286,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             List.of(),
             cols,
             List.of("target"),
-            A_TO_TARGET,
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("target")), List.of(), cols),
             indexed,
             InfinoAccess.NONE
         );
@@ -358,9 +358,16 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of("target", "target[]"), InfinoSearch.targetColumns(Set.of("target"), cols));
     }
 
-    /** What the fields option shows of {@code target} for source {@code raw}, with {@code a} and {@code b} copying into it. */
+    /** What the fields option shows of {@code all} for source {@code raw}, with {@code a} and {@code b} copying into it. */
     private static List<Object> fetchedTarget(String raw) {
+        return fetchedTarget(raw, Map.of());
+    }
+
+    /** {@link #fetchedTarget(String)}, {@code all} read by the mapping {@code target} (none: as the source gives it). */
+    private static List<Object> fetchedTarget(String raw, Map<String, Object> target) {
         SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        Map<String, InfinoNative.Column> cols = Map.of("all", new InfinoNative.Column("all", "str", true, false));
+        Map<String, InfinoSourceRule> rules = target.isEmpty() ? Map.of() : Map.of("all", InfinoSourceRule.of(target));
         InfinoSearch.fillRequested(
             h,
             raw,
@@ -368,13 +375,36 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             InfinoRangeFetch.Requested.NONE,
             List.of(),
             List.of(field("all")),
-            Map.of("all", new InfinoNative.Column("all", "str", true, false)),
+            cols,
             List.of(),
-            Map.of("a", List.of("all"), "b", List.of("all")),
+            InfinoSearch.CopyTargets.of(Map.of("a", List.of("all"), "b", List.of("all")), rules, List.of(), List.of(field("all")), cols),
             Map.of(),
             InfinoAccess.NONE
         );
         return h.field("all") == null ? null : h.field("all").getValues();
+    }
+
+    public void testTheFieldsOptionReadsATargetsValuesByTheTargetsOwnMapping() {
+        // A keyword target leaves out a value longer than its ignore_above, its own or a copied one, and shows a number as a string.
+        Map<String, Object> keyword = Map.of("type", "keyword", "ignore_above", 5);
+        assertEquals(List.of("ab", "42"), fetchedTarget("{\"a\":\"toolongvalue\",\"b\":42,\"all\":\"ab\"}", keyword));
+        assertEquals(List.of("xy", "cd", "z"), fetchedTarget("{\"all\":[\"xy\",\"waytoolong\"],\"a\":\"cd\",\"b\":\"z\"}", keyword));
+        // An integer target shows numbers, a fraction truncated; one it cannot read is left out.
+        Map<String, Object> integer = Map.of("type", "integer", "ignore_malformed", true);
+        assertEquals(List.of(8, 7, 9), fetchedTarget("{\"a\":\"7\",\"b\":[\"9.5\",\"x\"],\"all\":\"8\"}", integer));
+        assertEquals(List.of(8), fetchedTarget("{\"a\":\"7.5\",\"b\":\"x\",\"all\":8}", Map.of("type", "integer", "coerce", false)));
+        // A float target, a boolean target and an ip target, each as stock parses them.
+        assertEquals(List.of(2.0f, 1.5f, 3.0f), fetchedTarget("{\"a\":\"1.5\",\"b\":\"3\",\"all\":2}", Map.of("type", "float")));
+        assertEquals(List.of(false, true, false), fetchedTarget("{\"a\":\"true\",\"b\":\"false\",\"all\":false}", Map.of("type", "boolean")));
+        assertEquals(
+            List.of("10.0.0.1", "1.2.3.4", "::1"),
+            fetchedTarget("{\"a\":\"::ffff:1.2.3.4\",\"b\":\"0:0:0:0:0:0:0:1\",\"all\":\"10.0.0.1\"}", Map.of("type", "ip"))
+        );
+        // A date target keeps the values its format reads, for the hit's format to print, and leaves out one it cannot read.
+        Map<String, Object> date = Map.of("type", "date", "format", "yyyy-MM-dd||epoch_millis");
+        assertEquals(List.of(1715299200000L, "2024-05-06"), fetchedTarget("{\"a\":\"2024-05-06\",\"b\":\"garbage\",\"all\":1715299200000}", date));
+        // Every value left out: nothing shown, as stock shows nothing.
+        assertNull(fetchedTarget("{\"a\":\"toolongvalue\",\"b\":\"waytoolong\",\"all\":\"longerstill\"}", keyword));
     }
 
     public void testTheFieldsOptionReadsATargetFromItsSourcePathsAsStockDoes() {
@@ -406,7 +436,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             List.of(),
             KEYWORDS,
             access,
-            A_TO_TARGET,
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("a"), field("target")), List.of(), KEYWORDS),
             List.of(row),
             1,
             null

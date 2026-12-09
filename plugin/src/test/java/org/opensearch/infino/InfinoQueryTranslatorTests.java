@@ -759,7 +759,17 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertTrue(mixed.where(), mixed.where().contains("regexp_like(list_rows.list_value, "));
             String refused = mixed.scoring().refused();
             assertTrue(query + ": " + refused, refused != null && refused.contains("holds a phrase among other clauses"));
+            assertTrue(refused, refused.startsWith("[infino] query_string ["));
         }
+        // A simple_query_string is refused under its own name.
+        String simple = InfinoQueryTranslator.translate(
+            QueryBuilders.simpleQueryStringQuery("\"disk full\" | error").field("message"),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        ).scoring().refused();
+        assertTrue(simple, simple != null && simple.startsWith("[infino] simple_query_string [\"disk full\" | error]"));
         // Required clauses under AND are one ranked clause: served whether sorted or scored.
         Translation required = InfinoQueryTranslator.translate(
             QueryBuilders.queryStringQuery("\"disk full\" error").defaultField("message").defaultOperator(Operator.AND),
