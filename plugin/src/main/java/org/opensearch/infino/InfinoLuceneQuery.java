@@ -175,17 +175,30 @@ final class InfinoLuceneQuery {
      * there are no field prefixes or ranges. {@code +} and {@code |} join
      * the clauses on either side (the default operator joins the rest), each
      * operator taking over the clauses before it, and {@code -x} is the
-     * documents without x: under OR, {@code a -b} is a, or not b. With
-     * {@code textOnly} (every field the query reaches is a text field), a
-     * clause whose text the standard analyzer makes no word of adds
-     * nothing, as stock drops it; a query with no clause left matches
-     * nothing. Beside a keyword field such a clause stays: stock reads it
-     * there with that field's analyzer, which keeps the whole value. A
-     * prefix ({@code dis*}) is its text taken literally: simple syntax has
-     * no {@code ?} operator, and an escaped star is a star.
+     * documents without x: under OR, {@code a -b} is a, or not b. A
+     * clause whose text the standard analyzer makes no word of ({@code %},
+     * and {@code *} beside other clauses) becomes what {@code wordless}
+     * says. A query with no clause left matches nothing. A prefix
+     * ({@code dis*}) is its text taken literally: simple syntax has no
+     * {@code ?} operator, and an escaped star is a star.
      */
-    static Parsed parseSimple(String query, Operator op, int flags, boolean textOnly) {
-        return new Parsed(simpleNode(new SimpleTree(flags, op, textOnly).parse(query)), false);
+    static Parsed parseSimple(String query, Operator op, int flags, Wordless wordless) {
+        return new Parsed(simpleNode(new SimpleTree(flags, op, wordless).parse(query), wordless == Wordless.NOTHING), false);
+    }
+
+    /** What a simple_query_string clause with no word becomes. */
+    enum Wordless {
+        /** Dropped: every field the query reaches is a text field, and stock adds nothing for it. */
+        DROPPED,
+        /** Kept as a term: stock reads it on a keyword field beside with that field's analyzer, which keeps the whole value. */
+        KEPT,
+        /**
+         * A clause that matches nothing: the keyword fields that would read it
+         * were left out because no row matches the query there, so only text
+         * fields are left, where stock makes nothing of it. Under {@code +}
+         * it fails the whole list, as stock's clause on the keyword field does.
+         */
+        NOTHING
     }
 
     /** The field name the simple parser is given; the leaves it makes name no field of their own. */
@@ -199,28 +212,28 @@ final class InfinoLuceneQuery {
 
     /** Lucene's simple parser, its leaves made into this tree's nodes rather than Lucene queries. */
     private static final class SimpleTree extends SimpleQueryParser {
-        /** Whether every field the query reaches is a text field, so that a clause with no word is dropped. */
-        private final boolean textOnly;
+        /** What a clause with no word becomes. */
+        private final Wordless wordless;
 
-        SimpleTree(int flags, Operator op, boolean textOnly) {
+        SimpleTree(int flags, Operator op, Wordless wordless) {
             super(STANDARD, Map.of(SIMPLE_FIELD, 1f), flags);
-            this.textOnly = textOnly;
+            this.wordless = wordless;
             setDefaultOperator(op == Operator.AND ? BooleanClause.Occur.MUST : BooleanClause.Occur.SHOULD);
         }
 
         @Override
         protected Query newDefaultQuery(String text) {
-            return kept(text) ? new Leaf(new Term(null, text, false, 0, 0)) : null;
+            return clause(text, new Term(null, text, false, 0, 0));
         }
 
         @Override
         protected Query newFuzzyQuery(String text, int fuzziness) {
-            return kept(text) ? new Leaf(new Term(null, text, false, 0, fuzziness)) : null;
+            return clause(text, new Term(null, text, false, 0, fuzziness));
         }
 
         @Override
         protected Query newPhraseQuery(String text, int slop) {
-            return kept(text) ? new Leaf(new Term(null, text, true, slop, 0)) : null;
+            return clause(text, new Term(null, text, true, slop, 0));
         }
 
         @Override
@@ -228,9 +241,16 @@ final class InfinoLuceneQuery {
             return new Leaf(new Wildcard(null, escapeWildcard(text) + "*", true));
         }
 
-        /** Whether a clause of {@code text} stays: on text fields alone, only when it has a word. */
-        private boolean kept(String text) {
-            return !textOnly || hasWord(text);
+        /** The clause {@code term} of {@code text}, or what {@link #wordless} makes of it when {@code text} has no word; null when dropped. */
+        private Query clause(String text, Term term) {
+            if (wordless == Wordless.KEPT || hasWord(text)) {
+                return new Leaf(term);
+            }
+            if (wordless == Wordless.DROPPED) {
+                return null;
+            }
+            // A blank phrase stays for the translator to read (it is not counted), as when kept.
+            return new Leaf(text.isBlank() ? term : NOTHING);
         }
     }
 
@@ -292,7 +312,7 @@ final class InfinoLuceneQuery {
      * among required clauses it is x prohibited there, as the query_string
      * tree writes it.
      */
-    private static Node simpleNode(Query q) {
+    private static Node simpleNode(Query q, boolean pruned) {
         if (q instanceof Leaf l) {
             return l.node;
         }
@@ -308,8 +328,30 @@ final class InfinoLuceneQuery {
         List<Node> must = new ArrayList<>();
         List<Node> should = new ArrayList<>();
         List<Node> mustNot = new ArrayList<>();
+        boolean nothingOptional = false;
+        boolean allRequired = false;
         for (BooleanClause c : b.clauses()) {
-            Node n = simpleNode(c.query());
+            Node n = simpleNode(c.query(), pruned);
+            if (pruned && n instanceof All && (c.occur() == BooleanClause.Occur.MUST || c.occur() == BooleanClause.Occur.FILTER)) {
+                // What is left of `-x` once x matches nothing: every row, which
+                // beside another required clause asks nothing more.
+                allRequired = true;
+                continue;
+            }
+            if (pruned && NOTHING.equals(n)) {
+                // A clause that matches nothing: required, the list matches nothing;
+                // prohibited, it excludes no row; optional, it adds no row and no
+                // score. Without minimum_should_match (never set when fields are
+                // pruned) leaving it out keeps the rest one ranked engine query.
+                switch (c.occur()) {
+                    case MUST, FILTER -> {
+                        return NOTHING;
+                    }
+                    case SHOULD -> nothingOptional = true;
+                    case MUST_NOT -> {}
+                }
+                continue;
+            }
             switch (c.occur()) {
                 case MUST, FILTER -> {
                     if (n instanceof Bool not && not.must().isEmpty() && not.should().isEmpty()) {
@@ -321,6 +363,17 @@ final class InfinoLuceneQuery {
                 case SHOULD -> should.add(n);
                 case MUST_NOT -> mustNot.add(n);
             }
+        }
+        if (allRequired && must.isEmpty()) {
+            must.add(new All());
+        }
+        if (must.isEmpty() && should.isEmpty() && nothingOptional) {
+            // Its optional clauses all match nothing, and with none required one must match.
+            return NOTHING;
+        }
+        if (pruned && must.isEmpty() && mustNot.isEmpty() && should.size() == 1 && should.get(0) instanceof All) {
+            // `-x` alone, x matching nothing: every row.
+            return new All();
         }
         if (must.isEmpty() && should.size() == 1 && should.get(0) instanceof All && !mustNot.isEmpty()) {
             return new Bool(List.of(), List.of(), mustNot);

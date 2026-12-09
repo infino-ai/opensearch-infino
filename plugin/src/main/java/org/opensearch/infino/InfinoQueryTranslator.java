@@ -58,6 +58,7 @@ import org.opensearch.infino.InfinoLuceneQuery.Range;
 import org.opensearch.infino.InfinoLuceneQuery.Regex;
 import org.opensearch.infino.InfinoLuceneQuery.Term;
 import org.opensearch.infino.InfinoLuceneQuery.Wildcard;
+import org.opensearch.infino.InfinoLuceneQuery.Wordless;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
@@ -184,6 +185,14 @@ final class InfinoQueryTranslator {
     private static final Set<String> RESERVED_COLUMNS = Set.of(OSID, SOURCE, SEQ, VER, OP, GEN, IGNORED, ROUTING);
     /** The pattern naming every field ({@code index.query.default_field}'s default). */
     private static final String ALL_FIELDS = "*";
+
+    /**
+     * ASCII characters the standard analyzer never keeps inside a word: it
+     * splits a text at each of them, so no word of a text column holds one.
+     * Those it may keep inside a word ({@code _ ' . : , ;}, and {@code "}
+     * between Hebrew letters) are not here.
+     */
+    private static final String NEVER_IN_A_WORD = "!#$%&()*+-/<=>?@[\\]^`{|}~";
     /** What starts the name of a metadata field, which the pattern naming every field leaves out, as stock does. */
     private static final String METADATA_PREFIX = "_";
     /**
@@ -4360,15 +4369,21 @@ final class InfinoQueryTranslator {
         // counts a run over several fields as one clause, matching fields or not.
         // Which clauses a simple string drops is set by every field it reaches,
         // before the fields that match no row are left out below.
-        boolean textOnly = textOnly(fields);
+        Wordless wordless = textOnly(fields) ? Wordless.DROPPED : Wordless.KEPT;
         List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
-            ? liveTargets(parsed(q, op, runs, simple, textOnly).node(), fields, q, op)
+            ? liveTargets(parsed(q, op, runs, simple, wordless).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
             runs = !simple && joinsRuns(q, op, targets);
+            if (wordless == Wordless.KEPT && textOnly(targets)) {
+                // A clause with no word was kept for the fields that read it
+                // whole, and they are left out because no row matches there:
+                // what is left makes nothing of it, so it matches nothing.
+                wordless = Wordless.NOTHING;
+            }
         }
         searched = targets;
-        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple, textOnly);
+        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple, wordless);
         Node parsed = top.node();
         refuseQueryAnalyzers(parsed, targets);
         if (minimumShouldMatch == null) {
@@ -4410,11 +4425,11 @@ final class InfinoQueryTranslator {
     /**
      * The tree of query string {@code q}: a simple_query_string's in its own
      * syntax, with the operators {@link #simpleFlags} turns on, a clause
-     * with no word dropped when {@code textOnly}; a query_string's in
+     * with no word read as {@code wordless} says; a query_string's in
      * Lucene's classic syntax, each run one term with {@code runs}.
      */
-    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple, boolean textOnly) {
-        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags, textOnly) : InfinoLuceneQuery.parseTop(q, op, runs);
+    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple, Wordless wordless) {
+        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags, wordless) : InfinoLuceneQuery.parseTop(q, op, runs);
     }
 
     /**
@@ -5221,7 +5236,7 @@ final class InfinoQueryTranslator {
                     targets,
                     c -> pattern(c) ? patternWildcard(c, w.pattern(), op, positive, query) : wildcardOnText(c, w),
                     c -> like(c, wildcardLike(w)),
-                    "the wildcard [" + w.pattern() + "]",
+                    "the wildcard [" + written(w) + "]",
                     () -> wildcardOnIndex(w)
                 );
             }
@@ -5817,9 +5832,40 @@ final class InfinoQueryTranslator {
         return anyValue(c, v -> "regexp_like(" + v + ", " + anchored + ")");
     }
 
-    /** A query string's wildcard on a text column: a pattern on its terms, a backslash escaping where the node says so. */
+    /**
+     * A query string's wildcard on a text column: a pattern on its terms, a
+     * backslash escaping where the node says so. Stock matches it against
+     * the field's words, so one whose own characters hold one no word has
+     * ({@code dis\?*}, {@code #ab*}) matches nothing.
+     */
     private String wildcardOnText(Column c, Wildcard w) {
-        return termPattern(c, wildcardToRegex(w.pattern(), w.escapes()), openEnd(w));
+        return inNoWord(w) ? NONE : termPattern(c, wildcardToRegex(w.pattern(), w.escapes()), openEnd(w));
+    }
+
+    /** A wildcard as the query wrote it: a simple_query_string's prefix without the escapes that make its text literal. */
+    private static String written(Wildcard w) {
+        return w.escapes() ? w.pattern().replaceAll("\\\\(.)", "$1") : w.pattern();
+    }
+
+    /**
+     * Whether a wildcard's own characters (all but its {@code *} and
+     * {@code ?} operators) hold white space or one of
+     * {@link #NEVER_IN_A_WORD}, so no word of a text column matches it.
+     */
+    private static boolean inNoWord(Wildcard w) {
+        String p = w.pattern();
+        for (int i = 0; i < p.length(); i++) {
+            char ch = p.charAt(i);
+            if (w.escapes() && ch == '\\' && i + 1 < p.length()) {
+                ch = p.charAt(++i);
+            } else if (ch == '*' || ch == '?') {
+                continue;
+            }
+            if (Character.isWhitespace(ch) || NEVER_IN_A_WORD.indexOf(ch) >= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** A query string's wildcard as a LIKE pattern on a column that keeps its values whole. */

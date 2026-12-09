@@ -2715,6 +2715,47 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * Beside a keyword field where no row holds it, a clause with no word
+     * matches nothing, as stock's clause on that field does: the keyword
+     * field is left out (no row matches there), and the text fields left
+     * make nothing of the clause. Required, it fails the list; optional or
+     * prohibited, it changes nothing. A lone {@code *} still matches every
+     * row, and beside other clauses {@code *} is a clause with no word.
+     */
+    public void testSimpleQueryStringWordlessClauseMatchesNothingWhereNoRowHoldsIt() {
+        String nothing = translate(simple("#")).where();
+        for (SimpleQueryStringBuilder qb : List.of(
+            messageAndLevel("disk + %").defaultOperator(Operator.AND),
+            messageAndLevel("disk %").defaultOperator(Operator.AND),
+            messageAndLevel("full + %"),
+            messageAndLevel("* + disk").defaultOperator(Operator.AND),
+            messageAndLevel("% *"),
+            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("message.keyword").defaultOperator(Operator.AND),
+            QueryBuilders.simpleQueryStringQuery("disk + %").defaultOperator(Operator.AND)
+        )) {
+            assertEquals(qb.toString(), nothing, noRowMatches(qb).where());
+        }
+        // Optional or prohibited, it leaves the text query as it is without it.
+        assertEquals(String.valueOf(noRowMatches(messageAndLevel("disk"))), String.valueOf(noRowMatches(messageAndLevel("disk | %"))));
+        String prohibited = String.valueOf(noRowMatches(messageAndLevel("disk -%").defaultOperator(Operator.AND)));
+        assertTrue(prohibited, prohibited.contains("column=message, query=+disk, mode=or]"));
+        assertFalse(prohibited, prohibited.contains("%"));
+        assertEquals("1=1", noRowMatches(messageAndLevel("-%")).where());
+        assertEquals("1=1", noRowMatches(messageAndLevel("*")).where());
+        // On the text field alone it is still dropped.
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND), simple("disk + %").defaultOperator(Operator.AND));
+    }
+
+    private static SimpleQueryStringBuilder messageAndLevel(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("message").field("level");
+    }
+
+    /** {@code qb} translated over a table where no row matches what a query string's keyword clauses ask for. */
+    private static Translation noRowMatches(org.opensearch.index.query.QueryBuilder qb) {
+        return InfinoQueryTranslator.translate(qb, columns(), TABLE, NOW, sql -> List.of());
+    }
+
+    /**
      * A simple_query_string prefix is its text taken literally: simple
      * syntax has no ? operator, and an escaped star is a star.
      */
@@ -2722,8 +2763,34 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a?b")).where(), translate(onLevel("a?b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a*b")).where(), translate(onLevel("a\\*b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a\\b")).where(), translate(onLevel("a\\\\b*")).where());
-        assertEquals("regexp_like(\"message\", '\\bdis\\?[^\\s]*', 'i')", translate(simple("dis?*")).where());
         assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(simple("dis*")).where());
+        // A refusal names the prefix as the query wrote it.
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.simpleQueryStringQuery("a?b*").field("message").field("status"))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("the wildcard [a?b*]"));
+    }
+
+    /**
+     * On a text field stock matches a prefix or wildcard against the field's
+     * words, so one whose own characters hold one the standard analyzer
+     * never keeps in a word matches nothing there. On a keyword field it is
+     * matched against the whole value. A character a word may hold inside
+     * it ({@code .}, {@code '}, {@code _}) still makes a pattern.
+     */
+    public void testAPatternOnATextFieldMatchesNoWordWithACharacterNoWordHolds() {
+        for (String q : List.of("dis?*", "a\\*b*", "#ab*", "a\\\\b*", "a-b*")) {
+            assertEquals(q, "1=0", translate(simple(q)).where());
+        }
+        assertEquals("1=0", translate(QueryBuilders.queryStringQuery("#ab*").defaultField("message")).where());
+        assertEquals("regexp_like(\"message\", '\\ba\\.b[^\\s]*', 'i')", translate(simple("a.b*")).where());
+        assertEquals("regexp_like(\"message\", '\\bit''s[^\\s]*', 'i')", translate(simple("it's*")).where());
+        assertEquals("regexp_like(\"message\", '\\ba_b[^\\s]*', 'i')", translate(simple("a_b*")).where());
+        // Over a keyword and a text field, only the keyword field's value can match it.
+        String both = translate(QueryBuilders.simpleQueryStringQuery("dis\\?*").field("level").field("message")).where();
+        assertTrue(both, both.contains(translate(QueryBuilders.prefixQuery("level", "dis?")).where()));
+        assertFalse(both, both.contains("regexp_like"));
     }
 
     /**
