@@ -3613,8 +3613,10 @@ public class InfinoEngine extends InternalEngine {
      * <p>It adds to {@code wait} the time it was held back by the clock, its
      * commits' time with its parks', from the start of its first commit, and
      * is false once that reaches {@link FillWait#maxNanos}: it looks before
-     * each park and each commit, so only a commit already in flight runs
-     * past it. It is false at once, with the reason in
+     * each park and each commit, its first included while
+     * {@code backlogged} holds, so only a commit already in flight runs past
+     * it, and a fill whose last commit ran past it and took its writes makes
+     * no further call while held back. It is false at once, with the reason in
      * {@link FillWait#lasting}, when the last commit failed for a reason that
      * does not pass ({@link Stalls#lasting}) and no rate-limit pause is
      * pending. No write is dropped: the writes wait in the batch until a
@@ -3632,6 +3634,9 @@ public class InfinoEngine extends InternalEngine {
     ) {
         long start = clock.getAsLong();
         long allowed = wait.maxNanos - wait.heldNanos; // compared with the time held, so a cap of Long.MAX_VALUE does not overflow
+        if (allowed <= 0 && backlogged.getAsBoolean()) {
+            return false; // held back its cap already: a commit that ran past it took its writes, and the fill is held back again
+        }
         if (commit.getAsBoolean() || !backlogged.getAsBoolean()) {
             return true;
         }

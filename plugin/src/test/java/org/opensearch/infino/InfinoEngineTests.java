@@ -897,6 +897,53 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
+     * A fill whose commit runs past the cap and takes its writes makes no
+     * further call once the next batch holds it back again: it stops, past
+     * the cap by no more than that one call. Its commits fail at once (the
+     * hosted service does not answer) for the first 31 s, then one hangs
+     * for the hosted request's deadline and is taken, and every later one
+     * would hang as long and fail.
+     */
+    public void testAHistoryFillPastItsCapMakesNoFurtherCallWhenHeldBackAgain() {
+        long fastUntil = TimeUnit.SECONDS.toNanos(31);
+        long hang = TimeUnit.SECONDS.toNanos(620);
+        AtomicLong clock = new AtomicLong();
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, n -> fail("a fill was held as a replay"));
+        AtomicInteger hung = new AtomicInteger();
+        BooleanSupplier commitBatch = () -> {
+            if (clock.get() >= fastUntil) {
+                clock.addAndGet(hang);
+                if (hung.incrementAndGet() == 1) {
+                    stalls.noteProgress();
+                    return true;
+                }
+            }
+            stalls.noteStall(true, "the commit failed: the hosted service did not answer");
+            throw new IllegalStateException("the hosted service did not answer");
+        };
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> InfinoEngine.writeHistory(
+                history(100, new AtomicInteger()),
+                op -> InfinoEngine.Added.FULL,
+                () -> InfinoEngine.fillCommit(stalls, () -> true, commitBatch, failed -> {}),
+                () -> true,
+                new InfinoEngine.RateLimit(pause -> pause),
+                stalls,
+                () -> false,
+                clock::get,
+                clock::addAndGet,
+                InfinoEngine.FILL_WAIT_MAX_NANOS,
+                new ShardId("i", "_na_", 0),
+                "t"
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("waited " + TimeUnit.NANOSECONDS.toSeconds(fastUntil + hang) + " s for t"));
+        assertEquals("no call after the one that ran past the cap", 1, hung.get());
+        assertTrue("held back " + clock.get() + " ns", clock.get() <= InfinoEngine.FILL_WAIT_MAX_NANOS + hang);
+    }
+
+    /**
      * A fill backing off on its own spreads each wait by a random part of it,
      * up to half again, as the rate limit spreads its pause, so the fills of
      * shards promoted together do not call again in step; it never calls
