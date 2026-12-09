@@ -46,13 +46,13 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::iter;
 use std::net::IpAddr;
-use std::os::raw::c_int;
+use std::os::raw::{c_int, c_long};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
@@ -74,6 +74,7 @@ use infino::{
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
     MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
 };
+use libmimalloc_sys::{mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
 use rayon::prelude::*;
 
@@ -1350,6 +1351,10 @@ fn is_hosted(uri: &str) -> bool {
 /// held it in memory, so the cost shows only after a restart. A hosted
 /// connection keeps nothing locally and takes none.
 fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bridge, InfinoError> {
+    // Once, at the first open; a value in the environment, read when
+    // the library loaded, wins.
+    PURGE_DELAY_SET
+        .call_once(|| unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS) });
     let mut options = ConnectOptions::new();
     if let Some(key) = api_key {
         options = options.with_api_key(key);
@@ -1406,6 +1411,20 @@ fn with_cache(options: ConnectOptions, dir: &str, budget_bytes: u64) -> ConnectO
         options.with_cache_budget_bytes(budget_bytes)
     }
 }
+
+/// How long the allocator waits before it returns freed memory to the
+/// system, in milliseconds, unless `MIMALLOC_PURGE_DELAY` sets it. Its own
+/// default of 10 keeps far more resident once a load ends; 1 costs a few
+/// percent of ingest speed.
+const PURGE_DELAY_MS: c_long = 1;
+
+/// mimalloc 2.x's `mi_option_purge_delay` (its `mimalloc.h`), which the
+/// binding names no constant for. The test that sets the variable to 37
+/// fails if this names another option.
+const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+
+/// Whether an open has set [`PURGE_DELAY_MS`] as the allocator's default.
+static PURGE_DELAY_SET: Once = Once::new();
 
 /// The most each table's disk cache keeps on the connections opened from
 /// here on, in bytes ([`infino_set_cache_budget_bytes`]); 0 for the engine's
@@ -8554,6 +8573,55 @@ mod tests {
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
+
+    /// The purge delay a child of this test binary reads after an open, with
+    /// `value` as its `MIMALLOC_PURGE_DELAY` (None: unset). A child, because
+    /// mimalloc reads the environment once, when the binary loads.
+    fn purge_delay_in_child(value: Option<&str>) -> String {
+        let mut child = process::Command::new(env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "tests::purge_delay_after_open",
+            "--ignored",
+            "--nocapture",
+        ]);
+        match value {
+            Some(v) => child.env("MIMALLOC_PURGE_DELAY", v),
+            None => child
+                .env_remove("MIMALLOC_PURGE_DELAY")
+                .env_remove("MIMALLOC_RESET_DELAY"),
+        };
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Anywhere in its line: run on one thread, libtest prints the test's name before it.
+        let delay = stdout
+            .lines()
+            .find_map(|l| l.split_once("purge_delay=").map(|(_, v)| v.trim()));
+        delay.unwrap_or_else(|| panic!("{stdout}")).to_string()
+    }
+
+    #[test]
+    #[ignore = "run in a child by an_open_sets_the_purge_delay_unless_the_environment_does"]
+    fn purge_delay_after_open() {
+        let h = unsafe { infino_open(c(MEMORY_SCHEME).as_ptr()) };
+        assert!(!h.is_null());
+        close(h);
+        let delay = unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) };
+        println!("purge_delay={delay}");
+    }
+
+    #[test]
+    fn an_open_sets_the_purge_delay_unless_the_environment_does() {
+        assert_eq!(purge_delay_in_child(None), PURGE_DELAY_MS.to_string());
+        assert_eq!(purge_delay_in_child(Some("0")), "0");
+        // A value no option defaults to: the constant names the option the variable sets.
+        assert_eq!(purge_delay_in_child(Some("37")), "37");
+    }
 
     #[test]
     fn a_cache_budget_of_zero_leaves_the_engines_default() {
