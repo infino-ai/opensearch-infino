@@ -130,6 +130,10 @@ const ENGINE_COLUMNS: &str = "_engine_columns";
 /// has no column for and the mapping would map is refused for a later try
 /// ([`not_mapped_yet`]) instead of the path being typed by the engine.
 const MAPPED_FIRST: &str = "_mapped_first";
+/// The key at a table mapping's root that lists the text fields the table
+/// indexes with the engine's `pattern` analyzer: those OpenSearch analyzes
+/// with its default pattern analyzer (the plugin's `InfinoPatternAnalyzer`).
+const PATTERN_FIELDS: &str = "_pattern_analyzer";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -716,10 +720,15 @@ impl Bridge {
 
     /// Record how the fields `mapped` declares keep their values for
     /// `name`, replacing the mapping's earlier ones.
-    fn keep_rules(&self, name: &str, mapped: &[MappedField]) {
+    fn keep_rules(&self, name: &str, mapped: &[MappedField], pattern: &HashSet<String>) {
         let kept: HashMap<String, Kept> = mapped
             .iter()
-            .filter_map(|f| f.kept().map(|k| (f.path.clone(), k)))
+            .filter_map(|f| {
+                if pattern.contains(&f.path) {
+                    return Some((f.path.clone(), Kept::Pattern(f.multi.clone())));
+                }
+                f.kept().map(|k| (f.path.clone(), k))
+            })
             .collect();
         if let Ok(mut all) = self.kept.write() {
             all.insert(name.to_string(), Arc::new(kept));
@@ -1212,6 +1221,13 @@ impl Bridge {
     /// Drop this once the hosted service takes the analyzer (#274); hosted
     /// tables made before then keep the default analyzer until reloaded.
     fn keyword_analyzer(&self) -> bool {
+        !self.hosted
+    }
+
+    /// Whether a text field may be indexed with the engine's `pattern`
+    /// analyzer ([`PATTERN_FIELDS`]). Not on the hosted service, which
+    /// refuses a table that declares it, so such a mapping is refused there.
+    fn pattern_analyzer(&self) -> bool {
         !self.hosted
     }
 
@@ -1906,6 +1922,11 @@ enum Kept {
     /// multi-fields index its values: a value one of them indexes is refused
     /// past [`MAX_TERM_BYTES`]. The field's own column keeps every value.
     MultiFields(Vec<TermView>),
+    /// A `text` field indexed with the `pattern` analyzer ([`PATTERN_FIELDS`]):
+    /// each run of word characters is one term, of any length, so a value
+    /// holding a run past [`MAX_TERM_BYTES`] is refused, as Lucene refuses
+    /// it; as is one its keyword multi-fields (`0`) index past it.
+    Pattern(Vec<TermView>),
     /// An `ip` or narrow integer value, which its column takes beyond what
     /// OpenSearch accepts.
     Valid(Valid),
@@ -2219,6 +2240,21 @@ fn no_timestamp(field: &str) -> String {
     format!("documents must contain a single-valued timestamp field '{field}' of date type")
 }
 
+/// The fields a table mapping lists under [`PATTERN_FIELDS`].
+fn pattern_fields(mapping: &Value) -> HashSet<String> {
+    mapping
+        .get(PATTERN_FIELDS)
+        .and_then(Value::as_array)
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The `properties` object of a mapping, whether the caller passed the
 /// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
 fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
@@ -2235,13 +2271,16 @@ fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
     None
 }
 
+/// The metric a `knn_vector` field's column is declared with: the method's
+/// `space_type`, else the field's own, else `l2`, which is what the k-NN
+/// plugin uses for a field mapped without one.
 fn vector_metric(def: &Map<String, Value>) -> Metric {
     let space = def
         .get("method")
         .and_then(|m| m.get("space_type"))
         .and_then(|s| s.as_str())
         .or_else(|| def.get("space_type").and_then(|s| s.as_str()))
-        .unwrap_or("cosinesimil");
+        .unwrap_or("l2");
     match space {
         "l2" => Metric::L2Sq,
         "innerproduct" => Metric::NegDot,
@@ -2801,15 +2840,30 @@ fn declare_table(
         walk_properties(props, "", &mut engine);
     }
     let engine_columns: Vec<String> = engine.iter().map(|f| f.path.clone()).collect();
+    // The text fields the `pattern` analyzer indexes, by their columns.
+    let listed = pattern_fields(mapping);
+    let mut pattern: HashSet<String> = HashSet::new();
     for f in &mut mapped {
+        let in_pattern = f.fts && listed.contains(&f.path);
         if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
+        if in_pattern {
+            pattern.insert(f.path.clone());
+        }
     }
     mapped.extend(engine);
+    if !pattern.is_empty() && !bridge.pattern_analyzer() {
+        let mut fields: Vec<&str> = pattern.iter().map(String::as_str).collect();
+        fields.sort_unstable();
+        return Err(format!(
+            "the mapping of {name} indexes [{}] with the pattern analyzer, which hosted tables do not serve yet",
+            fields.join(", ")
+        ));
+    }
     let conn = &bridge.conn;
     if !check_only {
-        bridge.keep_rules(name, &mapped);
+        bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
         bridge.stamp_rule(name, mapping);
         bridge.index_rule(name, mapping);
@@ -2861,6 +2915,24 @@ fn declare_table(
                 }
                 exact
             });
+            // The index a text field the `pattern` analyzer indexes gets when
+            // it is added now: the text index above, under that analyzer.
+            let pattern_index = text_index.as_ref().map(|index| {
+                let mut split = with_positions(ColumnIndex::fts(Analyzer::Pattern), true);
+                if let (
+                    ColumnIndex::Fts { stored, bm25, .. },
+                    ColumnIndex::Fts {
+                        stored: from_stored,
+                        bm25: from_bm25,
+                        ..
+                    },
+                ) = (&mut split, index)
+                {
+                    *stored = *from_stored;
+                    *bm25 = *from_bm25;
+                }
+                split
+            });
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
                 let present = schema.field_with_name(&f.path).is_ok();
@@ -2878,6 +2950,36 @@ fn declare_table(
                 if f.fts && present && !indexed {
                     conflicts.push(format!(
                         "[{}] is mapped as text but the table holds it without a text index",
+                        f.path
+                    ));
+                }
+                // The analyzer is part of the index too, both ways: a field
+                // the `pattern` analyzer now reads that the table indexed
+                // under another (as a build before pattern fields did), or a
+                // column the `pattern` analyzer indexed that the mapping now
+                // reads as plain text (an attached index, or a second index
+                // on an explicit table), would match other terms than the
+                // query reads. A table indexed one way is not re-indexed the
+                // other: its rows must be written again, into a new index.
+                let split = table_schema.fields().iter().any(|c| {
+                    c.name == f.path
+                        && matches!(
+                            c.index,
+                            Some(ColumnIndex::Fts {
+                                analyzer: Analyzer::Pattern,
+                                ..
+                            })
+                        )
+                });
+                if present && pattern.contains(&f.path) && !split {
+                    conflicts.push(format!(
+                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
+                        f.path
+                    ));
+                }
+                if present && f.fts && split && !pattern.contains(&f.path) {
+                    conflicts.push(format!(
+                        "[{}] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it",
                         f.path
                     ));
                 }
@@ -2990,8 +3092,11 @@ fn declare_table(
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
                         .with_nullable(true);
+                    let split = pattern_index.as_ref().filter(|_| pattern.contains(&f.path));
                     if f.range {
                         patch.with_index(ColumnIndex::Range)
+                    } else if let Some(index) = split {
+                        patch.with_index(index.clone())
                     } else {
                         match (&text_index, &exact_index, f.fts, f.exact) {
                             (Some(index), _, true, _) => patch.with_index(index.clone()),
@@ -3053,7 +3158,12 @@ fn declare_table(
                 if f.fts {
                     // Positions let a quoted phrase match adjacent terms in
                     // order (match_phrase, quoted atoms of a query_string).
-                    spec = spec.fts(FtsField::new(f.path.clone()).positions(true));
+                    let field = FtsField::new(f.path.clone()).positions(true);
+                    spec = spec.fts(if pattern.contains(&f.path) {
+                        field.analyzer("pattern")
+                    } else {
+                        field
+                    });
                 } else if f.exact {
                     // One term per value where the connection can declare
                     // it (see `exact_index` above).
@@ -3901,9 +4011,10 @@ fn ignored_paths(paths: &str) -> Vec<&str> {
 /// length refuses the document as well; the field's own column keeps it.
 fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -> Result<(), String> {
     for (path, value) in flat.iter_mut() {
-        let (own, multi) = match kept.get(path) {
-            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice()),
-            Some(Kept::MultiFields(multi)) => (None, multi.as_slice()),
+        let (own, multi, pattern) = match kept.get(path) {
+            Some(Kept::Keyword { indexing, multi }) => (Some(indexing), multi.as_slice(), false),
+            Some(Kept::MultiFields(multi)) => (None, multi.as_slice(), false),
+            Some(Kept::Pattern(multi)) => (None, multi.as_slice(), true),
             _ => continue,
         };
         // Whether the field's own column keeps `v`; an error when the field
@@ -3922,6 +4033,11 @@ fn keyword_values(flat: &mut Map<String, Value>, kept: &HashMap<String, Kept>) -
                 _ => return Ok(true),
             };
             let mut keeps = true;
+            if pattern {
+                if let Some(run) = immense_pattern_run(text) {
+                    return Err(immense_term(path, &run.to_ascii_lowercase()));
+                }
+            }
             if let Some(own) = own {
                 if own.skips(text) {
                     keeps = false;
@@ -3973,6 +4089,15 @@ fn each_value(items: &[Value], f: &mut impl FnMut(&Value) -> Result<(), String>)
         }
     }
     Ok(())
+}
+
+/// The first run of the `pattern` analyzer's word characters
+/// (`[A-Za-z0-9_]`) in `text` longer than [`MAX_TERM_BYTES`]: the first
+/// immense term it would index, the one Lucene's reason names; `None` when
+/// every run fits.
+fn immense_pattern_run(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|run| run.len() > MAX_TERM_BYTES)
 }
 
 /// The reason Lucene gives, word for word, for a document whose `field`
@@ -8438,6 +8563,23 @@ mod tests {
         assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
     }
 
+    #[test]
+    fn a_vector_field_mapped_without_a_space_type_is_l2_as_in_the_knn_plugin() {
+        let metric = |def: Value| vector_metric(def.as_object().unwrap());
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4})),
+            Metric::L2Sq
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "space_type": "cosinesimil"})),
+            Metric::Cosine
+        );
+        assert_eq!(
+            metric(json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})),
+            Metric::NegDot
+        );
+    }
+
     /// A directory its owner may read and enter but not write.
     const READ_ONLY_DIR: u32 = 0o555;
     /// A directory its owner may read, enter and write.
@@ -10388,6 +10530,88 @@ mod tests {
         // `level` is a keyword column: mapping it as text cannot add the index.
         let out = ensure(h, r#"{"properties":{"level":{"type":"text"}}}"#);
         assert!(out.contains("without a text index"), "{out}");
+        close(h);
+    }
+
+    /// A text field the mapping lists under [`PATTERN_FIELDS`] is added with
+    /// the `pattern` analyzer, and declaring it again is accepted. A text
+    /// field the table already indexes with the standard analyzer, as a
+    /// build before pattern fields left it, is refused when the mapping
+    /// lists it: its terms are not those the pattern analyzer reads.
+    #[test]
+    fn a_pattern_field_the_table_indexes_otherwise_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        index(h, &[("p1", r#"{"host":"www.Example.com"}"#)]);
+        let hits = bm25(h, "host", "example");
+        assert!(hits.contains("\"p1\""), "{hits}");
+        let out = ensure(h, r#"{"properties":{"url":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        close(h);
+    }
+
+    /// The other way round: a column the table indexes with the `pattern`
+    /// analyzer is refused when a mapping reads the field as plain text (an
+    /// attached index, or a second index on the same explicit table), since
+    /// the query would read `www.Example.com` as one term the column never
+    /// indexed. A mapping that lists it again is served.
+    #[test]
+    fn a_pattern_column_the_mapping_reads_as_plain_text_is_refused() {
+        let h = open_logs();
+        let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let out = ensure(h, r#"{"properties":{"host":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[host] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(h, pattern);
+        assert!(out.contains("\"added\":0"), "{out}");
+        close(h);
+    }
+
+    /// A pattern field's value is refused in Lucene's words when one of its
+    /// runs of word characters is one term past [`MAX_TERM_BYTES`]: a run of
+    /// exactly 32,766 bytes is stored and found, one of 32,767 refused. Of
+    /// two runs past the limit, the reason names the first, as Lucene's
+    /// does, even when a later one is longer.
+    #[test]
+    fn a_pattern_field_refuses_its_first_immense_run() {
+        let h = open_logs();
+        let out = ensure(h, r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let fits = format!("x.{}.y", "A".repeat(MAX_TERM_BYTES));
+        let out = index(h, &[("fits", &format!(r#"{{"host":"{fits}"}}"#))]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let hits = bm25(h, "host", &"a".repeat(MAX_TERM_BYTES));
+        assert!(hits.contains("\"fits\""), "{hits}");
+        let past = format!(r#"{{"host":"x.{}.y"}}"#, "A".repeat(MAX_TERM_BYTES + 1));
+        let why = check(h, &past);
+        let lower_a = vec!["97"; IMMENSE_TERM_PREFIX_BYTES].join(", ");
+        assert_eq!(why, immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)), "{why}");
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
+        let out = index(h, &[("past", &past)]);
+        assert_eq!(out["ok"], 0, "{out}");
+        // Two immense runs, the first shorter: Lucene names the first.
+        let two = format!(
+            r#"{{"host":"{}-{}"}}"#,
+            "a".repeat(MAX_TERM_BYTES + 1),
+            "b".repeat(MAX_TERM_BYTES + 2)
+        );
+        let why = check(h, &two);
+        assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
+        assert!(why.ends_with("got 32767"), "{why}");
         close(h);
     }
 
