@@ -102,7 +102,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     /**
      * The name shard mode had before it was called shard mode. Indices,
      * templates and registry rows written then carry it, and the mode is
-     * final, so it is still read, as shard mode.
+     * final, so it is still read, as shard mode. It is also what a new index
+     * given shard mode without asking for it is stamped with
+     * ({@link #stampedMode}).
      */
     static final String MODE_SHARD_FORMER_NAME = "default";
 
@@ -488,25 +490,28 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     }
 
     /**
-     * The mode an Infino-backed index created without one is stamped with,
-     * on a cluster holding the indices of {@code metadata}: the node's
+     * The mode an Infino-backed index created without one is given, on a
+     * cluster holding the indices of {@code metadata}: the node's
      * {@code nodeMode}, except that a node which leaves
      * {@link #INFINO_INDEX_MODE} unset ({@code nodeModeSet} false), and serves
-     * shard mode, keeps creating shard-mode indices while the cluster holds an
-     * index created in shard mode by a release from before proxy mode became
-     * the default. Such a cluster's new indices land beside its old ones,
-     * under the same patterns, aliases and data streams (a daily index, a
-     * rollover's new backing index), and a search over shard-mode indices and
-     * others is refused: in proxy mode they would break every search over
-     * them after the upgrade. A node that sets the setting gets the mode it
-     * names.
+     * shard mode, keeps creating shard-mode indices while the cluster holds a
+     * shard-mode index whose mode was not asked for by name
+     * ({@link #shardModeByDefault}): one created by a release from before
+     * proxy mode became the default, or one this rule or the node gave shard
+     * mode since. Such a cluster's new indices land beside its old ones, under
+     * the same patterns, aliases and data streams (a daily index, a rollover's
+     * new backing index), and a search over shard-mode indices and others is
+     * refused: in proxy mode they would break every search over them after the
+     * upgrade. Each new index keeps the rule on, so it holds after retention
+     * deletes the indices from before the upgrade. A node that sets the
+     * setting gets the mode it names.
      */
     static String modeForNewIndex(String nodeMode, boolean nodeModeSet, boolean servesShardMode, Metadata metadata) {
         if (nodeModeSet || !servesShardMode || metadata == null) {
             return nodeMode;
         }
         for (IndexMetadata index : metadata) {
-            if (inShardModeFromBeforeProxyDefault(index.getSettings())) {
+            if (shardModeByDefault(index.getSettings())) {
                 return MODE_SHARD;
             }
         }
@@ -514,12 +519,34 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     }
 
     /**
-     * Whether an index is an Infino-backed one created in shard mode by a
-     * release from before proxy mode became the default: its mode is
-     * {@link #MODE_SHARD_FORMER_NAME}, or it names none. This release stamps
-     * {@link #MODE_SHARD} on the shard-mode indices it creates.
+     * {@link #modeForNewIndex} for a node with these node settings: the mode a
+     * new Infino-backed index that names none would be created in, were this
+     * node the cluster manager.
      */
-    static boolean inShardModeFromBeforeProxyDefault(Settings indexSettings) {
+    static String modeForNewIndex(Settings node, Metadata metadata) {
+        return modeForNewIndex(newIndexMode(node), INFINO_INDEX_MODE.exists(node), servesShardMode(node), metadata);
+    }
+
+    /**
+     * The value a mode chosen for a new index is stamped as. Shard mode is
+     * stamped under its former name, {@link #MODE_SHARD_FORMER_NAME}: a node
+     * of an earlier release reads only that name, so during a rolling upgrade
+     * it can still open the index, and {@link #shardModeByDefault} counts the
+     * index, which keeps {@link #modeForNewIndex} creating shard-mode indices.
+     */
+    static String stampedMode(String mode) {
+        return MODE_SHARD.equals(mode) ? MODE_SHARD_FORMER_NAME : mode;
+    }
+
+    /**
+     * Whether an index is an Infino-backed one in shard mode that did not ask
+     * for it by name: its mode is {@link #MODE_SHARD_FORMER_NAME}, or it names
+     * none. That is every shard-mode index a release from before proxy mode
+     * became the default created, and every one this release gives shard mode
+     * when its request and templates name no mode ({@link #stampedMode}). An
+     * index created with {@code index.infino.mode: shard} asked for it.
+     */
+    static boolean shardModeByDefault(Settings indexSettings) {
         if (!indexSettings.getAsBoolean(INFINO_ENABLED.getKey(), false)) {
             return false;
         }
@@ -785,11 +812,12 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * which is the state the plugin exists to keep off the node.
      *
      * <p>An Infino-backed index created without a mode is stamped with the
-     * creating node's {@link #INFINO_INDEX_MODE}: proxy mode unless the node
-     * says shard. An index attached to a table made outside the plugin is
-     * stamped proxy mode. The mode is final, so the index keeps it on every
-     * node and across upgrades, whatever a later release creates new indices
-     * in.
+     * mode {@link #modeForNewIndex} gives it: proxy mode unless the node says
+     * shard or the cluster keeps shard mode from an earlier release, shard
+     * mode stamped under its former name ({@link #stampedMode}). An index
+     * attached to a table made outside the plugin is stamped proxy mode. The
+     * mode is final, so the index keeps it on every node and across
+     * upgrades, whatever a later release creates new indices in.
      *
      * <p>Every Infino-backed index is also stamped with whether it was free
      * to take its table ({@link #INFINO_TABLE_CLAIMED}), from the indices the
@@ -818,7 +846,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                     boolean attached = templateAndRequestSettings.getAsBoolean(INFINO_ATTACHED.getKey(), false);
                     out.put(
                         INFINO_MODE.getKey(),
-                        attached ? MODE_PROXY : modeForNewIndex(newIndexMode, newIndexModeSet, shardModeEnabled, appliedMetadata())
+                        attached ? MODE_PROXY : stampedMode(modeForNewIndex(newIndexMode, newIndexModeSet, shardModeEnabled, appliedMetadata()))
                     );
                 }
                 if (enabled) {

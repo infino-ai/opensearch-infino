@@ -1203,8 +1203,10 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * Whether an index the cluster created under {@code name} now would be in
      * proxy mode: Infino-backed (the plugin stamps every new index unless the
      * node turns that off) and given proxy mode, by a template or, when none
-     * names a mode, by the node, whose new indices are in proxy mode unless
-     * its {@code infino.index.mode} says shard; a template's own setting wins (see
+     * names a mode, as the cluster manager gives one
+     * ({@link InfinoPlugin#modeForNewIndex}): proxy mode unless the node's
+     * {@code infino.index.mode} says shard or the cluster keeps shard mode
+     * from an earlier release; a template's own setting wins (see
      * {@link InfinoPlugin#getAdditionalIndexSettingProviders}), the template
      * found as index creation finds it: a composable one when one matches,
      * else the legacy ones.
@@ -1221,7 +1223,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         }
         String mode = fromTemplates.hasValue(InfinoPlugin.INFINO_MODE.getKey())
             ? InfinoPlugin.INFINO_MODE.get(fromTemplates)
-            : InfinoPlugin.newIndexMode(node);
+            : InfinoPlugin.modeForNewIndex(node, metadata);
         return InfinoPlugin.MODE_PROXY.equals(mode);
     }
 

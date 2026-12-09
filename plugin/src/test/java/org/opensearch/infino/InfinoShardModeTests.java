@@ -254,4 +254,48 @@ public class InfinoShardModeTests extends OpenSearchTestCase {
         }
         assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, null));
     }
+
+    /**
+     * The rule holds after retention deletes every index from before the
+     * upgrade: each index it gives shard mode is stamped so that it counts,
+     * so the next daily index is in shard mode too, never proxy mode beside
+     * shard-mode ones under the same pattern.
+     */
+    public void testAnUpgradedClusterKeepsShardModeAfterItsOldIndicesAreDeleted() {
+        Metadata upgraded = cluster(index(InfinoPlugin.MODE_SHARD_FORMER_NAME), index(InfinoPlugin.MODE_PROXY));
+        String firstNew = InfinoPlugin.stampedMode(InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, upgraded));
+        // The indices from before the upgrade are deleted; the new one and the proxy one remain.
+        Metadata afterRetention = cluster(index(firstNew), index(InfinoPlugin.MODE_PROXY));
+        String next = InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, afterRetention);
+        assertEquals(InfinoPlugin.MODE_SHARD, next);
+        // And each later one keeps the rule on in turn.
+        Metadata later = cluster(index(InfinoPlugin.stampedMode(next)));
+        assertEquals(InfinoPlugin.MODE_SHARD, InfinoPlugin.modeForNewIndex(InfinoPlugin.MODE_PROXY, false, true, later));
+    }
+
+    /**
+     * Shard mode is stamped under its former name, the only shard-mode name a
+     * node of an earlier release reads: during a rolling upgrade such a node
+     * still opens every index this release creates in a mode it chose.
+     * Proxy mode keeps its name, which every release reads.
+     */
+    public void testAChosenModeIsStampedUnderANameEarlierReleasesRead() {
+        assertEquals(InfinoPlugin.MODE_SHARD_FORMER_NAME, InfinoPlugin.stampedMode(InfinoPlugin.MODE_SHARD));
+        assertEquals(InfinoPlugin.MODE_PROXY, InfinoPlugin.stampedMode(InfinoPlugin.MODE_PROXY));
+        List<String> earlierReleaseReads = List.of(InfinoPlugin.MODE_PROXY, InfinoPlugin.MODE_SHARD_FORMER_NAME);
+        for (String mode : List.of(InfinoPlugin.MODE_SHARD, InfinoPlugin.MODE_PROXY)) {
+            String stamped = InfinoPlugin.stampedMode(mode);
+            assertTrue(stamped, earlierReleaseReads.contains(stamped));
+            // This release reads it back as the mode chosen.
+            assertEquals(mode, InfinoPlugin.INFINO_MODE.get(index(stamped)));
+        }
+    }
+
+    /** An index created with shard mode by name does not count, so asking for one shard-mode index never turns a cluster's new indices to shard mode. */
+    public void testAnIndexThatAskedForShardModeByNameDoesNotKeepTheRuleOn() {
+        assertFalse(InfinoPlugin.shardModeByDefault(index(InfinoPlugin.MODE_SHARD)));
+        assertTrue(InfinoPlugin.shardModeByDefault(index(InfinoPlugin.MODE_SHARD_FORMER_NAME)));
+        assertTrue(InfinoPlugin.shardModeByDefault(index(null)));
+        assertFalse(InfinoPlugin.shardModeByDefault(index(InfinoPlugin.MODE_PROXY)));
+    }
 }
