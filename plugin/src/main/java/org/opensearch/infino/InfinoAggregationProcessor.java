@@ -2242,6 +2242,8 @@ public class InfinoAggregationProcessor {
         final List<FieldAndFormat> fetchFields;
         final Map<String, Column> cols;
         final InfinoAccess access;
+        /** The {@code copy_to} targets its hits read: the doc values a hit shows of a target hold the copies. */
+        final InfinoSearch.CopyTargets copies;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -2250,7 +2252,8 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> docValueFields,
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
-            InfinoAccess access
+            InfinoAccess access,
+            InfinoSearch.CopyTargets copies
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -2261,6 +2264,7 @@ public class InfinoAggregationProcessor {
             this.fetchFields = fetchFields;
             this.cols = cols;
             this.access = access;
+            this.copies = copies;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -2281,18 +2285,25 @@ public class InfinoAggregationProcessor {
             }
             // docvalue_fields and fields are read from the hit's source (see InfinoSearch.fillRequested);
             // stored_fields adds nothing the source lacks.
+            List<FieldAndFormat> docValueFields = InfinoSearch.requestedFields(b.docValueFields(), null);
+            List<FieldAndFormat> fetchFields = InfinoSearch.requestedFields(null, b.fetchFields());
             return new TopHits(
                 b,
                 sorts,
                 b.fetchSource(),
-                InfinoSearch.requestedFields(b.docValueFields(), null),
-                InfinoSearch.requestedFields(null, b.fetchFields()),
+                docValueFields,
+                fetchFields,
                 cols,
-                access
+                access,
+                InfinoSearch.CopyTargets.of(table, docValueFields, fetchFields, cols)
             );
         }
 
-        /** The columns a hit row carries beyond the id and the source: its sort values and its ignored fields. */
+        /**
+         * The columns a hit row carries beyond the id and the source: its sort
+         * values, its ignored fields, and the columns of each {@code copy_to}
+         * target its docvalue_fields name (what the table indexed there).
+         */
         List<String> rowColumns() {
             List<String> out = new ArrayList<>();
             for (SortSpec s : sorts) {
@@ -2303,6 +2314,9 @@ public class InfinoAggregationProcessor {
             }
             if (InfinoQueryTranslator.ignoredColumn(cols) != null) {
                 out.add(InfinoQueryTranslator.ignoredPaths());
+            }
+            for (String c : InfinoSearch.targetColumns(copies.docValues(), cols)) {
+                out.add(quoteIdent(c));
             }
             return out;
         }
@@ -2328,6 +2342,7 @@ public class InfinoAggregationProcessor {
                 fetchFields,
                 cols,
                 access,
+                copies,
                 rows,
                 bucketCount,
                 index
