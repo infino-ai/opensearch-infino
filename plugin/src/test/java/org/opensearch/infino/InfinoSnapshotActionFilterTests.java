@@ -214,9 +214,12 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
     public void testTheIndicesARestoreSelects() throws Exception {
         IndicesOptions strict = IndicesOptions.strictExpandOpen();
         Set<String> all = new HashSet<>(SNAPSHOT_INDICES);
-        assertEquals(all, selected(true, strict));
-        assertEquals(all, selected(true, strict, "_all"));
+        assertEquals(all, selected(false, strict));
+        assertEquals(all, selected(false, strict, "_all"));
         assertEquals(all, selected(true, strict, "*"));
+        // With data streams in the snapshot and no patterns, the stock restore selects every data stream and then only
+        // their backing indices; the filter selects the same.
+        assertEquals(Set.of(".ds-logs-000001", ".ds-metrics-000002"), selected(true, strict));
         assertEquals(Set.of("app"), selected(false, strict, "app"));
         assertEquals(Set.of("app"), selected(false, strict, "+app"));
         assertEquals(Set.of("logs-1", "logs-2"), selected(false, strict, "+logs*"));
