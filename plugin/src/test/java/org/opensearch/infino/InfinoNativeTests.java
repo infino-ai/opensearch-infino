@@ -100,6 +100,60 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
+     * A copy_to under an object with enabled: false, at any depth, copies nothing, as stock
+     * never parses what such an object holds; one under an enabled object, or beside the
+     * disabled one, still copies.
+     */
+    public void testACopyUnderADisabledObjectCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"properties":{
+              "o":{"type":"object","enabled":false,"properties":{
+                "a":{"type":"keyword","copy_to":"target"},
+                "in":{"properties":{"b":{"type":"keyword","copy_to":["target"]}}}}},
+              "s":{"enabled":"false","properties":{"c":{"type":"keyword","copy_to":"target"}}},
+              "on":{"enabled":true,"properties":{"d":{"type":"keyword","copy_to":"target"}}},
+              "e":{"type":"keyword","copy_to":"other"},
+              "target":{"type":"keyword"},"other":{"type":"keyword"}}}""");
+        assertEquals(Map.of("on.d", List.of("target"), "e", List.of("other")), m.copies());
+        assertEquals(Set.of("target", "other"), m.copyTargets());
+    }
+
+    /**
+     * A mapping update that declares a field again without one of the targets its copy_to
+     * named is refused when no field copies into that target any longer: the target's column
+     * keeps the values copied before. One that keeps every target, adds one, leaves the field
+     * out, or drops a target another field still copies into is served.
+     */
+    public void testAMappingUpdateThatDropsACopyIsRefused() {
+        Mapping m = Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["t","u"]},"b":{"type":"keyword","copy_to":"t"},"t":{"type":"keyword"},"u":{"type":"keyword"}}}""");
+        String dropped = m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"t"}}}"""));
+        assertNotNull(dropped);
+        assertTrue(dropped, dropped.contains("drops [u] from the copy_to of field [a], the last field that copies into it, is not served"));
+        // b drops t, but a still copies into it: t stays a target.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"}}}""")));
+        // Both drop t in one update: it loses its last source.
+        assertNotNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"u"},"b":{"type":"keyword"}}}""")));
+        // b drops t while a new field c copies into it.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"},"c":{"type":"keyword","copy_to":"t"}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["u","t","v"]}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"c":{"type":"keyword"}}}""")));
+    }
+
+    /** A mapping with enabled: false at its root copies nothing. */
+    public void testACopyUnderADisabledRootCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"_doc":{"enabled":false,"properties":{"a":{"type":"keyword","copy_to":"target"}}}}""");
+        assertTrue(m.copies().isEmpty());
+    }
+
+    /**
      * A wildcard multi-field reads its field's value whole, as a keyword one; one with a
      * normalizer, and a keyword or wildcard field with one, are normalized, not read as written.
      */
