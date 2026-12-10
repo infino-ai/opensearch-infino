@@ -9,12 +9,15 @@ import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.ProcessClusterEventTimeoutException;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
@@ -37,6 +40,11 @@ public class InfinoCreatedIndexBulkTests extends OpenSearchTestCase {
 
     private static final String NEW = "logs";
     private static final String PLAIN = "plain";
+    /** A name by date math: the index of today's date, as a daily log index is named. */
+    private static final String DAILY = "<logs-{now/d}>";
+    /** A name by date math of an alias, whose write index is {@link #BACKING}. */
+    private static final String DAILY_ALIAS = "<logs-alias-{now/d}>";
+    private static final String BACKING = "logs-backing";
     /** How long a test waits for a step that should take moments. */
     private static final long WAIT_SECONDS = 10;
     /** A bulk timeout no test reaches. */
@@ -46,18 +54,20 @@ public class InfinoCreatedIndexBulkTests extends OpenSearchTestCase {
 
     private ThreadPool threadPool;
     private ClusterService clusters;
+    private IndexNameExpressionResolver resolver;
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
         threadPool = new TestThreadPool(getTestName());
         clusters = ClusterServiceUtils.createClusterService(threadPool);
-        InfinoServices.bind(clusters, threadPool);
+        resolver = new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY));
+        InfinoServices.bind(clusters, threadPool, resolver);
     }
 
     @Override
     public void tearDown() throws Exception {
-        InfinoServices.bind(null, null);
+        InfinoServices.bind(null, null, null);
         clusters.close();
         terminate(threadPool);
         super.tearDown();
@@ -197,6 +207,34 @@ public class InfinoCreatedIndexBulkTests extends OpenSearchTestCase {
         outcome.serve(bulk, clusters, List.of(PLAIN), new BulkItemResponse[2]);
         assertEquals(1, outcome.stock.get());
         assertFalse(outcome.served.isDone());
+    }
+
+    /**
+     * A bulk that names a new proxy index by date math is served from the
+     * table of the index the name resolves to. Before, the name was looked
+     * up as it came, no proxy index had it, and the stock bulk wrote the
+     * index's shard, where no read looks, and acknowledged the documents.
+     */
+    public void testADateMathNameIsServedFromTheIndexItResolvesTo() throws Exception {
+        String today = resolver.resolveDateMathExpression(DAILY);
+        holding(index(today, true));
+        BulkRequest bulk = bulk(LONG, DAILY, DAILY);
+        Outcome outcome = new Outcome();
+        outcome.serve(bulk, clusters, List.of(DAILY), new BulkItemResponse[2]);
+        assertEquals("the stock bulk would write the proxy index's shard", 0, outcome.stock.get());
+        Map<String, IndexMetadata> infino = outcome.served.get(WAIT_SECONDS, TimeUnit.SECONDS);
+        assertEquals(List.of(today), List.copyOf(infino.keySet()));
+    }
+
+    /** An alias named by date math writes to its write index, as the stock bulk resolves it. */
+    public void testADateMathAliasResolvesToItsWriteIndex() {
+        String alias = resolver.resolveDateMathExpression(DAILY_ALIAS);
+        IndexMetadata backing = IndexMetadata.builder(index(BACKING, true))
+            .putAlias(AliasMetadata.builder(alias).writeIndex(true).build())
+            .build();
+        holding(backing);
+        BulkRequest bulk = bulk(LONG, DAILY_ALIAS, "<bad-{now/d>");
+        assertEquals(List.of(BACKING, "<bad-{now/d>"), InfinoBulkActionFilter.concreteIndices(clusters.state(), bulk));
     }
 
     /** Only names an unanswered item writes to, and that the state does not hold, are waited for. */

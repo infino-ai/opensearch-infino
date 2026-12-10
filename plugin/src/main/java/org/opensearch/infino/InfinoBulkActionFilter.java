@@ -1354,7 +1354,13 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      */
     static boolean infinoBound(ClusterService clusters, BulkRequest bulk) {
         ClusterState state = clusters.state();
-        Set<String> missing = new HashSet<>(missingIndices(clusters, bulk));
+        IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
+        // By the index each names, as concreteIndices gives it: a template matches the
+        // resolved name, as index creation resolves date math before it looks one up.
+        Set<String> missing = new HashSet<>();
+        for (String name : missingIndices(clusters, bulk)) {
+            missing.add(dateMathResolved(resolver, name));
+        }
         for (String name : concreteIndices(state, bulk)) {
             IndexMetadata md = name == null ? null : state.metadata().index(name);
             boolean served = md != null ? InfinoPlugin.inProxyMode(md.getSettings()) : missing.contains(name) && createdInProxyMode(clusters, name);
@@ -1477,17 +1483,19 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * The concrete index each item writes to, by slot: the name it gives, or
-     * for an alias or a data stream its write index, as the stock path
-     * resolves it. A name that resolves to no single write index keeps its
-     * name, so the stock path reports it; so does a write stock refuses on
-     * a data stream (any op but {@code create}, or a custom routing).
+     * The concrete index each item writes to, by slot: the name it gives,
+     * its date math resolved ({@link #dateMathResolved}), or for an alias or
+     * a data stream its write index, as the stock path resolves it. A name
+     * that resolves to no single write index keeps its name, so the stock
+     * path reports it; so does a write stock refuses on a data stream (any
+     * op but {@code create}, or a custom routing).
      */
     static List<String> concreteIndices(ClusterState state, BulkRequest bulk) {
         IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
         List<String> out = new ArrayList<>(bulk.requests().size());
         for (DocWriteRequest<?> item : bulk.requests()) {
-            String name = item.index();
+            // As the stock bulk: date math first, then the alias or data stream it names.
+            String name = dateMathResolved(resolver, item.index());
             boolean appendToStream = item.opType() == DocWriteRequest.OpType.CREATE
                 && item.routing() == null
                 && state.metadata().dataStreams().containsKey(name);
@@ -1501,6 +1509,24 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             out.add(name);
         }
         return out;
+    }
+
+    /**
+     * {@code name} with its date math resolved (as {@code <logs-{now/d}>}
+     * names {@code logs-2026.12.10}), as the stock bulk resolves it before it
+     * looks up the index, alias or data stream; a name without date math is
+     * itself. Left as it came when there is no {@code resolver} or its date
+     * math does not parse, which the stock bulk reports.
+     */
+    static String dateMathResolved(IndexNameExpressionResolver resolver, String name) {
+        if (resolver == null || name == null) {
+            return name;
+        }
+        try {
+            return resolver.resolveDateMathExpression(name);
+        } catch (RuntimeException e) {
+            return name;
+        }
     }
 
     /**
