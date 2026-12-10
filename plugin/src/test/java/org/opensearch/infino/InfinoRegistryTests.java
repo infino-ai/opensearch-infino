@@ -109,6 +109,27 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         assertTrue(InfinoPlugin.INFINO_REBUILT.get(request.settings()));
     }
 
+    /**
+     * A row that names no mode, which only a loader outside the plugin
+     * writes, comes back in proxy mode, its layout of one table per index,
+     * on any node, and is not marked rebuilt: proxy mode keeps no Lucene
+     * skeleton to rebuild.
+     */
+    public void testARowNamingNoModeComesBackInProxyModeNotRebuilt() {
+        IndexScopedSettings known = new IndexScopedSettings(
+            Settings.EMPTY,
+            Sets.union(IndexScopedSettings.BUILT_IN_INDEX_SETTINGS, Set.of(InfinoPlugin.INFINO_ENABLED, InfinoPlugin.INFINO_MODE, InfinoPlugin.INFINO_REBUILT))
+        );
+        Map<String, Object> row = Map.of("settings", Map.of("index.number_of_shards", "1", "index.infino.enabled", "true"));
+        CreateIndexRequest request = InfinoRegistry.requestOf("logs", row, known, new ArrayList<>());
+        assertEquals(InfinoPlugin.MODE_PROXY, request.settings().get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inProxyMode(request.settings()));
+        assertFalse(InfinoPlugin.INFINO_REBUILT.get(request.settings()));
+        // A row of an index Infino does not back gets no mode.
+        Map<String, Object> stock = Map.of("settings", Map.of("index.number_of_shards", "1"));
+        assertNull(InfinoRegistry.requestOf("stock", stock, known, new ArrayList<>()).settings().get(InfinoPlugin.INFINO_MODE.getKey()));
+    }
+
     public void testOfTwoRowsUnderOneIdEveryReadTakesTheSameOne() {
         String older = "{\"name\":\"logs\",\"version\":3}";
         String newer = "{\"name\":\"logs\",\"version\":5}";
