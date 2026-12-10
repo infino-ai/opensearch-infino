@@ -209,12 +209,6 @@ final class InfinoQueryTranslator {
      * every matching id before the outer query starts nor joins on them.
      */
     private static final String TEXT_PREDICATE = "text_match(";
-    /**
-     * What {@link #wordsAtLeast} answers when the count asks for every word:
-     * the same hits and scores as operator AND, which the engine reads from
-     * the token index in one search.
-     */
-    private static final String EVERY_WORD = "every word";
     /** How every id subquery over the token index reads it ({@link #TEXT_SUBQUERY}, {@link #idsOf}). */
     private static final String TOKEN_LOOKUP = " FROM token_match(";
     /** {@link #groupKey} tag of clauses that are one term on one field each, read as one IN list. */
@@ -232,8 +226,20 @@ final class InfinoQueryTranslator {
      */
     static final int NESTED_CANDIDATES_MAX = Integer.getInteger("infino.nested.candidates.max", 10_000);
 
-    /** One full-text clause on a text-indexed column. */
-    record TextClause(String column, String query, String mode) {}
+    /**
+     * One full-text clause on a text-indexed column. With {@code atLeast} above 1, a row must hold that many of
+     * {@code query}'s words under mode {@code or}, a repeated word counted each time, as minimum_should_match counts.
+     */
+    record TextClause(String column, String query, String mode, int atLeast) {
+        TextClause(String column, String query, String mode) {
+            this(column, query, mode, 0);
+        }
+
+        /** The engine's mode argument, then the count of words a row must hold when the clause counts them. */
+        String modeArgs() {
+            return literal(mode) + (atLeast > 1 ? ", " + atLeast : "");
+        }
+    }
 
     /**
      * The rows of a date column from {@code fromMillis}, inclusive, to
@@ -494,7 +500,7 @@ final class InfinoQueryTranslator {
                 + ", "
                 + literal(principal.query())
                 + ", "
-                + literal(principal.mode())
+                + principal.modeArgs()
                 + ")";
         }
 
@@ -502,10 +508,10 @@ final class InfinoQueryTranslator {
          * The principal clause as a predicate on the table's rows, for a page
          * that needs no score: {@code text_match} on its column when it is plain
          * words ({@link #plainQuery}), null when there is none or it needs the
-         * token index (a phrase, a required or an excluded word).
+         * token index (a phrase, a required or an excluded word, a count of words).
          */
         String principalPredicate() {
-            return principal == null || !plainQuery(principal.query()) ? null : textPredicate(table, principal);
+            return principal == null || !plainQuery(principal.query()) || principal.atLeast() > 1 ? null : textPredicate(table, principal);
         }
 
         /** The ranked relation for hits: BM25 over the ranked principal clause ({@link #ranked}), {@code k} candidates. */
@@ -524,7 +530,7 @@ final class InfinoQueryTranslator {
                 + ", "
                 + k
                 + ", "
-                + literal(text.mode())
+                + text.modeArgs()
                 + ")";
         }
 
@@ -560,15 +566,16 @@ final class InfinoQueryTranslator {
 
     /**
      * The predicate a text clause other than the ranked one is: the engine's
-     * {@code text_match} on the column for plain words ({@link #plainQuery}),
-     * otherwise the ids its token match holds, as a subquery over the token
-     * index of {@code table}.
+     * {@code text_match} on the column for plain words ({@link #plainQuery})
+     * it does not count, otherwise the ids its token match holds, as a
+     * subquery over the token index of {@code table}.
      */
     private static String textPredicate(String table, TextClause text) {
-        if (plainQuery(text.query())) {
+        // The scan's predicate takes no count of words; the token index's match does.
+        if (plainQuery(text.query()) && text.atLeast() <= 1) {
             return TEXT_PREDICATE + quoteIdent(text.column()) + ", " + literal(text.query()) + ", " + literal(text.mode()) + ")";
         }
-        return TEXT_SUBQUERY + literal(table) + ", " + literal(text.column()) + ", " + literal(text.query()) + ", " + literal(text.mode()) + "))";
+        return TEXT_SUBQUERY + literal(table) + ", " + literal(text.column()) + ", " + literal(text.query()) + ", " + text.modeArgs() + "))";
     }
 
     private final Map<String, Column> cols;
@@ -2365,11 +2372,8 @@ final class InfinoQueryTranslator {
             unfuzzy("match", m.fieldName(), m.fuzziness());
             refuseOwnAnalyzer(m.fieldName(), m.analyzer());
             String value = String.valueOf(m.value());
-            String atLeast = wordsAtLeast(List.of(m.fieldName()), value, m.operator(), m.minimumShouldMatch(), m.analyzer());
-            if (EVERY_WORD.equals(atLeast)) {
-                return text(m.fieldName(), value, Operator.AND, positive);
-            }
-            return withWordsAtLeast(text(m.fieldName(), value, m.operator(), positive), atLeast);
+            WordCount count = countedWords(List.of(m.fieldName()), value, m.operator(), m.minimumShouldMatch(), m.analyzer());
+            return text(m.fieldName(), value, count.op(), count.atLeast(), positive, false);
         }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
             refuseOwnAnalyzer(mp.fieldName(), mp.analyzer());
@@ -2411,18 +2415,10 @@ final class InfinoQueryTranslator {
             try {
                 String value = String.valueOf(mm.value());
                 // A phrase is one clause to stock, so minimum_should_match has nothing to count.
-                String atLeast = asPhrase ? null : wordsAtLeast(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
-                Operator op = mm.operator();
-                if (EVERY_WORD.equals(atLeast)) {
-                    op = Operator.AND;
-                    atLeast = null;
-                }
-                String matched = withWordsAtLeast(textOnFields(searched, value, op, positive, asPhrase, true), atLeast);
-                if (onFields != null && atLeast != null) {
-                    // The count only narrows the hits: each one left scores as it would without it.
-                    onFields = new ValueRanking(onFields.text(), onFields.values(), onFields.columns(), matched, onFields.best());
-                }
-                return matched;
+                WordCount count = asPhrase
+                    ? new WordCount(mm.operator(), 0)
+                    : countedWords(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
+                return textOnFields(searched, value, count.op(), count.atLeast(), positive, asPhrase, true, false);
             } finally {
                 lenient = was;
             }
@@ -2835,39 +2831,42 @@ final class InfinoQueryTranslator {
             + ")";
     }
 
+    /** The operator a match searches its words under, and how many a row must hold on one text column (0: no count). */
+    record WordCount(Operator op, int atLeast) {}
+
     /**
-     * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
-     * field, as stock counts per field when the query has two or more words, or matching a field read whole, one
-     * term the count leaves alone. Null when the count changes nothing, {@link #EVERY_WORD} when it asks for every
-     * word; refused where the table may count otherwise than stock.
+     * How a match with minimum_should_match {@code spec} searches {@code value}'s standard-analyzed words on
+     * {@code fields}, as stock counts them on each field when the query has two or more: under {@code op} with no
+     * count when the count changes nothing, under operator and when it asks for every word, otherwise under
+     * operator or with the count. A field read whole is one term the count leaves alone. Refused where the table
+     * may count otherwise than stock.
      */
-    private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
+    private WordCount countedWords(List<String> fields, String value, Operator op, String spec, String analyzer) {
+        WordCount plain = new WordCount(op, 0);
         if (spec == null) {
-            return null;
+            return plain;
         }
         String asked = "[infino] minimum_should_match [" + spec + "] on [" + value + "]";
-        List<String> text = new ArrayList<>();
-        List<String> whole = new ArrayList<>();
+        boolean text = false;
         for (String f : fields) {
             Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (c != null && c.fts()) {
                 if (pattern(c)) {
                     throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's pattern analyzer splits words otherwise");
                 }
-                text.add(f);
-            } else if (c != null || InfinoIndexField.NAME.equals(f)) {
-                whole.add(f);
+                text = true;
             }
         }
         List<String> words = standardWords(value);
-        if (text.isEmpty() || words.size() <= 1) {
-            return null;
+        if (!text || words.size() <= 1) {
+            return plain;
         }
         if (analyzer != null && !STANDARD_ANALYZER.equals(analyzer)) {
             throw new IllegalArgumentException(asked + " with analyzer [" + analyzer + "] is not served");
         }
         int required;
         if (op == Operator.AND) {
+            // Operator and leaves no optional word, so any count above 0 is one no row reaches.
             required = countedShouldMatch(0, spec) > 0 ? Integer.MAX_VALUE : 0;
         } else {
             for (String w : words) {
@@ -2878,34 +2877,10 @@ final class InfinoQueryTranslator {
             required = countedShouldMatch(words.size(), spec);
         }
         if (required <= 1) {
-            return null;
+            return plain;
         }
-        if (required == words.size()) {
-            return EVERY_WORD;
-        }
-        List<String> perField = new ArrayList<>();
-        if (!whole.isEmpty()) {
-            perField.add(textOnFields(whole, value, op, false, false, true));
-        }
-        if (required <= words.size()) {
-            for (String f : text) {
-                List<String> each = new ArrayList<>();
-                for (String w : words) {
-                    each.add(text(f, w, Operator.OR, false));
-                }
-                perField.add(atLeast(each, required));
-            }
-        }
-        perField.removeIf(NONE::equals);
-        return perField.isEmpty() ? NONE : "(" + String.join(" OR ", perField) + ")";
-    }
-
-    /** {@code matched} narrowed to {@code atLeast} ({@link #wordsAtLeast}), when that is not null. */
-    private static String withWordsAtLeast(String matched, String atLeast) {
-        if (matched == null || atLeast == null) {
-            return matched;
-        }
-        return NONE.equals(atLeast) ? NONE : "(" + matched + " AND " + atLeast + ")";
+        // Every word is operator and: the same rows and scores, read as one search of all of them.
+        return required == words.size() ? new WordCount(Operator.AND, 0) : new WordCount(Operator.OR, required);
     }
 
     /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
@@ -3620,6 +3595,11 @@ final class InfinoQueryTranslator {
      * value as given, which is what a phrase over a keyword means.
      */
     private String text(String field, String value, Operator op, boolean positive, boolean asPhrase) {
+        return text(field, value, op, 0, positive, asPhrase);
+    }
+
+    /** As {@link #text(String, String, Operator, boolean, boolean)}, a text column's rows holding {@code atLeast} of the words when above 1. */
+    private String text(String field, String value, Operator op, int atLeast, boolean positive, boolean asPhrase) {
         Column c = column(field);
         if (c == null) {
             return NONE;
@@ -3629,7 +3609,7 @@ final class InfinoQueryTranslator {
             return equality(field, value);
         }
         String query = asPhrase ? phrase(value) : plainTerms(value);
-        return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
+        return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", atLeast, positive);
     }
 
     /**
@@ -3707,13 +3687,18 @@ final class InfinoQueryTranslator {
     private String atomMode = "and";
 
     private String textClause(String column, String query, String mode, boolean positive) {
+        return textClause(column, query, mode, 0, positive);
+    }
+
+    /** As {@link #textClause(String, String, String, boolean)}, the rows holding {@code atLeast} of the words when above 1. */
+    private String textClause(String column, String query, String mode, int atLeast, boolean positive) {
         if (columnValuesOnly) {
             throw new IllegalArgumentException(
                 "[infino] a knn filter matching text on [" + column + "] (" + query + ") is not served: the engine narrows its vector search by column values, and a text match is a search of its own"
             );
         }
         String inOneValue = phraseInOneValue(column, query);
-        String clause = textClauseOverValues(column, query, mode, positive);
+        String clause = textClauseOverValues(column, query, mode, atLeast, positive);
         return inOneValue == null ? clause : "(" + clause + " AND " + inOneValue + ")";
     }
 
@@ -3841,13 +3826,13 @@ final class InfinoQueryTranslator {
     }
 
     /** {@link #textClause}, as the text index alone reads it: over all of a document's values as one run of words. */
-    private String textClauseOverValues(String column, String query, String mode, boolean positive) {
+    private String textClauseOverValues(String column, String query, String mode, int atLeast, boolean positive) {
         // A clause in filter context scores nothing: it may still be the
         // principal the rows are read through, unranked, unless another text
         // clause scores the hits.
         boolean scores = filtering == 0;
         if (positive && principal == null && (scores || !filterTextIsPredicate)) {
-            principal = new TextClause(column, query, mode);
+            principal = new TextClause(column, query, mode, atLeast);
             principalRanks = scores;
             return ALL;
         }
@@ -3863,7 +3848,7 @@ final class InfinoQueryTranslator {
             principal = new TextClause(column, principal.query() + " " + query, mode);
             return ALL;
         }
-        return textPredicate(table, new TextClause(column, query, mode));
+        return textPredicate(table, new TextClause(column, query, mode, atLeast));
     }
 
     /**
@@ -4134,6 +4119,23 @@ final class InfinoQueryTranslator {
      * built itself (a query string's clauses with their sigils), sent as it is.
      */
     private String textOnFields(List<String> fields, String value, Operator op, boolean positive, boolean asPhrase, boolean exactToo, boolean composed) {
+        return textOnFields(fields, value, op, 0, positive, asPhrase, exactToo, composed);
+    }
+
+    /**
+     * As {@link #textOnFields(List, String, Operator, boolean, boolean, boolean, boolean)}; with {@code atLeast}
+     * above 1, a text column matches where it holds that many of the words, each column counted on its own.
+     */
+    private String textOnFields(
+        List<String> fields,
+        String value,
+        Operator op,
+        int atLeast,
+        boolean positive,
+        boolean asPhrase,
+        boolean exactToo,
+        boolean composed
+    ) {
         onFields = null;
         List<String> indexed = new ArrayList<>();
         List<String> exact = new ArrayList<>();
@@ -4184,16 +4186,16 @@ final class InfinoQueryTranslator {
             }
         }
         if (indexed.size() == 1 && exact.isEmpty()) {
-            return textClause(indexed.get(0), query, mode, positive);
+            return textClause(indexed.get(0), query, mode, atLeast, positive);
         }
         List<String> or = new ArrayList<>(exact);
         for (String column : indexed) {
-            or.add(textClause(column, query, mode, false));
+            or.add(textClause(column, query, mode, atLeast, false));
         }
         String p = or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")";
         if (indexed.size() == 1 && !exact.isEmpty() && positive && filtering == 0 && !composed) {
             // One text column beside value columns: it may rank, the values a bonus (see valueRanking).
-            onFields = new ValueRanking(new TextClause(indexed.get(0), query, mode), List.copyOf(exact), List.copyOf(exactColumns), p, true);
+            onFields = new ValueRanking(new TextClause(indexed.get(0), query, mode, atLeast), List.copyOf(exact), List.copyOf(exactColumns), p, true);
         }
         return p;
     }
