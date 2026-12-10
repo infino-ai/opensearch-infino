@@ -15,6 +15,8 @@ crate-type = ["cdylib", "rlib"]
 # node whose account is set up holds no table data of its own.
 # `graph-index` serves the graph walks (`graph_walk`, `graph_rank`) to SQL and
 # builds an edge table's adjacency index on optimize.
+# `metering` serves a table's size on storage (`table_storage_bytes`), which
+# `_stats` reports as an Infino index's store size.
 # Pinned exactly: 0.11.31 is the first release with the `text_match` SQL
 # function that the query translation turns text clauses into; 0.11.32 reads a
 # filtered `ORDER BY col NULLS LAST, _id LIMIT k` in the column's index order
@@ -27,10 +29,12 @@ crate-type = ["cdylib", "rlib"]
 # GROUP BY and DISTINCT on a keyword column from its term index; 0.13.1 stops a
 # value count carried between snapshots from holding every superseded summaries
 # section, which grew a node's native memory with each commit; 0.13.2 adds
-# the `pattern` analyzer, Lucene's default pattern analyzer. Since 0.11.26
+# the `pattern` analyzer, Lucene's default pattern analyzer; 0.13.3 has the
+# allocator return freed memory to the system before a compaction sizes its
+# merges. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { version = "=0.13.2", features = ["remote", "graph-index"] }
+infino = { version = "=0.13.5", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"
@@ -46,7 +50,8 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # thread it did not create makes its first call into this library; 2.x serves
 # those threads and is as fast here. Cargo builds the binding once with the
 # union of every dependent's features, so naming it here moves the engine's too.
-libmimalloc-sys = { version = "0.1", features = ["v2"] }
+# `extended` gives the option calls the bridge sets its purge delay with.
+libmimalloc-sys = { version = "0.1", features = ["v2", "extended"] }
 
 # The engine's own release profile: thin LTO across the engine and its
 # dependencies, one codegen unit. A dependency's profile does not apply to

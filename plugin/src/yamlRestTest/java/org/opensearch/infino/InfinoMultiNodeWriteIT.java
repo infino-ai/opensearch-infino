@@ -77,6 +77,8 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final int RETRIES = 20;
     /** How many times the moving-primary test moves the primary to the other node. */
     private static final int MOVES = 4;
+    /** Fewer bytes than the stats test's table takes, and more than a proxy-mode shard's own Lucene store. */
+    private static final long TABLE_BYTES_AT_LEAST = 1000;
     /** The timeout given to a write whose shard has no active primary. */
     private static final String UNASSIGNED_TIMEOUT = "1s";
     /** How soon such a write is answered at most: well inside the default timeout of a minute. */
@@ -815,6 +817,39 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
         search.setJsonEntity("{\"size\":0,\"track_total_hits\":true}");
         Map<String, Object> hits = (Map<String, Object>) on(node, search).get("hits");
         return ((Number) ((Map<String, Object>) hits.get("total")).get("value")).longValue();
+    }
+
+    /**
+     * A table is counted on the primary alone: the replica on the other node
+     * reads the same table, so the total store exceeds the primaries' only by
+     * the replica's own Lucene store, about 200 bytes in proxy mode.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAReplicaDoesNotCountItsTableAgain() throws IOException {
+        String index = "multi_stats";
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity("{\"settings\":{\"index.infino.mode\":\"proxy\",\"number_of_shards\":1,\"number_of_replicas\":1}}");
+        client().performRequest(create);
+        Request health = new Request("GET", "/_cluster/health/" + index);
+        health.addParameter("wait_for_status", "green");
+        client().performRequest(health);
+        for (int i = 0; i < ALTERNATING_WRITES; i++) {
+            Request put = new Request("PUT", "/" + index + "/_doc/d" + i);
+            put.addParameter("refresh", "true");
+            put.setJsonEntity("{\"body\":\"a document long enough to give its table some bytes " + i + "\"}");
+            on(i % NODES, put);
+        }
+        Map<String, Object> stats = (Map<String, Object>) ((Map<String, Object>) on(0, new Request("GET", "/" + index + "/_stats/store")).get("indices")).get(index);
+        long primaries = storeBytes(stats, "primaries");
+        long total = storeBytes(stats, "total");
+        assertTrue("the primary counts its table: " + stats, primaries > TABLE_BYTES_AT_LEAST);
+        assertTrue("the replica adds its Lucene store alone: " + stats, total - primaries < TABLE_BYTES_AT_LEAST);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long storeBytes(Map<String, Object> stats, String copies) {
+        Map<String, Object> store = (Map<String, Object>) ((Map<String, Object>) stats.get(copies)).get("store");
+        return ((Number) store.get("size_in_bytes")).longValue();
     }
 
     private void createIndex(String index) throws IOException {

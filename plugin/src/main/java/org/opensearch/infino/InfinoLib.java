@@ -58,6 +58,12 @@ public interface InfinoLib extends Library {
      */
     Pointer infino_check_doc(Pointer h, String name, String source, String ignored);
 
+    /**
+     * {@link #infino_check_doc}, and also whether the engine could never write the document alone within the node's
+     * memory budget. Only for a client's write before it is acknowledged.
+     */
+    Pointer infino_check_doc_fits(Pointer h, String name, String source, String ignored);
+
     Pointer infino_index_batch(Pointer h, String name, String[] osids, String[] sources, int count);
 
     /** One buffer of ids and sources with their end offsets: three native arrays instead of one allocation per string. */
@@ -127,8 +133,9 @@ public interface InfinoLib extends Library {
     /**
      * Tombstone every row under one of {@code osids}: 0, or a negative code,
      * -3 when the hosted service turned the delete away for the account's
-     * request rate, -4 when it could not be reached or did not answer, and
-     * -5 when another node has taken over the table's writes
+     * request rate, -4 when it could not be reached or did not answer, -5
+     * when the engine had no room for it in the node's memory budget, and
+     * -6 when another node has taken over the table's writes
      * (see {@link InfinoNative#deleteFailed}).
      */
     int infino_delete_osids(Pointer h, String name, String[] osids, int count);
@@ -191,6 +198,16 @@ public interface InfinoLib extends Library {
     /** Close the connection the latest reads go through, held or not, so the next opens it afresh without the table handles it held. */
     void infino_forget_latest(Pointer h);
 
+    /** Keep at most {@code bytes} in each table's disk cache on the connections opened from here on (0 for 90% of the cache's disk). */
+    void infino_set_cache_budget_bytes(long bytes);
+
+    /**
+     * Hold the node's connection, opened from here on, to {@code bytes} of memory (0 to measure only): what its writes
+     * and searches hold at once, past 90% of which a call is refused as over budget. The connection the latest reads
+     * go through takes none.
+     */
+    void infino_set_memory_budget_bytes(long bytes);
+
     /** For tests: open the connections from here on under a read staleness window of {@code ms} milliseconds (0 for the engine's default). */
     void infino_set_read_staleness_ms(long ms);
 
@@ -207,6 +224,12 @@ public interface InfinoLib extends Library {
     Pointer infino_count(Pointer h, String name, String column, String query, String mode);
 
     Pointer infino_count_where(Pointer h, String name, String predicatesJson);
+
+    Pointer infino_count_intervals(Pointer h, String name, String column, String intervalsJson);
+
+    Pointer infino_count_from_index(Pointer h, String name, String predicate);
+
+    Pointer infino_storage_bytes(Pointer h, String name);
 
     Pointer infino_value_counts(Pointer h, String name, String column, int maxRows);
 

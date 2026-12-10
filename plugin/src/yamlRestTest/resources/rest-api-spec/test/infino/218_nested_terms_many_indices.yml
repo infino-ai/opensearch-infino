@@ -1,0 +1,785 @@
+# Terms nested seven deep, size 2, each level with two cardinality
+# sub-aggregations, over five indices whose values differ, as an
+# application's hierarchy view sends it: on a stock index, in proxy mode and
+# in default mode the same buckets and counts. Every level is restricted to
+# the buckets its parents kept, and over several indices each level keeps
+# more of them, so the restriction must not grow with them into a
+# statement the table refuses.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: nc_luc_0
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_luc_1
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_luc_2
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_luc_3
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_luc_4
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_px_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_px_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_px_2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_px_3
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_px_4
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_def_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_def_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_def_2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_def_3
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nc_def_4
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a0", b: "b0", c: "c0", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a1", b: "b0", c: "c0", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a2", b: "b1", c: "c0", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a3", b: "b1", c: "c0", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a4", b: "b2", c: "c1", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a5", b: "b2", c: "c1", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a6", b: "b3", c: "c1", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a7", b: "b3", c: "c1", d: "d0", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a8", b: "b4", c: "c2", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a0", b: "b4", c: "c2", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a1", b: "b5", c: "c2", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a2", b: "b5", c: "c2", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a3", b: "b6", c: "c3", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a4", b: "b6", c: "c3", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a5", b: "b7", c: "c3", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a6", b: "b7", c: "c3", d: "d1", e: "e0", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a7", b: "b8", c: "c4", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a8", b: "b8", c: "c4", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a0", b: "b0", c: "c4", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a1", b: "b0", c: "c4", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a2", b: "b1", c: "c5", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a3", b: "b1", c: "c5", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a4", b: "b2", c: "c5", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a5", b: "b2", c: "c5", d: "d2", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a6", b: "b3", c: "c6", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a7", b: "b3", c: "c6", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a8", b: "b4", c: "c6", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a0", b: "b4", c: "c6", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a1", b: "b5", c: "c7", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a2", b: "b5", c: "c7", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a3", b: "b6", c: "c7", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a4", b: "b6", c: "c7", d: "d3", e: "e1", f: "f0", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a5", b: "b7", c: "c8", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a6", b: "b7", c: "c8", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a7", b: "b8", c: "c8", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a8", b: "b8", c: "c8", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a0", b: "b0", c: "c0", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a1", b: "b0", c: "c0", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a2", b: "b1", c: "c0", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_0 } }
+          - { a: "a3", b: "b1", c: "c0", d: "d4", e: "e2", f: "f1", g: "g0" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a7", b: "b7", c: "c7", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a8", b: "b7", c: "c7", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a0", b: "b8", c: "c7", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a1", b: "b8", c: "c7", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a2", b: "b0", c: "c8", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a3", b: "b0", c: "c8", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a4", b: "b1", c: "c8", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a5", b: "b1", c: "c8", d: "d7", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a6", b: "b2", c: "c0", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a7", b: "b2", c: "c0", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a8", b: "b3", c: "c0", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a0", b: "b3", c: "c0", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a1", b: "b4", c: "c1", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a2", b: "b4", c: "c1", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a3", b: "b5", c: "c1", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a4", b: "b5", c: "c1", d: "d8", e: "e7", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a5", b: "b6", c: "c2", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a6", b: "b6", c: "c2", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a7", b: "b7", c: "c2", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a8", b: "b7", c: "c2", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a0", b: "b8", c: "c3", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a1", b: "b8", c: "c3", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a2", b: "b0", c: "c3", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a3", b: "b0", c: "c3", d: "d0", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a4", b: "b1", c: "c4", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a5", b: "b1", c: "c4", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a6", b: "b2", c: "c4", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a7", b: "b2", c: "c4", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a8", b: "b3", c: "c5", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a0", b: "b3", c: "c5", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a1", b: "b4", c: "c5", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a2", b: "b4", c: "c5", d: "d1", e: "e8", f: "f7", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a3", b: "b5", c: "c6", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a4", b: "b5", c: "c6", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a5", b: "b6", c: "c6", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a6", b: "b6", c: "c6", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a7", b: "b7", c: "c7", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a8", b: "b7", c: "c7", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a0", b: "b8", c: "c7", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_1 } }
+          - { a: "a1", b: "b8", c: "c7", d: "d2", e: "e0", f: "f8", g: "g7" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a5", b: "b5", c: "c5", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a6", b: "b5", c: "c5", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a7", b: "b6", c: "c5", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a8", b: "b6", c: "c5", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a0", b: "b7", c: "c6", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a1", b: "b7", c: "c6", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a2", b: "b8", c: "c6", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a3", b: "b8", c: "c6", d: "d5", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a4", b: "b0", c: "c7", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a5", b: "b0", c: "c7", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a6", b: "b1", c: "c7", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a7", b: "b1", c: "c7", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a8", b: "b2", c: "c8", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a0", b: "b2", c: "c8", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a1", b: "b3", c: "c8", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a2", b: "b3", c: "c8", d: "d6", e: "e5", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a3", b: "b4", c: "c0", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a4", b: "b4", c: "c0", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a5", b: "b5", c: "c0", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a6", b: "b5", c: "c0", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a7", b: "b6", c: "c1", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a8", b: "b6", c: "c1", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a0", b: "b7", c: "c1", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a1", b: "b7", c: "c1", d: "d7", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a2", b: "b8", c: "c2", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a3", b: "b8", c: "c2", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a4", b: "b0", c: "c2", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a5", b: "b0", c: "c2", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a6", b: "b1", c: "c3", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a7", b: "b1", c: "c3", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a8", b: "b2", c: "c3", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a0", b: "b2", c: "c3", d: "d8", e: "e6", f: "f5", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a1", b: "b3", c: "c4", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a2", b: "b3", c: "c4", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a3", b: "b4", c: "c4", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a4", b: "b4", c: "c4", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a5", b: "b5", c: "c5", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a6", b: "b5", c: "c5", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a7", b: "b6", c: "c5", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_2 } }
+          - { a: "a8", b: "b6", c: "c5", d: "d0", e: "e7", f: "f6", g: "g5" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a3", b: "b3", c: "c3", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a4", b: "b3", c: "c3", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a5", b: "b4", c: "c3", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a6", b: "b4", c: "c3", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a7", b: "b5", c: "c4", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a8", b: "b5", c: "c4", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a0", b: "b6", c: "c4", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a1", b: "b6", c: "c4", d: "d3", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a2", b: "b7", c: "c5", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a3", b: "b7", c: "c5", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a4", b: "b8", c: "c5", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a5", b: "b8", c: "c5", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a6", b: "b0", c: "c6", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a7", b: "b0", c: "c6", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a8", b: "b1", c: "c6", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a0", b: "b1", c: "c6", d: "d4", e: "e3", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a1", b: "b2", c: "c7", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a2", b: "b2", c: "c7", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a3", b: "b3", c: "c7", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a4", b: "b3", c: "c7", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a5", b: "b4", c: "c8", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a6", b: "b4", c: "c8", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a7", b: "b5", c: "c8", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a8", b: "b5", c: "c8", d: "d5", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a0", b: "b6", c: "c0", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a1", b: "b6", c: "c0", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a2", b: "b7", c: "c0", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a3", b: "b7", c: "c0", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a4", b: "b8", c: "c1", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a5", b: "b8", c: "c1", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a6", b: "b0", c: "c1", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a7", b: "b0", c: "c1", d: "d6", e: "e4", f: "f3", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a8", b: "b1", c: "c2", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a0", b: "b1", c: "c2", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a1", b: "b2", c: "c2", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a2", b: "b2", c: "c2", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a3", b: "b3", c: "c3", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a4", b: "b3", c: "c3", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a5", b: "b4", c: "c3", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_3 } }
+          - { a: "a6", b: "b4", c: "c3", d: "d7", e: "e5", f: "f4", g: "g3" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a1", b: "b1", c: "c1", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a2", b: "b1", c: "c1", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a3", b: "b2", c: "c1", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a4", b: "b2", c: "c1", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a5", b: "b3", c: "c2", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a6", b: "b3", c: "c2", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a7", b: "b4", c: "c2", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a8", b: "b4", c: "c2", d: "d1", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a0", b: "b5", c: "c3", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a1", b: "b5", c: "c3", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a2", b: "b6", c: "c3", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a3", b: "b6", c: "c3", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a4", b: "b7", c: "c4", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a5", b: "b7", c: "c4", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a6", b: "b8", c: "c4", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a7", b: "b8", c: "c4", d: "d2", e: "e1", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a8", b: "b0", c: "c5", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a0", b: "b0", c: "c5", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a1", b: "b1", c: "c5", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a2", b: "b1", c: "c5", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a3", b: "b2", c: "c6", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a4", b: "b2", c: "c6", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a5", b: "b3", c: "c6", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a6", b: "b3", c: "c6", d: "d3", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a7", b: "b4", c: "c7", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a8", b: "b4", c: "c7", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a0", b: "b5", c: "c7", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a1", b: "b5", c: "c7", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a2", b: "b6", c: "c8", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a3", b: "b6", c: "c8", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a4", b: "b7", c: "c8", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a5", b: "b7", c: "c8", d: "d4", e: "e2", f: "f1", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a6", b: "b8", c: "c0", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a7", b: "b8", c: "c0", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a8", b: "b0", c: "c0", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a0", b: "b0", c: "c0", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a1", b: "b1", c: "c1", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a2", b: "b1", c: "c1", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a3", b: "b2", c: "c1", d: "d5", e: "e3", f: "f2", g: "g1" }
+          - { index: { _index: nc_luc_4 } }
+          - { a: "a4", b: "b2", c: "c1", d: "d5", e: "e3", f: "f2", g: "g1" }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_0 }, dest: { index: nc_px_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_1 }, dest: { index: nc_px_1 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_2 }, dest: { index: nc_px_2 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_3 }, dest: { index: nc_px_3 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_4 }, dest: { index: nc_px_4 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_0 }, dest: { index: nc_def_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_1 }, dest: { index: nc_def_1 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_2 }, dest: { index: nc_def_2 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_3 }, dest: { index: nc_def_3 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: nc_luc_4 }, dest: { index: nc_def_4 } }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: nc_luc_0,nc_luc_1,nc_luc_2,nc_luc_3,nc_luc_4,nc_px_0,nc_px_1,nc_px_2,nc_px_3,nc_px_4,nc_def_0,nc_def_1,nc_def_2,nc_def_3,nc_def_4
+        ignore_unavailable: true
+
+---
+"Terms nested seven deep over five indices, with two cardinalities at each level, keep stock's buckets":
+  - do:
+      search:
+        index: nc_luc_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "b", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "c", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "d", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "e", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "f", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "g", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } } } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.cb.value: 9 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.1.cb.value: 9 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - do:
+      search:
+        index: nc_px_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "b", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "c", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "d", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "e", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "f", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "g", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } } } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.cb.value: 9 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.1.cb.value: 9 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - do:
+      search:
+        index: nc_def_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "b", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "c", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "d", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "e", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "f", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } }, x: { terms: { field: "g", size: 2 }, aggs: { ca: { cardinality: { field: "a" } }, cb: { cardinality: { field: "b" } } } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.cb.value: 9 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.1.cb.value: 9 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.ca.value: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.cb.value: 1 }
+
+---
+"Terms nested seven deep over five indices, without the cardinalities, keep stock's buckets":
+  - do:
+      search:
+        index: nc_luc_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { x: { terms: { field: "b", size: 2 }, aggs: { x: { terms: { field: "c", size: 2 }, aggs: { x: { terms: { field: "d", size: 2 }, aggs: { x: { terms: { field: "e", size: 2 }, aggs: { x: { terms: { field: "f", size: 2 }, aggs: { x: { terms: { field: "g", size: 2 } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: nc_px_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { x: { terms: { field: "b", size: 2 }, aggs: { x: { terms: { field: "c", size: 2 }, aggs: { x: { terms: { field: "d", size: 2 }, aggs: { x: { terms: { field: "e", size: 2 }, aggs: { x: { terms: { field: "f", size: 2 }, aggs: { x: { terms: { field: "g", size: 2 } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: nc_def_*
+        body: { size: 0, aggs: { x: { terms: { field: "a", size: 2 }, aggs: { x: { terms: { field: "b", size: 2 }, aggs: { x: { terms: { field: "c", size: 2 }, aggs: { x: { terms: { field: "d", size: 2 }, aggs: { x: { terms: { field: "e", size: 2 }, aggs: { x: { terms: { field: "f", size: 2 }, aggs: { x: { terms: { field: "g", size: 2 } } } } } } } } } } } } } } } }
+  - length: { aggregations.x.buckets: 2 }
+  - match: { aggregations.x.buckets.0.key: a1 }
+  - match: { aggregations.x.buckets.0.doc_count: 23 }
+  - match: { aggregations.x.buckets.1.key: a3 }
+  - match: { aggregations.x.buckets.1.doc_count: 23 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.key: b5 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.doc_count: 4 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.key: b0 }
+  - match: { aggregations.x.buckets.0.x.buckets.1.doc_count: 3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.key: c7 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.key: c2 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: d3 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.key: d4 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.1.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: e1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: f0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.key: g0 }
+  - match: { aggregations.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.x.buckets.0.doc_count: 1 }

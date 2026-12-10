@@ -1,0 +1,166 @@
+# Terms nested three deep under a parent keyed by something other than a
+# column's own value, on a stock index, in proxy mode and in default mode:
+# the same buckets. The deepest level is restricted to the pairs of keys its
+# parents kept, and a pair holding the stand-in for a missing value, or
+# led by a negative number, must still be read.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: ncp_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { s: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: ncp_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { s: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: ncp_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { s: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: ncp_luc } }
+          - { s: "a", n: 1 }
+          - { index: { _index: ncp_luc } }
+          - { s: "b", n: 2 }
+          - { index: { _index: ncp_luc } }
+          - { n: 4 }
+          - { index: { _index: ncp_luc } }
+          - { s: "c", n: -3 }
+          - { index: { _index: ncp_px } }
+          - { s: "a", n: 1 }
+          - { index: { _index: ncp_px } }
+          - { s: "b", n: 2 }
+          - { index: { _index: ncp_px } }
+          - { n: 4 }
+          - { index: { _index: ncp_px } }
+          - { s: "c", n: -3 }
+          - { index: { _index: ncp_def } }
+          - { s: "a", n: 1 }
+          - { index: { _index: ncp_def } }
+          - { s: "b", n: 2 }
+          - { index: { _index: ncp_def } }
+          - { n: 4 }
+          - { index: { _index: ncp_def } }
+          - { s: "c", n: -3 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: ncp_luc,ncp_px,ncp_def
+        ignore_unavailable: true
+
+---
+"A parent level with a missing value keeps stock's buckets":
+  - do:
+      search:
+        index: ncp_luc
+        body: { size: 0, aggs: { s: { terms: { field: "s", missing: "missing" }, aggs: { n: { terms: { field: "n" }, aggs: { m: { terms: { field: "n" } } } } } } } }
+  - length: { aggregations.s.buckets: 4 }
+  - match: { aggregations.s.buckets.0.key: a }
+  - match: { aggregations.s.buckets.0.n.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.doc_count: 1 }
+  - match: { aggregations.s.buckets.1.key: b }
+  - match: { aggregations.s.buckets.1.n.buckets.0.m.buckets.0.key: 2 }
+  - match: { aggregations.s.buckets.2.key: c }
+  - match: { aggregations.s.buckets.2.n.buckets.0.m.buckets.0.key: -3 }
+  - match: { aggregations.s.buckets.3.key: missing }
+  - match: { aggregations.s.buckets.3.doc_count: 1 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: ncp_px
+        body: { size: 0, aggs: { s: { terms: { field: "s", missing: "missing" }, aggs: { n: { terms: { field: "n" }, aggs: { m: { terms: { field: "n" } } } } } } } }
+  - length: { aggregations.s.buckets: 4 }
+  - match: { aggregations.s.buckets.0.key: a }
+  - match: { aggregations.s.buckets.0.n.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.doc_count: 1 }
+  - match: { aggregations.s.buckets.1.key: b }
+  - match: { aggregations.s.buckets.1.n.buckets.0.m.buckets.0.key: 2 }
+  - match: { aggregations.s.buckets.2.key: c }
+  - match: { aggregations.s.buckets.2.n.buckets.0.m.buckets.0.key: -3 }
+  - match: { aggregations.s.buckets.3.key: missing }
+  - match: { aggregations.s.buckets.3.doc_count: 1 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.doc_count: 1 }
+  - do:
+      search:
+        index: ncp_def
+        body: { size: 0, aggs: { s: { terms: { field: "s", missing: "missing" }, aggs: { n: { terms: { field: "n" }, aggs: { m: { terms: { field: "n" } } } } } } } }
+  - length: { aggregations.s.buckets: 4 }
+  - match: { aggregations.s.buckets.0.key: a }
+  - match: { aggregations.s.buckets.0.n.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.key: 1 }
+  - match: { aggregations.s.buckets.0.n.buckets.0.m.buckets.0.doc_count: 1 }
+  - match: { aggregations.s.buckets.1.key: b }
+  - match: { aggregations.s.buckets.1.n.buckets.0.m.buckets.0.key: 2 }
+  - match: { aggregations.s.buckets.2.key: c }
+  - match: { aggregations.s.buckets.2.n.buckets.0.m.buckets.0.key: -3 }
+  - match: { aggregations.s.buckets.3.key: missing }
+  - match: { aggregations.s.buckets.3.doc_count: 1 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.key: 4 }
+  - match: { aggregations.s.buckets.3.n.buckets.0.m.buckets.0.doc_count: 1 }
+
+---
+"A parent level with a negative key keeps stock's buckets":
+  - do:
+      search:
+        index: ncp_luc
+        body: { size: 0, aggs: { n: { terms: { field: "n" }, aggs: { s: { terms: { field: "s" }, aggs: { t: { terms: { field: "s" } } } } } } } }
+  - length: { aggregations.n.buckets: 4 }
+  - match: { aggregations.n.buckets.0.key: -3 }
+  - match: { aggregations.n.buckets.0.s.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.n.buckets.1.key: 1 }
+  - match: { aggregations.n.buckets.1.s.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.n.buckets.2.key: 2 }
+  - match: { aggregations.n.buckets.2.s.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.n.buckets.3.key: 4 }
+  - length: { aggregations.n.buckets.3.s.buckets: 0 }
+  - do:
+      search:
+        index: ncp_px
+        body: { size: 0, aggs: { n: { terms: { field: "n" }, aggs: { s: { terms: { field: "s" }, aggs: { t: { terms: { field: "s" } } } } } } } }
+  - length: { aggregations.n.buckets: 4 }
+  - match: { aggregations.n.buckets.0.key: -3 }
+  - match: { aggregations.n.buckets.0.s.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.n.buckets.1.key: 1 }
+  - match: { aggregations.n.buckets.1.s.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.n.buckets.2.key: 2 }
+  - match: { aggregations.n.buckets.2.s.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.n.buckets.3.key: 4 }
+  - length: { aggregations.n.buckets.3.s.buckets: 0 }
+  - do:
+      search:
+        index: ncp_def
+        body: { size: 0, aggs: { n: { terms: { field: "n" }, aggs: { s: { terms: { field: "s" }, aggs: { t: { terms: { field: "s" } } } } } } } }
+  - length: { aggregations.n.buckets: 4 }
+  - match: { aggregations.n.buckets.0.key: -3 }
+  - match: { aggregations.n.buckets.0.s.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.n.buckets.0.s.buckets.0.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.n.buckets.1.key: 1 }
+  - match: { aggregations.n.buckets.1.s.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.n.buckets.2.key: 2 }
+  - match: { aggregations.n.buckets.2.s.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.n.buckets.3.key: 4 }
+  - length: { aggregations.n.buckets.3.s.buckets: 0 }

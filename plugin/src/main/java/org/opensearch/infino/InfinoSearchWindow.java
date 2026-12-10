@@ -308,7 +308,7 @@ final class InfinoSearchWindow {
 
     private static boolean comparesUnnamedValues(QueryBuilder query, List<String> defaults, Map<String, Object> properties) {
         if (query instanceof QueryStringQueryBuilder string) {
-            // A query string that matches everything, or whose every clause
+            // A query string that is empty or matches everything, or whose every clause
             // names its field (level:error, status:500), compares no word
             // with the default fields; a field named by a pattern still may.
             String q = string.queryString() == null ? "" : string.queryString().trim();
@@ -339,7 +339,7 @@ final class InfinoSearchWindow {
         if (query instanceof SimpleQueryStringBuilder simple) {
             String q = simple.value() == null ? "" : simple.value().trim();
             if (q.isEmpty() || "*".equals(q)) {
-                return false; // matches every document
+                return false; // reads no word
             }
             return simple.fields().isEmpty() ? reachesValues(defaults, false, properties) : reachesValues(simple.fields().keySet(), true, properties);
         }

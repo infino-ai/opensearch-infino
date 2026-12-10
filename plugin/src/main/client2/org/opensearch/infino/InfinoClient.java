@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.action.admin.cluster.reroute.ClusterRerouteRequest;
@@ -12,6 +13,7 @@ import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
+import org.opensearch.action.search.ClearScrollRequest;
 import org.opensearch.client.Client;
 import org.opensearch.common.inject.Injector;
 import org.opensearch.common.unit.TimeValue;
@@ -19,12 +21,14 @@ import org.opensearch.core.action.ActionListener;
 
 /**
  * The node client, for what the plugin asks the cluster to do: create an
- * index — one a write names before it exists, as a stock bulk would, or one
- * the registry names on a fresh cluster — run a bulk, and refresh an index.
+ * index (one a write names before it exists, as a stock bulk would, or one
+ * the registry names on a fresh cluster), run a bulk, refresh an index,
+ * and clear the scroll of a search it refused.
  * The client's package moved in 3.0, so this class has a copy per major.
  */
 final class InfinoClient {
-    private static volatile Client client;
+    private static final Logger log = InfinoLog.getLogger(InfinoClient.class);
+    static volatile Client client;
 
     private InfinoClient() {}
 
@@ -88,6 +92,24 @@ final class InfinoClient {
             return;
         }
         c.bulk(request, listener);
+    }
+
+    /**
+     * Clear the scroll {@code scrollId}, without waiting; a failure, even
+     * one thrown at once, is logged, so the caller's own answer stands.
+     */
+    static void clearScroll(String scrollId) {
+        Client c = client;
+        if (c == null) {
+            return;
+        }
+        ClearScrollRequest request = new ClearScrollRequest();
+        request.addScrollId(scrollId);
+        try {
+            c.clearScroll(request, ActionListener.wrap(r -> {}, e -> log.warn("[infino] could not clear a refused search's scroll", e)));
+        } catch (RuntimeException e) {
+            log.warn("[infino] could not clear a refused search's scroll", e);
+        }
     }
 
     /**

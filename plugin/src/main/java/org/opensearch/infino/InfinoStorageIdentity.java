@@ -215,11 +215,20 @@ final class InfinoStorageIdentity {
      * an administrator.
      */
     static void refuseIfUnshared() {
-        Seen seen = own;
-        String cluster = expected;
-        if (seen != null && mismatched(cluster, seen) && !(adopting && soleNode())) {
+        if (unshared()) {
             throw new InfinoNative.InfinoException(NOT_SHARED_TO_CALLER, RestStatus.SERVICE_UNAVAILABLE);
         }
+    }
+
+    /**
+     * Whether this node does not see the cluster's storage, so that every
+     * table operation it makes is refused ({@link #refuseIfUnshared}) until an
+     * administrator fixes its storage.
+     */
+    static boolean unshared() {
+        Seen seen = own;
+        String cluster = expected;
+        return seen != null && mismatched(cluster, seen) && !(adopting && soleNode());
     }
 
     /** Whether this node is the cluster's only node, so its storage is the cluster's whatever it is. */

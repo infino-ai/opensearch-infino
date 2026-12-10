@@ -63,6 +63,7 @@ import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.GetResult;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.infino.InfinoWriter.Outcome;
@@ -1663,7 +1664,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             }
         }
         for (String name : infino.keySet()) {
-            if (!InfinoSecurity.access(name, "write").unrestricted()) {
+            if (!InfinoAccess.rules(name, "write").unrestricted()) {
                 throw InfinoAccess.refused("a write to " + name + " under a document, field or masking rule is not served");
             }
         }
@@ -1936,18 +1937,23 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                     outcomes.add(new Outcome(slot, item, null, failure(slot, item, indexName, new MapperParsingException(unreadable), RestStatus.BAD_REQUEST)));
                     continue;
                 }
-                List<String> ignored;
+                ParsedDocument parsed;
                 try {
-                    ignored = InfinoIgnored.parse(ignoring, indexName, index.id(), source, index.routing());
+                    parsed = InfinoIgnored.parsed(ignoring, indexName, index.id(), source, index.routing());
                 } catch (RuntimeException e) {
                     // The mapper refuses it, as a shard's would: a malformed value in a field that does not ignore one.
                     outcomes.add(new Outcome(slot, item, null, failure(slot, item, indexName, e)));
                     continue;
                 }
+                List<String> ignored = InfinoIgnored.of(parsed);
                 // A generated id is new by definition; an explicit id is looked up at flush,
                 // to replace its row, or to refuse a create that would duplicate it.
                 boolean create = index.opType() == DocWriteRequest.OpType.CREATE;
-                outcomes.add(new Outcome(slot, item, new Write(index.id(), source, !generated, create && !generated, ignored), null));
+                Write write = new Write(index.id(), source, !generated, create && !generated, ignored);
+                // An ignored field that keeps some of its values keeps those the mapper read,
+                // taken from this same parse rather than a second one.
+                String values = InfinoMappedValues.ofIgnored(parsed, ignoring, ignored);
+                outcomes.add(new Outcome(slot, item, values == null ? write : write.withValues(values), null));
             } else if (item instanceof DeleteRequest delete) {
                 outcomes.add(new Outcome(slot, item, new Write(delete.id(), null, true), null));
             } else if (item instanceof UpdateRequest update) {
