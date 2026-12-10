@@ -10,12 +10,18 @@
 # for hits, which stock answers from whichever documents a shard collected
 # first, is refused. Each literal query runs on a Lucene twin too, so the
 # counts are stock's.
+#
+# A stock shard stopped by terminate_after still counts whole segments, so its
+# count is the full one only while each shard's documents sit in one segment.
+# The Lucene twins therefore turn off the timed refresh: their documents become
+# searchable only at the bulk's own refresh, all in one segment. A timed refresh
+# that landed in the middle of the bulk split them and made the count flaky.
 setup:
   - do:
       indices.create:
         index: lit_luc
         body:
-          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: false, index.refresh_interval: -1, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             dynamic: strict
             properties:
@@ -617,7 +623,7 @@ teardown:
 ---
 "A count of every document with terminate_after over several shards stops early when a shard holds more":
   - do:
-      indices.create: { index: lit_luc2, body: { settings: { index.infino.enabled: false, number_of_shards: 2, number_of_replicas: 0 }, mappings: { properties: { m: { type: text } } } } }
+      indices.create: { index: lit_luc2, body: { settings: { index.infino.enabled: false, index.refresh_interval: -1, number_of_shards: 2, number_of_replicas: 0 }, mappings: { properties: { m: { type: text } } } } }
   - do:
       indices.create: { index: lit_prx2, body: { settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 }, mappings: { properties: { m: { type: text } } } } }
   - do:
