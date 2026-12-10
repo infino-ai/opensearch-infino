@@ -32,7 +32,7 @@ crate-type = ["cdylib", "rlib"]
 # merges. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { version = "=0.13.5", features = ["remote", "graph-index"] }
+infino = { git = "https://github.com/pratyushlokhande/infino", rev = "07a3dfff75ed9cb643c01323eea61c8e0f1d3cba", features = ["remote", "graph-index"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"
@@ -49,7 +49,9 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # those threads and is as fast here. Cargo builds the binding once with the
 # union of every dependent's features, so naming it here moves the engine's too.
 # `extended` gives the option calls the bridge sets its purge delay with.
-libmimalloc-sys = { version = "0.1", features = ["v2", "extended"] }
+# `local_dynamic_tls` keeps its thread-locals out of the static TLS block, which
+# the JVM loads this library too late to grow.
+libmimalloc-sys = { version = "0.1", features = ["v2", "extended", "local_dynamic_tls"] }
 
 # The engine's own release profile: thin LTO across the engine and its
 # dependencies, one codegen unit. A dependency's profile does not apply to
