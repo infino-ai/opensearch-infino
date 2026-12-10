@@ -9,15 +9,20 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode index whose shard cannot start: a vector field of fewer
- * dimensions than the engine takes, which index creation does not refuse
- * yet, so the table cannot be declared and the engine fails to start. It runs
- * on the cluster with the k-NN plugin, which owns the vector mapping.
+ * A default-mode index whose shard cannot start: it names, through
+ * {@code index.infino.table}, the table a live index is served from. Index
+ * creation takes it, but a table backs one index, so the table cannot be
+ * declared for it and the engine fails to start, for as long as the other
+ * index lives. (A vector field of fewer dimensions than the engine takes
+ * was the cause before; index creation now refuses that field.) It runs on
+ * the cluster with the k-NN plugin, where it was added.
  */
 public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
 
-    /** Fewer dimensions than the engine's smallest vector, so the table cannot be declared. */
-    private static final int TOO_FEW_DIMENSIONS = 2;
+    /** What the live index whose table the unstartable one names is called after it. */
+    private static final String OWNER_SUFFIX = "_owner";
+    /** The prefix of the table an index is served from, before its name. */
+    private static final String TABLE_PREFIX = "os_";
     /** How long the cluster may take to try the shard a second time. */
     private static final long RETRIED_WITHIN_SECONDS = 120;
     /** Allocation tries of the shard that must have failed before the last failure is read. */
@@ -45,6 +50,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
             assertTrue(details, details.contains("cannot declare the table"));
         } finally {
             call("DELETE", "/" + index, null);
+            call("DELETE", "/" + index + OWNER_SUFFIX, null);
         }
     }
 
@@ -59,6 +65,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         assertBusy(() -> assertEquals(true, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
         call("DELETE", "/" + index, null);
         assertBusy(() -> assertEquals(false, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
+        call("DELETE", "/" + index + OWNER_SUFFIX, null);
     }
 
     /** Whether the registry holds a row for {@code index}. */
@@ -66,16 +73,26 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         return call("GET", "/_plugins/_infino/account/indices?name=" + index, null).get("registered");
     }
 
-    /** Create {@code index} with a vector field the engine refuses, without waiting for its shard. */
+    /**
+     * Create {@code index} served from the table of a live index made first,
+     * without waiting for its shard: the older index keeps the table.
+     */
     void createUnstartable(String index) throws IOException {
+        String owner = index + OWNER_SUFFIX;
+        call(
+            "PUT",
+            "/" + owner,
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"proxy\","
+                + "\"number_of_shards\":1,\"number_of_replicas\":0}}"
+        );
         call(
             "PUT",
             "/" + index + "?wait_for_active_shards=0",
             "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
-                + "\"number_of_shards\":1,\"number_of_replicas\":0,\"index.knn\":true},"
-                + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"knn_vector\",\"dimension\":"
-                + TOO_FEW_DIMENSIONS
-                + "}}}}"
+                + "\"index.infino.table\":\""
+                + TABLE_PREFIX
+                + owner
+                + "\",\"number_of_shards\":1,\"number_of_replicas\":0}}"
         );
     }
 
