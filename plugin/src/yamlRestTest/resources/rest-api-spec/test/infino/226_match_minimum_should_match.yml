@@ -520,15 +520,18 @@
   - match: { hits.total.value: 0 }
 ---
 "A minimum_should_match the plugin cannot count as stock does is refused, not read as OR":
-  # café is one word to the standard analyzer, which the table may split otherwise.
+  # café is one word to the standard analyzer, which the table may split otherwise. A count per field across
+  # several text fields, a pattern-analyzed field and an analyzer other than standard are refused too.
   - do:
       indices.create:
         index: msm_defr
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
           mappings:
             properties:
               body: { type: text }
+              title: { type: text }
+              p: { type: text, analyzer: pat }
               k: { type: keyword }
   - do:
       index:
@@ -544,13 +547,36 @@
           query: { match: { body: { query: "solar café storage", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
   - do:
+      catch: bad_request
+      search:
+        index: msm_defr
+        body:
+          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [body, title], minimum_should_match: 2 } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_defr
+        body:
+          query: { match: { p: { query: "solar wind storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_defr
+        body:
+          query: { match: { body: { query: "solar wind storage", analyzer: whitespace, minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
       indices.create:
         index: msm_prxr
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
           mappings:
             properties:
               body: { type: text }
+              title: { type: text }
+              p: { type: text, analyzer: pat }
               k: { type: keyword }
   - do:
       index:
@@ -564,6 +590,27 @@
         index: msm_prxr
         body:
           query: { match: { body: { query: "solar café storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_prxr
+        body:
+          query: { multi_match: { query: "solar wind storage", type: cross_fields, fields: [body, title], minimum_should_match: 2 } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_prxr
+        body:
+          query: { match: { p: { query: "solar wind storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_prxr
+        body:
+          query: { match: { body: { query: "solar wind storage", analyzer: whitespace, minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
 ---
 "A keyword field beside the text fields matches the whole value, which minimum_should_match leaves alone, as a Lucene twin does":
