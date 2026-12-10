@@ -347,9 +347,13 @@ record InfinoAccess(
         return out;
     }
 
-    /** A value at {@code path} with the rules applied, or null when nothing of it is visible. */
+    /**
+     * A value at {@code path} with the rules applied, or null when nothing of
+     * it is visible: also how a value copied into the field shows, by the
+     * field's own rules, as stock reads the field's doc values.
+     */
     @SuppressWarnings("unchecked")
-    private Object value(String path, Object v) {
+    Object value(String path, Object v) {
         boolean visible = !restrictsFields() || fieldVisible.test(path);
         if (v instanceof Map<?, ?> nested) {
             Map<String, Object> inner = object(path, (Map<String, Object>) nested);

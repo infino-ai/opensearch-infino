@@ -43,8 +43,10 @@ public class InfinoStockKnnIT extends InfinoRestTestCase {
     private static final int TWIN_K = TWIN_DOCS.length;
     /** How far a score may sit from the k-NN plugin's: float arithmetic on both sides. */
     private static final double SCORE_TOLERANCE = 1e-4;
-    /** The space types the table serves, each twin-checked. */
-    private static final String[] SPACE_TYPES = { "l2", "innerproduct", "cosinesimil" };
+    /** The space types the table serves, each twin-checked; "unset" maps the field with none, which the k-NN plugin reads as l2. */
+    private static final String[] SPACE_TYPES = { "l2", "innerproduct", "cosinesimil", "unset" };
+    /** The entry of {@link #SPACE_TYPES} that maps the field without a space type. */
+    private static final String UNSET = "unset";
 
     /** Bulks of the large corpus, each committed as its own file. */
     private static final int BULKS = 11;
@@ -186,9 +188,10 @@ public class InfinoStockKnnIT extends InfinoRestTestCase {
                 + ",\"index.knn\":true,\"number_of_shards\":1,\"number_of_replicas\":0},"
                 + "\"mappings\":{\"properties\":{\"emb\":{\"type\":\"knn_vector\",\"dimension\":"
                 + DIMENSION
-                + ",\"method\":{\"name\":\"hnsw\",\"engine\":\"lucene\",\"space_type\":\""
-                + space
-                + "\"}},\"tag\":{\"type\":\"keyword\"}}}}"
+                // The Lucene engine either way: the k-NN plugin's default engine needs a native library.
+                + ",\"method\":{\"name\":\"hnsw\",\"engine\":\"lucene\""
+                + (UNSET.equals(space) ? "" : ",\"space_type\":\"" + space + "\"")
+                + "}},\"tag\":{\"type\":\"keyword\"}}}}"
         );
         client().performRequest(create);
     }

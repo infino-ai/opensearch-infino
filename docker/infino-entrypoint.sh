@@ -12,6 +12,8 @@
 #   INFINO_URI           local: catalog URI (default file:///usr/share/opensearch/infino/data;
 #                        s3:// or gs:// also work; az:// is not supported yet)
 #   INFINO_LOG_LEVEL     optional: logger level for org.opensearch.infino (e.g. DEBUG)
+#   MIMALLOC_PURGE_DELAY optional: ms before the bridge's allocator returns freed
+#                        memory to the system (the bridge's default is 1; see the README)
 set -euo pipefail
 
 INFINO_HOME=/usr/share/opensearch/infino
@@ -92,6 +94,8 @@ if [ -n "${INFINO_LOG_LEVEL:-}" ]; then
   extra_args+=("-Elogger.org.opensearch.infino=$INFINO_LOG_LEVEL")
 fi
 
+# mimalloc reads an empty value as 1, not as unset; leave the bridge's default.
+[ -n "${MIMALLOC_PURGE_DELAY:-}" ] || unset MIMALLOC_PURGE_DELAY
 export OPENSEARCH_JAVA_OPTS="$java_opts ${OPENSEARCH_JAVA_OPTS:-}"
 
 # Same argument convention as the stock entrypoint: no args or flags -> opensearch.
