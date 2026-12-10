@@ -5271,7 +5271,7 @@ fn write_halving(
     let values: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
     match write(&values) {
         Ok(()) => {}
-        Err(e) if ends_the_write(&e) => {
+        Err(e) if stops_the_write(&e) => {
             untried(rows, &e, failed);
             return Err(e);
         }
@@ -5435,7 +5435,7 @@ fn replace_halving(
     };
     let e = match replace {
         Ok(_) => return Ok(()),
-        Err(e) if ends_the_write(&e) => {
+        Err(e) if stops_the_write(&e) => {
             untried(rows, &e, failed);
             return Err(e);
         }
@@ -5636,6 +5636,16 @@ fn rate_limited(e: &InfinoError) -> bool {
 /// of the write would meet the same service, so none is made.
 fn ends_the_write(e: &InfinoError) -> bool {
     matches!(e, InfinoError::Unavailable(_)) || rate_limited(e)
+}
+
+/// Whether a failed call stops the write it is part of: it ends the write
+/// ([`ends_the_write`]), or the table refused it because another node took
+/// over its writes ([`InfinoError::Fenced`]), which every later call of
+/// this node's would meet too. A fenced call is not split or reported
+/// document by document: the whole call fails as fenced, and the plugin
+/// stops writing the table.
+fn stops_the_write(e: &InfinoError) -> bool {
+    ends_the_write(e) || matches!(e, InfinoError::Fenced(_))
 }
 
 /// The status a document is answered with when a write ended by `stop`
@@ -5983,7 +5993,7 @@ fn rewrite_rows(
         }
         match delete_row_ids(table, gate, &stale, id_bytes) {
             Ok(()) => Ok(()),
-            Err(e) if ends_the_write(&e) => {
+            Err(e) if stops_the_write(&e) => {
                 untried(&landed, &e, failed);
                 Err(e)
             }
@@ -6020,7 +6030,7 @@ fn delete_then_append(
     .map_err(|e| gate.fenced_or(table, e));
     match deleted {
         Ok(_) => append_checked(table, typed_by, gate, group, failed),
-        Err(e) if ends_the_write(&e) || matches!(e, InfinoError::Fenced(_)) => {
+        Err(e) if stops_the_write(&e) => {
             untried(group, &e, failed);
             Err(e)
         }
@@ -10072,6 +10082,57 @@ mod tests {
         close(old);
         close(new);
         close(reader);
+    }
+
+    /// A rewrite of an id that holds several rows, by a node another took
+    /// the table over from, fails whole as fenced: its append is refused,
+    /// and so the plugin answers 503 and stops writing the table. Before, the
+    /// refused append was split down to single documents and each reported
+    /// as refused for what it carries, the call answered as a success, and
+    /// the node wrote on. A write split in halves meets the same refusal.
+    #[test]
+    fn a_rewrite_by_a_writer_another_node_took_over_from_fails_as_fenced() {
+        /// The epoch of the node that wrote first, and of the node that took over from it.
+        const OLD_EPOCH: u64 = 7;
+        const NEW_EPOCH: u64 = 8;
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-fenced-rewrite-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid/0";
+        assert_eq!(take_over(old, scope, OLD_EPOCH)["seq"], json!(OLD_EPOCH << COUNTER_BITS));
+        assert_eq!(append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"], 1);
+        assert_eq!(take_over(new, scope, NEW_EPOCH)["seq"], json!(NEW_EPOCH << COUNTER_BITS));
+
+        let conn = bridge_ref(old).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let gate = conn.gate("logs");
+        let held = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> {
+            Ok(vec![OldRow { id: "a".to_string(), row: 0, written: None }])
+        };
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "a", "level": "late" });
+        let out = rewrite_rows(&table, None, &gate, Some(&held), &[(0, doc)], &mut failed, usize::MAX);
+        assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert!(failed.is_empty(), "no document is blamed: {failed:?}");
+
+        let rows: Vec<(usize, Value)> = (0..4).map(|i| (i, json!({ OSID: i.to_string() }))).collect();
+        let mut failed = Vec::new();
+        let out = write_checked(&rows, &mut failed, &|_| Err(taken_over(scope, None)));
+        assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert!(failed.is_empty(), "not split, no document blamed: {failed:?}");
+
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(rows, json!([{"osid": "a", "level": "one"}]), "none of the old writer's late rows");
+        close(old);
+        close(new);
     }
 
     /// A writer that starts again at its epoch (a node restarted while the

@@ -2674,6 +2674,13 @@ public class InfinoEngine extends InternalEngine {
                 neverFit = w.neverFit();
             } catch (RuntimeException e) {
                 stalls.noteStall(unanswered(e), "the commit failed: " + e.getMessage());
+                if (fenced(e)) {
+                    // A later primary took the table over: this copy was replaced
+                    // (it was paused, or cut off) and must not write the table again.
+                    // Its writes stay in its translog; the new primary holds those it
+                    // acknowledged and writes them itself.
+                    failEngine("another copy of " + shardId + " took over the writes of " + table, e);
+                }
                 throw e;
             } finally {
                 synchronized (batchLock) {
@@ -3713,8 +3720,34 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * Take the table's writes over as this shard's primary of
+     * {@code primaryTerm} ({@link InfinoFence}): the table records a fence
+     * number above every number of the primaries before this one, and from
+     * then on refuses their commits and their compaction, whatever they had
+     * in flight. Every later write of this copy carries the next number. It
+     * runs before this copy reads the table or writes its history into it,
+     * so no commit of a replaced primary lands after what this copy reads
+     * and writes. Throws when a primary of a later term took the table over
+     * already: this copy is not the shard's primary any more.
+     */
+    private void takeOverTable(long primaryTerm) {
+        InfinoNative.takeOver(table, InfinoFence.scope(shardId), primaryTerm);
+    }
+
+    /** Whether {@code e}, or a cause of it, is the table refusing this copy because a later primary took its writes over. */
+    static boolean fenced(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof InfinoNative.InfinoException ie && ie.fenced()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * A copy becoming primary (a promotion, or the primary's restart) fills
-     * the gaps in its history, then writes into the table the operations of
+     * the gaps in its history, takes the table's writes over at its primary
+     * term ({@link #takeOverTable}), then writes into the table the operations of
      * its history the table may not hold (see {@link #fillTable}): the writes
      * its old primary had not committed, which are now the shard's. The table
      * may hold some of them already; a write is looked up, so writing it
@@ -3733,6 +3766,7 @@ public class InfinoEngine extends InternalEngine {
             Copy copy = COPIES.get(shardId);
             COPIES.put(shardId, new Copy(true, copy == null ? null : copy.allocationId(), false, false));
             readsLatest = true;
+            takeOverTable(primaryTerm);
             fillTable(getSeqNoStats(SequenceNumbers.UNASSIGNED_SEQ_NO).getMaxSeqNo());
             filled = true;
             TOOK_OVER.add(shardId);
@@ -3773,6 +3807,7 @@ public class InfinoEngine extends InternalEngine {
         fillingAfterHandOff = true;
         try {
             readsLatest = true;
+            takeOverTable(config().getPrimaryTermSupplier().getAsLong());
             fillTable(getProcessedLocalCheckpoint());
             filled = true;
             log.info("[infino] {} holds the history of {} after its move here; updates merge here", table, shardId);
