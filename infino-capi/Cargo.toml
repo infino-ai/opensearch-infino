@@ -15,6 +15,8 @@ crate-type = ["cdylib", "rlib"]
 # node whose account is set up holds no table data of its own.
 # `graph-index` serves the graph walks (`graph_walk`, `graph_rank`) to SQL and
 # builds an edge table's adjacency index on optimize.
+# `metering` serves a table's size on storage (`table_storage_bytes`), which
+# `_stats` reports as an Infino index's store size.
 # Pinned exactly: 0.11.31 is the first release with the `text_match` SQL
 # function that the query translation turns text clauses into; 0.11.32 reads a
 # filtered `ORDER BY col NULLS LAST, _id LIMIT k` in the column's index order
@@ -32,7 +34,7 @@ crate-type = ["cdylib", "rlib"]
 # merges. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { version = "=0.13.5", features = ["remote", "graph-index"] }
+infino = { version = "=0.13.5", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"

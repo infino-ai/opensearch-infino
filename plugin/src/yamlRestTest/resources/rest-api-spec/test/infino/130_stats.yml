@@ -34,3 +34,63 @@
         index: st1
         h: docs.count
   - match: { $body: /^2\s*$/ }
+
+---
+# An empty Lucene shard is about 200 bytes, so a store past 1000 bytes counts the table.
+"Index stats and _cat/indices size a proxy-mode index by its table":
+  - do:
+      indices.create:
+        index: st2
+        body: { settings: { index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: st2, _id: "1" }
+          - { message: "the quick brown fox jumps over the lazy dog", n: 1 }
+          - index: { _index: st2, _id: "2" }
+          - { message: "pack my box with five dozen liquor jugs", n: 2 }
+  - do:
+      indices.stats:
+        index: st2
+        metric: store
+  - gt: { indices.st2.primaries.store.size_in_bytes: 1000 }
+  - set: { indices.st2.primaries.store.size_in_bytes: before }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: st2, _id: "3" }
+          - { message: "how vexingly quick daft zebras jump", n: 3 }
+  - do:
+      indices.stats:
+        index: st2
+        metric: store
+  - gt: { indices.st2.primaries.store.size_in_bytes: $before }
+  - do:
+      cat.indices:
+        index: st2
+        h: store.size
+        bytes: b
+  - match: { $body: /^\d\d\d\d+\s*$/ }
+
+---
+# A shard-mode shard's Lucene store keeps only ids, so its size counts its table's too.
+"Index stats size a shard-mode index by its shards' tables as well as their stores":
+  - do:
+      indices.create:
+        index: st3
+        body: { settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: st3, _id: "1" }
+          - { message: "the quick brown fox jumps over the lazy dog", n: 1 }
+          - index: { _index: st3, _id: "2" }
+          - { message: "pack my box with five dozen liquor jugs", n: 2 }
+  - do:
+      indices.stats:
+        index: st3
+        metric: store
+  - gt: { indices.st3.primaries.store.size_in_bytes: 1000 }
