@@ -186,21 +186,16 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
-     * The id probe asks for plain terms: a leading + or - (a phone number, a
-     * negative number) and a double quote are clause syntax to the engine,
-     * and with a required clause the union found only one id's rows.
+     * The id probe looks each id up as one whole value, an {@code IN} list
+     * of quoted ids: no id is split into its terms, so a uuid does not match
+     * every row sharing one of its groups, and a leading + or - or a quote is
+     * part of the value, not query syntax.
      */
-    public void testIdsAreAskedForAsPlainTerms() {
-        assertEquals("15551234 15559876", InfinoNative.idTerms(List.of("+15551234", "+15559876")));
-        assertEquals("7 a b x y z", InfinoNative.idTerms(List.of("-7", "a\"b", "x y", "--z")));
-        assertEquals("", InfinoNative.idTerms(List.of("---", "+")));
-    }
-
-    public void testAnIdWithNoLetterOrDigitHasNoTerm() {
-        assertFalse(InfinoNative.hasTerm("---"));
-        assertFalse(InfinoNative.hasTerm("+/-"));
-        assertTrue(InfinoNative.hasTerm("+1"));
-        assertTrue(InfinoNative.hasTerm("é"));
+    public void testIdsAreLookedUpAsWholeValues() {
+        assertEquals(
+            "SELECT osid FROM \"t\" WHERE osid IN ('550e8400-e29b-41d4-a716-446655440000', '+15551234', 'it''s', '---')",
+            InfinoNative.byIds("t", "osid", List.of("550e8400-e29b-41d4-a716-446655440000", "+15551234", "it's", "---"), null)
+        );
     }
 
     /**
