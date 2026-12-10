@@ -83,7 +83,8 @@ public class InfinoStatsActionFilter implements ActionFilter {
                 if (stats.docs()) {
                     countDocuments(clusters.state(), indices);
                 }
-                if (sizesTables(stats)) {
+                // A hosted node holds no table data to measure, so its tables are left alone.
+                if (sizesTables(stats) && !InfinoNative.hosted()) {
                     sizeStores(clusters.state(), indices);
                 }
             }
