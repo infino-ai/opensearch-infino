@@ -4,9 +4,12 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.Scheduler;
 
@@ -180,5 +183,20 @@ public class InfinoOptimizerTests extends OpenSearchTestCase {
         assertFalse(first.isAlive());
         assertNull(optimizer.interval(logs0));
         assertTrue(scheduled.get(0).cancelled);
+    }
+
+    /** A scheduled optimize that succeeds logs nothing at info: it runs every minute for every table. */
+    public void testASuccessfulOptimizeIsNotLoggedAtInfo() throws Exception {
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(InfinoPlugin.class))) {
+            appender.addExpectation(
+                new MockLogAppender.UnseenEventExpectation("no info line", InfinoPlugin.class.getName(), Level.INFO, "*optimized os_quiet*")
+            );
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation("a failure still warns", InfinoPlugin.class.getName(), Level.WARN, "*optimize of os_broken returned -2*")
+            );
+            InfinoPlugin.logOptimized("os_quiet", 0, 1);
+            InfinoPlugin.logOptimized("os_broken", -2, 1);
+            appender.assertAllExpectationsMatched();
+        }
     }
 }
