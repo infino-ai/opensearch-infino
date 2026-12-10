@@ -4348,6 +4348,9 @@ final class InfinoQueryTranslator {
         }
         searched = targets;
         InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
+        if (top.emptyGroup() && !simple) {
+            throw new InfinoLuceneQuery.Malformed("[" + q + "] has an empty group (), which stock fails to parse");
+        }
         Node parsed = top.node();
         refuseQueryAnalyzers(parsed, targets);
         if (minimumShouldMatch == null) {

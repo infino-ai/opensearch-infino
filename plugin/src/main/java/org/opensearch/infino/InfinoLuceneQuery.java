@@ -124,7 +124,7 @@ final class InfinoLuceneQuery {
      * way; the difference shows only where something counts the list's
      * optional clauses.
      */
-    record Parsed(Node node, boolean requiredAlone) {}
+    record Parsed(Node node, boolean requiredAlone, boolean emptyGroup) {}
 
     /** As {@link #parse}, with {@link Parsed#requiredAlone()}. */
     static Parsed parseTop(String query, Operator op) {
@@ -145,7 +145,7 @@ final class InfinoLuceneQuery {
         if (p.pos < p.tokens.size() - 1) {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
         }
-        return new Parsed(n, p.requiredAlone);
+        return new Parsed(n, p.requiredAlone, p.emptyGroup);
     }
 
     /**
@@ -399,6 +399,8 @@ final class InfinoLuceneQuery {
          * the whole query.
          */
         boolean requiredAlone;
+        /** Whether the query holds {@code ()}, which the classic parser refuses and the simple one drops. */
+        boolean emptyGroup;
 
         Parser(String query, Operator op, boolean runs) {
             this.query = query;
@@ -447,7 +449,7 @@ final class InfinoLuceneQuery {
                 // A run starts at a plain word no operator or sigil comes before.
                 Node value = runs && conj == null && mod == null && plainWord(peek()) && inRun(tokens, pos + 1) ? run() : clauseValue();
                 if (value instanceof None) {
-                    // Stock drops an empty group: it is no clause, required or not.
+                    // The simple parser drops an empty group: it is no clause, required or not.
                     continue;
                 }
                 // The operator before this clause settles the clause before it.
@@ -524,6 +526,10 @@ final class InfinoLuceneQuery {
                         throw malformed("has an unclosed parenthesis");
                     }
                     take();
+                    if (inner instanceof None) {
+                        emptyGroup = true;
+                        return inner;
+                    }
                     return field == null ? inner : scoped(inner, field);
                 }
                 case LBRACKET -> {

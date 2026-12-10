@@ -249,3 +249,77 @@
         body:
           query: { simple_query_string: { query: "solar +()" } }
   - match: { count: 1 }
+
+  # query_string fails to parse an empty group, as Lucene's classic parser does.
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "NOT ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "NOT ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "NOT ()" } }
