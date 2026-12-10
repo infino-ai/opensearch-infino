@@ -604,6 +604,11 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             new InfinoMultiGetActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, TABLES),
             new InfinoStatsActionFilter(InfinoServices::clusterService, TABLES),
             new InfinoExplicitTableActionFilter(),
+            new InfinoRestoreGateActionFilter(
+                InfinoServices::clusterService,
+                InfinoServices::indexNameExpressionResolver,
+                () -> defaultEnabled
+            ),
             new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver),
             new InfinoAnalyzerActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, () -> defaultEnabled)
         );
