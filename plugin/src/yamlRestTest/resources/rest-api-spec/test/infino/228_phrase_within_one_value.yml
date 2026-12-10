@@ -1,0 +1,223 @@
+# A phrase on a text field a document gives several values holds within one
+# of them, as stock keeps a gap of positions between two values
+# (position_increment_gap, 100 by default): the words "brown fox" found in the
+# values "quick brown" and "fox jumps" are no match. Each test runs on a Lucene
+# index, in proxy mode and in default mode, and checks they agree.
+setup:
+  - do:
+      indices.create:
+        index: pv_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+  - do:
+      indices.create:
+        index: pv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+  - do:
+      indices.create:
+        index: pv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+  - do:
+      bulk:
+        refresh: true
+        index: pv_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - index: { _id: "2" }
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - index: { _id: "3" }
+          - {"n": 3, "t": ["one two", "three", "four five"]}
+          - index: { _id: "4" }
+          - {"n": 4, "t": ["brown", "fox"]}
+          - index: { _id: "5" }
+          - {"n": 5, "t": ["red", "quick brown fox"]}
+  - do:
+      bulk:
+        refresh: true
+        index: pv_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - index: { _id: "2" }
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - index: { _id: "3" }
+          - {"n": 3, "t": ["one two", "three", "four five"]}
+          - index: { _id: "4" }
+          - {"n": 4, "t": ["brown", "fox"]}
+          - index: { _id: "5" }
+          - {"n": 5, "t": ["red", "quick brown fox"]}
+  - do:
+      bulk:
+        refresh: true
+        index: pv_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - index: { _id: "2" }
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - index: { _id: "3" }
+          - {"n": 3, "t": ["one two", "three", "four five"]}
+          - index: { _id: "4" }
+          - {"n": 4, "t": ["brown", "fox"]}
+          - index: { _id: "5" }
+          - {"n": 5, "t": ["red", "quick brown fox"]}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: pv_luc,pv_prx,pv_def
+        ignore_unavailable: true
+
+---
+"match_phrase never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"match_phrase never spans three values":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"t": "two three four"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"t": "two three four"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"t": "two three four"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+
+---
+"match_phrase on the pattern analyzer never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"p": "com beta"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"p": "com beta"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"p": "com beta"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase never spans two values with position_increment_gap set":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"g5": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"g5": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"g5": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase_prefix never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase_prefix": {"t": "brown fo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase_prefix": {"t": "brown fo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase_prefix": {"t": "brown fo"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"multi_match phrase never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"multi_match": {"query": "brown fox", "type": "phrase", "fields": ["t", "g5"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"multi_match": {"query": "brown fox", "type": "phrase", "fields": ["t", "g5"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"multi_match": {"query": "brown fox", "type": "phrase", "fields": ["t", "g5"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"query_string phrase never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"query_string": {"query": "t:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"query_string": {"query": "t:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"query_string": {"query": "t:\"brown fox\""}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"simple_query_string phrase never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"simple_query_string": {"query": "\"brown fox\"", "fields": ["t"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"simple_query_string": {"query": "\"brown fox\"", "fields": ["t"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"simple_query_string": {"query": "\"brown fox\"", "fields": ["t"]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "5" }
+
+---
+"must_not a phrase keeps a document whose values only meet it across two":
+  - do: { search: { index: pv_luc, body: {"query": {"bool": {"must_not": [{"match_phrase": {"t": "brown fox"}}]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+  - do: { search: { index: pv_prx, body: {"query": {"bool": {"must_not": [{"match_phrase": {"t": "brown fox"}}]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+  - do: { search: { index: pv_def, body: {"query": {"bool": {"must_not": [{"match_phrase": {"t": "brown fox"}}]}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "4" }
+
+---
+"match without a phrase still matches words from different values":
+  - do: { search: { index: pv_luc, body: {"query": {"match": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "5" }
+  - do: { search: { index: pv_prx, body: {"query": {"match": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "5" }
+  - do: { search: { index: pv_def, body: {"query": {"match": {"t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - match: { hits.hits.3._id: "5" }
