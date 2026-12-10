@@ -209,6 +209,12 @@ final class InfinoQueryTranslator {
      * every matching id before the outer query starts nor joins on them.
      */
     private static final String TEXT_PREDICATE = "text_match(";
+    /**
+     * What {@link #wordsAtLeast} answers when the count asks for every word:
+     * the same hits and scores as operator AND, which the engine reads from
+     * the token index in one search.
+     */
+    private static final String EVERY_WORD = "every word";
     /** How every id subquery over the token index reads it ({@link #TEXT_SUBQUERY}, {@link #idsOf}). */
     private static final String TOKEN_LOOKUP = " FROM token_match(";
     /** {@link #groupKey} tag of clauses that are one term on one field each, read as one IN list. */
@@ -2360,6 +2366,9 @@ final class InfinoQueryTranslator {
             refuseOwnAnalyzer(m.fieldName(), m.analyzer());
             String value = String.valueOf(m.value());
             String atLeast = wordsAtLeast(List.of(m.fieldName()), value, m.operator(), m.minimumShouldMatch(), m.analyzer());
+            if (EVERY_WORD.equals(atLeast)) {
+                return text(m.fieldName(), value, Operator.AND, positive);
+            }
             return withWordsAtLeast(text(m.fieldName(), value, m.operator(), positive), atLeast);
         }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
@@ -2403,7 +2412,12 @@ final class InfinoQueryTranslator {
                 String value = String.valueOf(mm.value());
                 // A phrase is one clause to stock, so minimum_should_match has nothing to count.
                 String atLeast = asPhrase ? null : wordsAtLeast(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
-                String matched = withWordsAtLeast(textOnFields(searched, value, mm.operator(), positive, asPhrase, true), atLeast);
+                Operator op = mm.operator();
+                if (EVERY_WORD.equals(atLeast)) {
+                    op = Operator.AND;
+                    atLeast = null;
+                }
+                String matched = withWordsAtLeast(textOnFields(searched, value, op, positive, asPhrase, true), atLeast);
                 if (onFields != null && atLeast != null) {
                     // The count only narrows the hits: each one left scores as it would without it.
                     onFields = new ValueRanking(onFields.text(), onFields.values(), onFields.columns(), matched, onFields.best());
@@ -2824,8 +2838,8 @@ final class InfinoQueryTranslator {
     /**
      * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
      * field, as stock counts per field when the query has two or more words, or matching a field read whole, one
-     * term the count leaves alone. Null when the count changes nothing; refused where the table may count otherwise
-     * than stock.
+     * term the count leaves alone. Null when the count changes nothing, {@link #EVERY_WORD} when it asks for every
+     * word; refused where the table may count otherwise than stock.
      */
     private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
         if (spec == null) {
@@ -2865,6 +2879,9 @@ final class InfinoQueryTranslator {
         }
         if (required <= 1) {
             return null;
+        }
+        if (required == words.size()) {
+            return EVERY_WORD;
         }
         List<String> perField = new ArrayList<>();
         if (!whole.isEmpty()) {

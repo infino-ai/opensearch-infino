@@ -2031,6 +2031,23 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
     }
 
+    public void testMinimumShouldMatchOfEveryWordSearchesAsOperatorAnd() {
+        // Every word is operator AND to stock, hits and scores alike; the engine reads that in one search, where
+        // an OR search narrowed by an AND of text matches reads every hit, or every row.
+        List<Translation> all = List.of(
+            translate(QueryBuilders.matchQuery("message", "alpha beta").minimumShouldMatch("2")),
+            translate(QueryBuilders.matchQuery("message", "alpha beta").minimumShouldMatch("100%")),
+            translate(QueryBuilders.matchQuery("message", "alpha alpha beta").minimumShouldMatch("3")),
+            translate(QueryBuilders.multiMatchQuery("alpha beta", "message").minimumShouldMatch("2"))
+        );
+        Translation and = translate(QueryBuilders.matchQuery("message", "alpha beta").operator(Operator.AND));
+        assertEquals("and", and.principal().mode());
+        for (Translation t : all) {
+            assertEquals(t.toString(), "and", t.principal().mode());
+            assertEquals(t.toString(), and.where(), t.where());
+        }
+    }
+
     public void testBoolMinimumShouldMatchCountsTextFromTheTokenIndex() {
         BoolQueryBuilder b = QueryBuilders.boolQuery()
             .should(QueryBuilders.matchQuery("message", "alpha"))
