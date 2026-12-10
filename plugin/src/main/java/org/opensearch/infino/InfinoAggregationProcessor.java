@@ -117,6 +117,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneOffsetTransitionRule;
 import java.time.zone.ZoneRules;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2279,7 +2280,7 @@ public class InfinoAggregationProcessor {
             List<SortSpec> sorts;
             try {
                 // An integer, short or byte field's missing value stands in as a 32-bit int, as on the page.
-                sorts = InfinoSearch.sorts(b.sorts(), cols, Set.of(), InfinoNative.intFields(table), now, false);
+                sorts = InfinoSearch.sorts(b.sorts(), cols, Set.of(), InfinoNative.intFields(table), now, false, table);
             } catch (IllegalArgumentException e) {
                 throw new Unsupported("aggregation [" + b.getName() + "] " + e.getMessage());
             }
@@ -3023,19 +3024,87 @@ public class InfinoAggregationProcessor {
                     keyExpr = utcBin(source, unitMillis, 0);
                 } else if (offset == 0) {
                     keyExpr = "date_trunc('" + unit + "', " + source + ")";
+                    if (zoned && HOUR.equals(unit) && partHourGaps(tz)) {
+                        keyExpr = outOfGap(keyExpr);
+                    }
                 } else {
                     // As stock's offset rounding: the unit's start, shifted by the offset, holds the date.
                     String shift = "INTERVAL '" + offset + " milliseconds'";
-                    keyExpr = "(date_trunc('" + unit + "', " + source + " - " + shift + ") + " + shift + ")";
-                }
-                if (zoned && unitMillis > 0) {
-                    keyExpr = steadyBin(plain, tz, zone, unitMillis, offset, from, to, keyExpr);
+                    String trunc = "date_trunc('" + unit + "', " + source + " - " + shift + ")";
+                    if (zoned && HOUR.equals(unit) && partHourGaps(tz)) {
+                        trunc = outOfGap(trunc);
+                    }
+                    keyExpr = "(" + trunc + " + " + shift + ")";
                 }
                 wrapper.calendarInterval(calendar);
+                if (zoned && unitMillis > 0) {
+                    // Around a clock change in the span, an hour takes stock's own key.
+                    Rounding exact = HOUR.equals(unit) ? wrapper.createRounding(tz, offset) : null;
+                    keyExpr = steadyBin(plain, tz, zone, unitMillis, offset, from, to, keyExpr, exact);
+                }
             } else {
                 throw new Unsupported("aggregation [" + agg + "] names no interval");
             }
             return new DateExpr(keyExpr, wrapper.createRounding(tz, offset));
+        }
+
+        /** The calendar unit whose buckets a clock change of part of an hour can split ({@link #outOfGap}). */
+        private static final String HOUR = "hour";
+
+        /** The earliest clock change {@link #partHourGaps} reads: the zone changes before it are older than any date a log holds. */
+        private static final Instant GAPS_SINCE = Instant.EPOCH;
+
+        /** A year a zone's recurring rule is read in, to find the local time its clocks change at; any year gives the same. */
+        private static final int RULE_YEAR = 2026;
+
+        /** Seconds in an hour: a clock change of a whole number of them, at the start of an hour, skips whole hours only. */
+        private static final int HOUR_SECONDS = 3600;
+
+        /**
+         * Whether {@code tz} has, since {@link #GAPS_SINCE} or in a rule it
+         * still follows, moved its clocks forward by part of an hour
+         * (Australia/Lord_Howe skips 02:00 to 02:30): there an hour truncated
+         * in local time can fall in the skipped stretch and come back off the
+         * hour, which {@link #outOfGap} sees. A zone that skips a whole hour
+         * from a time off the hour (Pacific/Chatham, 02:45 to 03:45) is not
+         * one: its truncated hour comes back on the hour, which outOfGap
+         * cannot tell from a right key, so it would only cost a CASE per
+         * row. Such a change takes stock's key where the request has a time
+         * span ({@link #steadyBin}).
+         */
+        static boolean partHourGaps(ZoneId tz) {
+            ZoneRules rules = tz.getRules();
+            for (ZoneOffsetTransition t : rules.getTransitions()) {
+                if (!t.getInstant().isBefore(GAPS_SINCE) && partHourGap(t)) {
+                    return true;
+                }
+            }
+            for (ZoneOffsetTransitionRule r : rules.getTransitionRules()) {
+                if (partHourGap(r.createTransition(RULE_YEAR))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Whether {@code t} skips local time that is not a whole number of hours. */
+        private static boolean partHourGap(ZoneOffsetTransition t) {
+            return t.isGap() && t.getDuration().getSeconds() % HOUR_SECONDS != 0;
+        }
+
+        /**
+         * A calendar hour's key, {@code key} (a local hour truncated in the
+         * request's zone), moved out of a stretch of local time the zone's
+         * clocks skipped, as stock's rounding moves it. A truncated hour that
+         * the clocks skipped (02:00 in Australia/Lord_Howe, where they jump
+         * from 02:00 to 02:30) comes back off the hour (02:30); stock gives
+         * such a date the bucket of the last local hour before the change,
+         * read in the offset before it: the hour of the instant just before
+         * the key, which is the instant the clocks moved.
+         */
+        static String outOfGap(String key) {
+            return "CASE WHEN date_part('minute', " + key + ") <> 0 OR date_part('second', " + key + ") <> 0 THEN date_trunc('hour', "
+                + key + " - INTERVAL '1 millisecond') ELSE " + key + " END";
         }
 
         /** The most stretches of a zone's time one key spells out; a date in none of them takes the zone's own reading. */
@@ -3082,8 +3151,10 @@ public class InfinoAggregationProcessor {
 
         /**
          * The stretches of {@code tz} that {@link #steadyBin} spells out.
-         * With a span given, the ones it touches, earliest first, up to
-         * {@link #MAX_STEADY}. With none, the stretch that runs on from the
+         * With a span given, the ones it touches, earliest first: the newest
+         * {@link #MAX_STEADY} when it touches more, since a span that ends
+         * now (Dashboards' "last N days") has its dates next to the newest
+         * change. With none, the stretch that runs on from the
          * zone's last change, for a zone that no longer changes its clocks;
          * a zone that still does has no such stretch, and gets none.
          */
@@ -3091,18 +3162,20 @@ public class InfinoAggregationProcessor {
             ZoneRules rules = tz.getRules();
             List<Steady> out = new ArrayList<>();
             if (from != null && to != null && from <= to) {
-                Instant at = Instant.ofEpochMilli(from);
+                // From the span's end back, so the newest are kept, and a span
+                // over centuries reads no more than MAX_STEADY of them.
+                Instant at = Instant.ofEpochMilli(to);
                 while (out.size() < MAX_STEADY) {
                     // previousTransition reads strictly before, so a change at this very instant is found from a millisecond on.
                     ZoneOffsetTransition before = rules.previousTransition(at.plusMillis(1));
                     ZoneOffsetTransition after = rules.nextTransition(at);
                     Long start = before == null ? null : before.getInstant().toEpochMilli();
                     Long end = after == null ? null : after.getInstant().toEpochMilli();
-                    out.add(new Steady(start, end, rules.getOffset(at).getTotalSeconds() * 1000L));
-                    if (end == null || end > to) {
+                    out.add(0, new Steady(start, end, rules.getOffset(at).getTotalSeconds() * 1000L));
+                    if (start == null || start <= from) {
                         break;
                     }
-                    at = after.getInstant();
+                    at = before.getInstant().minusMillis(1);
                 }
                 return out;
             }
@@ -3141,9 +3214,40 @@ public class InfinoAggregationProcessor {
          * it is floored, so it narrows both ends by its size.
          */
         static String steadyBin(String plain, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey) {
+            return steadyBin(plain, tz, zone, ms, offset, from, to, zonedKey, null);
+        }
+
+        /**
+         * As {@link #steadyBin(String, ZoneId, String, long, long, Long, Long, String)};
+         * with {@code exact}, stock's rounding of the request, the dates near
+         * each change of the zone's offset between the stretches come first
+         * and take the key that rounding gives, spelled out ({@link #exactNear}).
+         * Truncating local time cannot always give it there: where the
+         * clocks skip a whole hour from a time off the hour (Pacific/Chatham
+         * moves from 02:45 to 03:45), the hour truncated after the change is
+         * one the clocks skipped, and stock's rule that a key is not before
+         * the change before its date moves the key back.
+         */
+        static String steadyBin(String plain, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey, Rounding exact) {
             String epoch = epochMillis(plain);
             StringBuilder cases = new StringBuilder();
-            for (Steady s : steady(tz, from, to)) {
+            List<Steady> stretches = steady(tz, from, to);
+            if (exact != null) {
+                for (Exact e : exactNear(stretches, exact, ms, offset)) {
+                    cases.append(" WHEN ")
+                        .append(epoch)
+                        .append(" BETWEEN ")
+                        .append(e.from())
+                        .append(" AND ")
+                        .append(e.to())
+                        .append(" THEN arrow_cast(")
+                        .append(e.key())
+                        .append(", ")
+                        .append(zone)
+                        .append(")");
+                }
+            }
+            for (Steady s : stretches) {
                 String floor = "arrow_cast(" + utcBin(plain, ms, offset - s.offsetMillis()) + ", " + zone + ")";
                 Long lo = s.first(ms, offset);
                 Long hi = s.last(offset);
@@ -3157,6 +3261,64 @@ public class InfinoAggregationProcessor {
                 cases.append(" WHEN ").append(inside).append(" THEN ").append(floor);
             }
             return cases.length() == 0 ? zonedKey : "CASE" + cases + " ELSE " + zonedKey + " END";
+        }
+
+        /** Dates {@code from} to {@code to} (epoch milliseconds, both in) that all take the bucket {@code key}. */
+        record Exact(long from, long to, long key) {}
+
+        /**
+         * The dates around each change of offset between {@code stretches}
+         * (each change where one stretch ends), with the key stock's
+         * {@code rounding} gives them: from two intervals before the change
+         * to two intervals and the size of the change after it, moved by the
+         * request's {@code offset}, as stock rounds the date less the offset.
+         * A date truncated across the change lies in there.
+         * Stock's keys never go down as the date goes up, so each run of one
+         * key is found by halving.
+         *
+         * <p>A change that starts on a local hour and moves the clocks a whole
+         * number of hours (America/New_York's) is left out: there a local hour
+         * truncated on either side is one the clocks showed, and is stock's
+         * key, so spelling it out would only add arms to every row's CASE.
+         */
+        static List<Exact> exactNear(List<Steady> stretches, Rounding rounding, long ms, long offset) {
+            List<Exact> out = new ArrayList<>();
+            for (int i = 0; i + 1 < stretches.size(); i++) {
+                Long at = stretches.get(i).until();
+                if (at == null) {
+                    continue;
+                }
+                long change = stretches.get(i + 1).offsetMillis() - stretches.get(i).offsetMillis();
+                if (change % HOUR_MILLIS == 0 && Math.floorMod(at + stretches.get(i).offsetMillis(), HOUR_MILLIS) == 0) {
+                    continue;
+                }
+                long moved = change < 0 ? -change : change;
+                long lo = at + offset - 2 * ms;
+                long hi = at + offset + 2 * ms + moved;
+                Rounding.Prepared r = rounding.prepare(lo, hi);
+                long t = lo;
+                while (t <= hi) {
+                    long key = r.round(t);
+                    long same = t;
+                    long next = hi + 1;
+                    if (r.round(hi) != key) {
+                        next = hi;
+                        while (next - same > 1) {
+                            long mid = same + (next - same) / 2;
+                            if (r.round(mid) == key) {
+                                same = mid;
+                            } else {
+                                next = mid;
+                            }
+                        }
+                    } else {
+                        same = hi;
+                    }
+                    out.add(new Exact(t, same, key));
+                    t = next;
+                }
+            }
+            return out;
         }
 
         /**

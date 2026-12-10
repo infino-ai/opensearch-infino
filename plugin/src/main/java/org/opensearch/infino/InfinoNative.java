@@ -191,6 +191,8 @@ public final class InfinoNative {
     private static final String FORMAT = "format";
     private static final String LOCALE = "locale";
     private static final String COERCE = "coerce";
+    /** The mapping types of an object, which holds fields and has no value of its own. */
+    private static final Set<String> OBJECT_TYPES = Set.of("object", "nested");
     /** The mapping types whose values are dates. */
     private static final Set<String> DATE_TYPES = Set.of("date", "date_nanos");
     /** The mapping types whose values a sort compares as 32-bit floats (stock's float comparator). */
@@ -1246,7 +1248,8 @@ public final class InfinoNative {
 
     /**
      * What a mapping declares beyond the columns: every field path, of any
-     * type, a multi-field and an alias included ({@link #maps}); each field
+     * type, a multi-field and an alias included, but not an object's or a
+     * nested field's, which has no value of its own ({@link #maps}); each field
      * alias's dotted path to the path it points at, since an alias has no
      * column of its own and OpenSearch reads it as the field it names; each
      * keyword multi-field's dotted path to its field's, since the field's
@@ -1349,7 +1352,11 @@ public final class InfinoNative {
                     continue;
                 }
                 String path = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
-                paths.add(path);
+                // An object has no type, or the type object or nested; one with
+                // enabled: false declares no fields under it either.
+                if (field.get(TYPE) instanceof String type && !OBJECT_TYPES.contains(type)) {
+                    paths.add(path);
+                }
                 if (ALIAS_TYPE.equals(field.get(TYPE)) && field.get(ALIAS_PATH) instanceof String target) {
                     aliases.put(path, target);
                 }
@@ -1569,8 +1576,11 @@ public final class InfinoNative {
     /**
      * Whether {@code table}'s index maps {@code field} ({@link Mapping}). A
      * field it does not map has no value in any of its documents, as
-     * OpenSearch reads an unmapped field. True for a table no mapping has
-     * declared yet, whose fields are unknown.
+     * OpenSearch reads an unmapped field; so is an object's or a nested
+     * field's path, which OpenSearch has no field type for. True for a
+     * table no mapping has declared yet, whose fields are unknown: a search
+     * declares its table from the index's mapping before it is read
+     * ({@link InfinoTables#ensure}).
      */
     static boolean maps(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
@@ -1795,6 +1805,11 @@ public final class InfinoNative {
         COLUMNS.remove(name);
     }
 
+    /** Forget what {@link #keepMapping} kept of table {@code name}. */
+    static void forgetMapping(String name) {
+        MAPPINGS.remove(name);
+    }
+
     public static int dropTable(String name) {
         init();
         COLUMNS.remove(name);
@@ -1814,7 +1829,7 @@ public final class InfinoNative {
                 // once it is gone (dropped, or not found), as the bridge forgets it: a table
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
-                MAPPINGS.remove(name);
+                forgetMapping(name);
                 InfinoWriter writer = InfinoServices.writer();
                 if (writer != null) {
                     writer.forget(name);
