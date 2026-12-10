@@ -5737,7 +5737,10 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
 /// one; a delete that fails reports the documents it was for, though their
 /// rows are in the table beside the old ones, and their later try finds
 /// several rows and writes them this way again (a client that does not send
-/// them again keeps the extra rows).
+/// them again keeps the extra rows). A later try finds its own row, one that
+/// holds what it would ([`Written`]), and only deletes the others, so a
+/// delete that keeps failing does not add a row per try; a document with
+/// ignored fields, or on a table that keeps no source, appends again.
 ///
 /// A hosted table takes no predicate on its row ids, so it has no
 /// `old_rows`: its ids' rows are deleted first and the documents appended
@@ -5793,8 +5796,25 @@ fn rewrite_rows(
                 return Ok(());
             }
         };
+        // A document whose own earlier try appended it (a commit sends a
+        // document again while its id's old rows stand) is not appended
+        // again: that row, which holds what it would ([`Written`]), stays,
+        // and only the id's other rows are deleted.
+        let earlier = |(_, v): &(usize, Value)| -> Option<i128> {
+            let (id, written) = (v.get(OSID)?.as_str()?, written_of(v)?);
+            old.iter()
+                .find(|o| o.id == id && o.written.as_ref() == Some(&written))
+                .map(|o| o.row)
+        };
+        let (again, fresh): (Vec<_>, Vec<_>) =
+            group.iter().cloned().partition(|d| earlier(d).is_some());
+        let theirs: HashSet<i128> = again.iter().filter_map(earlier).collect();
         let before = failed.len();
-        let appended = append_checked(table, typed_by, gate, group, failed);
+        let appended = if fresh.is_empty() {
+            Ok(())
+        } else {
+            append_checked(table, typed_by, gate, &fresh, failed)
+        };
         let refused: HashSet<u64> = failed[before..]
             .iter()
             .filter_map(|f| f["i"].as_u64())
@@ -5810,8 +5830,8 @@ fn rewrite_rows(
             .collect();
         let stale: Vec<i128> = old
             .iter()
-            .filter(|(id, _)| !keep.contains(id.as_str()))
-            .map(|(_, row)| *row)
+            .filter(|o| !keep.contains(o.id.as_str()) && !theirs.contains(&o.row))
+            .map(|o| o.row)
             .collect();
         if let Err(e) = appended {
             untried(&landed, &e, failed);
@@ -5867,23 +5887,97 @@ fn delete_then_append(
 }
 
 /// What reads the rows a rewrite on the node's own storage replaces
-/// ([`rewrite_rows`]): each of the given ids, with the row id ([`ROW_ID`])
-/// of every row under it.
-type OldRows<'a> = dyn Fn(&[String]) -> Result<Vec<(String, i128)>, InfinoError> + 'a;
+/// ([`rewrite_rows`]): every row under the given ids ([`OldRow`]).
+type OldRows<'a> = dyn Fn(&[String]) -> Result<Vec<OldRow>, InfinoError> + 'a;
+
+/// A row a rewrite read under an id before it wrote ([`OldRows`]).
+#[derive(Clone, Debug, PartialEq)]
+struct OldRow {
+    /// The id the row is under ([`OSID`]).
+    id: String,
+    /// The engine's id of the row ([`ROW_ID`]).
+    row: i128,
+    /// What it holds that a read returns for its document ([`Written`]),
+    /// when the table keeps sources.
+    written: Option<Written>,
+}
+
+/// What a row holds that a read returns for its document, besides the
+/// columns its source fills: the source ([`SOURCE`]), routing value
+/// ([`ROUTING`]), stamp and its writer ([`SEQ`], [`GEN`]) and version
+/// ([`VER`]). A row of a document with ignored fields ([`IGNORED`]) has
+/// none, nor does a row that records an operation ([`OP`]): kept, it would
+/// go on recording it after a try in which a write before it failed, and a
+/// new primary would write again only from past it.
+#[derive(Clone, Debug, PartialEq)]
+struct Written {
+    source: String,
+    routing: Option<String>,
+    seq: Option<i64>,
+    /// Only with a stamp: a read takes the writer of a stamp alone, and a
+    /// row with no stamp carries one only when it records an operation.
+    gen: Option<i64>,
+    ver: Option<i64>,
+}
+
+impl Written {
+    fn new(
+        source: String,
+        routing: Option<String>,
+        seq: Option<i64>,
+        gen: Option<i64>,
+        ver: Option<i64>,
+    ) -> Self {
+        let gen = seq.and(gen);
+        Written {
+            source,
+            routing,
+            seq,
+            gen,
+            ver,
+        }
+    }
+}
+
+/// The columns besides the source a [`Written`] is read from.
+const WRITTEN: [&str; 6] = [ROUTING, SEQ, GEN, VER, IGNORED, OP];
+
+/// What `doc` holds that a read returns ([`Written`]); none for one
+/// without a source or with ignored fields.
+fn written_of(doc: &Value) -> Option<Written> {
+    if doc.get(IGNORED).is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let int = |c: &str| doc.get(c).and_then(Value::as_i64);
+    let routing = doc.get(ROUTING).and_then(Value::as_str).map(str::to_owned);
+    Some(Written::new(
+        doc.get(SOURCE)?.as_str()?.to_owned(),
+        routing,
+        int(SEQ),
+        int(GEN),
+        int(VER),
+    ))
+}
 
 /// The row id ([`ROW_ID`]) of every row under each of `ids` in the table
-/// `name`, with that id, read through `sql` (the connection the table is
-/// on) by one statement for each [`HOSTED_ROWS_PER_STATEMENT`] ids
-/// ([`rows_by_osids_sql`]), which reads a table declared before its id
-/// column carried an index as well, by a scan of the table. A statement is
-/// held to the limits every SQL statement is, the process's share of a
-/// cgroup limit among them. A row id is the engine's own, and stays with its
-/// row when the table's files are merged.
-fn rows_under_ids(sql: &Connection, name: &str, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+/// `name`, with that id and, when the table keeps sources, what it holds
+/// ([`Written`]) of the columns among `held`, read through `sql` (the
+/// connection the table is on) by one statement for each
+/// [`HOSTED_ROWS_PER_STATEMENT`] ids ([`rows_by_osids_sql`]), which reads a
+/// table declared before its id column carried an index as well, by a scan
+/// of the table. A statement is held to the limits every SQL statement is,
+/// the process's share of a cgroup limit among them. A row id is the
+/// engine's own, and stays with its row when the table's files are merged.
+fn rows_under_ids(sql: &Connection, name: &str, held: &[&str], ids: &[String]) -> Result<Vec<OldRow>, InfinoError> {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let sourced = held.contains(&SOURCE);
+    let mut columns = vec![OSID, ROW_ID];
+    if sourced {
+        columns.extend(held.iter().filter(|c| **c == SOURCE || WRITTEN.contains(c)));
+    }
     let mut out = Vec::new();
     for chunk in ids.chunks(HOSTED_ROWS_PER_STATEMENT) {
-        for b in &sql.query_sql(&rows_by_osids_sql(name, chunk, &[OSID, ROW_ID]))? {
+        for b in &sql.query_sql(&rows_by_osids_sql(name, chunk, &columns))? {
             let column = |name: &str| {
                 b.column_by_name(name).cloned().ok_or_else(|| {
                     InfinoError::Backend(format!("a read of rows by id returned no `{name}`"))
@@ -5898,14 +5992,55 @@ fn rows_under_ids(sql: &Connection, name: &str, ids: &[String]) -> Result<Vec<(S
             let Some(rows) = rows.as_any().downcast_ref::<Decimal128Array>() else {
                 continue;
             };
+            // A column the table does not hold reads as null in every row.
+            let read = |name: &str| columns.contains(&name).then(|| column(name)).transpose();
+            // A column of another type (a proxy-mode field of that name) reads as none.
+            let int = |name: &str| -> Result<Option<Arc<dyn Array>>, InfinoError> {
+                Ok(read(name)?.and_then(|c| datafusion::arrow::compute::cast(&c, &DataType::Int64).ok()))
+            };
+            let (source, routing, ignored) = (read(SOURCE)?, read(ROUTING)?, read(IGNORED)?);
+            let (seq, gen, ver, op) = (int(SEQ)?, int(GEN)?, int(VER)?, int(OP)?);
+            let text = |c: &Option<Arc<dyn Array>>, r: usize| {
+                c.as_ref().and_then(|c| string_at(c.as_ref(), r))
+            };
+            let number = |c: &Option<Arc<dyn Array>>, r: usize| {
+                let c = c.as_ref()?.as_any().downcast_ref::<Int64Array>()?;
+                c.is_valid(r).then(|| c.value(r))
+            };
             for r in 0..b.num_rows() {
                 if let (true, Some(id)) = (rows.is_valid(r), string_at(osids.as_ref(), r)) {
-                    out.push((id, rows.value(r)));
+                    let unignored = ignored.as_ref().is_none_or(|c| !c.is_valid(r));
+                    let matchable = unignored && number(&op, r).is_none();
+                    let written = text(&source, r).filter(|_| matchable).map(|source| {
+                        Written::new(
+                            source,
+                            text(&routing, r),
+                            number(&seq, r),
+                            number(&gen, r),
+                            number(&ver, r),
+                        )
+                    });
+                    out.push(OldRow {
+                        id,
+                        row: rows.value(r),
+                        written,
+                    });
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// The columns `table` holds of its source and those a [`Written`] is
+/// read from: a table holds each only once it is declared with it, or a
+/// row first carries it.
+fn held(table: &Supertable) -> Vec<&'static str> {
+    let schema = table.schema();
+    std::iter::once(SOURCE)
+        .chain(WRITTEN)
+        .filter(|c| schema.field_with_name(c).is_ok())
+        .collect()
 }
 
 /// What one row id adds to a delete's URL at most: its digits, as an id
@@ -6102,7 +6237,8 @@ pub unsafe extern "C" fn infino_index_batch_buf(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
-            (!conn.hosted).then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, ids)),
+            (!conn.hosted)
+                .then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, &held(&table), ids)),
             vec![prepared],
             &[],
             &[],
@@ -7254,7 +7390,8 @@ pub unsafe extern "C" fn infino_append_prepared(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
-            (!conn.hosted).then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, ids)),
+            (!conn.hosted)
+                .then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, &held(&table), ids)),
             owned,
             &replaced,
             &per_batch,
@@ -13819,7 +13956,7 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("d{i:02}"), "level": "warn", "message": format!("new {i}") })))
             .collect();
         let mut failed = Vec::new();
-        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids);
         assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let rows_now = sql(h, "SELECT COUNT(*) AS c FROM logs");
@@ -13845,7 +13982,7 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("t{i:02}"), "level": "one" })))
             .collect();
         let mut failed = Vec::new();
-        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids);
         assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let ones = sql(h, "SELECT COUNT(*) AS c FROM logs WHERE osid LIKE 't%'");
@@ -13891,7 +14028,7 @@ mod tests {
         let failed = append_prepared(
             &table,
             &Gate::default(),
-            Some(&|ids: &[String]| rows_under_ids(&conn.conn, "logs", ids)),
+            Some(&|ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids)),
             vec![take_prepared()],
             &ids,
             &[],
@@ -13973,7 +14110,7 @@ mod tests {
     }
 
     /// An [`OldRows`] for a table whose ids hold no row.
-    fn no_old_rows(_: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+    fn no_old_rows(_: &[String]) -> Result<Vec<OldRow>, InfinoError> {
         Ok(Vec::new())
     }
 
@@ -14176,7 +14313,7 @@ mod tests {
         for _ in 0..2 {
             table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
         }
-        let old = |_: &[String]| -> Result<Vec<(String, i128)>, InfinoError> { Ok(vec![("x".to_string(), i128::MAX)]) };
+        let old = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> { Ok(vec![OldRow { id: "x".to_string(), row: i128::MAX, written: None }]) };
         let mut failed = Vec::new();
         let doc = json!({ OSID: "x", "level": "new" });
         rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
@@ -14186,6 +14323,412 @@ mod tests {
         assert_eq!(failed[0]["landed"], true, "{failed:?}");
         assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("old rows were not deleted")), "{failed:?}");
         assert_eq!(rows_under(&table, &["x"]).unwrap(), vec![3], "the append landed beside the old rows");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A table on the node's own storage whose id column carries an index, as
+    /// the bridge declares it, with the columns a shard-mode table keeps
+    /// beside its documents' sources, and the version column proxy mode adds.
+    fn rewrite_table() -> (Connection, Supertable, std::path::PathBuf) {
+        rewrite_table_of(|fields| fields)
+    }
+
+    /// [`rewrite_table`] with the columns `change` makes of its own.
+    fn rewrite_table_of(
+        change: impl FnOnce(Vec<Field>) -> Vec<Field>,
+    ) -> (Connection, Supertable, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-rewrite-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn =
+            connect_with(format!("file://{}", root.display()), ConnectOptions::new()).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new("level", DataType::LargeUtf8, true),
+            Field::new(ROUTING, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+            Field::new(VER, DataType::Int64, true),
+            Field::new(OP, DataType::Int64, true),
+            Field::new(GEN, DataType::Int64, true),
+            Field::new(
+                IGNORED,
+                DataType::List(Arc::new(Field::new("item", DataType::LargeUtf8, true))),
+                true,
+            ),
+        ];
+        let spec = IndexSpec::new().fts(FtsField::new(OSID.to_string()));
+        conn.create_table("logs", Arc::new(Schema::new(change(fields))), spec)
+            .unwrap();
+        let table = conn.open_table("logs").unwrap();
+        (conn, table, root)
+    }
+
+    /// A shard-mode document of `id` at `level`, stamped `seq` by writer
+    /// 7, recording operation `op` when it is the newest of its commit.
+    fn default_doc(id: &str, level: &str, seq: i64, op: Option<i64>) -> Value {
+        let mut doc = json!({ OSID: id, SOURCE: format!("{{\"level\":\"{level}\"}}"), "level": level, SEQ: seq, GEN: 7 });
+        if let Some(op) = op {
+            doc[OP] = json!(op);
+        }
+        doc
+    }
+
+    /// The `level` of every row under `id`.
+    fn levels_under(conn: &Connection, id: &str) -> Vec<String> {
+        let mut levels: Vec<String> = conn
+            .query_sql(&format!("SELECT level FROM logs WHERE {OSID} = '{id}'"))
+            .unwrap()
+            .iter()
+            .flat_map(|b| (0..b.num_rows()).filter_map(move |r| string_at(b.column(0).as_ref(), r)))
+            .collect();
+        levels.sort();
+        levels
+    }
+
+    /// Rewrites `docs` with the rows under their ids read from the table,
+    /// and, when `failing`, a row the delete cannot take (too wide a row
+    /// id), so the delete fails after the append as one that keeps failing
+    /// would.
+    fn rewrite_once(
+        conn: &Connection,
+        table: &Supertable,
+        docs: &[Value],
+        failing: bool,
+    ) -> Vec<Value> {
+        let old = |ids: &[String]| -> Result<Vec<OldRow>, InfinoError> {
+            let mut rows = rows_under_ids(conn, "logs", &held(table), ids)?;
+            if failing {
+                rows.push(OldRow {
+                    id: "x".to_string(),
+                    row: i128::MAX,
+                    written: None,
+                });
+            }
+            Ok(rows)
+        };
+        let rows: Vec<(usize, Value)> = docs.iter().cloned().enumerate().collect();
+        let mut failed = Vec::new();
+        rewrite_rows(
+            table,
+            None,
+            &Gate::default(),
+            Some(&old),
+            &rows,
+            &mut failed,
+            usize::MAX,
+        )
+        .unwrap();
+        failed
+    }
+
+    /// A commit sends its documents again while their ids' old rows stand.
+    /// Each try finds every document's own row from before, unless that row
+    /// records the commit's newest operation, and only deletes the others: a
+    /// delete that keeps failing adds no row but the newest write's, and the
+    /// one that passes leaves each id its document's row alone.
+    #[test]
+    fn a_rewrite_sent_again_does_not_append_its_documents_again() {
+        let (conn, table, root) = rewrite_table();
+        for id in ["x", "y"] {
+            for seq in [1, 2] {
+                table
+                    .append_rows(&[default_doc(id, "old", seq, None)], None)
+                    .unwrap();
+            }
+        }
+        let docs = [
+            default_doc("x", "new", 5, None),
+            default_doc("y", "new", 6, Some(6)),
+        ];
+        for tries in 1..=2 {
+            let failed = rewrite_once(&conn, &table, &docs, true);
+            assert_eq!(failed.len(), 2, "{failed:?}");
+            assert!(failed.iter().all(|f| f["landed"] == true), "{failed:?}");
+            assert_eq!(
+                levels_under(&conn, "x"),
+                vec!["new", "old", "old"],
+                "one row of x's document, however many tries"
+            );
+            let mut y = vec!["new"; tries];
+            y.extend(["old", "old"]);
+            assert_eq!(
+                levels_under(&conn, "y"),
+                y,
+                "y's row records the commit's newest operation, so it is not kept"
+            );
+        }
+        let failed = rewrite_once(&conn, &table, &docs, false);
+        assert!(failed.is_empty(), "{failed:?}");
+        for id in ["x", "y"] {
+            assert_eq!(levels_under(&conn, id), vec!["new"]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A document replayed from the shard's history carries no stamp, and
+    /// records the commit's newest operation (with its writer) only on the
+    /// try where it is the newest: its row from a try where it was not is
+    /// still its own.
+    #[test]
+    fn a_replayed_document_finds_its_row_from_a_try_that_recorded_no_operation() {
+        let (conn, table, root) = rewrite_table();
+        table
+            .append_rows(&[json!({ OSID: "x", SOURCE: "{}", "level": "old" })], None)
+            .unwrap();
+        table
+            .append_rows(&[json!({ OSID: "x", SOURCE: "{}", "level": "old" })], None)
+            .unwrap();
+        let first = json!({ OSID: "x", SOURCE: "{\"level\":\"new\"}", "level": "new" });
+        let failed = rewrite_once(&conn, &table, std::slice::from_ref(&first), true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let mut newest = first;
+        newest[OP] = json!(9);
+        newest[GEN] = json!(7);
+        let failed = rewrite_once(&conn, &table, std::slice::from_ref(&newest), true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            levels_under(&conn, "x"),
+            vec!["new", "old", "old"],
+            "not appended again"
+        );
+        let failed = rewrite_once(&conn, &table, &[newest], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A row matches only a document of its own id: another id whose
+    /// document holds the same is appended.
+    #[test]
+    fn a_row_holding_the_same_as_another_ids_document_is_not_its_row() {
+        let (conn, table, root) = rewrite_table();
+        let doc = |id: &str| json!({ OSID: id, SOURCE: "{\"level\":\"new\"}", "level": "new" });
+        table.append_rows(&[doc("x")], None).unwrap();
+        let failed = rewrite_once(&conn, &table, &[doc("x"), doc("y")], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        assert_eq!(levels_under(&conn, "y"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A restart replays a document unstamped that its first try wrote
+    /// stamped: the replay's first try appends once more, its later tries
+    /// find that row, and the delete that passes clears the stamped one too.
+    #[test]
+    fn a_replay_after_a_restart_appends_once_more_and_no_further() {
+        let (conn, table, root) = rewrite_table();
+        table
+            .append_rows(&[default_doc("x", "old", 1, None)], None)
+            .unwrap();
+        let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new", "old"]);
+        let replayed = json!({ OSID: "x", SOURCE: "{\"level\":\"new\"}", "level": "new" });
+        for _ in 0..2 {
+            let failed = rewrite_once(&conn, &table, std::slice::from_ref(&replayed), true);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(
+                levels_under(&conn, "x"),
+                vec!["new", "new", "old"],
+                "one more row for the restart, no more"
+            );
+        }
+        let failed = rewrite_once(&conn, &table, &[replayed], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The highest operation the rows of writer 7 record, if any.
+    fn highest_op(conn: &Connection) -> Option<i64> {
+        let highest = conn
+            .query_sql(&format!("SELECT MAX({OP}) AS h FROM logs WHERE {GEN} = 7"))
+            .unwrap();
+        highest.iter().find_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .filter(|c| c.is_valid(0))
+                .map(|c| c.value(0))
+        })
+    }
+
+    /// A row that records an operation is not kept for its document sent
+    /// again: it is appended again and the old row deleted. Kept, it would
+    /// go on recording that operation after a try whose newest write was
+    /// another, which failed, and a new primary would not write that again.
+    #[test]
+    fn a_row_recording_an_operation_is_written_again_not_kept() {
+        let (conn, table, root) = rewrite_table();
+        table
+            .append_rows(&[default_doc("x", "old", 1, None)], None)
+            .unwrap();
+        // A first try in which this write was the commit's newest.
+        let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, Some(5))], true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        // The next try's newest is another write, which fails.
+        let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        assert_eq!(highest_op(&conn), None, "the row recording operation 5 is gone");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A row of a document with ignored fields and a document without them
+    /// (or the other way round, as after the mapping changed) do not match,
+    /// though they hold the same source: a read reports the ignored fields.
+    #[test]
+    fn a_row_and_a_document_that_differ_in_ignored_fields_do_not_match() {
+        let ignored = |doc: Value| {
+            let mut doc = doc;
+            doc[IGNORED] = json!(["level"]);
+            doc
+        };
+        for (row, doc) in [
+            (ignored(default_doc("x", "new", 5, None)), default_doc("x", "new", 5, None)),
+            (default_doc("x", "new", 5, None), ignored(default_doc("x", "new", 5, None))),
+        ] {
+            let (conn, table, root) = rewrite_table();
+            table.append_rows(&[row], None).unwrap();
+            let failed = rewrite_once(&conn, &table, std::slice::from_ref(&doc), true);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(levels_under(&conn, "x"), vec!["new", "new"], "appended");
+            let failed = rewrite_once(&conn, &table, &[doc], false);
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A table without the routing, version and ignored-fields columns (a
+    /// shard-mode table no document has routed, with no field ignored)
+    /// reads its rows by the columns it holds.
+    #[test]
+    fn a_table_lacking_some_columns_finds_its_rows_by_those_it_holds() {
+        let (conn, table, root) = rewrite_table_of(|fields| {
+            fields
+                .into_iter()
+                .filter(|f| ![ROUTING, VER, IGNORED].contains(&f.name().as_str()))
+                .collect()
+        });
+        table
+            .append_rows(&[default_doc("x", "old", 1, None)], None)
+            .unwrap();
+        for _ in 0..2 {
+            let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], true);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0]["landed"], true, "{failed:?}");
+            assert_eq!(levels_under(&conn, "x"), vec!["new", "old"]);
+        }
+        let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A proxy-mode table whose documents fill a column of a stamp's name
+    /// with values of another type reads that column as holding none: its
+    /// rows are still found.
+    #[test]
+    fn a_stamp_column_of_another_type_reads_as_none() {
+        let (conn, table, root) = rewrite_table_of(|fields| {
+            fields
+                .into_iter()
+                .map(|f| {
+                    if f.name() == GEN {
+                        Field::new(GEN, DataType::List(Arc::new(Field::new("item", DataType::Int64, true))), true)
+                    } else {
+                        f
+                    }
+                })
+                .collect()
+        });
+        let doc = |level: &str, seq: i64, ver: i64| {
+            json!({ OSID: "x", SOURCE: format!("{{\"level\":\"{level}\"}}"), "level": level, SEQ: seq, VER: ver })
+        };
+        table.append_rows(&[doc("old", 1, 1)], None).unwrap();
+        for _ in 0..2 {
+            let failed = rewrite_once(&conn, &table, &[doc("new", 5, 2)], true);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0]["landed"], true, "{failed:?}");
+            assert_eq!(levels_under(&conn, "x"), vec!["new", "old"]);
+        }
+        let failed = rewrite_once(&conn, &table, &[doc("new", 5, 2)], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A write of an id that holds a row of another write is appended: a
+    /// newer document, the same document by another writer, under another
+    /// stamp or another routing, and a proxy-mode write sent again by a
+    /// client, which is a new version.
+    #[test]
+    fn another_write_of_the_same_id_is_appended() {
+        let (conn, table, root) = rewrite_table();
+        table
+            .append_rows(&[default_doc("x", "old", 1, None)], None)
+            .unwrap();
+        let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new", "old"]);
+        let mut other_writer = default_doc("x", "new", 5, None);
+        other_writer[GEN] = json!(8);
+        let mut routed = default_doc("x", "new", 5, None);
+        routed[ROUTING] = json!("r1");
+        let mut proxy =
+            json!({ OSID: "x", SOURCE: "{\"level\":\"new\"}", "level": "new", SEQ: 5, VER: 2 });
+        for (doc, rows) in [
+            (default_doc("x", "newer", 6, None), 3),
+            (default_doc("x", "new", 7, None), 4),
+            (other_writer, 5),
+            (routed, 6),
+            (proxy.clone(), 7),
+        ] {
+            let failed = rewrite_once(&conn, &table, &[doc], true);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(levels_under(&conn, "x").len(), rows);
+        }
+        proxy[VER] = json!(3);
+        let failed = rewrite_once(&conn, &table, std::slice::from_ref(&proxy), true);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            levels_under(&conn, "x").len(),
+            8,
+            "the client's resend is a new version"
+        );
+        let failed = rewrite_once(&conn, &table, &[proxy], false);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(levels_under(&conn, "x"), vec!["new"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A document with ignored fields, or one on a table that keeps no
+    /// source, has no row to tell its own by: each try appends again, as
+    /// before, and the delete that passes removes every row the tries left.
+    #[test]
+    fn a_document_with_nothing_to_match_appends_each_try_and_still_deletes_them() {
+        let (conn, table, root) = rewrite_table();
+        let mut ignored = default_doc("x", "new", 5, None);
+        ignored[IGNORED] = json!(["n"]);
+        for (id, doc) in [("x", ignored), ("z", json!({ OSID: "z", "level": "new" }))] {
+            table
+                .append_rows(&[default_doc(id, "old", 1, None)], None)
+                .unwrap();
+            for tries in 1..=2 {
+                let failed = rewrite_once(&conn, &table, std::slice::from_ref(&doc), true);
+                assert_eq!(failed.len(), 1, "{failed:?}");
+                assert_eq!(levels_under(&conn, id).len(), 1 + tries);
+            }
+            let failed = rewrite_once(&conn, &table, &[doc], false);
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(levels_under(&conn, id), vec!["new"]);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14212,7 +14755,7 @@ mod tests {
         for _ in 0..2 {
             table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
         }
-        let old = |ids: &[String]| rows_under_ids(&conn, "old", ids);
+        let old = |ids: &[String]| rows_under_ids(&conn, "old", &[], ids);
         let mut failed = Vec::new();
         let doc = json!({ OSID: "x", "level": "new" });
         rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
@@ -14288,7 +14831,7 @@ mod tests {
     fn a_rewrite_the_budget_refuses_keeps_the_rows_its_id_held() {
         let (conn, root) = over_budget_connection();
         let table = conn.open_table("logs").unwrap();
-        let old = |ids: &[String]| rows_under_ids(&conn, "logs", ids);
+        let old = |ids: &[String]| rows_under_ids(&conn, "logs", &[], ids);
         let doc = |level: &str| json!({ OSID: "x", SOURCE: "{}", "level": level });
         for _ in 0..2 {
             table.append_rows(&[doc("old")], None).unwrap();

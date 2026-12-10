@@ -126,7 +126,17 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
     }
 
     /** The settings and the mapping an index made by a request starts with; the mapping is null where the request makes no index outright. */
-    record Made(Settings settings, String mapping) {}
+    record Made(Settings settings, String mapping) {
+        /**
+         * Whether the index is Infino-backed: as its settings say, else as the
+         * node's default ({@link InfinoPlugin#INFINO_DEFAULT_ENABLED}) makes it.
+         */
+        boolean infinoBacked(boolean defaultEnabled) {
+            return settings.hasValue(InfinoPlugin.INFINO_ENABLED.getKey())
+                ? settings.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)
+                : defaultEnabled;
+        }
+    }
 
     /** What a request other than a create gives the indices it makes, from the request alone; null when it gives no settings. */
     private static Made alone(ActionRequest request, Settings settings) {
