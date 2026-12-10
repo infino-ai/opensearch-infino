@@ -8608,6 +8608,31 @@ pub unsafe extern "C" fn infino_count_intervals(
     .unwrap_or(ptr::null_mut())
 }
 
+/// The bytes table `name`'s committed data takes on storage, its vector
+/// index included; `null` on a hosted connection, which has no storage of
+/// its own to measure.
+#[no_mangle]
+pub unsafe extern "C" fn infino_storage_bytes(h: *mut Bridge, name: *const c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return ptr::null_mut();
+        };
+        if conn.hosted {
+            return out_string(Value::Null.to_string());
+        }
+        // A describe moves an open handle to the latest commit within the read
+        // window, as a search would; the measure reads the handle as it stands.
+        if let Err(e) = conn.conn.schema(name) {
+            return err_json(&e.to_string());
+        }
+        match conn.conn.table_storage_bytes(name) {
+            Ok(bytes) => out_string(bytes.to_string()),
+            Err(e) => err_json(&e.to_string()),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// The rows `predicate` (SQL over table `name`'s columns) holds, when the
 /// engine counts them from a range index without reading a row; `null`
 /// otherwise, and the caller counts them by a statement that stops reading
@@ -10422,6 +10447,63 @@ mod tests {
             None
         );
         close(h);
+    }
+
+    /// A table's size is the bytes its committed data takes on storage,
+    /// growing with each write; a hosted connection has no storage to
+    /// measure.
+    #[test]
+    fn storage_bytes_grow_with_the_tables_data() {
+        let h = open_logs();
+        let bytes = move || -> Option<u64> {
+            let out = take(unsafe { infino_storage_bytes(h, c("logs").as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let empty = bytes().unwrap();
+        index(
+            h,
+            &[("a", r#"{"message":"one"}"#), ("b", r#"{"message":"two"}"#)],
+        );
+        let one = bytes().unwrap();
+        assert!(one > empty, "{one} after a write, {empty} before");
+        index(h, &[("c", r#"{"message":"three"}"#)]);
+        let two = bytes().unwrap();
+        assert!(two > one, "{two} after a second write, {one} before");
+        let absent = take(unsafe { infino_storage_bytes(h, c("absent").as_ptr()) });
+        assert!(absent.contains("error"), "{absent}");
+        unsafe { (*h).hosted = true };
+        assert_eq!(bytes(), None);
+        close(h);
+    }
+
+    /// Another connection's size takes in the writer's later commits once its
+    /// read window has passed, as its searches do.
+    #[test]
+    fn storage_bytes_follow_another_connections_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-storage-bytes-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        let bytes = |h: *mut Bridge| -> u64 {
+            let out = take(unsafe { infino_storage_bytes(h, c("logs").as_ptr()) });
+            out.parse().unwrap_or_else(|_| panic!("{out}"))
+        };
+        index(writer, &[("a", r#"{"message":"one"}"#)]);
+        let first = bytes(reader);
+        index(writer, &[("b", r#"{"message":"two"}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        let second = bytes(reader);
+        assert!(second > first, "{second} after the writer's second commit, {first} before");
+        assert_eq!(second, bytes(writer));
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An attached table is counted by statements, which the caller writes:
