@@ -3057,6 +3057,26 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertSameTranslation(QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND), simple("disk + %").defaultOperator(Operator.AND));
     }
 
+    /**
+     * Beside a number field or {@code _index}, which cannot read it, a
+     * clause with no word matches nothing, as stock's clause there does (a
+     * lenient number field adds nothing, and no index has that name): it
+     * is not folded into the text query, where the engine would read it as
+     * no word and require nothing. Optional, it adds nothing.
+     */
+    public void testSimpleQueryStringWordlessClauseBesideFieldsThatCannotReadIt() {
+        String nothing = translate(simple("#")).where();
+        for (SimpleQueryStringBuilder qb : List.of(
+            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true),
+            QueryBuilders.simpleQueryStringQuery("disk + 5 + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true),
+            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("_index").defaultOperator(Operator.AND)
+        )) {
+            assertEquals(qb.toString(), nothing, translate(qb).where());
+        }
+        String optional = String.valueOf(translate(QueryBuilders.simpleQueryStringQuery("disk %").field("message").field("status").lenient(true)));
+        assertFalse(optional, optional.contains("%"));
+    }
+
     private static SimpleQueryStringBuilder messageAndLevel(String q) {
         return QueryBuilders.simpleQueryStringQuery(q).field("message").field("level");
     }
@@ -3081,6 +3101,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             () -> translate(QueryBuilders.simpleQueryStringQuery("a?b*").field("message").field("status"))
         );
         assertTrue(e.getMessage(), e.getMessage().contains("the wildcard [a?b*]"));
+        // An escaped star stays escaped there, as the query wrote it.
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.simpleQueryStringQuery("a\\*b*").field("message").field("status"))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("the wildcard [a\\*b*]"));
     }
 
     /**
@@ -3090,6 +3116,31 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * matched against the whole value. A character a word may hold inside
      * it ({@code .}, {@code '}, {@code _}) still makes a pattern.
      */
+    /**
+     * Under analyze_wildcard a prefix term on a text field is read as stock
+     * reads it: its text split by the standard analyzer, every word but the
+     * last a term and the last a prefix. So a character no word holds no
+     * longer makes it match nothing: {@code #ab*} is a word starting
+     * {@code ab}, and {@code user-ag*} is {@code user} and a word starting
+     * {@code ag}.
+     */
+    public void testAnalyzedPrefixOnATextFieldIsSplitIntoWords() {
+        String ab = "regexp_like(\"message\", '\\bab[^\\s]*', 'i')";
+        assertEquals(ab, translate(QueryBuilders.queryStringQuery("message:#ab*").analyzeWildcard(true)).where());
+        assertEquals(ab, translate(simple("#ab*").analyzeWildcard(true)).where());
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.queryStringQuery("message:user-ag*").analyzeWildcard(true),
+            simple("user-ag*").analyzeWildcard(true)
+        )) {
+            String where = String.valueOf(translate(qb));
+            assertTrue(where, where.contains("\\bag[^\\s]*"));
+            assertTrue(where, where.contains("user"));
+            assertFalse(where, where.contains("user-ag") || where.contains("user\\-ag"));
+        }
+        // Without the flag no word holds the character, so it matches nothing.
+        assertEquals("1=0", translate(QueryBuilders.queryStringQuery("message:user-ag*")).where());
+    }
+
     public void testAPatternOnATextFieldMatchesNoWordWithACharacterNoWordHolds() {
         for (String q : List.of("dis?*", "a\\*b*", "#ab*", "a\\\\b*", "a-b*")) {
             assertEquals(q, "1=0", translate(simple(q)).where());

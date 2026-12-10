@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.queryparser.simple.SimpleQueryParser;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -21,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Reads the Lucene query-string syntax into a boolean tree: terms and
@@ -181,27 +183,34 @@ final class InfinoLuceneQuery {
      * documents without x: under OR, {@code a -b} is a, or not b. A
      * clause whose text the standard analyzer makes no word of ({@code %},
      * and {@code *} beside other clauses) becomes what {@code wordless}
-     * says. A query with no clause left matches nothing. A prefix
-     * ({@code dis*}) is its text taken literally: simple syntax has no
-     * {@code ?} operator, and an escaped star is a star.
+     * says; under {@link Wordless#KEPT} it stays a term only where
+     * {@code readsWhole} says one of the fields reads its text whole.
+     * With {@code prune} (no minimum_should_match counts the clauses), a
+     * clause that matches nothing is folded into the list around it. A
+     * query with no clause left matches nothing. A prefix ({@code dis*}) is
+     * its text taken literally: simple syntax has no {@code ?} operator, and
+     * an escaped star is a star.
      */
-    static Parsed parseSimple(String query, Operator op, int flags, Wordless wordless) {
-        return new Parsed(simpleNode(new SimpleTree(flags, op, wordless).parse(query), wordless == Wordless.NOTHING), false, false);
+    static Parsed parseSimple(String query, Operator op, int flags, Wordless wordless, Predicate<String> readsWhole, boolean prune) {
+        SimpleTree tree = new SimpleTree(flags, op, wordless, readsWhole);
+        return new Parsed(simpleNode(tree.parse(query), prune && wordless == Wordless.KEPT), false, false);
     }
 
     /** What a simple_query_string clause with no word becomes. */
     enum Wordless {
         /** Dropped: every field the query reaches is a text field, and stock adds nothing for it. */
         DROPPED,
-        /** Kept as a term: stock reads it on a keyword field beside with that field's analyzer, which keeps the whole value. */
-        KEPT,
         /**
-         * A clause that matches nothing: the keyword fields that would read it
-         * were left out because no row matches the query there, so only text
-         * fields are left, where stock makes nothing of it. Under {@code +}
-         * it fails the whole list, as stock's clause on the keyword field does.
+         * Kept as a term where a field reads its text whole: stock reads it on
+         * a keyword field with that field's analyzer, which keeps the whole
+         * value, and on a number, date, boolean or ip field, or {@code _index},
+         * as one value. Where none of the fields reads it (the text fields
+         * make nothing of it, a number field cannot read it under
+         * {@code lenient}, a keyword field was left out because no row
+         * matches there) the clause matches nothing: under {@code +} it fails
+         * the whole list, as stock's clause on those fields does.
          */
-        NOTHING
+        KEPT
     }
 
     /** The field name the simple parser is given; the leaves it makes name no field of their own. */
@@ -218,9 +227,13 @@ final class InfinoLuceneQuery {
         /** What a clause with no word becomes. */
         private final Wordless wordless;
 
-        SimpleTree(int flags, Operator op, Wordless wordless) {
+        /** Whether one of the fields reads a clause's text whole, so a clause with no word is kept there. */
+        private final Predicate<String> readsWhole;
+
+        SimpleTree(int flags, Operator op, Wordless wordless, Predicate<String> readsWhole) {
             super(STANDARD, Map.of(SIMPLE_FIELD, 1f), flags);
             this.wordless = wordless;
+            this.readsWhole = readsWhole;
             setDefaultOperator(op == Operator.AND ? BooleanClause.Occur.MUST : BooleanClause.Occur.SHOULD);
         }
 
@@ -246,14 +259,14 @@ final class InfinoLuceneQuery {
 
         /** The clause {@code term} of {@code text}, or what {@link #wordless} makes of it when {@code text} has no word; null when dropped. */
         private Query clause(String text, Term term) {
-            if (wordless == Wordless.KEPT || hasWord(text)) {
+            if (hasWord(text)) {
                 return new Leaf(term);
             }
             if (wordless == Wordless.DROPPED) {
                 return null;
             }
-            // A blank phrase stays for the translator to read (it is not counted), as when kept.
-            return new Leaf(text.isBlank() ? term : NOTHING);
+            // A blank phrase stays for the translator to read (it is not counted).
+            return new Leaf(text.isBlank() || readsWhole.test(text) ? term : NOTHING);
         }
     }
 
@@ -272,14 +285,23 @@ final class InfinoLuceneQuery {
 
     /** Whether the standard analyzer makes a word of {@code text}. */
     private static boolean hasWord(String text) {
+        return !standardTokens(text).isEmpty();
+    }
+
+    /** The words the standard analyzer makes of {@code text}, lowercased, in order, as a text column's index holds them. */
+    static List<String> standardTokens(String text) {
+        List<String> tokens = new ArrayList<>();
         try (TokenStream ts = STANDARD.tokenStream(SIMPLE_FIELD, text)) {
+            CharTermAttribute term = ts.addAttribute(CharTermAttribute.class);
             ts.reset();
-            boolean any = ts.incrementToken();
+            while (ts.incrementToken()) {
+                tokens.add(term.toString());
+            }
             ts.end();
-            return any;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+        return tokens;
     }
 
     /** A leaf of the simple parser's tree, carrying its node. */
@@ -344,8 +366,8 @@ final class InfinoLuceneQuery {
             if (pruned && NOTHING.equals(n)) {
                 // A clause that matches nothing: required, the list matches nothing;
                 // prohibited, it excludes no row; optional, it adds no row and no
-                // score. Without minimum_should_match (never set when fields are
-                // pruned) leaving it out keeps the rest one ranked engine query.
+                // score. Without minimum_should_match (pruning is off when it is
+                // set) leaving it out keeps the rest one ranked engine query.
                 switch (c.occur()) {
                     case MUST, FILTER -> {
                         return NOTHING;

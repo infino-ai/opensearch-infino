@@ -4524,20 +4524,18 @@ final class InfinoQueryTranslator {
         // Which clauses a simple string drops is set by every field it reaches,
         // before the fields that match no row are left out below.
         Wordless wordless = textOnly(fields) ? Wordless.DROPPED : Wordless.KEPT;
-        List<String> targets = positive && filtering == 0 && minimumShouldMatch == null && valueTargets(fields, q)
-            ? liveTargets(parsed(q, op, runs, simple, wordless).node(), fields, q, op)
+        boolean prune = minimumShouldMatch == null;
+        List<String> targets = positive && filtering == 0 && prune && valueTargets(fields, q)
+            ? liveTargets(parsed(q, op, runs, simple, wordless, fields, prune).node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
             runs = !simple && joinsRuns(q, op, targets);
-            if (wordless == Wordless.KEPT && textOnly(targets)) {
-                // A clause with no word was kept for the fields that read it
-                // whole, and they are left out because no row matches there:
-                // what is left makes nothing of it, so it matches nothing.
-                wordless = Wordless.NOTHING;
-            }
         }
         searched = targets;
-        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple, wordless);
+        // A clause with no word stays only where one of the fields left reads
+        // it whole: once a keyword field is left out because no row matches
+        // there, or beside a number field that cannot read it, it matches nothing.
+        InfinoLuceneQuery.Parsed top = parsed(q, op, runs, simple, wordless, targets, prune);
         if (top.emptyGroup() && !simple) {
             throw new InfinoLuceneQuery.Malformed("[" + q + "] has an empty group (), which stock fails to parse");
         }
@@ -4582,11 +4580,38 @@ final class InfinoQueryTranslator {
     /**
      * The tree of query string {@code q}: a simple_query_string's in its own
      * syntax, with the operators {@link #simpleFlags} turns on, a clause
-     * with no word read as {@code wordless} says; a query_string's in
-     * Lucene's classic syntax, each run one term with {@code runs}.
+     * with no word read as {@code wordless} says over {@code targets}, a
+     * clause that matches nothing folded away with {@code prune}; a
+     * query_string's in Lucene's classic syntax, each run one term with
+     * {@code runs}.
      */
-    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple, Wordless wordless) {
-        return simple ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags, wordless) : InfinoLuceneQuery.parseTop(q, op, runs);
+    private InfinoLuceneQuery.Parsed parsed(String q, Operator op, boolean runs, boolean simple, Wordless wordless, List<String> targets, boolean prune) {
+        return simple
+            ? InfinoLuceneQuery.parseSimple(q, op, simpleFlags, wordless, text -> readsWhole(targets, text), prune)
+            : InfinoLuceneQuery.parseTop(q, op, runs);
+    }
+
+    /**
+     * Whether one of {@code targets} reads {@code text} as one whole value,
+     * as stock's term query on that field would: a keyword column, a number,
+     * date, boolean or ip column that can read it as its type, or
+     * {@code _index} when it is this index's name. A text column makes no
+     * value of it, and a field the table has no column of adds nothing.
+     */
+    private boolean readsWhole(List<String> targets, String text) {
+        for (String f : targets) {
+            if (InfinoIndexField.NAME.equals(f)) {
+                if (onIndex(text, false)) {
+                    return true;
+                }
+                continue;
+            }
+            Column c = column(f);
+            if (c != null && !c.fts() && readable(c.element(), text)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -5394,9 +5419,9 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> pattern(c) ? patternWildcard(c, w.pattern(), op, positive, query) : wildcardOnText(c, w),
+                    c -> pattern(c) ? patternWildcard(c, w.pattern(), op, positive, query) : wildcardOnText(c, w, op, positive, query),
                     c -> like(c, wildcardLike(w)),
-                    "the wildcard [" + written(w) + "]",
+                    "the wildcard [" + shown(w) + "]",
                     () -> wildcardOnIndex(w)
                 );
             }
@@ -5411,7 +5436,7 @@ final class InfinoQueryTranslator {
                 return patternWildcard(c, w.pattern(), op, positive, query);
             }
             if (c.fts()) {
-                return wildcardOnText(c, w);
+                return wildcardOnText(c, w, op, positive, query);
             }
             // Any of the field's values, its list column's too, as a wildcard query reads them.
             return like(c, wildcardLike(w));
@@ -5804,10 +5829,33 @@ final class InfinoQueryTranslator {
             return patternWildcard(c, pattern);
         }
         List<String> tokens = InfinoPatternAnalyzer.tokens(pattern.substring(0, pattern.length() - 1));
+        return splitPrefix(c, tokens, t -> patternTerm(c, t, false, false), op, positive, query, pattern, "a pattern field");
+    }
+
+    /**
+     * A prefix term under {@code analyze_wildcard}, its text split by the
+     * field's analyzer into {@code tokens}: every token but the last a term
+     * on {@code c}, the last {@code prefix} of it, joined under the default
+     * operator {@code op}, as stock builds it. Text with no token matches
+     * nothing. With several tokens stock scores a term's BM25 beside the
+     * prefix's constant, which the table does not, so such a clause read by
+     * its score is refused ({@link #splitScored}); {@code kind} names the
+     * field for that message.
+     */
+    private String splitPrefix(
+        Column c,
+        List<String> tokens,
+        Function<String, String> prefix,
+        Operator op,
+        boolean positive,
+        String query,
+        String pattern,
+        String kind
+    ) {
         if (tokens.isEmpty()) {
             return NONE;
         }
-        String last = patternTerm(c, tokens.get(tokens.size() - 1), false, false);
+        String last = prefix.apply(tokens.get(tokens.size() - 1));
         if (tokens.size() == 1) {
             return last;
         }
@@ -5816,7 +5864,9 @@ final class InfinoQueryTranslator {
                 + query
                 + "] read by its score is not served: with analyze_wildcard its prefix ["
                 + pattern
-                + "] is several tokens on a pattern field, which stock scores as terms and a prefix;"
+                + "] is several tokens on "
+                + kind
+                + ", which stock scores as terms and a prefix;"
                 + " a request sorted by a field is served";
         }
         List<String> parts = new ArrayList<>();
@@ -6045,15 +6095,69 @@ final class InfinoQueryTranslator {
      * A query string's wildcard on a text column: a pattern on its terms, a
      * backslash escaping where the node says so. Stock matches it against
      * the field's words, so one whose own characters hold one no word has
-     * ({@code dis\?*}, {@code #ab*}) matches nothing.
+     * ({@code dis\?*}, {@code #ab*}) matches nothing. Under
+     * {@code analyze_wildcard} a prefix term is read as stock reads it: its
+     * text split by the standard analyzer, every word but the last a term
+     * and the last a prefix ({@link #splitPrefix}), so {@code user-ag*} is
+     * {@code user} and a word starting {@code ag}, and {@code #ab*} a word
+     * starting {@code ab}.
      */
-    private String wildcardOnText(Column c, Wildcard w) {
+    private String wildcardOnText(Column c, Wildcard w, Operator op, boolean positive, String query) {
+        String prefix = analyzedPrefix(w);
+        if (prefix != null) {
+            List<String> tokens = InfinoLuceneQuery.standardTokens(prefix);
+            return splitPrefix(c, tokens, t -> termPattern(c, wildcardToRegex(t + "*"), true), op, positive, query, written(w), "a text field");
+        }
         return inNoWord(w) ? NONE : termPattern(c, wildcardToRegex(w.pattern(), w.escapes()), openEnd(w));
+    }
+
+    /**
+     * The text before a wildcard's star when {@code analyze_wildcard} reads
+     * it as a prefix term: one {@code *} at its end and no other wildcard (a
+     * simple_query_string's prefix always is one, its other stars and
+     * question marks literal); null otherwise, or without the flag.
+     */
+    private String analyzedPrefix(Wildcard w) {
+        if (!queryAnalysis.analyzeWildcard()) {
+            return null;
+        }
+        if (w.escapes()) {
+            String text = written(w);
+            return openEnd(w) ? text.substring(0, text.length() - 1) : null;
+        }
+        return prefixTerm(w.pattern()) ? w.pattern().substring(0, w.pattern().length() - 1) : null;
     }
 
     /** A wildcard as the query wrote it: a simple_query_string's prefix without the escapes that make its text literal. */
     private static String written(Wildcard w) {
         return w.escapes() ? w.pattern().replaceAll("\\\\(.)", "$1") : w.pattern();
+    }
+
+    /**
+     * A wildcard for a message, as the query wrote it: in a
+     * simple_query_string's prefix a question mark is plain text, written
+     * bare, while a literal star or backslash was written escaped, so those
+     * escapes stay ({@code a\*b*} is shown as the user typed it).
+     */
+    private static String shown(Wildcard w) {
+        if (!w.escapes()) {
+            return w.pattern();
+        }
+        String p = w.pattern();
+        StringBuilder out = new StringBuilder(p.length());
+        for (int i = 0; i < p.length(); i++) {
+            char ch = p.charAt(i);
+            if (ch == '\\' && i + 1 < p.length()) {
+                char next = p.charAt(++i);
+                if (next != '?') {
+                    out.append('\\');
+                }
+                out.append(next);
+            } else {
+                out.append(ch);
+            }
+        }
+        return out.toString();
     }
 
     /**
