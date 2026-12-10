@@ -141,6 +141,8 @@ public final class InfinoNative {
     private static volatile String cacheDir;
     /** The most each table's disk cache keeps, in bytes (see {@link InfinoPlugin#CACHE_SIZE}); 0 for the engine's default. */
     private static volatile long cacheBudgetBytes;
+    /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 for no bound. */
+    private static volatile long memoryBudgetBytes;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -506,6 +508,7 @@ public final class InfinoNative {
     public static final class InfinoException extends OpenSearchException {
         private final RestStatus status;
         private final boolean unavailable;
+        private final boolean overBudget;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -516,9 +519,14 @@ public final class InfinoNative {
         }
 
         InfinoException(String message, RestStatus status, boolean unavailable) {
+            this(message, status, unavailable, false);
+        }
+
+        InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
+            this.overBudget = overBudget;
         }
 
         /**
@@ -527,7 +535,20 @@ public final class InfinoNative {
          * mark.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
-            return new InfinoException(message, statusOf(error, fallback), Boolean.TRUE.equals(error.get("unavailable")));
+            return new InfinoException(
+                message,
+                statusOf(error, fallback),
+                Boolean.TRUE.equals(error.get("unavailable")),
+                Boolean.TRUE.equals(error.get("over_budget"))
+            );
+        }
+
+        /**
+         * Whether the engine refused the call for the node's memory budget: a
+         * 429 that wrote nothing, and no sign of the hosted service's rate.
+         */
+        public boolean overBudget() {
+            return overBudget;
         }
 
         /**
@@ -624,6 +645,7 @@ public final class InfinoNative {
             }
             InfinoLib loaded = lib();
             loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
+            loaded.infino_set_memory_budget_bytes(memoryBudgetBytes);
             Pointer p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : cacheDir);
             if (p == null) {
                 throw openFailure(loaded, target);
@@ -683,6 +705,11 @@ public final class InfinoNative {
         if (conn != null) {
             connect();
         }
+    }
+
+    /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 for no bound. */
+    static void memoryBudgetBytes(long bytes) {
+        memoryBudgetBytes = bytes;
     }
 
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
@@ -1843,8 +1870,24 @@ public final class InfinoNative {
      * with a malformed value it ignores.
      */
     public static String checkDoc(String name, String source, List<String> ignored) {
+        return checkDoc(name, source, ignored, false);
+    }
+
+    /**
+     * {@link #checkDoc(String, String, List)}, and also whether the document
+     * alone needs more memory than the node's memory budget lets one write
+     * hold ({@link InfinoPlugin#MEMORY_BUDGET}). Only for a client's write
+     * before it is acknowledged: on the commit path a document OpenSearch
+     * acknowledged is kept and tried again, never refused for the budget.
+     */
+    public static String checkDocFits(String name, String source, List<String> ignored) {
+        return checkDoc(name, source, ignored, true);
+    }
+
+    private static String checkDoc(String name, String source, List<String> ignored, boolean fits) {
         init();
-        Pointer p = lib.infino_check_doc(conn, name, source, ignored.isEmpty() ? null : InfinoIgnored.join(ignored));
+        String paths = ignored.isEmpty() ? null : InfinoIgnored.join(ignored);
+        Pointer p = fits ? lib.infino_check_doc_fits(conn, name, source, paths) : lib.infino_check_doc(conn, name, source, paths);
         if (p == null) {
             throw new InfinoException("the bridge failed while checking the document", RestStatus.SERVICE_UNAVAILABLE);
         }
@@ -1929,11 +1972,34 @@ public final class InfinoNative {
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
-     * try types it afresh. A document the bridge refused because its
-     * table's mapping does not hold one of its fields yet carries no status
-     * and is found by its reason ({@link #notMappedYet}).
+     * try types it afresh. {@code overBudget} marks a 429 for a document the
+     * engine had no room for in the node's memory budget
+     * ({@code infino.connection.memory_budget}): nothing of it was written,
+     * the rest of the write went on, and a later try may pass.
+     * {@code neverFits} marks one of those that asks more than the budget's
+     * whole limit, so no try passes until the setting is raised.
+     * {@code landed} marks a document whose row the bridge appended but
+     * whose id's old rows it could not delete: its status ended nothing, and
+     * a later try replaces the rows with one. A document the bridge refused
+     * because its table's mapping does not hold one of its fields yet carries
+     * no status and is found by its reason ({@link #notMappedYet}).
      */
-    public record PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema) {}
+    public record PreparedFailure(
+        int batch,
+        int index,
+        String reason,
+        boolean permanent,
+        RestStatus status,
+        boolean staleSchema,
+        boolean overBudget,
+        boolean neverFits,
+        boolean landed
+    ) {
+        /** A failure whose row did not land ({@code landed} false). */
+        public PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {
+            this(batch, index, reason, permanent, status, staleSchema, overBudget, neverFits, false);
+        }
+    }
 
     /**
      * How the bridge starts the reason it refuses a document with when the
@@ -2098,7 +2164,10 @@ public final class InfinoNative {
                     (String) f.get("reason"),
                     Boolean.TRUE.equals(f.get("permanent")),
                     f.get("status") instanceof Number n ? RestStatus.fromCode(n.intValue()) : null,
-                    Boolean.TRUE.equals(f.get("stale_schema"))
+                    Boolean.TRUE.equals(f.get("stale_schema")),
+                    Boolean.TRUE.equals(f.get("over_budget")),
+                    Boolean.TRUE.equals(f.get("never_fits")),
+                    Boolean.TRUE.equals(f.get("landed"))
                 )
             );
         }
@@ -2158,11 +2227,14 @@ public final class InfinoNative {
     static final int DELETE_RATE_LIMITED = -3;
     /** What {@link #deleteOsids} returns for a delete the hosted service could not be reached for, or did not answer. */
     static final int DELETE_UNAVAILABLE = -4;
+    /** What {@link #deleteOsids} returns for a delete the engine had no room for in the node's memory budget. */
+    static final int DELETE_OVER_BUDGET = -5;
 
     /**
      * Why a delete of {@code ids} ids from {@code table} failed with the code
      * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
-     * again when the hosted service turned it away or did not answer, else
+     * again when the hosted service turned it away or did not answer, a 429
+     * when the engine had no room for it in the node's memory budget, else
      * an internal error.
      */
     public static RuntimeException deleteFailed(String table, int ids, int rc) {
@@ -2171,6 +2243,12 @@ public final class InfinoNative {
             case DELETE_RATE_LIMITED -> new InfinoException(
                 what + " was turned away for the account's request rate; try again later",
                 RestStatus.TOO_MANY_REQUESTS
+            );
+            case DELETE_OVER_BUDGET -> new InfinoException(
+                what + " found no room in the node's memory budget (infino.connection.memory_budget); try again later",
+                RestStatus.TOO_MANY_REQUESTS,
+                false,
+                true
             );
             case DELETE_UNAVAILABLE -> new InfinoException(
                 what + ": the hosted service could not be reached or did not answer in time; try again later",
