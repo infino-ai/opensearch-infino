@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchPhaseExecutionException;
@@ -24,6 +25,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.common.io.stream.NotSerializableExceptionWrapper;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilder;
@@ -40,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -236,9 +239,11 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             // as stock hands them, and so is each page of a scroll it opens.
             int sortValues = InfinoSearch.requestedSortValues(written);
             TimeValue keepAlive = search.scroll() == null ? null : search.scroll().keepAlive();
+            // As the client asked it, before the search resolves a default.
+            Boolean partialAsked = search.allowPartialSearchResults();
             ActionListener<Response> answered = ActionListener.map(ActionListener.wrap(listener::onResponse, e -> listener.onFailure(retryAfter(e))), response -> {
                 if (response instanceof SearchResponse r) {
-                    refuseIfAnyShardRefused(r);
+                    refuseShardFailures(r, partialAsked, InfinoClient::clearScroll);
                     InfinoSearch.handOut(r, sortValues);
                     if (search.scroll() != null) {
                         InfinoScrolls.handsOut(r.getScrollId(), sortValues, keepAlive);
@@ -303,6 +308,62 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             }
         }
     }
+
+    /**
+     * Fail a search a shard refused ({@link #refuseIfAnyShardRefused}), and,
+     * unless the client asked for partial results ({@code partialAsked}
+     * true), one a shard's table refused for the node's memory budget
+     * ({@link #budgetRefusal}): it answers 429, and the client sends it
+     * again, rather than taking the other shards' answer as the whole one.
+     * The scroll a refused search opened is cleared ({@code clear}), since
+     * the client never gets its id.
+     */
+    static void refuseShardFailures(SearchResponse response, Boolean partialAsked, Consumer<String> clear) {
+        try {
+            refuseIfAnyShardRefused(response);
+            // After the refusals above: a client sends a 429 again, and a search refused for what it asks never succeeds.
+            if (Boolean.TRUE.equals(partialAsked) == false) {
+                for (ShardSearchFailure failure : response.getShardFailures()) {
+                    if (budgetRefusal(failure.getCause()) instanceof RuntimeException e) {
+                        throw e;
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            if (response.getScrollId() != null) {
+                clear.accept(response.getScrollId());
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * The engine's refusal for the memory budget among a shard failure's
+     * causes, or null when it is none: the node's connection budget, or the
+     * process memory limit SQL is held to. It is the plugin's own error, a
+     * 429 whose message carries {@link #OVER_BUDGET} after the call it
+     * refused; read the same way from this node or another, which keeps
+     * only its type's name, status and message.
+     */
+    static Throwable budgetRefusal(Throwable cause) {
+        for (Throwable t = cause; t != null && t.getCause() != t; t = t.getCause()) {
+            boolean ours = t instanceof InfinoNative.InfinoException
+                || t instanceof NotSerializableExceptionWrapper && t.getMessage() != null && t.getMessage().startsWith(REMOTE_INFINO);
+            if (ours
+                && t instanceof OpenSearchException e
+                && e.status() == RestStatus.TOO_MANY_REQUESTS
+                && e.getMessage() != null
+                && e.getMessage().contains(OVER_BUDGET)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    /** How {@link InfinoNative.InfinoException}'s message starts as another node reads it back: after its type's name. */
+    private static final String REMOTE_INFINO = "infino_exception: ";
+    /** What the engine's refusal for the memory budget says first. */
+    private static final String OVER_BUDGET = "over budget: ";
 
     /**
      * The plugin's refusal ({@code [infino] ...}) among a shard failure's causes, or null when it
