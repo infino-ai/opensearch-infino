@@ -1777,7 +1777,9 @@ public final class InfinoSearch {
      * BM25 call returns.
      */
     static boolean bareRanked(Plan plan) {
+        // The engine's BM25 call takes no count of words; the statement's search does.
         return plan.query().ranked() != null
+            && plan.query().ranked().atLeast() <= 1
             && !plan.query().scoring().reorders()
             && plan.query().scoring().across() == null
             && InfinoQueryTranslator.ALL.equals(plan.hitWhere())
@@ -3405,7 +3407,7 @@ public final class InfinoSearch {
                 InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + q.where() + " LIMIT " + cap + ") capped")
             );
         }
-        if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
+        if (q.principal() != null && q.principal().atLeast() <= 1 && InfinoQueryTranslator.ALL.equals(q.where())) {
             // A bare text query: the engine counts its matches without materializing them.
             return InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode());
         }

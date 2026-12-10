@@ -2019,16 +2019,30 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
-    public void testMatchMinimumShouldMatchCountsFromTheTokenIndex() {
-        // Each word's ids come from the token index and are counted per row: a text match inside a CASE would read
-        // and split every row's text, which on a large table takes seconds and the node's memory.
-        String match = translate(QueryBuilders.matchQuery("message", "alpha beta gamma").minimumShouldMatch("2")).where();
-        String multi = translate(QueryBuilders.multiMatchQuery("alpha beta gamma", "message").minimumShouldMatch("2")).where();
-        for (String where : List.of(match, multi)) {
-            assertTrue(where, where.contains("HAVING count(*) >= 2)"));
-            assertEquals(where, 3, where.split("token_match\\(", -1).length - 1);
-            assertFalse(where, where.contains("CASE"));
+    public void testMatchMinimumShouldMatchIsOneCountedSearch() {
+        // The engine ranks only the rows holding two of the words, so no step narrows the hits after ranking.
+        InfinoQueryTranslator.TextClause counted = new InfinoQueryTranslator.TextClause("message", "alpha beta gamma", "or", 2);
+        List<Translation> ranked = List.of(
+            translate(QueryBuilders.matchQuery("message", "alpha beta gamma").minimumShouldMatch("2")),
+            translate(QueryBuilders.multiMatchQuery("alpha beta gamma", "message").minimumShouldMatch("2"))
+        );
+        for (Translation t : ranked) {
+            assertEquals(t.toString(), counted, t.principal());
+            assertFalse(t.where(), t.where().contains("token_match("));
+            assertTrue(t.rankedFrom(10), t.rankedFrom(10).endsWith(", 10, 'or', 2)"));
+            assertTrue(t.from(), t.from().endsWith("'or', 2)"));
         }
+        // Beside another text clause it is one match of the token index, which the scan's text predicate could not count.
+        Translation beside = translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "delta"))
+                .filter(QueryBuilders.matchQuery("message", "alpha beta gamma").minimumShouldMatch("2"))
+        );
+        assertEquals("delta", beside.principal().query());
+        String where = beside.where();
+        assertTrue(where, where.contains("'alpha beta gamma', 'or', 2))"));
+        assertEquals(where, 1, where.split("token_match\\(", -1).length - 1);
+        assertFalse(where, where.contains("text_match("));
     }
 
     public void testMinimumShouldMatchOfEveryWordSearchesAsOperatorAnd() {
