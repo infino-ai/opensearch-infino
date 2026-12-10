@@ -55,7 +55,7 @@ final class InfinoLuceneQuery {
         }
     }
 
-    sealed interface Node permits Term, Wildcard, Regex, Range, All, Bool {}
+    sealed interface Node permits Term, Wildcard, Regex, Range, All, None, Bool {}
 
     /**
      * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
@@ -88,6 +88,9 @@ final class InfinoLuceneQuery {
 
     /** {@code *} or {@code *:*}: everything. */
     record All() implements Node {}
+
+    /** A query with no clauses, such as an empty string; stock's parser makes it match nothing. */
+    record None() implements Node {}
 
     /** A clause list: the required, the optional and the prohibited clauses. */
     record Bool(List<Node> must, List<Node> should, List<Node> mustNot) implements Node {}
@@ -142,7 +145,7 @@ final class InfinoLuceneQuery {
      * way; the difference shows only where something counts the list's
      * optional clauses.
      */
-    record Parsed(Node node, boolean requiredAlone) {}
+    record Parsed(Node node, boolean requiredAlone, boolean emptyGroup) {}
 
     /** As {@link #parse}, with {@link Parsed#requiredAlone()}. */
     static Parsed parseTop(String query, Operator op) {
@@ -163,7 +166,7 @@ final class InfinoLuceneQuery {
         if (p.pos < p.tokens.size() - 1) {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
         }
-        return new Parsed(n, p.requiredAlone);
+        return new Parsed(n, p.requiredAlone, p.emptyGroup);
     }
 
     /**
@@ -183,7 +186,7 @@ final class InfinoLuceneQuery {
      * {@code ?} operator, and an escaped star is a star.
      */
     static Parsed parseSimple(String query, Operator op, int flags, Wordless wordless) {
-        return new Parsed(simpleNode(new SimpleTree(flags, op, wordless).parse(query), wordless == Wordless.NOTHING), false);
+        return new Parsed(simpleNode(new SimpleTree(flags, op, wordless).parse(query), wordless == Wordless.NOTHING), false, false);
     }
 
     /** What a simple_query_string clause with no word becomes. */
@@ -632,6 +635,8 @@ final class InfinoLuceneQuery {
          * the whole query.
          */
         boolean requiredAlone;
+        /** Whether the query holds {@code ()}, which the classic parser refuses and the simple one drops. */
+        boolean emptyGroup;
 
         Parser(String query, Operator op, boolean runs) {
             this.query = query;
@@ -679,6 +684,10 @@ final class InfinoLuceneQuery {
                 boolean paren = tokens.get(at).kind() == Kind.LPAREN;
                 // A run starts at a plain word no operator or sigil comes before.
                 Node value = runs && conj == null && mod == null && plainWord(peek()) && inRun(tokens, pos + 1) ? run() : clauseValue();
+                if (value instanceof None) {
+                    // The simple parser drops an empty group: it is no clause, required or not.
+                    continue;
+                }
                 // The operator before this clause settles the clause before it.
                 if (!clauses.isEmpty() && conj == Kind.AND) {
                     Clause last = clauses.get(clauses.size() - 1);
@@ -704,7 +713,7 @@ final class InfinoLuceneQuery {
             }
             if (clauses.isEmpty()) {
                 requiredAlone = false;
-                return new All();
+                return new None();
             }
             if (clauses.size() == 1 && clauses.get(0).occur != Occur.MUST_NOT) {
                 Clause only = clauses.get(0);
@@ -753,6 +762,10 @@ final class InfinoLuceneQuery {
                         throw malformed("has an unclosed parenthesis");
                     }
                     take();
+                    if (inner instanceof None) {
+                        emptyGroup = true;
+                        return inner;
+                    }
                     return field == null ? inner : scoped(inner, field);
                 }
                 case LBRACKET -> {

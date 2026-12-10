@@ -15,6 +15,7 @@ import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.metrics.InternalTopHits;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.fetch.StoredFieldsContext;
@@ -25,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /** What a search over a table asks by fields, docvalue_fields and stored_fields, and what each hit shows of it. */
 public class InfinoFetchFieldsTests extends OpenSearchTestCase {
@@ -203,6 +205,256 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         );
         // Stock skips a field by its own name in _ignored, so an alias to it still shows its value.
         assertEquals(Set.of("la"), h.getDocumentFields().keySet());
+    }
+
+    /** {@code a} and {@code target}, which {@code a} copies into, as keyword columns, with the list column of {@code target}. */
+    private static final Map<String, InfinoNative.Column> KEYWORDS = Map.of(
+        "a",
+        new InfinoNative.Column("a", "str", false, false),
+        "target",
+        new InfinoNative.Column("target", "str", false, false),
+        "target[]",
+        InfinoNative.Column.list("target[]", "str")
+    );
+
+    /** {@code a} copying into {@code target}. */
+    private static final Map<String, List<String>> A_TO_TARGET = Map.of("a", List.of("target"));
+
+    /**
+     * The doc values a hit of source {@code raw} shows of {@code a} and of
+     * {@code target}, which {@code a} copies into and whose columns hold
+     * {@code indexed}, under {@code access}.
+     */
+    private static SearchHit copied(String raw, Map<String, Object> indexed, InfinoAccess access) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            access.read("d", raw),
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(field("a"), field("target")),
+            List.of(),
+            KEYWORDS,
+            List.of(),
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("a"), field("target")), List.of(), KEYWORDS),
+            indexed,
+            access
+        );
+        return h;
+    }
+
+    public void testATargetShowsWhatTheTableIndexedByTheTargetsOwnFieldRules() {
+        String raw = "{\"a\":\"x\",\"target\":\"y\"}";
+        Map<String, Object> indexed = Map.of("target[]", List.of("y", "x"));
+        // Without rules the target holds its own value and the copied one.
+        assertEquals(List.of("x", "y"), copied(raw, indexed, InfinoAccess.NONE).field("target").getValues());
+        // Only a allowed: the target is hidden, its copied values with it.
+        SearchHit onlyA = copied(raw, indexed, new InfinoAccess(null, f -> f.equals("a"), null));
+        assertEquals(List.of("x"), onlyA.field("a").getValues());
+        assertNull(onlyA.field("target"));
+        // Only the target masked: a copied value leaves as the target's hash.
+        UnaryOperator<String> hash = s -> "h(" + s + ")";
+        SearchHit maskedTarget = copied(raw, indexed, new InfinoAccess(null, null, f -> f.equals("target") ? hash : null));
+        assertEquals(List.of("x"), maskedTarget.field("a").getValues());
+        assertEquals(List.of("h(x)", "h(y)"), maskedTarget.field("target").getValues());
+        // a hidden or masked, the target not: stock reads the target's doc values by its own name.
+        SearchHit hiddenA = copied(raw, indexed, new InfinoAccess(null, f -> f.equals("target"), null));
+        assertNull(hiddenA.field("a"));
+        assertEquals(List.of("x", "y"), hiddenA.field("target").getValues());
+        SearchHit maskedA = copied(raw, indexed, new InfinoAccess(null, null, f -> f.equals("a") ? hash : null));
+        assertEquals(List.of("h(x)"), maskedA.field("a").getValues());
+        assertEquals(List.of("x", "y"), maskedA.field("target").getValues());
+    }
+
+    public void testATargetFollowsTheCopyItsDocumentWasIndexedUnder() {
+        // Indexed before the mapping gained the copy: the column holds the target's own value alone, as stock's doc values do.
+        String raw = "{\"a\":\"x\",\"target\":\"y\"}";
+        assertEquals(List.of("y"), copied(raw, Map.of("target", "y"), InfinoAccess.NONE).field("target").getValues());
+        // Nothing indexed there: no doc values, though the current copy_to would copy a's value.
+        assertNull(copied("{\"a\":\"x\"}", Map.of(), InfinoAccess.NONE).field("target"));
+    }
+
+    /** The doc values a hit of source {@code raw} shows of {@code target}, of columns {@code cols}, whose columns hold {@code indexed}. */
+    private static List<Object> indexedAs(String raw, Map<String, InfinoNative.Column> cols, Map<String, Object> indexed) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(field("target")),
+            List.of(),
+            cols,
+            List.of("target"),
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("target")), List.of(), cols),
+            indexed,
+            InfinoAccess.NONE
+        );
+        return h.field("target") == null ? null : h.field("target").getValues();
+    }
+
+    /** {@code target} of column type {@code type}, with a list column of that element. */
+    private static Map<String, InfinoNative.Column> target(String type) {
+        return Map.of("target", new InfinoNative.Column("target", type, false, false), "target[]", InfinoNative.Column.list("target[]", type));
+    }
+
+    public void testATargetReadsItsIndexedValuesByItsType() {
+        // A date: the instants the table read by the target's format, sorted as instants with duplicates kept, an unreadable one not there.
+        String days = "{\"a\":[\"2024-05-07\",\"garbage\"],\"target\":1715299200000}";
+        assertEquals(
+            List.of("2024-05-07T00:00:00.000Z", "2024-05-10T00:00:00.000Z"),
+            indexedAs(days, target("ts"), Map.of("target[]", List.of(1715299200000L, 1715040000000L)))
+        );
+        assertEquals(
+            List.of("2024-05-06T00:00:00.000Z", "2024-05-06T00:00:00.000Z"),
+            indexedAs("{\"a\":\"2024-05-06\",\"target\":\"2024-05-06\"}", target("ts"), Map.of("target[]", List.of(1714953600000L, 1714953600000L)))
+        );
+        // A format that reads numbers otherwise (epoch seconds): the column's instants as they are, printed in it.
+        Map<String, InfinoNative.Column> seconds = Map.of(
+            "target",
+            new InfinoNative.Column("target", "ts", false, false, null, "epoch_second", null),
+            "target[]",
+            InfinoNative.Column.list("target[]", "ts")
+        );
+        assertEquals(List.of("1715040000"), indexedAs("{}", seconds, Map.of("target", 1715040000000L)));
+        // A target the mapper ignored for its own malformed value: none indexed, none shown.
+        assertNull(indexedAs("{\"target\":\"garbage\"}", target("ts"), Map.of()));
+        // An integer target: the values in its range the table kept, not the source's others.
+        assertEquals(List.of(5L), indexedAs("{\"a\":[\"3000000000\",\"5\"]}", target("i64"), Map.of("target", 5)));
+        // Numbers sorted as longs with duplicates kept, past 2^53 too.
+        assertEquals(
+            List.of(2L, 2L, 9007199254740992L, 9007199254740993L),
+            indexedAs("{}", target("i64"), Map.of("target[]", List.of(9007199254740993L, 2, 9007199254740992L, 2)))
+        );
+        // A keyword: sorted as bytes, each once.
+        assertEquals(List.of("10", "2"), indexedAs("{}", target("str"), Map.of("target[]", List.of("2", "10", "2"))));
+        // Booleans, false first.
+        assertEquals(List.of(false, true), indexedAs("{}", target("bool"), Map.of("target[]", List.of(true, false))));
+        // An ip: as stock prints it, ordered by its bytes, each once.
+        Map<String, InfinoNative.Column> ip = Map.of(
+            "target",
+            new InfinoNative.Column("target", "str", false, false).typed(new InfinoNative.FieldType(InfinoNative.FieldType.IP, 0)),
+            "target[]",
+            InfinoNative.Column.list("target[]", "str")
+        );
+        assertEquals(
+            List.of("10.0.0.2", "10.0.0.9", "10.0.0.10"),
+            indexedAs("{}", ip, Map.of("target[]", List.of("::FFFF:10.0.0.2", "10.0.0.10", "10.0.0.9", "10.0.0.2")))
+        );
+        // A target whose own column is the list.
+        assertEquals(List.of(2L, 10L), indexedAs("{}", Map.of("target", InfinoNative.Column.list("target", "i64")), Map.of("target", List.of(10, 2))));
+    }
+
+    public void testOnlyARequestThatNamesATargetReadsItsColumns() {
+        Map<String, InfinoNative.Column> cols = new LinkedHashMap<>(KEYWORDS);
+        // A field alias: a key of its own naming the target's column.
+        cols.put("alias", new InfinoNative.Column("target", "str", false, false));
+        Map<String, List<String>> copies = Map.of("a", List.of("target", "unmapped"));
+        assertEquals(Set.of(), InfinoSearch.requestedTargets(List.of(field("a"), field("@timestamp")), copies, cols));
+        assertEquals(Set.of("target"), InfinoSearch.requestedTargets(List.of(field("a"), field("target")), copies, cols));
+        assertEquals(Set.of("target"), InfinoSearch.requestedTargets(List.of(field("*")), copies, cols));
+        assertEquals(Set.of("target"), InfinoSearch.requestedTargets(List.of(field("alias")), copies, cols));
+        assertEquals(Set.of(), InfinoSearch.requestedTargets(List.of(field("*")), Map.of(), cols));
+        assertEquals(List.of("target", "target[]"), InfinoSearch.targetColumns(Set.of("target"), cols));
+    }
+
+    /** What the fields option shows of {@code all} for source {@code raw}, with {@code a} and {@code b} copying into it. */
+    private static List<Object> fetchedTarget(String raw) {
+        return fetchedTarget(raw, Map.of());
+    }
+
+    /** {@link #fetchedTarget(String)}, {@code all} read by the mapping {@code target} (none: as the source gives it). */
+    private static List<Object> fetchedTarget(String raw, Map<String, Object> target) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        Map<String, InfinoNative.Column> cols = Map.of("all", new InfinoNative.Column("all", "str", true, false));
+        Map<String, InfinoSourceRule> rules = target.isEmpty() ? Map.of() : Map.of("all", InfinoSourceRule.of(target));
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(),
+            List.of(field("all")),
+            cols,
+            List.of(),
+            InfinoSearch.CopyTargets.of(Map.of("a", List.of("all"), "b", List.of("all")), rules, List.of(), List.of(field("all")), cols),
+            Map.of(),
+            InfinoAccess.NONE
+        );
+        return h.field("all") == null ? null : h.field("all").getValues();
+    }
+
+    public void testTheFieldsOptionReadsATargetsValuesByTheTargetsOwnMapping() {
+        // A keyword target leaves out a value longer than its ignore_above, its own or a copied one, and shows a number as a string.
+        Map<String, Object> keyword = Map.of("type", "keyword", "ignore_above", 5);
+        assertEquals(List.of("ab", "42"), fetchedTarget("{\"a\":\"toolongvalue\",\"b\":42,\"all\":\"ab\"}", keyword));
+        assertEquals(List.of("xy", "cd", "z"), fetchedTarget("{\"all\":[\"xy\",\"waytoolong\"],\"a\":\"cd\",\"b\":\"z\"}", keyword));
+        // An integer target shows numbers, a fraction truncated; one it cannot read is left out.
+        Map<String, Object> integer = Map.of("type", "integer", "ignore_malformed", true);
+        assertEquals(List.of(8, 7, 9), fetchedTarget("{\"a\":\"7\",\"b\":[\"9.5\",\"x\"],\"all\":\"8\"}", integer));
+        assertEquals(List.of(8), fetchedTarget("{\"a\":\"7.5\",\"b\":\"x\",\"all\":8}", Map.of("type", "integer", "coerce", false)));
+        // A float target, a boolean target and an ip target, each as stock parses them.
+        assertEquals(List.of(2.0f, 1.5f, 3.0f), fetchedTarget("{\"a\":\"1.5\",\"b\":\"3\",\"all\":2}", Map.of("type", "float")));
+        assertEquals(List.of(false, true, false), fetchedTarget("{\"a\":\"true\",\"b\":\"false\",\"all\":false}", Map.of("type", "boolean")));
+        assertEquals(
+            List.of("10.0.0.1", "1.2.3.4", "::1"),
+            fetchedTarget("{\"a\":\"::ffff:1.2.3.4\",\"b\":\"0:0:0:0:0:0:0:1\",\"all\":\"10.0.0.1\"}", Map.of("type", "ip"))
+        );
+        // A date target keeps the values its format reads, for the hit's format to print, and leaves out one it cannot read.
+        Map<String, Object> date = Map.of("type", "date", "format", "yyyy-MM-dd||epoch_millis");
+        assertEquals(List.of(1715299200000L, "2024-05-06"), fetchedTarget("{\"a\":\"2024-05-06\",\"b\":\"garbage\",\"all\":1715299200000}", date));
+        // Every value left out: nothing shown, as stock shows nothing.
+        assertNull(fetchedTarget("{\"a\":\"toolongvalue\",\"b\":\"waytoolong\",\"all\":\"longerstill\"}", keyword));
+    }
+
+    public void testTheFieldsOptionReadsATargetFromItsSourcePathsAsStockDoes() {
+        // Stock reads the target's own path and each source's, in the order of its set of those paths.
+        assertEquals(
+            List.of("own value", "quick brown", "fox jumps"),
+            fetchedTarget("{\"a\":\"quick brown\",\"b\":\"fox jumps\",\"all\":\"own value\"}")
+        );
+        assertEquals(List.of("own value", "x", "y", "z"), fetchedTarget("{\"a\":[\"x\",\"y\"],\"b\":\"z\",\"all\":\"own value\"}"));
+        // Any of those paths missing: nothing at all, not even the target's own value.
+        assertNull(fetchedTarget("{\"a\":\"quick brown\",\"all\":\"own value\"}"));
+        assertNull(fetchedTarget("{\"a\":\"quick brown\",\"b\":\"fox jumps\"}"));
+    }
+
+    /** The one hit a {@code top_hits} shows of a row holding {@code raw} and target column values {@code target}, under {@code access}. */
+    private static SearchHit topHit(String raw, Object target, InfinoAccess access) {
+        TopHitsAggregationBuilder b = AggregationBuilders.topHits("top").docValueField("a").docValueField("target");
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put(InfinoQueryTranslator.OSID, "d");
+        row.put(InfinoQueryTranslator.SOURCE, raw);
+        row.put("target[]", target);
+        InternalTopHits top = (InternalTopHits) InfinoSearch.topHits(
+            b,
+            0,
+            1,
+            List.of(),
+            null,
+            List.of(field("a"), field("target")),
+            List.of(),
+            KEYWORDS,
+            access,
+            InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("a"), field("target")), List.of(), KEYWORDS),
+            List.of(row),
+            1,
+            null
+        );
+        return top.getHits().getAt(0);
+    }
+
+    public void testATopHitShowsTheIndexedDocValuesAsAHitDoes() {
+        // The row's target columns hold the copy, as on a page's hit.
+        SearchHit h = topHit("{\"a\":\"x\"}", List.of("x"), InfinoAccess.NONE);
+        assertEquals(List.of("x"), h.field("a").getValues());
+        assertEquals(List.of("x"), h.field("target").getValues());
+        // The target's own value beside the copy, and the target's own rules over both.
+        assertEquals(List.of("x", "y"), topHit("{\"a\":\"x\",\"target\":\"y\"}", List.of("y", "x"), InfinoAccess.NONE).field("target").getValues());
+        assertNull(topHit("{\"a\":\"x\",\"target\":\"y\"}", List.of("y", "x"), new InfinoAccess(null, f -> f.equals("a"), null)).field("target"));
+        SearchHit hiddenA = topHit("{\"a\":\"x\"}", List.of("x"), new InfinoAccess(null, f -> f.equals("target"), null));
+        assertNull(hiddenA.field("a"));
+        assertEquals(List.of("x"), hiddenA.field("target").getValues());
     }
 
     public void testNoStoredFieldsRefusesSourceAndFieldsAsStockDoes() {
