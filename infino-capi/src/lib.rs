@@ -64,7 +64,7 @@ use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::Operator;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
-use datafusion::prelude::{col, lit, Expr, SessionContext};
+use datafusion::prelude::{cast, col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
     LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
@@ -971,6 +971,9 @@ impl Bridge {
         if let Some(conn) = latest.as_ref() {
             return Ok(conn.clone());
         }
+        // No memory budget ([`infino_set_memory_budget_bytes`]): its reads are
+        // id lookups, single documents and a table's highest sequence number,
+        // small and one table at a time, and a refusal would only open it again.
         let mut options = ConnectOptions::new().with_read_consistency(Consistency::Strong);
         if let Some(key) = &from.api_key {
             options = options.with_api_key(key);
@@ -1302,12 +1305,14 @@ fn err_json(e: &str) -> *mut c_char {
 /// again later rather than that the request failed, and can tell this case
 /// apart whatever the status. A call the service turned away for the
 /// account's request rate or for want of capacity ([`rate_limited`]) is a
-/// 429, a 529 included.
+/// 429, a 529 included, and so is one the engine refused for the
+/// connection's memory budget ([`refused_status`]).
 fn engine_error_value(e: &InfinoError) -> Value {
-    if rate_limited(e) {
+    if rate_limited(e) || refused_status(e).is_some() {
         // A 529 is answered as the 429 a client sends a write again for.
         let mut v = error_value(&e.to_string());
         v["status"] = json!(STATUS_TOO_MANY_REQUESTS);
+        v["over_budget"] = json!(refused_status(e).is_some());
         return v;
     }
     if !matches!(e, InfinoError::Unavailable(_)) {
@@ -1323,6 +1328,22 @@ fn engine_error_value(e: &InfinoError) -> Value {
 
 fn engine_err_json(e: &InfinoError) -> *mut c_char {
     out_json(engine_error_value(e))
+}
+
+/// [`err_json`] of a search's or a count's engine error, with the 429 of a
+/// refusal for the connection's memory budget ([`refused_status`]), which a
+/// caller sends again.
+fn query_err_json(e: &InfinoError) -> *mut c_char {
+    out_json(query_error_value(e))
+}
+
+/// The error object [`query_err_json`] returns.
+fn query_error_value(e: &InfinoError) -> Value {
+    let mut v = error_value(&e.to_string());
+    if let Some(status) = refused_status(e) {
+        v["status"] = json!(status);
+    }
+    v
 }
 
 /// The error object of a failed read by id: [`engine_error_value`] of the
@@ -1370,6 +1391,12 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
     let hosted = is_hosted(uri);
     if let Some(dir) = cache_dir.filter(|_| !hosted) {
         options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
+    }
+    // The node's connection alone takes the budget: the one that reads every
+    // commit ([`Bridge::latest`]) is opened without it, and a hosted one,
+    // whose rows the service builds, charges nothing to it.
+    if !hosted {
+        options = with_memory_budget(options, MEMORY_BUDGET_BYTES.load(Ordering::SeqCst));
     }
     let staleness = READ_STALENESS_MS.load(Ordering::SeqCst);
     if staleness > 0 && !hosted {
@@ -1475,6 +1502,32 @@ static CACHE_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn infino_set_cache_budget_bytes(bytes: u64) {
     CACHE_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
+}
+
+/// The connection memory budget of the node's connection opened from here
+/// on, in bytes ([`infino_set_memory_budget_bytes`]); 0 sets no bound.
+static MEMORY_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Hold the node's connection, opened from here on, to `bytes` of memory:
+/// what the engine reserves to build a write's rows and to run a search or a
+/// statement. A call that would pass 90% of it is refused, and the plugin
+/// answers it with a 429 ([`refused_status`]), where without a bound the
+/// process grows until the kernel kills it. 0 measures and never refuses.
+/// The connection that reads every commit ([`Bridge::latest`]) takes none.
+/// The plugin sets it before each open, to the same value.
+#[no_mangle]
+pub extern "C" fn infino_set_memory_budget_bytes(bytes: u64) {
+    MEMORY_BUDGET_BYTES.store(bytes, Ordering::SeqCst);
+}
+
+/// `options` held to a connection memory budget of `bytes`; 0 leaves them
+/// as they are, measuring only.
+fn with_memory_budget(options: ConnectOptions, bytes: u64) -> ConnectOptions {
+    if bytes == 0 {
+        options
+    } else {
+        options.with_connection_memory_budget_bytes(bytes)
+    }
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -4065,6 +4118,34 @@ pub unsafe extern "C" fn infino_check_doc(
     source: *const c_char,
     ignored: *const c_char,
 ) -> *mut c_char {
+    unsafe { check_doc(h, name, source, ignored, 0) }
+}
+
+/// [`infino_check_doc`], and also why the engine could never write the
+/// document alone within the node's memory budget ([`past_budget`]). For the
+/// check of a client's write before it is acknowledged only: on the commit
+/// path a document OpenSearch acknowledged is kept and tried again, never
+/// refused for the budget ([`NotTaken::never_fits`]).
+#[no_mangle]
+pub unsafe extern "C" fn infino_check_doc_fits(
+    h: *mut Bridge,
+    name: *const c_char,
+    source: *const c_char,
+    ignored: *const c_char,
+) -> *mut c_char {
+    let budget = MEMORY_BUDGET_BYTES.load(Ordering::SeqCst);
+    unsafe { check_doc(h, name, source, ignored, budget) }
+}
+
+/// [`infino_check_doc`], and the check against a memory budget of
+/// `budget` bytes ([`infino_check_doc_fits`]); 0 checks against none.
+unsafe fn check_doc(
+    h: *mut Bridge,
+    name: *const c_char,
+    source: *const c_char,
+    ignored: *const c_char,
+    budget: u64,
+) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(conn), Some(name), Some(source)) =
             (bridge_ref(h), unsafe { cstr(name) }, unsafe {
@@ -4097,12 +4178,96 @@ pub unsafe extern "C" fn infino_check_doc(
                 &ignored,
                 &conn.indexed(name),
             ) {
-                Ok(_) => String::new(),
+                // The hosted service builds the rows, and charges no budget here.
+                Ok(_) if conn.hosted => String::new(),
+                Ok(row) => past_budget(row, source.len(), budget, || conn.table_schema(name))
+                    .unwrap_or_default(),
                 Err(why) => why,
             },
         )
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// What the engine charges a write to its memory budget as it builds the
+/// rows, per byte of each class, over [`CHARGE_DENOM`]: every column but a
+/// vector, a vector, and a text column once more for its index.
+const CHARGE_SCALAR: u64 = 5;
+const CHARGE_VECTOR: u64 = 13;
+const CHARGE_TEXT: u64 = 3;
+const CHARGE_DENOM: u64 = 2;
+
+/// The most the engine charges per byte of a document's JSON source: `0,`
+/// in a vector is two bytes of source and four of the row, at
+/// [`CHARGE_VECTOR`] / [`CHARGE_DENOM`] each, and the row also carries the
+/// source itself ([`source_charge`]).
+const CHARGE_PER_SOURCE_BYTE: u64 = 17;
+
+/// What the engine charges for the copy of a document's source its row
+/// carries, `source_bytes` long, weighted as a text column with an index so
+/// the charge is never below the engine's.
+fn source_charge(source_bytes: u64) -> u64 {
+    (CHARGE_SCALAR + CHARGE_TEXT) * source_bytes / CHARGE_DENOM
+}
+
+/// The share of a memory budget, in percent, past which the engine refuses
+/// a call.
+const BUDGET_REFUSED_PAST_PERCENT: u128 = 90;
+
+/// What the engine lets the calls under a memory budget of `budget` bytes
+/// hold at once ([`BUDGET_REFUSED_PAST_PERCENT`] of it).
+fn budget_ceiling(budget: u64) -> u64 {
+    (u128::from(budget) * BUDGET_REFUSED_PAST_PERCENT / 100) as u64
+}
+
+/// Why the engine could never write the document `row` alone within a
+/// memory budget of `budget` bytes ([`infino_set_memory_budget_bytes`]): its
+/// charge ([`build_charge`] of its row, and [`source_charge`] of the source
+/// the write adds to it) passes the share the engine refuses at
+/// ([`BUDGET_REFUSED_PAST_PERCENT`]), so every
+/// commit would refuse it. None when it fits, when no budget is set, or when
+/// it cannot be measured. Only a document whose `source_bytes` could pass
+/// ([`CHARGE_PER_SOURCE_BYTE`]) is converted, against the table's schema
+/// document (`schema`), to be measured; any other costs one compare.
+fn past_budget(
+    row: Map<String, Value>,
+    source_bytes: usize,
+    budget: u64,
+    schema: impl FnOnce() -> Result<TableSchema, InfinoError>,
+) -> Option<String> {
+    let ceiling = budget_ceiling(budget);
+    if budget == 0 || (source_bytes as u64).saturating_mul(CHARGE_PER_SOURCE_BYTE) <= ceiling {
+        return None;
+    }
+    let batch = rows_to_batch(&[Value::Object(row)], &schema().ok()?).ok()?;
+    let charge = build_charge(&batch) + source_charge(source_bytes as u64);
+    (charge > ceiling).then(|| {
+        format!(
+            "this document needs about {charge} bytes of memory to index, more than infino.connection.memory_budget ({budget} bytes) lets one write hold; raise the setting to index it"
+        )
+    })
+}
+
+/// What the engine charges to build `batch`'s rows, in bytes, by the
+/// weights of its build-scratch estimate ([`CHARGE_SCALAR`] and the rest).
+/// Every string column is weighted as a text column with an index, so the
+/// charge is never below the engine's.
+fn build_charge(batch: &RecordBatch) -> u64 {
+    let (mut scalar, mut vector, mut text) = (0u64, 0u64, 0u64);
+    for column in batch.columns() {
+        let bytes = column.get_array_memory_size() as u64;
+        match column.data_type() {
+            DataType::FixedSizeList(item, _) if item.data_type() == &DataType::Float32 => {
+                vector += bytes
+            }
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                scalar += bytes;
+                text += bytes;
+            }
+            _ => scalar += bytes,
+        }
+    }
+    (CHARGE_SCALAR * scalar + CHARGE_VECTOR * vector + CHARGE_TEXT * text) / CHARGE_DENOM
 }
 
 /// What separates a document's source from the values OpenSearch's mappers
@@ -4960,7 +5125,8 @@ fn hosted_schema_refusal(e: &InfinoError) -> Option<&str> {
 /// reported with the engine's reason, as `permanent` when the engine
 /// refused what it carries ([`refuses_content`]), and with the column the
 /// hosted service named when it refused a value for that column's type
-/// (`mismatched`, [`mismatched_column`]), while every accepted half is one
+/// (`mismatched`, [`mismatched_column`]), and with the status a later try
+/// may pass under ([`refused_status`]), while every accepted half is one
 /// write. A write the hosted service could not take
 /// ([`ends_the_write`]: it did not answer, or turned the call away for the
 /// account's request rate) says nothing of the rows, and every half would
@@ -4973,6 +5139,23 @@ fn write_checked(
     failed: &mut Vec<Value>,
     write: &dyn Fn(&[Value]) -> Result<(), InfinoError>,
 ) -> Result<(), InfinoError> {
+    write_halving(rows, failed, write, false)
+}
+
+/// [`write_checked`], where `halved_for_room` says `rows` are half of a
+/// write the memory budget had no room for beside what else the connection
+/// held ([`wants_room`]). Refused so again, they are reported for a later
+/// try, not halved further: each refused call converts its rows again and
+/// makes the engine give back what it can, so halving down to single
+/// documents would cost one refused call per document. A write that asks
+/// more than the budget's whole limit ([`never_fits`]) is halved until its
+/// parts fit, as no try of it whole can pass.
+fn write_halving(
+    rows: &[(usize, Value)],
+    failed: &mut Vec<Value>,
+    write: &dyn Fn(&[Value]) -> Result<(), InfinoError>,
+    halved_for_room: bool,
+) -> Result<(), InfinoError> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -4983,18 +5166,25 @@ fn write_checked(
             untried(rows, &e, failed);
             return Err(e);
         }
+        Err(e) if halved_for_room && wants_room(&e) => {
+            not_taken(rows, &short_reason(&e), &e, failed);
+        }
         Err(e) if rows.len() == 1 => {
             failed.push(json!({
                 "i": rows[0].0,
-                "reason": short_reason(&e),
+                "reason": alone_reason(&e, &e),
                 "permanent": refuses_content(&e),
                 "mismatched": mismatched_column(&e),
+                "status": refused_status(&e),
+                "over_budget": refused_status(&e).is_some(),
+                "never_fits": never_fits(&e),
             }));
         }
-        Err(_) => {
+        Err(e) => {
+            let for_room = wants_room(&e);
             let (a, b) = rows.split_at(rows.len() / 2);
             each_run(&[a, b], failed, |half, failed| {
-                write_checked(half, failed, write)
+                write_halving(half, failed, write, for_room)
             })?;
         }
     }
@@ -5068,9 +5258,13 @@ fn update_typed(
 /// field cap is split in halves until each refused document stands alone,
 /// so one document leaves the others replaced; a document alone refused
 /// for its content is reported permanent, since every try meets the same
-/// table. Any other refusal (a count that fails among them) is reported for
-/// every document its update carried, for a later try. A refused document
-/// keeps whatever row the table holds.
+/// table. An update the memory budget had no room for is split once, as an
+/// append is ([`write_halving`]), and one that asks more than the budget's
+/// whole limit is halved until its parts fit; neither has its rows counted,
+/// as the engine refused it before it looked at them. Any other refusal (a
+/// count that fails among them) is reported for every document its update
+/// carried, for a later try. A refused document keeps whatever row the
+/// table holds.
 ///
 /// A replace the hosted service could not take ([`ends_the_write`]: it could
 /// not be reached, did not answer in time, or turned the call away for the
@@ -5082,9 +5276,25 @@ fn replace_rows_checked(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     gate: &Gate,
+    old_rows: Option<&OldRows>,
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
     id_bytes: usize,
+) -> Result<(), InfinoError> {
+    replace_halving(table, typed_by, gate, old_rows, rows, failed, id_bytes, false)
+}
+
+/// [`replace_rows_checked`], where `halved_for_room` says `rows` are half of
+/// an update the memory budget had no room for ([`write_halving`]).
+fn replace_halving(
+    table: &Supertable,
+    typed_by: Option<&TableSchema>,
+    gate: &Gate,
+    old_rows: Option<&OldRows>,
+    rows: &[(usize, Value)],
+    failed: &mut Vec<Value>,
+    id_bytes: usize,
+    halved_for_room: bool,
 ) -> Result<(), InfinoError> {
     if rows.is_empty() {
         return Ok(());
@@ -5096,15 +5306,15 @@ fn replace_rows_checked(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let replace_each = |runs: &[&[(usize, Value)]], failed: &mut Vec<Value>| {
+    let replace_each = |runs: &[&[(usize, Value)]], failed: &mut Vec<Value>, for_room: bool| {
         each_run(runs, failed, |run, failed| {
-            replace_rows_checked(table, typed_by, gate, run, failed, id_bytes)
+            replace_halving(table, typed_by, gate, old_rows, run, failed, id_bytes, for_room)
         })
     };
     // More ids than one call may name: each run of them replaces on its own.
     if let Some(runs) = rows_by_id_run(rows, &ids, id_bytes) {
         let runs: Vec<&[(usize, Value)]> = runs.iter().map(Vec::as_slice).collect();
-        return replace_each(&runs, failed);
+        return replace_each(&runs, failed, halved_for_room);
     }
     let pred = col(OSID).in_list(ids.iter().map(|s| lit(s.to_string())).collect(), false);
     let replace = {
@@ -5121,9 +5331,17 @@ fn replace_rows_checked(
     };
     let reason = short_reason(format_args!("replace: {e}"));
     let over_cap = over_field_cap(&e);
-    if rows.len() > 1 && refused_for_size(&e) {
+    if wants_room(&e) {
+        if halved_for_room || rows.len() == 1 {
+            not_taken(rows, &reason, &e, failed);
+            return Ok(());
+        }
         let (a, b) = rows.split_at(rows.len() / 2);
-        return replace_each(&[a, b], failed);
+        return replace_each(&[a, b], failed, true);
+    }
+    if rows.len() > 1 && (refused_for_size(&e) || never_fits(&e)) {
+        let (a, b) = rows.split_at(rows.len() / 2);
+        return replace_each(&[a, b], failed, false);
     }
     if counts_may_explain(&e) {
         match rows_under(table, &ids) {
@@ -5142,44 +5360,149 @@ fn replace_rows_checked(
                     });
                 if !miscounted.is_empty() {
                     if let Err(stop) =
-                        rewrite_rows(table, typed_by, gate, &miscounted, failed, id_bytes)
+                        rewrite_rows(table, typed_by, gate, old_rows, &miscounted, failed, id_bytes)
                     {
                         untried(&once, &stop, failed);
                         return Err(stop);
                     }
-                    return replace_rows_checked(table, typed_by, gate, &once, failed, id_bytes);
+                    return replace_rows_checked(
+                        table, typed_by, gate, old_rows, &once, failed, id_bytes,
+                    );
                 }
             }
             Err(count) if ends_the_write(&count) => {
                 untried(rows, &count, failed);
                 return Err(count);
             }
+            // The count found no room in the memory budget: tried again later.
+            Err(count) if refused_status(&count).is_some() => {
+                let reason = short_reason(format_args!("replace: {count}"));
+                not_taken(rows, &reason, &count, failed);
+                return Ok(());
+            }
             Err(_) => {}
         }
     }
     if rows.len() > 1 && (over_cap || refuses_content(&e)) {
         let (a, b) = rows.split_at(rows.len() / 2);
-        return replace_each(&[a, b], failed);
+        return replace_each(&[a, b], failed, false);
     }
     let permanent = rows.len() == 1 && refuses_content(&e);
+    let reason = if rows.len() == 1 {
+        alone_reason(&e, &reason)
+    } else {
+        reason
+    };
     // The column a refusal of the document alone names, as for an append
     // ([`write_checked`]).
     let mismatched = mismatched_column(&e).filter(|_| permanent);
+    let status = refused_status(&e);
     for (i, _) in rows {
         failed.push(json!({
             "i": i,
             "reason": reason,
             "permanent": permanent,
             "mismatched": mismatched,
+            "status": status,
+            "over_budget": status.is_some(),
+            "never_fits": rows.len() == 1 && never_fits(&e),
         }));
     }
     Ok(())
 }
 
-/// Report each of `rows` as not taken, for a later try, with `reason`.
-fn not_taken(rows: &[(usize, Value)], reason: &str, failed: &mut Vec<Value>) {
+/// Report each of `rows`, whose write failed with `e`, as not taken, for a
+/// later try, with `reason` and the status a client sends it again for when
+/// `e` has one ([`refused_status`]).
+fn not_taken(rows: &[(usize, Value)], reason: &str, e: &InfinoError, failed: &mut Vec<Value>) {
+    let status = refused_status(e);
     for (i, _) in rows {
-        failed.push(json!({"i": i, "reason": reason, "permanent": false}));
+        failed.push(json!({
+            "i": i,
+            "reason": reason,
+            "permanent": false,
+            "status": status,
+            "over_budget": status.is_some(),
+        }));
+    }
+}
+
+/// Report each of `rows`, whose documents a rewrite appended but whose ids'
+/// old rows it could not delete ([`rewrite_rows`]), as not taken, so a
+/// client sends them again and their later try deletes the extra rows: a
+/// refusal for the memory budget keeps its 429 ([`refused_status`]), and any
+/// other failure is a 503, which a client sends again too, where a 400 would
+/// leave the id with its old rows beside the new one.
+fn not_deleted(rows: &[(usize, Value)], reason: &str, e: &InfinoError, failed: &mut Vec<Value>) {
+    let budget = refused_status(e);
+    for (i, _) in rows {
+        failed.push(json!({
+            "i": i,
+            "reason": reason,
+            "permanent": false,
+            "status": budget.unwrap_or(SERVICE_UNAVAILABLE),
+            "over_budget": budget.is_some(),
+            "landed": true,
+        }));
+    }
+}
+
+/// The status a call the engine refused with `e` is answered with when a
+/// later try may pass: 429 for a refusal for the connection's memory budget
+/// ([`InfinoError::OverBudget`]), which the engine makes before it writes or
+/// reads anything, so the call did nothing and may pass once other work has
+/// given its memory back. None for any other refusal.
+fn refused_status(e: &InfinoError) -> Option<u16> {
+    matches!(e, InfinoError::OverBudget(_)).then_some(STATUS_TOO_MANY_REQUESTS)
+}
+
+/// The words the engine's memory-budget refusal puts before its figures,
+/// each a count of bytes: what the call asked for, and the budget's limit
+/// (`requested R B with U B in use of a L B limit`).
+const BUDGET_REQUESTED: &str = "requested ";
+const BUDGET_LIMIT: &str = " in use of a ";
+
+/// What a call the engine refused with `e` for the memory budget asked for,
+/// and the budget's limit, in bytes; None for any other error, or for a
+/// refusal they cannot be read from.
+fn budget_figures(e: &InfinoError) -> Option<(u64, u64)> {
+    let InfinoError::OverBudget(m) = e else {
+        return None;
+    };
+    let bytes_after = |words: &str| -> Option<u64> {
+        let rest = &m[m.find(words)? + words.len()..];
+        rest.split(' ').next()?.parse().ok()
+    };
+    Some((bytes_after(BUDGET_REQUESTED)?, bytes_after(BUDGET_LIMIT)?))
+}
+
+/// Whether the engine refused a call for asking more than the memory
+/// budget's whole limit: no try of the same call passes, however little
+/// else the connection holds.
+fn never_fits(e: &InfinoError) -> bool {
+    budget_figures(e).is_some_and(|(asked, limit)| asked > limit)
+}
+
+/// Whether the engine refused a call for the memory budget though the call
+/// fits the budget's limit: what else the connection held left no room, so
+/// the same call may pass later. A refusal whose figures cannot be read is
+/// taken for one.
+fn wants_room(e: &InfinoError) -> bool {
+    refused_status(e).is_some() && !never_fits(e)
+}
+
+/// The reason a document the engine refused alone with `e` is reported
+/// with: `reason`, and for one the memory budget can never hold
+/// ([`never_fits`]) the setting that lets it in. The document still gets
+/// the 429 of any budget refusal ([`refused_status`]): OpenSearch may have
+/// acknowledged it, so it is never dropped.
+fn alone_reason(e: &InfinoError, reason: impl std::fmt::Display) -> String {
+    if never_fits(e) {
+        short_reason(format_args!(
+            "this document alone needs more memory than infino.connection.memory_budget allows; raise the setting to index it: {reason}"
+        ))
+    } else {
+        short_reason(reason)
     }
 }
 
@@ -5401,11 +5724,12 @@ fn short_reason(e: impl std::fmt::Display) -> String {
 }
 
 /// Whether a refused update may have been refused for its count of rows:
-/// any refusal but one of its rows' content or of the field cap. The local
+/// any refusal but one of its rows' content, of the field cap, or of the
+/// memory budget, which the engine makes before it looks at the rows. The local
 /// engine names a miscount ([`InfinoError::Cardinality`]); the hosted
 /// service answers it as a status the engine passes on untyped.
 fn counts_may_explain(e: &InfinoError) -> bool {
-    !refuses_content(e) && !over_field_cap(e)
+    !refuses_content(e) && !over_field_cap(e) && refused_status(e).is_none()
 }
 
 /// Ids whose rows one call to [`rows_under`] counts.
@@ -5432,18 +5756,32 @@ fn rows_under(table: &Supertable, ids: &[&str]) -> Result<Vec<u64>, InfinoError>
     Ok(counts)
 }
 
-/// Write documents whose ids hold no row or several: every row under those
-/// ids is deleted, then the documents are appended ([`append_checked`]), so
-/// each id ends with the one row its document brings. Two mutations: until
-/// the append lands a read finds no row under the ids, and a document whose
-/// append fails is reported for a later try, which finds no row and
-/// appends it. A delete that fails reports its documents for a later try,
-/// and one the hosted service could not take ([`ends_the_write`]) ends the
-/// write with that error, as every later delete would meet it.
+/// Write documents whose ids hold no row or several, so each id ends with
+/// the one row its document brings.
+///
+/// On the node's own storage the rows each id holds are read (`old_rows`,
+/// [`rows_under_ids`]), the documents appended ([`append_checked`]), and
+/// then the rows read before are deleted by their row ids
+/// ([`delete_row_ids`]). There an id never holds no row: a document whose
+/// append is refused, for the memory budget or anything else, deletes
+/// nothing, keeps the rows its id held, and is reported for a later try.
+/// Until the delete lands a read may find an id's old rows beside its new
+/// one; a delete that fails reports the documents it was for, though their
+/// rows are in the table beside the old ones, and their later try finds
+/// several rows and writes them this way again (a client that does not send
+/// them again keeps the extra rows).
+///
+/// A hosted table takes no predicate on its row ids, so it has no
+/// `old_rows`: its ids' rows are deleted first and the documents appended
+/// after ([`delete_then_append`]), and until the append lands a read finds
+/// no row under them. A call the hosted service could not take
+/// ([`ends_the_write`]) ends the write with that error, as every later call
+/// would meet it.
 fn rewrite_rows(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     gate: &Gate,
+    old_rows: Option<&OldRows>,
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
     id_bytes: usize,
@@ -5456,11 +5794,11 @@ fn rewrite_rows(
     ids.sort_unstable();
     ids.dedup();
     note!(
-        "[capi] replace: {} ids held no row or several; their rows are deleted and the documents appended",
+        "[capi] replace: {} ids held no row or several; their documents replace every row under them",
         ids.len()
     );
-    // Each run of ids ([`id_runs`]) is deleted, then its documents appended,
-    // on its own: a run whose delete fails reports its documents alone.
+    // Each run of ids ([`id_runs`]) is written on its own: a run whose read
+    // or delete fails reports its documents alone.
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let groups = rows_by_id_run(rows, &id_refs, id_bytes).unwrap_or_else(|| vec![rows.to_vec()]);
     let groups: Vec<&[(usize, Value)]> = groups.iter().map(Vec::as_slice).collect();
@@ -5472,23 +5810,173 @@ fn rewrite_rows(
             .collect();
         run.sort_unstable();
         run.dedup();
-        let pred = col(OSID).in_list(run.into_iter().map(lit).collect(), false);
-        let deleted = {
-            let _pass = gate.whole();
-            waiting(|| table.delete(pred.clone()))
+        let Some(old_rows) = old_rows else {
+            return delete_then_append(table, typed_by, gate, &run, group, failed);
         };
-        match deleted {
-            Ok(_) => append_checked(table, typed_by, gate, group, failed),
+        let reason = |e: &InfinoError| short_reason(format_args!("replace: {e}"));
+        let old = match old_rows(&run) {
+            Ok(old) => old,
             Err(e) if ends_the_write(&e) => {
                 untried(group, &e, failed);
+                return Err(e);
+            }
+            Err(e) => {
+                not_taken(group, &reason(&e), &e, failed);
+                return Ok(());
+            }
+        };
+        let before = failed.len();
+        let appended = append_checked(table, typed_by, gate, group, failed);
+        let refused: HashSet<u64> = failed[before..]
+            .iter()
+            .filter_map(|f| f["i"].as_u64())
+            .collect();
+        let (landed, kept): (Vec<_>, Vec<_>) = group
+            .iter()
+            .cloned()
+            .partition(|(i, _)| !refused.contains(&(*i as u64)));
+        // An id one of whose documents was refused keeps its rows.
+        let keep: HashSet<&str> = kept
+            .iter()
+            .filter_map(|(_, v)| v.get(OSID).and_then(Value::as_str))
+            .collect();
+        let stale: Vec<i128> = old
+            .iter()
+            .filter(|(id, _)| !keep.contains(id.as_str()))
+            .map(|(_, row)| *row)
+            .collect();
+        if let Err(e) = appended {
+            untried(&landed, &e, failed);
+            return Err(e);
+        }
+        match delete_row_ids(table, gate, &stale, id_bytes) {
+            Ok(()) => Ok(()),
+            Err(e) if ends_the_write(&e) => {
+                untried(&landed, &e, failed);
                 Err(e)
             }
             Err(e) => {
-                not_taken(group, &short_reason(format_args!("replace: {e}")), failed);
+                let why = short_reason(format_args!("replace: appended, but the old rows were not deleted: {e}"));
+                not_deleted(&landed, &why, &e, failed);
                 Ok(())
             }
         }
     })
+}
+
+/// [`rewrite_rows`] on a hosted table, for the ids `run` and their
+/// documents `group`: every row under the ids is deleted, then the
+/// documents are appended. Until the append lands a read finds no row under
+/// the ids, and a document whose append fails is reported for a later try,
+/// which finds no row and appends it. A delete that fails reports its
+/// documents for a later try, and one the hosted service could not take
+/// ([`ends_the_write`]) ends the write with that error, as every later
+/// delete would meet it.
+fn delete_then_append(
+    table: &Supertable,
+    typed_by: Option<&TableSchema>,
+    gate: &Gate,
+    run: &[String],
+    group: &[(usize, Value)],
+    failed: &mut Vec<Value>,
+) -> Result<(), InfinoError> {
+    let pred = col(OSID).in_list(run.iter().map(|id| lit(id.clone())).collect(), false);
+    let deleted = {
+        let _pass = gate.whole();
+        waiting(|| table.delete(pred.clone()))
+    };
+    match deleted {
+        Ok(_) => append_checked(table, typed_by, gate, group, failed),
+        Err(e) if ends_the_write(&e) => {
+            untried(group, &e, failed);
+            Err(e)
+        }
+        Err(e) => {
+            not_taken(group, &short_reason(format_args!("replace: {e}")), &e, failed);
+            Ok(())
+        }
+    }
+}
+
+/// What reads the rows a rewrite on the node's own storage replaces
+/// ([`rewrite_rows`]): each of the given ids, with the row id ([`ROW_ID`])
+/// of every row under it.
+type OldRows<'a> = dyn Fn(&[String]) -> Result<Vec<(String, i128)>, InfinoError> + 'a;
+
+/// The row id ([`ROW_ID`]) of every row under each of `ids` in the table
+/// `name`, with that id, read through `sql` (the connection the table is
+/// on) by one statement for each [`HOSTED_ROWS_PER_STATEMENT`] ids
+/// ([`rows_by_osids_sql`]), which reads a table declared before its id
+/// column carried an index as well, by a scan of the table. A statement is
+/// held to the limits every SQL statement is, the process's share of a
+/// cgroup limit among them. A row id is the engine's own, and stays with its
+/// row when the table's files are merged.
+fn rows_under_ids(sql: &Connection, name: &str, ids: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for chunk in ids.chunks(HOSTED_ROWS_PER_STATEMENT) {
+        for b in &sql.query_sql(&rows_by_osids_sql(name, chunk, &[OSID, ROW_ID]))? {
+            let column = |name: &str| {
+                b.column_by_name(name).cloned().ok_or_else(|| {
+                    InfinoError::Backend(format!("a read of rows by id returned no `{name}`"))
+                })
+            };
+            let osids = column(OSID)?;
+            let rows = datafusion::arrow::compute::cast(
+                &column(ROW_ID)?,
+                &DataType::Decimal128(ID_PRECISION, ID_SCALE),
+            )
+            .map_err(|e| InfinoError::Backend(format!("`{ROW_ID}`: {e}")))?;
+            let Some(rows) = rows.as_any().downcast_ref::<Decimal128Array>() else {
+                continue;
+            };
+            for r in 0..b.num_rows() {
+                if let (true, Some(id)) = (rows.is_valid(r), string_at(osids.as_ref(), r)) {
+                    out.push((id, rows.value(r)));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What one row id adds to a delete's URL at most: its digits, as an id
+/// adds them ([`id_cost`]), and the cast around them ([`row_id_lit`]).
+fn row_id_cost(digits: &str) -> usize {
+    id_cost(digits) + "CAST( AS DECIMAL(38,0))".len() * ENCODED_BYTE
+}
+
+/// Row id `row` as a predicate names it: its digits, cast to the row id
+/// column's type, which reads back exactly where the predicate travels as
+/// SQL; a bare number past what 64 bits hold would read back as a float.
+fn row_id_lit(row: i128) -> Expr {
+    cast(lit(row.to_string()), DataType::Decimal128(ID_PRECISION, ID_SCALE))
+}
+
+/// Delete the rows whose row ids are `rows`, in runs whose
+/// [`row_id_cost`] sums to at most `budget`, each under the table's whole
+/// [`Gate`]. Stops at the first delete that fails, with its error.
+fn delete_row_ids(table: &Supertable, gate: &Gate, rows: &[i128], budget: usize) -> Result<(), InfinoError> {
+    let mut runs: Vec<&[i128]> = Vec::new();
+    let (mut start, mut cost) = (0, 0usize);
+    for (i, row) in rows.iter().enumerate() {
+        let c = row_id_cost(&row.to_string());
+        if i > start && cost.saturating_add(c) > budget {
+            runs.push(&rows[start..i]);
+            start = i;
+            cost = 0;
+        }
+        cost = cost.saturating_add(c);
+    }
+    if start < rows.len() {
+        runs.push(&rows[start..]);
+    }
+    for run in runs {
+        let pred = col(ROW_ID).in_list(run.iter().map(|r| row_id_lit(*r)).collect(), false);
+        let _pass = gate.whole();
+        waiting(|| table.delete(pred.clone()))?;
+    }
+    Ok(())
 }
 
 /// Index many documents in one append. `osids` and `sources` are parallel
@@ -5646,6 +6134,7 @@ pub unsafe extern "C" fn infino_index_batch_buf(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
+            (!conn.hosted).then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, ids)),
             vec![prepared],
             &[],
             &[],
@@ -5989,6 +6478,19 @@ struct NotTaken {
     /// ([`Recheck`]): the service stored nothing of it, so a later
     /// commit need not look its id up, as after a rate limit.
     stale_schema: bool,
+    /// Whether the engine refused it for the connection's memory budget
+    /// ([`refused_status`]): its call ended nothing, the others of the
+    /// write went on, and a later try may pass.
+    over_budget: bool,
+    /// Whether the engine refused it alone for asking more than the memory
+    /// budget's whole limit ([`never_fits`]): no later try passes until the
+    /// budget is raised. Still not permanent, as OpenSearch may have
+    /// acknowledged it; a caller that has not answers it as a refusal.
+    never_fits: bool,
+    /// Whether its row is in the table and only its id's old rows could not
+    /// be deleted ([`not_deleted`]): its status ended nothing, and the
+    /// others of the write went on.
+    landed: bool,
 }
 
 impl NotTaken {
@@ -6008,6 +6510,9 @@ impl NotTaken {
             status,
             mismatched: None,
             stale_schema: false,
+            over_budget: false,
+            never_fits: false,
+            landed: false,
         }
     }
 
@@ -6019,6 +6524,9 @@ impl NotTaken {
             "permanent": self.permanent,
             "status": self.status,
             "stale_schema": self.stale_schema,
+            "over_budget": self.over_budget,
+            "never_fits": self.never_fits,
+            "landed": self.landed,
         });
         if batched {
             out["b"] = json!(self.batch);
@@ -6321,6 +6829,7 @@ fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> 
 fn append_prepared(
     table: &Supertable,
     gate: &Gate,
+    old_rows: Option<&OldRows>,
     mut prepared: Vec<Prepared>,
     replaced: &[String],
     seqs: &[Vec<i64>],
@@ -6517,6 +7026,7 @@ fn append_prepared(
                 table,
                 typed_by,
                 gate,
+                old_rows,
                 &replacing,
                 &mut refused,
                 id_bytes,
@@ -6538,6 +7048,9 @@ fn append_prepared(
             let i = r["i"].as_u64().unwrap_or(0) as usize;
             failed.push(NotTaken {
                 mismatched: r["mismatched"].as_str().map(str::to_string),
+                over_budget: r["over_budget"].as_bool().unwrap_or(false),
+                never_fits: r["never_fits"].as_bool().unwrap_or(false),
+                landed: r["landed"].as_bool().unwrap_or(false),
                 ..NotTaken::new(
                     b,
                     i,
@@ -6696,15 +7209,18 @@ fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
 /// `versions_count` versions, as many as `seqs` holds and only beside them:
 /// the `_version` each document is written at, kept in [`VER`]; any other
 /// count writes nothing. Returns
-/// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..}]}`,
+/// `{"ok":n,"failed":[{"b":batch,"i":doc,"reason":..,"permanent":..,"status":..,"stale_schema":..,"over_budget":..,"never_fits":..,"landed":..}]}`,
 /// where `b` indexes `prepared`, `i` the documents of that batch,
 /// `permanent` says every later try is refused the same way ([`NotTaken`]),
 /// `status` is 429 for a document the hosted service turned away for the
-/// account's request rate and 503 for one it did not answer ([`untried`])
-/// or refused for a column its batch's schemas lacked, else null,
-/// and `stale_schema` says the last, whose document the service did not
-/// store ([`Recheck`]); or `{"error":..}` when nothing ran (the handles are
-/// released either way).
+/// account's request rate or the engine refused for the connection's
+/// memory budget, and 503 for one it did not answer ([`untried`]) or
+/// refused for a column its batch's schemas lacked, else null,
+/// `stale_schema` says the last, whose document the service did not store
+/// ([`Recheck`]), `over_budget` says the memory budget's
+/// ([`refused_status`]), and `never_fits` that of a document that asks more
+/// than the budget's whole limit ([`never_fits`]); or `{"error":..}` when
+/// nothing ran (the handles are released either way).
 #[no_mangle]
 pub unsafe extern "C" fn infino_append_prepared(
     h: *mut Bridge,
@@ -6770,6 +7286,7 @@ pub unsafe extern "C" fn infino_append_prepared(
         let failed = match append_prepared(
             &table,
             &conn.gate(name),
+            (!conn.hosted).then_some(&|ids: &[String]| rows_under_ids(&conn.conn, name, ids)),
             owned,
             &replaced,
             &per_batch,
@@ -6841,6 +7358,9 @@ const DELETE_RATE_LIMITED: c_int = -3;
 /// What [`infino_delete_osids`] returns for a delete the hosted service
 /// could not be reached for, or did not answer ([`InfinoError::Unavailable`]).
 const DELETE_UNAVAILABLE: c_int = -4;
+/// What [`infino_delete_osids`] returns for a delete the engine refused for
+/// the connection's memory budget ([`refused_status`]).
+const DELETE_OVER_BUDGET: c_int = -5;
 /// What [`infino_delete_osids`] returns for any other failed delete.
 const DELETE_FAILED: c_int = -2;
 
@@ -6848,6 +7368,8 @@ const DELETE_FAILED: c_int = -2;
 fn delete_code(e: &InfinoError) -> c_int {
     if rate_limited(e) {
         DELETE_RATE_LIMITED
+    } else if refused_status(e).is_some() {
+        DELETE_OVER_BUDGET
     } else if matches!(e, InfinoError::Unavailable(_)) {
         DELETE_UNAVAILABLE
     } else {
@@ -6858,8 +7380,9 @@ fn delete_code(e: &InfinoError) -> c_int {
 /// Tombstone every row whose `osid` is in the list, in one mutation. Backs the
 /// upsert path (translog replay, updates): delete the ids of a batch, then
 /// append the batch. Returns 0, or a negative code: -1 for a null argument,
-/// [`DELETE_RATE_LIMITED`] or [`DELETE_UNAVAILABLE`] for a delete the
-/// caller tries again later, and [`DELETE_FAILED`] for any other failure.
+/// [`DELETE_RATE_LIMITED`], [`DELETE_OVER_BUDGET`] or [`DELETE_UNAVAILABLE`]
+/// for a delete the caller tries again later, and [`DELETE_FAILED`] for any
+/// other failure.
 #[no_mangle]
 pub unsafe extern "C" fn infino_delete_osids(
     h: *mut Bridge,
@@ -7224,7 +7747,7 @@ fn row_by_osid_sql(name: &str, osid: &str, columns: &[&str]) -> String {
     )
 }
 
-/// Most ids one statement of [`hosted_rows`] asks for. A sorted page of
+/// Most ids one statement of [`hosted_rows`], or of [`rows_under_ids`], asks for. A sorted page of
 /// 500 hits, the size Dashboards Discover asks for, is read in one call,
 /// and a page of 1,000 in two.
 const HOSTED_ROWS_PER_STATEMENT: usize = 500;
@@ -7872,7 +8395,7 @@ pub unsafe extern "C" fn infino_bm25(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -7885,7 +8408,7 @@ pub unsafe extern "C" fn infino_bm25(
         ) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7920,21 +8443,21 @@ pub unsafe extern "C" fn infino_sorted(
                 .fields()
                 .iter()
                 .any(|f| f.name == column && matches!(f.index, Some(ColumnIndex::Range))),
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         if !range_indexed {
             return out_string("null".to_string());
         }
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let with = [OSID, ROW_ID, column, SOURCE];
         let projection = if with_source != 0 { &with[..] } else { &with[..3] };
         match table.sorted_search(column, descending != 0, k.max(0) as usize, Some(projection)) {
             // The engine fixes every row's `score` at zero; a sorted hit has none.
             Ok(b) => out_string(batches_to_json(&without_column(&b, SCORE))),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -7979,11 +8502,11 @@ pub unsafe extern "C" fn infino_count(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         match table.count(column, query, mode) {
             Ok(n) => out_string(n.to_string()),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8024,7 +8547,7 @@ pub unsafe extern "C" fn infino_count_where(
         }
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
             Ok(s) => s,
@@ -8050,7 +8573,7 @@ pub unsafe extern "C" fn infino_count_where(
         }
         match table.count_where(&exprs) {
             Ok(counts) => out_string(json!(counts).to_string()),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8091,7 +8614,7 @@ pub unsafe extern "C" fn infino_count_intervals(
         }
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let zone = match table.schema().field_with_name(column).map(Field::data_type) {
             Ok(DataType::Timestamp(TimeUnit::Millisecond, zone)) => zone.clone(),
@@ -8110,7 +8633,7 @@ pub unsafe extern "C" fn infino_count_intervals(
             .collect();
         match table.count_where(&predicates) {
             Ok(counts) => out_string(json!(counts).to_string()),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8151,11 +8674,11 @@ pub unsafe extern "C" fn infino_count_from_index(
                 .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
                 .map(|f| f.name.clone())
                 .collect(),
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
             Ok(s) => s,
@@ -8172,7 +8695,7 @@ pub unsafe extern "C" fn infino_count_from_index(
                 Some(count) => out_string(json!(count).to_string()),
                 None => err_json("count_from_index: the engine gave no count"),
             },
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8255,7 +8778,7 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
         // only the table's view gives.
         let batches = match conn.query_viewed(&sql) {
             Ok(b) => b,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let count = batches
             .iter()
@@ -8313,7 +8836,7 @@ pub unsafe extern "C" fn infino_value_counts(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let max = max_rows.max(0) as usize;
         match table.value_counts(column) {
@@ -8327,7 +8850,10 @@ pub unsafe extern "C" fn infino_value_counts(
             Err(e) => match conn.conn.query_sql(&grouped_count(name, column, Some(max))) {
                 Ok(b) if past_value_counts_bound(&b, max) => out_string("null".to_string()),
                 Ok(b) => out_string(batches_to_json(&b)),
-                Err(_) => err_json(&e.to_string()),
+                // The statement's refusal for the memory budget is the answer
+                // (a 429); else the engine's own count's error.
+                Err(f) if refused_status(&f).is_some() => query_err_json(&f),
+                Err(_) => query_err_json(&e),
             },
         }
     }))
@@ -8512,7 +9038,7 @@ pub unsafe extern "C" fn infino_token_match(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         // An attached table's rows are read under their row ids.
         let attached = conn.is_attached(name);
@@ -8524,7 +9050,7 @@ pub unsafe extern "C" fn infino_token_match(
         match table.token_match(column, query, BoolMode::Or, Some(id)) {
             Ok(b) if attached => out_string(attached::hits_json(&b, false)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8553,14 +9079,14 @@ pub unsafe extern "C" fn infino_knn(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
         match table.vector_search(column, &emb, k.max(0) as usize, None, Some(&projection)) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8593,7 +9119,7 @@ pub unsafe extern "C" fn infino_hybrid(
         };
         let table = match conn.table(name) {
             Ok(t) => t,
-            Err(e) => return err_json(&e.to_string()),
+            Err(e) => return query_err_json(&e),
         };
         let columns = ranked_columns(conn, name);
         let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -8608,7 +9134,7 @@ pub unsafe extern "C" fn infino_hybrid(
         ) {
             Ok(b) if conn.is_attached(name) => out_string(attached::hits_json(&b, true)),
             Ok(b) => out_string(batches_to_json(&b)),
-            Err(e) => err_json(&e.to_string()),
+            Err(e) => query_err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())
@@ -8824,6 +9350,22 @@ mod tests {
         assert_eq!(
             metric(json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})),
             Metric::NegDot
+        );
+    }
+
+    /// A memory budget of 0 leaves the connection measuring only; any other
+    /// is set as the connection's.
+    #[test]
+    fn a_memory_budget_of_0_is_none() {
+        let unset = format!("{:?}", with_memory_budget(ConnectOptions::new(), 0));
+        assert!(
+            unset.contains("connection_memory_budget_bytes: None"),
+            "{unset}"
+        );
+        let set = format!("{:?}", with_memory_budget(ConnectOptions::new(), 1 << 30));
+        assert!(
+            set.contains("connection_memory_budget_bytes: Some(1073741824)"),
+            "{set}"
         );
     }
 
@@ -13304,7 +13846,8 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("d{i:02}"), "level": "warn", "message": format!("new {i}") })))
             .collect();
         let mut failed = Vec::new();
-        assert!(replace_rows_checked(&table, None, &gate, &rows, &mut failed, budget).is_ok());
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let rows_now = sql(h, "SELECT COUNT(*) AS c FROM logs");
         assert_eq!(rows_now[0]["c"], 40, "{rows_now}");
@@ -13329,7 +13872,8 @@ mod tests {
             .map(|i| (i, json!({ OSID: format!("t{i:02}"), "level": "one" })))
             .collect();
         let mut failed = Vec::new();
-        assert!(replace_rows_checked(&table, None, &gate, &rows, &mut failed, budget).is_ok());
+        let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", ids);
+        assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         let ones = sql(h, "SELECT COUNT(*) AS c FROM logs WHERE osid LIKE 't%'");
         assert_eq!(ones[0]["c"], 12, "{ones}");
@@ -13374,6 +13918,7 @@ mod tests {
         let failed = append_prepared(
             &table,
             &Gate::default(),
+            Some(&|ids: &[String]| rows_under_ids(&conn.conn, "logs", ids)),
             vec![take_prepared()],
             &ids,
             &[],
@@ -13392,6 +13937,7 @@ mod tests {
         let failed = append_prepared(
             &hosted,
             &Gate::default(),
+            None,
             vec![take_prepared()],
             &ids,
             &[],
@@ -13420,7 +13966,7 @@ mod tests {
             let (table, calls) = fake_hosted(answer, usize::MAX);
             let mut failed = Vec::new();
             let out =
-                replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget);
+                replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
             assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
             assert_eq!(ops(&calls), vec!["update"]);
             assert_unanswered(&failed, 0..FAKE_ROWS as u64);
@@ -13429,7 +13975,7 @@ mod tests {
         let (table, calls) = fake_hosted(Answer::Status(STATUS_SERVER_ERROR), usize::MAX);
         let mut failed = Vec::new();
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget)
+            replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget)
                 .is_ok(),
             "{failed:?}"
         );
@@ -13447,10 +13993,414 @@ mod tests {
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_UNAVAILABLE), usize::MAX);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = rewrite_rows(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
         assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
         assert_eq!(ops(&calls), vec!["delete"]);
         assert_unanswered(&failed, 0..FAKE_ROWS as u64);
+    }
+
+    /// An [`OldRows`] for a table whose ids hold no row.
+    fn no_old_rows(_: &[String]) -> Result<Vec<(String, i128)>, InfinoError> {
+        Ok(Vec::new())
+    }
+
+    /// A connection memory budget no document of [`big_rows`] fits in.
+    const TIGHT_BUDGET_BYTES: u64 = 64 * 1024;
+    /// The text each document of [`big_rows`] carries: alone, it needs more
+    /// memory to build than [`TIGHT_BUDGET_BYTES`] allows.
+    const BIG_TEXT_BYTES: usize = 256 * 1024;
+
+    /// `n` documents of [`BIG_TEXT_BYTES`] of text each, under ids `big-<i>`.
+    fn big_rows(n: usize) -> Vec<(usize, Value)> {
+        (0..n)
+            .map(|i| {
+                (
+                    i,
+                    json!({ OSID: format!("big-{i}"), "level": "x".repeat(BIG_TEXT_BYTES) }),
+                )
+            })
+            .collect()
+    }
+
+    /// A table, `logs`, on a connection to a fresh directory, held to
+    /// [`TIGHT_BUDGET_BYTES`], so the engine itself refuses every write of a
+    /// [`big_rows`] document for the budget. On disk, as a replace needs
+    /// durable storage. Returns the directory too, for the caller to remove.
+    fn over_budget_table() -> (Supertable, std::path::PathBuf) {
+        let (conn, root) = over_budget_connection();
+        (conn.open_table("logs").unwrap(), root)
+    }
+
+    /// The connection [`over_budget_table`] opens its table on, and the directory.
+    fn over_budget_connection() -> (Connection, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-budget-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let options = ConnectOptions::new().with_connection_memory_budget_bytes(TIGHT_BUDGET_BYTES);
+        let conn = connect_with(format!("file://{}", root.display()), options).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new("level", DataType::LargeUtf8, true),
+        ];
+        // The id column's index, as the bridge declares it, which a rewrite
+        // reads rows by ([`row_ids_under`]).
+        let spec = IndexSpec::new().fts(FtsField::new(OSID.to_string()));
+        conn.create_table("logs", Arc::new(Schema::new(fields)), spec)
+            .unwrap();
+        (conn, root)
+    }
+
+    /// The check before acknowledgement ([`past_budget`]) refuses every
+    /// document the engine itself can never write within the budget: it
+    /// copies the engine's charge, and a new engine that charges more fails
+    /// here rather than acknowledging documents it then refuses on every
+    /// commit. Sizes run from ones both take to ones both refuse.
+    #[test]
+    fn the_check_refuses_every_document_the_engine_can_never_write() {
+        let (conn, root) = over_budget_connection();
+        let table = conn.open_table("logs").unwrap();
+        let (mut engine_refused, mut engine_took) = (0, 0);
+        for kib in [1usize, 4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128, 256] {
+            let level = "x".repeat(kib * 1024);
+            let source = json!({ "level": level }).to_string();
+            let doc = json!({ OSID: format!("d{kib}"), SOURCE: source, "level": level });
+            let Value::Object(row) = doc.clone() else { unreachable!() };
+            let check = past_budget(row, source.len(), TIGHT_BUDGET_BYTES, || conn.schema("logs"));
+            match table.append_rows(&[doc], None) {
+                Err(e) if never_fits(&e) => {
+                    engine_refused += 1;
+                    assert!(check.is_some(), "{kib} KiB: the engine can never write it, the check took it: {e}");
+                }
+                Err(e) => panic!("{kib} KiB: {e}"),
+                Ok(()) => engine_took += 1,
+            }
+        }
+        assert!(engine_refused > 0 && engine_took > 0, "{engine_took} taken, {engine_refused} refused");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A write the engine refuses for the connection's memory budget did
+    /// nothing, so every document of it, appended or replaced, is reported
+    /// with the 429 a client sends it again for, marked `over_budget`, and
+    /// never as permanent; the same refusal of a whole call is a 429 too,
+    /// and a delete's is its own code.
+    #[test]
+    fn a_write_the_memory_budget_refuses_is_a_429_for_a_later_try() {
+        let (table, root) = over_budget_table();
+        let rows = big_rows(2);
+        let values: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
+        let refused = table.append_rows(&values, None).unwrap_err();
+        assert!(matches!(refused, InfinoError::OverBudget(_)), "{refused:?}");
+        assert_eq!(
+            engine_error_value(&refused)["status"],
+            STATUS_TOO_MANY_REQUESTS
+        );
+        assert_eq!(delete_code(&refused), DELETE_OVER_BUDGET);
+        assert_eq!(
+            query_error_value(&refused)["status"],
+            STATUS_TOO_MANY_REQUESTS
+        );
+        assert_eq!(engine_error_value(&refused)["over_budget"], true);
+        let gate = Gate::default();
+        let mut appended = Vec::new();
+        append_checked(&table, None, &gate, &rows, &mut appended).unwrap();
+        // The ids hold no row, so the replace appends them ([`rewrite_rows`]), and has no old row to delete.
+        let mut replaced = Vec::new();
+        replace_rows_checked(&table, None, &gate, Some(&no_old_rows), &rows, &mut replaced, usize::MAX).unwrap();
+        for failed in [&appended, &replaced] {
+            assert_eq!(failed.len(), rows.len(), "{failed:?}");
+            for f in failed {
+                assert_eq!(f["status"], STATUS_TOO_MANY_REQUESTS, "{f}");
+                assert_eq!(f["over_budget"], true, "{f}");
+                assert_eq!(f["permanent"], false, "{f}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The engine's refusal names what the call asked for and the limit, and
+    /// a single [`big_rows`] document asks more than [`TIGHT_BUDGET_BYTES`]
+    /// allows at all: it never fits, and is marked so, still not permanent.
+    #[test]
+    fn a_refusal_names_what_it_asked_for_and_the_limit() {
+        let (table, root) = over_budget_table();
+        let rows = big_rows(1);
+        let refused = table.append_rows(&[rows[0].1.clone()], None).unwrap_err();
+        let (asked, limit) = budget_figures(&refused).unwrap();
+        assert_eq!(limit, budget_ceiling(TIGHT_BUDGET_BYTES), "{refused}");
+        assert!(asked > limit, "{refused}");
+        assert!(never_fits(&refused) && !wants_room(&refused));
+        let mut failed = Vec::new();
+        append_checked(&table, None, &Gate::default(), &rows, &mut failed).unwrap();
+        assert_eq!(failed[0]["never_fits"], true, "{failed:?}");
+        assert_eq!(failed[0]["permanent"], false, "{failed:?}");
+        assert!(failed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("infino.connection.memory_budget"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The memory budget's refusal as the engine words it, asking `asked`
+    /// bytes of a `limit`.
+    fn over_budget(asked: u64, limit: u64) -> InfinoError {
+        InfinoError::OverBudget(format!(
+            "during ingest, over connection memory budget: requested {asked} B with {} B in use of a {limit} B limit",
+            limit / 2
+        ))
+    }
+
+    /// A write the budget had no room for beside what else the connection
+    /// held is split once: a half refused again reports its documents for a
+    /// later try, so 8 documents cost 3 calls, not one per document. A write
+    /// asking more than the whole limit is halved until its parts fit.
+    #[test]
+    fn a_write_the_budget_has_no_room_for_is_split_once() {
+        let rows: Vec<(usize, Value)> = (0..8)
+            .map(|i| (i, json!({ OSID: i.to_string() })))
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let mut failed = Vec::new();
+        write_checked(&rows, &mut failed, &|_| {
+            calls.set(calls.get() + 1);
+            Err(over_budget(10, 100))
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 3);
+        assert_eq!(failed.len(), 8, "{failed:?}");
+        assert!(failed
+            .iter()
+            .all(|f| f["status"] == STATUS_TOO_MANY_REQUESTS && f["never_fits"] != true));
+        // Too large whole: halved until each part of at most 2 documents fits.
+        calls.set(0);
+        let mut failed = Vec::new();
+        write_checked(&rows, &mut failed, &|values| {
+            calls.set(calls.get() + 1);
+            if values.len() > 2 {
+                Err(over_budget(1000, 100))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(calls.get(), 7);
+    }
+
+    /// A rewrite whose append lands but whose delete of the old rows fails
+    /// for anything but the memory budget reports its document with a 503,
+    /// which a client sends again, not a 400, which would leave the id with
+    /// its old rows beside the new one. The delete fails here on a row id
+    /// too wide for the row id column's type.
+    #[test]
+    fn a_rewrite_whose_delete_fails_is_sent_again() {
+        let (table, root) = over_budget_table();
+        for _ in 0..2 {
+            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+        }
+        let old = |_: &[String]| -> Result<Vec<(String, i128)>, InfinoError> { Ok(vec![("x".to_string(), i128::MAX)]) };
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "x", "level": "new" });
+        rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["status"], STATUS_UNAVAILABLE, "{failed:?}");
+        assert_eq!(failed[0]["over_budget"], false, "{failed:?}");
+        assert_eq!(failed[0]["landed"], true, "{failed:?}");
+        assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("old rows were not deleted")), "{failed:?}");
+        assert_eq!(rows_under(&table, &["x"]).unwrap(), vec![3], "the append landed beside the old rows");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A table declared before its id column carried an index is rewritten
+    /// as any other: its rows are read by a statement, not by the index.
+    #[test]
+    fn a_table_without_an_id_index_is_rewritten() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-unindexed-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = connect_with(format!("file://{}", root.display()), ConnectOptions::new()).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new("level", DataType::LargeUtf8, true),
+        ];
+        conn.create_table("old", Arc::new(Schema::new(fields)), IndexSpec::new())
+            .unwrap();
+        let table = conn.open_table("old").unwrap();
+        assert!(table.exact_match(OSID, "x", None).is_err(), "the id column has no index");
+        for _ in 0..2 {
+            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+        }
+        let old = |ids: &[String]| rows_under_ids(&conn, "old", ids);
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "x", "level": "new" });
+        rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let levels = conn.query_sql("SELECT level FROM old WHERE osid = 'x'").unwrap();
+        let levels: Vec<String> = levels
+            .iter()
+            .flat_map(|b| (0..b.num_rows()).filter_map(move |r| string_at(b.column(0).as_ref(), r)))
+            .collect();
+        assert_eq!(levels, vec!["new".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A delete by row id survives the trip a hosted delete takes: the
+    /// engine unparses the predicate to SQL as its hosted transport does, and
+    /// the service parses it back against the table's schema with a plain
+    /// session. Each row id then matches its own row and no neighbour one
+    /// apart, the widest a row id holds and those either side of 64 bits
+    /// included. A bare number past 64 bits reads back as a float and
+    /// matches nothing.
+    #[test]
+    fn a_delete_by_row_id_reads_back_exactly_as_sql() {
+        use datafusion::sql::unparser::Unparser;
+        let widest = ROW_ID_BOUND - 1;
+        let past_u64 = i128::from(u64::MAX) + 1;
+        let rows = vec![widest, widest - 1, past_u64, past_u64 - 1, past_u64 + 1, 1];
+        let schema = Schema::new(vec![Field::new(
+            ROW_ID,
+            DataType::Decimal128(ID_PRECISION, ID_SCALE),
+            false,
+        )]);
+        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
+        let ids = Decimal128Array::from(rows.clone())
+            .with_precision_and_scale(ID_PRECISION, ID_SCALE)
+            .unwrap();
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ids)]).unwrap();
+        let ctx = SessionContext::new();
+        let matched = |pred: Expr| -> Vec<i128> {
+            let sql = Unparser::default().with_pretty(true).expr_to_sql(&pred).unwrap().to_string();
+            let Ok(parsed) = ctx.parse_sql_expr(&sql, &df_schema) else {
+                return Vec::new();
+            };
+            let Ok(mask) = ctx
+                .create_physical_expr(parsed, &df_schema)
+                .and_then(|e| e.evaluate(&batch))
+                .and_then(|v| v.into_array(batch.num_rows()))
+            else {
+                return Vec::new();
+            };
+            let mask = mask.as_any().downcast_ref::<BooleanArray>().unwrap();
+            rows.iter()
+                .zip(mask.iter())
+                .filter(|(_, m)| *m == Some(true))
+                .map(|(r, _)| *r)
+                .collect()
+        };
+        for target in [widest, past_u64, past_u64 - 1, 1] {
+            let pred = col(ROW_ID).in_list(vec![row_id_lit(target)], false);
+            assert_eq!(matched(pred), vec![target], "{target}");
+        }
+        let bare = col(ROW_ID).in_list(
+            vec![lit(ScalarValue::Decimal128(Some(widest), ID_PRECISION, ID_SCALE))],
+            false,
+        );
+        assert_ne!(matched(bare), vec![widest]);
+    }
+
+    /// A rewrite appends before it deletes, so an id never ends with no row:
+    /// one holding two rows whose new document the budget refuses keeps both,
+    /// and the document is reported for a later try; one whose new document
+    /// lands ends with that row alone.
+    #[test]
+    fn a_rewrite_the_budget_refuses_keeps_the_rows_its_id_held() {
+        let (conn, root) = over_budget_connection();
+        let table = conn.open_table("logs").unwrap();
+        let old = |ids: &[String]| rows_under_ids(&conn, "logs", ids);
+        let doc = |level: &str| json!({ OSID: "x", SOURCE: "{}", "level": level });
+        for _ in 0..2 {
+            table.append_rows(&[doc("old")], None).unwrap();
+        }
+        let gate = Gate::default();
+        let held = |table: &Supertable| rows_under(table, &["x"]).unwrap()[0];
+        assert_eq!(held(&table), 2);
+
+        let big = json!({ OSID: "x", SOURCE: "{}", "level": "x".repeat(BIG_TEXT_BYTES) });
+        let mut failed = Vec::new();
+        rewrite_rows(&table, None, &gate, Some(&old), &[(0, big)], &mut failed, usize::MAX).unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0]["over_budget"], true, "{failed:?}");
+        assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("append")), "the read was refused, not the append: {failed:?}");
+        assert_eq!(held(&table), 2, "the refused rewrite deleted rows");
+
+        let mut failed = Vec::new();
+        rewrite_rows(&table, None, &gate, Some(&old), &[(0, doc("new"))], &mut failed, usize::MAX).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(held(&table), 1);
+        let rows = table.exact_match(OSID, "x", Some(&["level"])).unwrap();
+        let levels: Vec<String> = rows
+            .iter()
+            .flat_map(|b| (0..b.num_rows()).filter_map(move |r| string_at(b.column(0).as_ref(), r)))
+            .collect();
+        assert_eq!(levels, vec!["new".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The index-time check refuses a document the budget could never hold,
+    /// naming the setting, and converts no document whose source could not
+    /// pass: those, and every document under no budget, cost one compare.
+    #[test]
+    fn a_document_past_the_budget_is_refused_before_it_is_written() {
+        let conn = connect_with(MEMORY_SCHEME, ConnectOptions::new()).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new("level", DataType::LargeUtf8, true),
+        ];
+        conn.create_table("logs", Arc::new(Schema::new(fields)), IndexSpec::new())
+            .unwrap();
+        let schema = conn.schema("logs").unwrap();
+        let row = |bytes: usize| -> Map<String, Value> {
+            json!({ OSID: "a", "level": "x".repeat(bytes) })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let budget = 1 << 20;
+        let why = past_budget(row(budget as usize), budget as usize, budget, || {
+            Ok(schema.clone())
+        });
+        assert!(why.unwrap().contains("infino.connection.memory_budget"));
+        let unread = || -> Result<TableSchema, InfinoError> { panic!("converted") };
+        assert_eq!(past_budget(row(1000), 1000, budget, unread), None);
+        assert_eq!(
+            past_budget(row(budget as usize), budget as usize, 0, unread),
+            None
+        );
+        // The row the write builds carries the source too: a small row of a large source is past it.
+        let quarter = budget as usize / 4;
+        assert!(past_budget(row(10), quarter, budget, || Ok(schema.clone())).is_some());
+        // Within the budget: a tenth of it in text is charged eight times over, its source included.
+        let tenth = budget as usize / 10;
+        assert_eq!(
+            past_budget(row(tenth), tenth, budget, || Ok(schema.clone())),
+            None
+        );
+    }
+
+    /// Only the check before a write is acknowledged refuses a document for
+    /// the budget: the commit path's check ([`infino_check_doc`]) never does,
+    /// since a document it refuses is dropped, not tried again.
+    #[test]
+    fn only_the_check_before_acknowledgement_refuses_for_the_budget() {
+        let h = open_logs();
+        // Under the longest keyword a document may hold, so only the budget refuses it.
+        let doc = json!({ "level": "x".repeat(20_000) }).to_string();
+        let fits = |budget: u64| {
+            take(unsafe { check_doc(h, c("logs").as_ptr(), c(&doc).as_ptr(), ptr::null(), budget) })
+        };
+        let why = fits(64 << 10);
+        assert!(why.contains("infino.connection.memory_budget"), "{why}");
+        assert_eq!(fits(0), "");
+        assert_eq!(check(h, &doc), "");
     }
 
     /// Over the hosted service, a replace of more ids than
@@ -13480,6 +14430,7 @@ mod tests {
             &table,
             None,
             &Gate::default(),
+            None,
             &rows,
             &mut failed,
             HOSTED_ID_LIST_BYTES
@@ -13496,13 +14447,13 @@ mod tests {
         let (table, calls) = fake_hosted(Answer::Lands, usize::MAX);
         let mut failed = Vec::new();
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), run, &mut failed, usize::MAX)
+            replace_rows_checked(&table, None, &Gate::default(), None, run, &mut failed, usize::MAX)
                 .is_ok()
         );
         let whole = calls.lock().unwrap()[0].1;
         let (table, calls) = fake_hosted(Answer::Lands, whole - 1);
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), run, &mut failed, usize::MAX)
+            replace_rows_checked(&table, None, &Gate::default(), None, run, &mut failed, usize::MAX)
                 .is_ok()
         );
         assert!(failed.is_empty(), "{failed:?}");
@@ -15544,6 +16495,7 @@ mod tests {
             &table,
             None,
             &bridge.gate("logs"),
+            None,
             &rows,
             &mut failed,
             bridge.id_list_bytes(),
@@ -15700,14 +16652,14 @@ mod tests {
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
         let mut failed = Vec::new();
-        let out = replace_rows_checked(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
         assert_eq!(ops(&calls), vec!["update"]);
         assert_rate_limited(&failed, all.clone());
 
         let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), &rows, &mut failed, budget);
+        let out = rewrite_rows(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
         assert_eq!(ops(&calls), vec!["delete"]);
         assert_rate_limited(&failed, all);
