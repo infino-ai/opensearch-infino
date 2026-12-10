@@ -3058,9 +3058,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
-     * Beside a number field or {@code _index}, which cannot read it, a
-     * clause with no word matches nothing, as stock's clause there does (a
-     * lenient number field adds nothing, and no index has that name): it
+     * Beside a number field, which cannot read it, a clause with no word
+     * matches nothing, as stock's clause there does (a lenient number
+     * field adds nothing; {@code _index} is covered by the YAML suite): it
      * is not folded into the text query, where the engine would read it as
      * no word and require nothing. Optional, it adds nothing.
      */
@@ -3068,8 +3068,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String nothing = translate(simple("#")).where();
         for (SimpleQueryStringBuilder qb : List.of(
             QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true),
-            QueryBuilders.simpleQueryStringQuery("disk + 5 + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true),
-            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("_index").defaultOperator(Operator.AND)
+            QueryBuilders.simpleQueryStringQuery("disk + 5 + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true)
         )) {
             assertEquals(qb.toString(), nothing, translate(qb).where());
         }
@@ -3132,7 +3131,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.queryStringQuery("message:user-ag*").analyzeWildcard(true),
             simple("user-ag*").analyzeWildcard(true)
         )) {
-            String where = String.valueOf(translate(qb));
+            String where = translate(qb).where();
             assertTrue(where, where.contains("\\bag[^\\s]*"));
             assertTrue(where, where.contains("user"));
             assertFalse(where, where.contains("user-ag") || where.contains("user\\-ag"));
