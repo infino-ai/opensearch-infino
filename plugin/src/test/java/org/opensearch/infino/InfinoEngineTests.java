@@ -411,12 +411,17 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         recent.add(at + 1100 * MS, batchOf(9, "other"), HOSTED_READ_WINDOW);
         InfinoEngine.Batch open = new InfinoEngine.Batch();
         long now = at + 1150 * MS;
-        assertEquals("{\"n\":5}", InfinoEngine.unseen(open, null, recent, "hot", now, HOSTED_READ_WINDOW).source());
-        assertEquals("{\"n\":9}", InfinoEngine.unseen(open, null, recent, "other", now, HOSTED_READ_WINDOW).source());
-        assertNull("committed before the window: the table has it", InfinoEngine.unseen(open, null, recent, "cold", now, HOSTED_READ_WINDOW));
-        assertEquals("the one committing", "{\"n\":6}", InfinoEngine.unseen(open, batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
-        assertEquals("a pending write", "{\"n\":7}", InfinoEngine.unseen(batchOf(7, "hot"), batchOf(6, "hot"), recent, "hot", now, HOSTED_READ_WINDOW).source());
-        assertNull("the window has passed", InfinoEngine.unseen(open, null, recent, "hot", at + 2001 * MS, HOSTED_READ_WINDOW));
+        assertEquals("{\"n\":5}", InfinoEngine.unseen(open, null, null, recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("{\"n\":9}", InfinoEngine.unseen(open, null, null, recent, "other", now, HOSTED_READ_WINDOW).source());
+        assertNull("committed before the window: the table has it", InfinoEngine.unseen(open, null, null, recent, "cold", now, HOSTED_READ_WINDOW));
+        assertEquals("the one committing", "{\"n\":6}", InfinoEngine.unseen(open, batchOf(6, "hot"), null, recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertEquals("a pending write", "{\"n\":7}", InfinoEngine.unseen(batchOf(7, "hot"), batchOf(6, "hot"), null, recent, "hot", now, HOSTED_READ_WINDOW).source());
+        assertNull("the window has passed", InfinoEngine.unseen(open, null, null, recent, "hot", at + 2001 * MS, HOSTED_READ_WINDOW));
+        assertEquals(
+            "one set aside for the memory budget, as a get by id finds it",
+            "{\"n\":4}",
+            InfinoEngine.unseen(open, null, batchOf(4, "big"), recent, "big", now, HOSTED_READ_WINDOW).source()
+        );
     }
 
     /**
@@ -529,6 +534,308 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             } finally {
                 InfinoNative.useLib(null);
             }
+        }
+    }
+
+    /**
+     * A commit the engine turns away whole for the node's memory budget wrote
+     * nothing: each write keeps its base, and the commit counts as one with
+     * no room, not as the hosted service's rate.
+     */
+    public void testADefaultModeBudgetRefusalKeepsEachBaseAndIsNotTheRate() {
+        String refused = "{\"error\":\"over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit\",\"status\":429,\"over_budget\":true}";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+            case "infino_sql_latest" -> throw new AssertionError("a write whose base is known was looked up");
+            case "infino_append_prepared" -> string(refused);
+            case "infino_check_doc" -> throw new AssertionError("a document turned away for room was checked");
+            default -> null;
+        }));
+        try {
+            InfinoEngine.Batch batch = new InfinoEngine.Batch();
+            batch.add("new", InfinoEngine.Base.ABSENT, new InfinoEngine.Version(0, true, "{\"n\":0}", null, -1, null));
+            batch.add("old", InfinoEngine.Base.PRESENT, new InfinoEngine.Version(1, true, "{\"n\":1}", null, -1, null));
+            InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+            assertTrue(written.noRoom());
+            assertTrue("it took none, so the next commits pause", InfinoEngine.pausesForRoom(batch, written));
+            assertFalse(written.rateLimited());
+            assertNotNull(written.unavailable());
+            assertEquals(Set.of("new", "old"), written.retry().entries.keySet());
+            assertEquals(InfinoEngine.Base.ABSENT, written.retry().entries.get("new").base);
+            assertEquals(InfinoEngine.Base.PRESENT, written.retry().entries.get("old").base);
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A commit that took some of its writes while the budget had no room for
+     * others does not pause the next ones: a replay is held only for
+     * commits that take none, so a paused one would leave it unheld.
+     */
+    public void testACommitThatTookSomeDoesNotPauseForRoom() {
+        String each = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":1,\"reason\":\"over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true}]}";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+            case "infino_sql_latest" -> throw new AssertionError("a write whose base is known was looked up");
+            case "infino_append_prepared" -> string(each);
+            case "infino_check_doc" -> throw new AssertionError("a document turned away for room was checked");
+            default -> null;
+        }));
+        try {
+            InfinoEngine.Batch batch = new InfinoEngine.Batch();
+            batch.add("a", InfinoEngine.Base.ABSENT, new InfinoEngine.Version(0, true, "{\"n\":0}", null, -1, null));
+            batch.add("b", InfinoEngine.Base.ABSENT, new InfinoEngine.Version(1, true, "{\"n\":1}", null, -1, null));
+            InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+            assertTrue(written.noRoom());
+            assertEquals(Set.of("b"), written.retry().entries.keySet());
+            assertFalse(InfinoEngine.pausesForRoom(batch, written));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A commit whose only write put back is a document set aside for the
+     * memory budget is no stall, so a replay past the bound is not held
+     * for it; one that also put back others, all turned away for now, is a
+     * stall that passes, and with none turned away for now one that does not.
+     */
+    public void testADocumentSetAsideIsNoStall() {
+        InfinoEngine.Batch sent = new InfinoEngine.Batch();
+        sent.add("big", InfinoEngine.Base.ABSENT, write(0, "{}"));
+        sent.add("a", InfinoEngine.Base.ABSENT, write(1, "{}"));
+        InfinoEngine.Batch retry = new InfinoEngine.Batch();
+        retry.add("a", InfinoEngine.Base.ABSENT, write(1, "{}"));
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(() -> 0L, nanos -> {});
+        InfinoEngine.Batch alone = new InfinoEngine.Batch();
+        alone.add("big", InfinoEngine.Base.ABSENT, write(0, "{}"));
+        InfinoEngine.noteCommit(stalls, alone, new InfinoEngine.Batch(), null, 1);
+        assertEquals("the one set aside alone: no stall", 0, stalls.count());
+        InfinoEngine.noteCommit(stalls, sent, new InfinoEngine.Batch(), null, 1);
+        assertEquals("only the one set aside: progress", 0, stalls.count());
+        InfinoEngine.noteCommit(stalls, sent, retry, "over budget", 1);
+        assertEquals(1, stalls.count());
+        assertNull("turned away for now, so it passes", stalls.lasting());
+        InfinoEngine.noteCommit(stalls, sent, retry, null, 1);
+        assertNotNull("the rest refused for what they carry", stalls.lasting());
+        InfinoEngine.noteCommit(stalls, sent, retry, null, 0);
+        assertEquals("none set aside, one of two put back: it took one", 0, stalls.count());
+    }
+
+    /**
+     * A document set aside is put back nowhere: the next commits do not
+     * carry it. When the open batch already holds a newer write of its id,
+     * it is dropped instead, and that write takes the base it carried: what
+     * the table holds for the id.
+     */
+    public void testADocumentThatCanNeverFitIsSetAsideOrGivesWayToANewerWrite() {
+        InfinoEngine.Batch retry = new InfinoEngine.Batch();
+        retry.add("big", InfinoEngine.Base.ABSENT, write(3, "{\"n\":3}"));
+        retry.add("held", InfinoEngine.Base.PRESENT, write(4, "{\"n\":4}"));
+        retry.add("small", InfinoEngine.Base.ABSENT, write(5, "{}"));
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        open.add("held", InfinoEngine.Base.ABSENT, write(9, "{\"n\":9}"));
+        InfinoEngine.Batch parked = new InfinoEngine.Batch();
+        InfinoEngine.Batch superseded = new InfinoEngine.Batch();
+        assertEquals(2, InfinoEngine.park(retry, Set.of("big", "held"), open, parked, superseded));
+        assertEquals(Set.of("small"), retry.entries.keySet());
+        assertEquals(1, retry.size());
+        assertEquals(Set.of("big"), parked.entries.keySet());
+        assertEquals(3, parked.lowestSeq());
+        assertEquals("the newer write stands on the table's row", InfinoEngine.Base.PRESENT, open.entries.get("held").base);
+        assertEquals("kept until the newer write lands", Set.of("held"), superseded.entries.keySet());
+    }
+
+    /**
+     * A document set aside and replaced keeps the shard's history from it
+     * until a commit of its id lands, since the newer write may not reach
+     * the shard's copies before then; a commit that puts the id back, or
+     * sets it aside, keeps it.
+     */
+    public void testAReplacedDocumentKeepsTheHistoryUntilTheNewerWriteLands() {
+        InfinoEngine.Batch parked = new InfinoEngine.Batch();
+        parked.add("big", InfinoEngine.Base.ABSENT, write(3, "{}"));
+        InfinoEngine.Batch superseded = new InfinoEngine.Batch();
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        InfinoEngine.unpark(parked, superseded, open, "big", InfinoEngine.Base.PRESENT);
+        open.add("big", InfinoEngine.Base.ABSENT, write(8, "{}"));
+        InfinoEngine.Batch none = new InfinoEngine.Batch();
+        assertEquals("the newer write is past what the copies hold", 2, InfinoEngine.covered(5, open, none, parked, superseded));
+        InfinoEngine.Batch sent = new InfinoEngine.Batch();
+        sent.add("big", InfinoEngine.Base.ABSENT, write(8, "{}"));
+        InfinoEngine.landed(sent, sent, Set.of(), superseded);
+        assertFalse("put back", superseded.isEmpty());
+        InfinoEngine.landed(sent, none, Set.of("big"), superseded);
+        assertFalse("set aside in turn", superseded.isEmpty());
+        InfinoEngine.landed(sent, none, Set.of(), superseded);
+        assertTrue("it landed", superseded.isEmpty());
+        assertEquals(10, InfinoEngine.covered(10, none, none, parked, superseded));
+    }
+
+    /**
+     * The warning names the operation the history is kept from, the one a
+     * document replaced and not yet landed holds it from included: replaced
+     * by a write that is set aside in turn, it is the older of the two, and
+     * the count runs from it.
+     */
+    public void testTheWarningNamesTheOldestOperationTheHistoryIsKeptFor() {
+        InfinoEngine.Batch parked = new InfinoEngine.Batch();
+        parked.add("big", InfinoEngine.Base.ABSENT, write(3, "{}"));
+        InfinoEngine.Batch superseded = new InfinoEngine.Batch();
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        assertEquals(3, InfinoEngine.keptFrom(parked, superseded));
+        InfinoEngine.unpark(parked, superseded, open, "big", InfinoEngine.Base.PRESENT);
+        InfinoEngine.Batch retry = new InfinoEngine.Batch();
+        retry.add("big", InfinoEngine.Base.ABSENT, write(8, "{}"));
+        assertEquals(1, InfinoEngine.park(retry, Set.of("big"), open, parked, superseded));
+        InfinoEngine.Batch none = new InfinoEngine.Batch();
+        InfinoEngine.Batch sent = new InfinoEngine.Batch();
+        sent.add("big", InfinoEngine.Base.ABSENT, write(8, "{}"));
+        InfinoEngine.landed(sent, none, Set.of("big"), superseded);
+        assertEquals("set aside in turn", 8, parked.lowestSeq());
+        assertEquals(Set.of("big"), superseded.entries.keySet());
+        assertEquals(3, InfinoEngine.keptFrom(parked, superseded));
+        assertEquals(InfinoEngine.covered(10, none, none, parked, superseded) + 1, InfinoEngine.keptFrom(parked, superseded));
+        assertEquals("operations 3 through 10", 8, InfinoEngine.heldSince(10, InfinoEngine.keptFrom(parked, superseded)));
+        assertEquals(0, InfinoEngine.heldSince(2, 3));
+    }
+
+    /**
+     * A newer write of an id set aside replaces it: it leaves the parked
+     * set, and the write is recorded on what the table holds for the id,
+     * unless the open batch already has a write of it.
+     */
+    public void testANewerWriteReplacesADocumentSetAside() {
+        InfinoEngine.Batch parked = new InfinoEngine.Batch();
+        parked.add("big", InfinoEngine.Base.ABSENT, write(3, "{}"));
+        InfinoEngine.Batch superseded = new InfinoEngine.Batch();
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        assertEquals(InfinoEngine.Base.PRESENT, InfinoEngine.unpark(parked, superseded, open, "other", InfinoEngine.Base.PRESENT));
+        assertEquals(InfinoEngine.Base.ABSENT, InfinoEngine.unpark(parked, superseded, open, "big", InfinoEngine.Base.PRESENT));
+        assertTrue(parked.isEmpty());
+        assertEquals(0, parked.size());
+        assertEquals(Set.of("big"), superseded.entries.keySet());
+        parked.add("big", InfinoEngine.Base.ABSENT, write(3, "{}"));
+        open.add("big", InfinoEngine.Base.PRESENT, write(7, "{}"));
+        assertEquals(InfinoEngine.Base.UNKNOWN, InfinoEngine.unpark(parked, superseded, open, "big", InfinoEngine.Base.UNKNOWN));
+        assertTrue(parked.isEmpty());
+    }
+
+    /**
+     * The shard keeps its history from a document set aside on: what the
+     * table holds every write through stays below it, however far later
+     * commits reach, until it lands or a newer write replaces it.
+     */
+    public void testTheHistoryIsKeptFromADocumentSetAside() {
+        InfinoEngine.Batch none = new InfinoEngine.Batch();
+        InfinoEngine.Batch parked = new InfinoEngine.Batch();
+        assertEquals(10, InfinoEngine.covered(10, none, none, parked, none));
+        parked.add("big", InfinoEngine.Base.ABSENT, write(4, "{}"));
+        assertEquals(3, InfinoEngine.covered(10, none, none, parked, none));
+        InfinoEngine.Batch retry = new InfinoEngine.Batch();
+        retry.add("a", InfinoEngine.Base.ABSENT, write(2, "{}"));
+        assertEquals(1, InfinoEngine.covered(10, none, retry, parked, none));
+    }
+
+    /**
+     * A replay past the bound whose history holds a document that can never
+     * fit the memory budget goes on: the document is set aside, the next
+     * commits carry the rest, and none is a stall. After a restart the
+     * replay meets it again and sets it aside again, rather than stopping.
+     */
+    public void testAReplayGoesOnPastADocumentThatCanNeverFitAndSetsItAsideAgainAfterARestart() {
+        // The first document of every append is the big one while it is in the batch.
+        String big = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":0,\"reason\":\"alone over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true,\"never_fits\":true}]}";
+        AtomicInteger appends = new AtomicInteger();
+        AtomicBoolean bigSent = new AtomicBoolean();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+            case "infino_sql_latest" -> string("[]");
+            case "infino_append_prepared" -> {
+                appends.incrementAndGet();
+                yield bigSent.getAndSet(false) ? string(big) : string("{\"ok\":2,\"failed\":[]}");
+            }
+            case "infino_check_doc" -> throw new AssertionError("a document refused for the budget was checked");
+            default -> null;
+        }));
+        try {
+            for (int open = 0; open < 2; open++) {
+                InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(() -> 0L, nanos -> fail("a replay waited"));
+                InfinoEngine.Batch batch = new InfinoEngine.Batch();
+                InfinoEngine.Batch parked = new InfinoEngine.Batch();
+                InfinoEngine.Batch superseded = new InfinoEngine.Batch();
+                batch.add("big", InfinoEngine.Base.ABSENT, write(0, "{\"n\":0}"));
+                batch.add("a", InfinoEngine.Base.ABSENT, write(1, "{}"));
+                InfinoEngine.Replay replay = new InfinoEngine.Replay() {
+                    @Override
+                    public String name() {
+                        return "replaying a test history";
+                    }
+
+                    @Override
+                    public String backlog() {
+                        return "many writes";
+                    }
+
+                    @Override
+                    public void commit() {
+                        InfinoEngine.Batch sent = batch.take(Long.MAX_VALUE);
+                        bigSent.set(sent.entries.containsKey("big"));
+                        InfinoEngine.Written w = InfinoEngine.write("t", 1, sent, held -> {}, () -> {}, (id, v) -> null);
+                        int setAside = InfinoEngine.park(w.retry(), w.neverFit(), batch, parked, superseded);
+                        batch.putBack(w.retry(), false);
+                        InfinoEngine.noteCommit(stalls, sent, w.retry(), w.unavailable(), setAside);
+                    }
+
+                    @Override
+                    public boolean closing() {
+                        return false;
+                    }
+                };
+                for (long op = 2; op < 12; op++) {
+                    replay.commit();
+                    stalls.hold(replay);
+                    batch.add("w" + op, InfinoEngine.Base.ABSENT, write(op, "{}"));
+                    batch.add("v" + op, InfinoEngine.Base.ABSENT, write(op, "{}"));
+                }
+                assertEquals("open " + open + ": no commit stalled", 0, stalls.count());
+                assertEquals("open " + open + ": set aside, once", Set.of("big"), parked.entries.keySet());
+                assertFalse("open " + open + ": no later commit carries it", batch.entries.containsKey("big"));
+            }
+            assertEquals("ten commits for each opening, the big one in the first alone", 20, appends.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A document that can never fit the node's memory budget is put back
+     * and named to be set aside ({@link InfinoEngine#park}), and the commit
+     * is not one turned away for now: it pauses nothing.
+     */
+    public void testADocumentThatCanNeverFitIsNotTurnedAwayForNow() {
+        String each = "{\"ok\":0,\"failed\":[{\"b\":0,\"i\":0,\"reason\":\"alone over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true,\"never_fits\":true}]}";
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
+            case "infino_sql_latest" -> string("[]");
+            case "infino_append_prepared" -> string(each);
+            case "infino_check_doc" -> throw new AssertionError("a document refused for the budget was checked");
+            default -> null;
+        }));
+        try {
+            InfinoEngine.Batch batch = new InfinoEngine.Batch();
+            batch.add("big", InfinoEngine.Base.UNKNOWN, new InfinoEngine.Version(0, true, "{\"n\":0}", null, -1, null));
+            InfinoEngine.Written written = InfinoEngine.write("t", 1, batch, held -> {}, () -> {}, (id, v) -> null);
+            assertEquals(Set.of("big"), written.retry().entries.keySet());
+            assertFalse(written.noRoom());
+            assertFalse(written.rateLimited());
+            assertNull(written.unavailable());
+            assertEquals("named to be set aside", Set.of("big"), written.neverFit());
+            assertEquals("on what the table holds, as the lookup found", InfinoEngine.Base.ABSENT, written.retry().entries.get("big").base);
+            assertEquals("put back once", 1, written.retry().size());
+        } finally {
+            InfinoNative.useLib(null);
         }
     }
 
@@ -1491,7 +1798,8 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     /**
      * A document an append did not take tells the client to send it again
      * when the hosted service turned it away for the rate (429) or could not
-     * serve it (502, 503, 504); a refusal of the document does not.
+     * serve it (502, 503, 504), or the engine had no room for it in the
+     * node's memory budget (429); a refusal of the document does not.
      */
     public void testADocumentTurnedAwayForNowHasARetryStatus() {
         assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoEngine.retryStatus(failure(RATE_LIMITED, false)));
@@ -1499,6 +1807,85 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertNull(InfinoEngine.retryStatus(failure("append: server returned 400: update error: bad value", false)));
         assertNull("refused for what it carries", InfinoEngine.retryStatus(failure(RATE_LIMITED, true)));
         assertNull(InfinoEngine.retryStatus(failure("the table refused it", false)));
+        // The status the bridge sets wins over the reason's text: a memory-budget refusal carries no service status in its reason.
+        InfinoNative.PreparedFailure overBudget = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "during ingest, over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            false
+        );
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoEngine.retryStatus(overBudget));
+        // A document the hosted service could not re-type has a status from the bridge, but is not turned away for now.
+        InfinoNative.PreparedFailure stale = new InfinoNative.PreparedFailure(0, 0, "stale schema", false, RestStatus.SERVICE_UNAVAILABLE, true, false, false);
+        assertNull(InfinoEngine.retryStatus(stale));
+    }
+
+    /**
+     * Only the hosted service's request rate backs commits off as a rate; a
+     * budget refusal pauses them for room, unless the document can never fit,
+     * which no pause lets in.
+     */
+    public void testABudgetRefusalPausesForRoomAndNotForTheRate() {
+        InfinoNative.PreparedFailure rate = new InfinoNative.PreparedFailure(0, 0, RATE_LIMITED, false, RestStatus.TOO_MANY_REQUESTS, false, false, false);
+        InfinoNative.PreparedFailure room = new InfinoNative.PreparedFailure(0, 0, "over budget", false, RestStatus.TOO_MANY_REQUESTS, false, true, false);
+        InfinoNative.PreparedFailure never = new InfinoNative.PreparedFailure(0, 0, "alone over budget", false, RestStatus.TOO_MANY_REQUESTS, false, true, true);
+        assertTrue(InfinoEngine.forTheRate(rate));
+        assertFalse(InfinoEngine.forRoom(rate));
+        assertFalse(InfinoEngine.forTheRate(room));
+        assertTrue(InfinoEngine.forRoom(room));
+        assertFalse(InfinoEngine.forTheRate(never));
+        assertFalse(InfinoEngine.forRoom(never));
+    }
+
+    /**
+     * A held replay whose commits are held back by a pause, making no call,
+     * waits between tries instead of calling them in a loop.
+     */
+    public void testAHeldReplayWaitsWhileItsCommitsArePaused() {
+        AtomicLong clock = new AtomicLong();
+        AtomicInteger parks = new AtomicInteger();
+        InfinoEngine.Stalls stalls = new InfinoEngine.Stalls(clock::get, nanos -> {
+            parks.incrementAndGet();
+            clock.addAndGet(nanos);
+        });
+        stalls.noteStall(true, "no room");
+        stalls.noteStall(true, "no room");
+        AtomicInteger tries = new AtomicInteger();
+        List<Integer> parksAtTry = new ArrayList<>();
+        InfinoEngine.Replay replay = new InfinoEngine.Replay() {
+            @Override
+            public String name() {
+                return "a paused replay";
+            }
+
+            @Override
+            public String backlog() {
+                return "many writes";
+            }
+
+            @Override
+            public void commit() {
+                // Paused for the first ten tries: no call, nothing noted.
+                parksAtTry.add(parks.get());
+                if (tries.incrementAndGet() > 10) {
+                    stalls.noteProgress();
+                }
+            }
+
+            @Override
+            public boolean closing() {
+                return false;
+            }
+        };
+        stalls.hold(replay);
+        assertEquals(11, tries.get());
+        for (int i = 1; i < parksAtTry.size(); i++) {
+            assertTrue("it waited between paused tries: " + parksAtTry, parksAtTry.get(i) > parksAtTry.get(i - 1));
+        }
     }
 
     /**
@@ -1547,7 +1934,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                     sent.add("a", InfinoEngine.Base.ABSENT, write(0, "{}"));
                     sent.add("b", InfinoEngine.Base.ABSENT, write(1, "{}"));
                     InfinoEngine.Written w = InfinoEngine.write("t", 1, sent, held -> {}, () -> {}, (id, v) -> null);
-                    InfinoEngine.noteCommit(stalls, sent, w.retry(), w.unavailable());
+                    InfinoEngine.noteCommit(stalls, sent, w.retry(), w.unavailable(), 0);
                     if (w.retry().isEmpty()) {
                         waiting.addAndGet(-Math.min(waiting.get(), BATCH_DOCS));
                     }
@@ -1581,7 +1968,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
 
     /** A document an append did not take, with {@code reason}. */
     private static InfinoNative.PreparedFailure failure(String reason, boolean permanent) {
-        return new InfinoNative.PreparedFailure(0, 0, reason, permanent, null, false);
+        return new InfinoNative.PreparedFailure(0, 0, reason, permanent, null, false, false, false);
     }
 
     /** A replay waiting for the hosted service stops once the engine closes. */

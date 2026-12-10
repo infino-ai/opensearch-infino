@@ -222,6 +222,8 @@ public class InfinoEngine extends InternalEngine {
     private static final long STALL_BACKOFF_MAX_NANOS = TimeUnit.SECONDS.toNanos(30);
     /** The longest reason a stalled commit is remembered by. */
     private static final int STALL_REASON_MAX = 512;
+    /** How often, at most, a shard warns that it holds documents set aside for the memory budget ({@link #warnParked}). */
+    private static final long PARKED_WARN_EVERY_NANOS = TimeUnit.MINUTES.toNanos(10);
     /** What precedes the status of a hosted service's refusal in an error's text: {@code server returned 429: ...}. */
     private static final String SERVICE_STATUS_MARKER = "server returned ";
     /** The longest a held replay sleeps before it looks again whether the engine is closing. */
@@ -709,16 +711,19 @@ public class InfinoEngine extends InternalEngine {
          * bound wait ({@link Replay#backlog}), so it does not hold every
          * operation of the history in memory until the node runs out.
          *
-         * <p>When the hosted service did not answer the last commit (an
-         * outage, which passes on its own), the replay waits on its own
-         * thread for the next try, tries the commit then, and goes on once a
-         * commit takes a write: the shard recovers by itself when the
-         * service is back. It stops when the engine closes.
+         * <p>When the last commit was turned away for now or not answered
+         * (an outage, the request rate, no room in the memory budget, which
+         * pass on their own), the replay waits on its own thread for the
+         * next try, tries the commit then, and goes on once a commit takes a
+         * write: the shard recovers by itself once that passes. It stops
+         * when the engine closes.
          *
          * <p>Any other failure (the table refusing what the writes carry, a
          * request too large) recurs on every try, so the replay stops with
          * its reason: the shard's recovery fails, and the history stays in
-         * the translog for the next try.
+         * the translog for the next try. A document that alone needs more
+         * than the memory budget allows is no stall: it is set aside
+         * ({@link InfinoEngine#park}), and the replay goes on.
          */
         void hold(Replay replay) {
             boolean waited = false;
@@ -734,11 +739,11 @@ public class InfinoEngine extends InternalEngine {
                 }
                 if (replay.closing()) {
                     throw new IllegalStateException(
-                        "[infino] " + replay.name() + " stopped: the engine is closing while the hosted service has not answered the last " + count + " commits (" + last + "), and " + backlog + " wait in memory"
+                        "[infino] " + replay.name() + " stopped: the engine is closing while the last " + count + " commits were turned away for now or not answered (" + last + "), and " + backlog + " wait in memory"
                     );
                 }
                 if (!waited) {
-                    log.warn("[infino] {} waits for the hosted service, which has not answered the last {} commits ({}); {} wait in memory", replay.name(), count, last, backlog);
+                    log.warn("[infino] {} waits: the last {} commits were turned away for now or not answered ({}); {} wait in memory", replay.name(), count, last, backlog);
                     waited = true;
                 }
                 long left = dueNanos - clock.getAsLong();
@@ -756,6 +761,10 @@ public class InfinoEngine extends InternalEngine {
                     }
                     log.debug("[infino] a commit {} waits for failed", replay.name(), e);
                 }
+                if (count == before) {
+                    // Held back by a pause, it made no call: wait before the next try.
+                    park.accept(HOLD_POLL_NANOS);
+                }
             }
             if (waited) {
                 log.info("[infino] {} goes on: the table takes its commits again", replay.name());
@@ -764,8 +773,10 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * When a table's next commit may call the hosted service, after the
-     * service turned commits away for the account's request rate: each
+     * When a table's next commit may call, after the hosted service turned
+     * commits away for the account's request rate (or, in
+     * {@link #budgetPause}, the memory budget had no room for a commit that
+     * then took none of its writes): each
      * commit turned away in a row doubles the pause, from
      * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
      * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, and the pause taken is a random
@@ -814,9 +825,9 @@ public class InfinoEngine extends InternalEngine {
             return pause > 0 && now - notBefore < 0 ? notBefore - now : 0;
         }
 
-        /** Record a commit made at {@code now}: whether the service turned it away for the rate. */
-        synchronized void after(boolean rateLimited, long now) {
-            if (!rateLimited) {
+        /** Record a commit made at {@code now}: whether it was turned away. */
+        synchronized void after(boolean turnedAway, long now) {
+            if (!turnedAway) {
                 pause = 0;
                 return;
             }
@@ -966,6 +977,26 @@ public class InfinoEngine extends InternalEngine {
     /** The batch being committed, until the table has it; a read still sees its writes meanwhile. */
     private Batch committing = null;
     /**
+     * Documents OpenSearch acknowledged that alone need more than the node's
+     * memory budget allows, set aside so they do not hold the shard's other
+     * writes back ({@link #park}). Each waits until the engine opens again,
+     * when the shard's history writes it into the table, or until a newer
+     * write of its id replaces it ({@link #unpark}); a read by id still finds
+     * it. Under {@link #batchLock}.
+     */
+    final Batch parked = new Batch();
+    /**
+     * Documents set aside that a newer write of their id replaced
+     * ({@link #unpark}), kept until a commit of that id lands: until then
+     * the newer write may not reach the shard's copies, and a new primary
+     * writes its history into the table from below them
+     * ({@link #covered}). Read by nothing else. Under {@link #batchLock}.
+     */
+    final Batch superseded = new Batch();
+    /** When this shard last warned that it holds documents set aside ({@link #warnParked}), and whether it has. */
+    private long parkedWarnedAt;
+    private boolean parkedWarned;
+    /**
      * The batches committed within the hosted service's read window, which a
      * read may not see in the table yet: a realtime read, an update's merge
      * and a terms lookup read their writes from here instead
@@ -999,6 +1030,13 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean closing = false;
     /** When the next commit may call the hosted service, after a rate limit. */
     private final RateLimit rateLimit = new RateLimit();
+    /**
+     * Commits held back, as {@link #rateLimit} does, after a commit the
+     * node's memory budget had no room for took none of its writes
+     * ({@link #pausesForRoom}): each try would convert its rows and be
+     * refused again while the budget is full.
+     */
+    private final RateLimit budgetPause = new RateLimit();
     /** Whether the shard's checkpoints could not be read, already logged. */
     private final AtomicBoolean untrackedLogged = new AtomicBoolean();
 
@@ -1596,7 +1634,7 @@ public class InfinoEngine extends InternalEngine {
             return null;
         }
         synchronized (engine.batchLock) {
-            for (Batch b : new Batch[] { engine.batch, engine.committing }) {
+            for (Batch b : new Batch[] { engine.batch, engine.committing, engine.parked }) {
                 Version v = b == null ? null : b.latest(id);
                 if (v != null) {
                     return v;
@@ -1619,17 +1657,18 @@ public class InfinoEngine extends InternalEngine {
             return null;
         }
         synchronized (engine.batchLock) {
-            return unseen(engine.batch, engine.committing, engine.recent, id, System.nanoTime(), InfinoReadWindow.window());
+            return unseen(engine.batch, engine.committing, engine.parked, engine.recent, id, System.nanoTime(), InfinoReadWindow.window());
         }
     }
 
     /**
      * {@link #latestUnseen} over the {@code open} batch, the one
-     * {@code committing} (null for none) and the batches committed within the
-     * read {@code window} at {@code now}, newest first.
+     * {@code committing} (null for none), the documents set aside for the
+     * memory budget ({@code parked}, null for none) and the batches committed
+     * within the read {@code window} at {@code now}, newest first.
      */
-    static Version unseen(Batch open, Batch committing, InfinoReadWindow.Recent<Batch> recent, String id, long now, long window) {
-        for (Batch b : new Batch[] { open, committing }) {
+    static Version unseen(Batch open, Batch committing, Batch parked, InfinoReadWindow.Recent<Batch> recent, String id, long now, long window) {
+        for (Batch b : new Batch[] { open, committing, parked }) {
             Version v = b == null ? null : b.latest(id);
             if (v != null) {
                 return v;
@@ -2135,6 +2174,13 @@ public class InfinoEngine extends InternalEngine {
         }
     }
 
+    /** Whether {@code id}'s newest write is a document set aside for the memory budget ({@link #park}). */
+    private boolean isParked(String id) {
+        synchronized (batchLock) {
+            return parked.entries.containsKey(id) && batch.latest(id) == null && (committing == null || committing.latest(id) == null);
+        }
+    }
+
     /**
      * Commit {@code table}'s pending writes of {@code ids} on this node's
      * copy, without refreshing its skeleton: for a read that only the table
@@ -2151,6 +2197,12 @@ public class InfinoEngine extends InternalEngine {
         }
         engine.commitThrough(engine.getProcessedLocalCheckpoint());
         for (String id : ids) {
+            if (engine.isParked(id)) {
+                throw new InfinoNative.InfinoException(
+                    "a write of [" + id + "] to " + table + " needs more than [" + InfinoPlugin.MEMORY_BUDGET_KEY + "] allows and is not in the table until the shard opens on a node with a larger setting",
+                    RestStatus.SERVICE_UNAVAILABLE
+                );
+            }
             if (latestPending(table, id) != null) {
                 throw new InfinoNative.InfinoException(
                     "a write of [" + id + "] to " + table + " is not in the table yet; try again shortly",
@@ -2182,9 +2234,13 @@ public class InfinoEngine extends InternalEngine {
      * How many writes and source bytes wait for a commit, the batch being
      * committed included, when they are past the bound ({@link #pastBound});
      * null within it. The bytes kept for the read window ({@link #recent})
-     * count too: they are held in memory as well.
+     * count too: they are held in memory as well. The documents set aside
+     * for the memory budget ({@link #park}) do not: no commit takes them
+     * before the engine opens again, so counting them would refuse every
+     * write until then, the one that replaces or deletes them included.
+     * {@link #warnParked} names their bytes instead.
      */
-    private String backlog() {
+    String backlog() {
         synchronized (batchLock) {
             long waiting = batch.size() + (committing == null ? 0 : committing.size());
             long bytes = batch.bytes + (committing == null ? 0 : committing.bytes) + recent.weight();
@@ -2258,11 +2314,11 @@ public class InfinoEngine extends InternalEngine {
             String why;
             try {
                 InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
-                why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
                 if (why != null && mapped != null) {
                     // Refused with them: the values never cost a document the columns take alone.
                     mapped = null;
-                    why = InfinoNative.checkDoc(table, source, ignored);
+                    why = InfinoNative.checkDocFits(table, source, ignored);
                 } else if (why != null) {
                     try {
                         mapped = InfinoMappedValues.of(index.parsedDoc(), config().getMapperService());
@@ -2271,7 +2327,7 @@ public class InfinoEngine extends InternalEngine {
                         mapped = null;
                     }
                     if (mapped != null) {
-                        why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                        why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
                     }
                 }
             } catch (InfinoNative.InfinoException e) {
@@ -2334,6 +2390,7 @@ public class InfinoEngine extends InternalEngine {
                     Base base = recovery || (lookUp && result.isCreated())
                         ? Base.UNKNOWN
                         : result.isCreated() ? Base.ABSENT : Base.PRESENT;
+                    base = unpark(parked, superseded, batch, id, base);
                     batch.add(id, base, new Version(result.getSeqNo(), !recovery, source, index.routing(), stamp, ignored, mapped));
                     full = batchFull();
                 }
@@ -2387,7 +2444,8 @@ public class InfinoEngine extends InternalEngine {
                 if (result.isFound()) {
                     synchronized (batchLock) {
                         unrefreshed.remove(id);
-                        batch.add(id, recovery ? Base.UNKNOWN : Base.PRESENT, new Version(result.getSeqNo(), !recovery, null, null, UNSTAMPED, List.of()));
+                        Base base = unpark(parked, superseded, batch, id, recovery ? Base.UNKNOWN : Base.PRESENT);
+                        batch.add(id, base, new Version(result.getSeqNo(), !recovery, null, null, UNSTAMPED, List.of()));
                     }
                 } else if (!looksUpIds() || !deleteTableOnly(id, result.getSeqNo())) {
                     return result;
@@ -2443,6 +2501,7 @@ public class InfinoEngine extends InternalEngine {
             return false;
         }
         synchronized (batchLock) {
+            unpark(parked, superseded, batch, id, Base.PRESENT); // the table holds a row for it, whatever was set aside
             batch.add(id, Base.PRESENT, new Version(seq, true, null, null, UNSTAMPED, List.of()));
         }
         return true;
@@ -2524,11 +2583,24 @@ public class InfinoEngine extends InternalEngine {
      * order they were taken. The translog is synced first (see the class
      * comment). A failure keeps the writes for the next commit and is thrown;
      * false when the table took the commit but not every write of it, which
-     * waits for the next commit (see {@link #notTaken}), or when the hosted
-     * service's rate limit holds commits back ({@link RateLimit}): then no
-     * call is made, and the writes wait, but at a close, which tries once.
+     * waits for the next commit (see {@link #notTaken}), or when a pause
+     * holds commits back (the hosted service's rate, {@link #rateLimit}, or
+     * the memory budget, {@link #budgetPause}): then no call is made, and the
+     * writes wait, but at a close, which tries once.
      */
     private boolean commitBatch() {
+        return commitBatch(false);
+    }
+
+    /**
+     * {@link #commitBatch()}, past the memory budget's pause when
+     * {@code pastPause}: a refresh asked for ({@link #refresh}) tries once,
+     * so a search after it finds the writes when the table takes them. The
+     * engine refuses such a try before it builds anything. The hosted
+     * service's rate pause holds even then: a client that refreshes each
+     * write would otherwise call at its own rate.
+     */
+    private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
             if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites()) {
                 fillAfterHandOff();
@@ -2538,7 +2610,8 @@ public class InfinoEngine extends InternalEngine {
                     return true;
                 }
             }
-            if (!closing && rateLimit.waits(System.nanoTime())) {
+            long now = System.nanoTime();
+            if (!closing && (rateLimit.waits(now) || (!pastPause && budgetPause.waits(now)))) {
                 return false;
             }
             try {
@@ -2591,10 +2664,14 @@ public class InfinoEngine extends InternalEngine {
             }
             Batch retry = null;
             String unavailable = null;
+            Set<String> neverFit = Set.of();
+            int setAside = 0;
+            long covered;
             try {
                 Written w = commit(b);
                 retry = w.retry();
                 unavailable = w.unavailable();
+                neverFit = w.neverFit();
             } catch (RuntimeException e) {
                 stalls.noteStall(unanswered(e), "the commit failed: " + e.getMessage());
                 throw e;
@@ -2603,54 +2680,244 @@ public class InfinoEngine extends InternalEngine {
                     committing = null;
                     if (retry == null) {
                         batch.putBack(b);
-                    } else if (!retry.isEmpty()) {
-                        batch.putBack(retry, false); // each write to retry carries its base (see write)
+                    } else {
+                        setAside = park(retry, neverFit, batch, parked, superseded);
+                        landed(b, retry, neverFit, superseded);
+                        if (!retry.isEmpty()) {
+                            batch.putBack(retry, false); // each write to retry carries its base (see write)
+                        }
                     }
                 }
             }
-            noteCommit(stalls, b, retry, unavailable);
-            // Every write through `through` is in the table now, but for those
-            // to retry and those a later take carries, which wait in the batch.
-            long covered = through;
-            synchronized (batchLock) {
-                if (batch.anyTakenBy(through)) {
-                    covered = Math.min(covered, batch.lowestSeq() - 1);
-                }
-            }
-            if (!retry.isEmpty()) {
-                covered = Math.min(covered, retry.lowestSeq() - 1);
-            }
+            noteCommit(stalls, b, retry, unavailable, setAside);
+            covered = historyThrough(through, retry);
             holdHistoryThrough(covered);
+            warnParked(System.nanoTime());
             return retry.isEmpty();
         }
     }
 
     /**
-     * Note what a commit of {@code sent} did in {@code stalls}: a stall when
-     * it took none of its writes ({@link #tookNone}), unanswered when the
-     * hosted service did not take it ({@code unavailable}, the reason
-     * {@link #write} gives, else null), and progress when it took any.
+     * The operation the shard's history is kept through after a commit
+     * through {@code through} that put {@code retry} back ({@link #covered}):
+     * below the open batch's writes, the ones put back, the documents set
+     * aside and the ones replaced but not yet landed.
      */
-    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable) {
-        if (!tookNone(sent, retry)) {
+    long historyThrough(long through, Batch retry) {
+        synchronized (batchLock) {
+            return covered(through, batch, retry, parked, superseded);
+        }
+    }
+
+    /** Whether a document was turned away for the hosted service's request rate, which backs the next commits off ({@link RateLimit}). */
+    static boolean forTheRate(InfinoNative.PreparedFailure f) {
+        return f.overBudget() == false && f.status() == RestStatus.TOO_MANY_REQUESTS;
+    }
+
+    /**
+     * Whether the node's memory budget had no room for a document beside
+     * what else the engine held, which pauses the next commits when the
+     * commit took none of its writes ({@link #pausesForRoom}); not one that
+     * can never fit, which no pause lets in.
+     */
+    static boolean forRoom(InfinoNative.PreparedFailure f) {
+        return f.overBudget() && f.neverFits() == false;
+    }
+
+    /**
+     * Whether a commit of {@code sent} pauses the next ones for room: only
+     * when the budget had no room and it took none of its writes, which is
+     * then a stall a replay is held for ({@link Stalls#hold}) once enough
+     * come in a row. One that took some goes on committing. A replay is not
+     * held during the first pause, since a paused commit makes no call and
+     * notes no stall, as with the hosted service's rate pause.
+     */
+    static boolean pausesForRoom(Batch sent, Written w) {
+        return w.noRoom() && tookNone(sent, w.retry());
+    }
+
+    /**
+     * Note what a commit of {@code sent} did in {@code stalls}: a stall when
+     * it took none of the writes it did not set aside ({@code setAside} ids,
+     * see {@link #park}) and put some back ({@code retry}), one that passes
+     * when it was turned away for now or not answered ({@code unavailable},
+     * the reason {@link #write} gives, else null), and progress otherwise. A
+     * document set aside is no stall: no later commit tries it, so it holds
+     * neither the shard's other writes nor a replay back.
+     */
+    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable, int setAside) {
+        if (retry.isEmpty() || retry.entries.size() + setAside < sent.entries.size()) {
             stalls.noteProgress();
         } else if (unavailable != null) {
-            stalls.noteStall(true, "the hosted service did not take it: " + unavailable);
+            stalls.noteStall(true, "it was turned away for now or not answered: " + unavailable);
         } else {
             stalls.noteStall(false, "the table took none of the " + sent.entries.size() + " ids it was sent");
         }
     }
 
     /**
+     * Set aside in {@code parked} the documents of {@code retry} that alone
+     * need more than the node's memory budget allows ({@code neverFit}, by
+     * id), so later commits do not try them: none passes until the budget is
+     * raised, which takes the node's restart, and the engine's opening then
+     * writes the shard's history, them included, into the table again. A
+     * document whose id has a newer write in the {@code open} batch goes to
+     * {@code superseded} instead, and that write takes the base it carried,
+     * what the table holds for the id. How many left {@code retry}.
+     */
+    static int park(Batch retry, Set<String> neverFit, Batch open, Batch parked, Batch superseded) {
+        int setAside = 0;
+        for (String id : neverFit) {
+            Entry e = retry.entries.remove(id);
+            if (e == null) {
+                continue;
+            }
+            setAside++;
+            Entry newer = open.entries.get(id);
+            if (newer != null) {
+                newer.base = e.base;
+                superseded.entries.putIfAbsent(id, e);
+                continue;
+            }
+            parked.entries.put(id, e);
+        }
+        retry.recount();
+        parked.recount();
+        superseded.recount();
+        return setAside;
+    }
+
+    /**
+     * Drop from {@code superseded} each id a commit of {@code sent} wrote:
+     * one it did not put back ({@code retry}) nor set aside
+     * ({@code neverFit}). A commit carries only writes the shard's copies
+     * hold, so the newer write stands wherever the shard goes, and the
+     * history below it need not be kept for the one it replaced.
+     */
+    static void landed(Batch sent, Batch retry, Set<String> neverFit, Batch superseded) {
+        if (superseded.isEmpty()) {
+            return;
+        }
+        for (String id : sent.entries.keySet()) {
+            if (!retry.entries.containsKey(id) && !neverFit.contains(id)) {
+                superseded.entries.remove(id);
+            }
+        }
+        superseded.recount();
+    }
+
+    /**
+     * Move from {@code parked} to {@code superseded} a document of {@code id}
+     * set aside for the memory budget ({@link #park}), which a newer write of
+     * the id replaces, and the base that write is recorded with: what the
+     * table holds for the id, as the one set aside carried it, when the
+     * {@code open} batch has no write of the id; {@code base} otherwise. The
+     * one replaced keeps the shard's history from it until a commit of the
+     * id lands ({@link #landed}).
+     */
+    static Base unpark(Batch parked, Batch superseded, Batch open, String id, Base base) {
+        Entry e = parked.entries.remove(id);
+        if (e == null) {
+            return base;
+        }
+        superseded.entries.putIfAbsent(id, e);
+        parked.recount();
+        superseded.recount();
+        return open.entries.containsKey(id) ? base : e.base;
+    }
+
+    /**
+     * The newest operation through which the table holds every write after
+     * a commit through {@code through}: below the lowest write still waiting
+     * in the {@code open} batch for a commit through it, put back to
+     * {@code retry}, set aside for the memory budget ({@code parked}), or set
+     * aside and replaced by a write not yet committed ({@code superseded}),
+     * whose history the shard keeps until it lands.
+     */
+    static long covered(long through, Batch open, Batch retry, Batch parked, Batch superseded) {
+        long covered = through;
+        if (open.anyTakenBy(through)) {
+            covered = Math.min(covered, open.lowestSeq() - 1);
+        }
+        if (!retry.isEmpty()) {
+            covered = Math.min(covered, retry.lowestSeq() - 1);
+        }
+        if (!parked.isEmpty()) {
+            covered = Math.min(covered, parked.lowestSeq() - 1);
+        }
+        if (!superseded.isEmpty()) {
+            covered = Math.min(covered, superseded.lowestSeq() - 1);
+        }
+        return covered;
+    }
+
+    /**
+     * The operation the shard keeps its history from for the documents set
+     * aside, the ones replaced but not yet landed included, as
+     * {@link #covered} keeps it; {@code parked} holds at least one.
+     */
+    static long keptFrom(Batch parked, Batch superseded) {
+        return superseded.isEmpty() ? parked.lowestSeq() : Math.min(parked.lowestSeq(), superseded.lowestSeq());
+    }
+
+    /** How many operations through {@code checkpoint} the history kept from operation {@code from} holds. */
+    static long heldSince(long checkpoint, long from) {
+        return Math.max(0, checkpoint - from + 1);
+    }
+
+    /**
+     * Warn, at most every {@link #PARKED_WARN_EVERY_NANOS} and only as a
+     * commit ends, that this shard holds documents set aside for the memory
+     * budget ({@link #park}), with the operation its history is kept from
+     * for them and how many operations it holds since: every primary move,
+     * promotion or restart of the primary writes them all to the table again.
+     */
+    private void warnParked(long now) {
+        int count;
+        long bytes;
+        long oldest;
+        synchronized (batchLock) {
+            if (parked.isEmpty() || (parkedWarned && now - parkedWarnedAt < PARKED_WARN_EVERY_NANOS)) {
+                return;
+            }
+            parkedWarned = true;
+            parkedWarnedAt = now;
+            count = parked.entries.size();
+            bytes = parked.bytes + superseded.bytes;
+            oldest = keptFrom(parked, superseded);
+        }
+        long since = heldSince(getProcessedLocalCheckpoint(), oldest);
+        log.warn(
+            "[infino] {} holds {} documents ({} chars of source) OpenSearch acknowledged that alone need more than [{}] allows; they are not written to {} until the shard opens on a node with a larger setting. The shard keeps its history from operation {} for them, {} operations so far, and every primary move, promotion or restart of the primary writes those operations to the table again until [{}] is raised on the nodes that hold the shard's copies and they restart",
+            shardId,
+            count,
+            bytes,
+            InfinoPlugin.MEMORY_BUDGET_KEY,
+            table,
+            oldest,
+            since,
+            InfinoPlugin.MEMORY_BUDGET_KEY
+        );
+    }
+
+    /**
      * The status a document an append did not take was turned away with,
      * when it tells the client to send it again: 429 when the hosted service
-     * turned it away for the account's request rate, 503 when the service or
-     * a gateway could not serve it (502, 503, 504). Null for a refusal of
-     * the document itself. Read off the reason here; #301 carries it on the
-     * failure itself ({@code PreparedFailure.status}).
+     * turned it away for the account's request rate or the engine had no
+     * room for it in the node's memory budget, 503 when the service or a
+     * gateway could not serve it (502, 503, 504). Null for a refusal of the
+     * document itself. A budget refusal is marked by the bridge
+     * ({@link InfinoNative.PreparedFailure#overBudget}); the service's
+     * statuses are read off the reason.
      */
     static RestStatus retryStatus(InfinoNative.PreparedFailure f) {
-        if (f.permanent() || f.reason() == null) {
+        if (f.permanent()) {
+            return null;
+        }
+        if (f.overBudget()) {
+            return RestStatus.TOO_MANY_REQUESTS;
+        }
+        if (f.reason() == null) {
             return null;
         }
         int at = f.reason().indexOf(SERVICE_STATUS_MARKER);
@@ -2864,10 +3131,18 @@ public class InfinoEngine extends InternalEngine {
      * hold every sync and refresh for the whole wait.
      */
     private boolean commitThrough(long through) {
+        return commitThrough(through, false);
+    }
+
+    /** {@link #commitThrough(long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private boolean commitThrough(long through, boolean pastPause) {
         long deadline = System.nanoTime() + COPIES_WAIT_NANOS;
         long pause = COPIES_POLL_MIN_NANOS;
+        boolean first = pastPause;
         while (waiting(through)) {
-            if (!commitBatch()) {
+            boolean took = commitBatch(first);
+            first = false;
+            if (!took) {
                 return false;
             }
             if (!waiting(through)) {
@@ -2919,7 +3194,9 @@ public class InfinoEngine extends InternalEngine {
             () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
             this::withMapped
         );
-        rateLimit.after(w.rateLimited(), System.nanoTime());
+        long now = System.nanoTime();
+        rateLimit.after(w.rateLimited(), now);
+        budgetPause.after(pausesForRoom(b, w), now);
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
             // misses its writes. A batch returned whole goes back to wait, as it is.
@@ -2997,12 +3274,13 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * What {@link #write} did: the writes to retry, the ids it wrote or
-     * deleted, how many of each, and whether the hosted service turned any
-     * call away for the account's request rate; and, when the hosted service
-     * could not be reached or did not answer, why (null otherwise), the
-     * whole batch being the writes to retry then.
+     * deleted, how many of each, whether the hosted service turned any call
+     * away for the account's request rate, and whether the node's memory
+     * budget had no room for any; when the commit was turned away for now
+     * or not answered, why (null otherwise); and the ids of the documents
+     * put back that alone need more than the budget allows.
      */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, String unavailable) {}
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable, Set<String> neverFit) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -3071,6 +3349,8 @@ public class InfinoEngine extends InternalEngine {
         }
         Batch retry = new Batch();
         boolean rateLimited = false;
+        boolean noRoom = false;
+        Set<String> neverFit = new HashSet<>();
         // Whether the lookup answered: then `replaced` says which looked-up ids hold a row.
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
@@ -3118,20 +3398,28 @@ public class InfinoEngine extends InternalEngine {
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
-                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS;
+                    rateLimited |= forTheRate(f);
+                    noRoom |= forRoom(f);
+                    if (f.neverFits()) {
+                        neverFit.add(ids.get(f.index()));
+                    }
                 }
-                // Every document it did not take was turned away for the moment (a 429 for the
-                // account's request rate, say): the service did not take the commit, as when it
-                // does not answer, so a replay waits it out rather than stopping.
-                if (!result.failed().isEmpty() && result.failed().stream().allMatch(f -> retryStatus(f) != null)) {
-                    unavailable = "it turned every document away for now: " + result.failed().get(0).reason();
+                // Every document it did not take, but those set aside for the memory budget,
+                // was turned away for the moment (a 429 for the account's request rate, say):
+                // the service did not take the commit, as when it does not answer, so a replay
+                // waits it out rather than stopping.
+                List<InfinoNative.PreparedFailure> turnedAway = result.failed().stream().filter(f -> f.neverFits() == false).toList();
+                if (!turnedAway.isEmpty() && turnedAway.stream().allMatch(f -> retryStatus(f) != null)) {
+                    unavailable = "it turned every document away for now: " + turnedAway.get(0).reason();
                 }
             }
         } catch (InfinoNative.InfinoException e) {
             if (e.retryStatus() == null) {
                 throw e;
             }
-            rateLimited = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            boolean turnedAway = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            rateLimited = turnedAway && e.overBudget() == false;
+            noRoom = turnedAway && e.overBudget();
             // The hosted service could not be reached or did not answer (a 502, 503
             // or 504, or no answer at all: the bridge marks each alike), or turned a
             // call away for the account's request rate (429). The whole batch is kept
@@ -3139,12 +3427,14 @@ public class InfinoEngine extends InternalEngine {
             // have committed the append and only its answer was lost.
             // The write's sync is not failed for it (see commitBeforeSync): a
             // client that retried an auto-id bulk would get its documents twice.
-            // A call turned away for the rate wrote nothing, so each write keeps
-            // its base, and one this commit looked up takes what the lookup found,
-            // so the next commit does not look it up again; one that was not
-            // answered may have landed, so each is looked up.
-            log.warn("[infino] the hosted service did not take a commit of {} writes and {} deletes to {}; the next commit tries again: {}", ids.size(), deleted.size(), table, e.getMessage());
-            if (!rateLimited) {
+            // A call turned away (a 429, for the rate or the node's memory
+            // budget) wrote nothing, so each write keeps its base, and one
+            // this commit looked up takes what the lookup found, so the next
+            // commit does not look it up again; one that was not answered may
+            // have landed, so each is looked up. The rate backs the next
+            // commits off, and no room in the budget pauses them.
+            log.warn("[infino] table {} did not take a commit of {} writes and {} deletes; the next commit tries again: {}", table, ids.size(), deleted.size(), e.getMessage());
+            if (!turnedAway) {
                 for (Entry entry : b.entries.values()) {
                     entry.base = Base.UNKNOWN;
                 }
@@ -3158,7 +3448,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, unavailable);
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable, neverFit);
     }
 
     /**
@@ -3243,6 +3533,20 @@ public class InfinoEngine extends InternalEngine {
                 );
                 continue;
             }
+            if (f.neverFits()) {
+                // OpenSearch acknowledged it, so it is kept, never dropped: set aside until the
+                // node starts with a larger budget (see park), it holds no other write back.
+                log.error(
+                    "[infino] table {} cannot take document {} (operation {}) until [{}] is raised and the node restarted; it is set aside until then, a get by id still finds it, and a search does not: {}",
+                    table,
+                    id,
+                    v.seq(),
+                    InfinoPlugin.MEMORY_BUDGET_KEY,
+                    f.reason()
+                );
+                retry.add(id, replaced.contains(id) ? Base.PRESENT : Base.ABSENT, v);
+                continue;
+            }
             if (f.status() == RestStatus.TOO_MANY_REQUESTS || f.staleSchema()) {
                 retry.add(id, replaced.contains(id) ? Base.PRESENT : Base.ABSENT, v);
                 limited += f.staleSchema() ? 0 : 1;
@@ -3254,7 +3558,7 @@ public class InfinoEngine extends InternalEngine {
         }
         if (again > 0) {
             log.warn(
-                "[infino] table {} did not take {} documents of a commit ({} turned away for the account's request rate); the next commit tries again: {}",
+                "[infino] table {} did not take {} documents of a commit ({} turned away for now, for the account's request rate or the node's memory budget); the next commit tries again: {}",
                 table,
                 again,
                 limited,
@@ -3284,8 +3588,13 @@ public class InfinoEngine extends InternalEngine {
      * later commit takes.
      */
     private void commitBeforeLucene(String why, long through) {
+        commitBeforeLucene(why, through, false);
+    }
+
+    /** {@link #commitBeforeLucene(String, long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private void commitBeforeLucene(String why, long through, boolean pastPause) {
         try {
-            if (!commitThrough(through)) {
+            if (!commitThrough(through, pastPause)) {
                 log.debug("[infino] {} holds operations through {} that {} does not yet at its {}", shardId, through, table, why);
             }
         } catch (RuntimeException e) {
@@ -3308,7 +3617,9 @@ public class InfinoEngine extends InternalEngine {
             super.refresh(source); // from within the base engine's constructor: nothing is pending or recorded yet
             return;
         }
-        commitBeforeLucene("refresh", getProcessedLocalCheckpoint());
+        // Asked for (refresh=true, _refresh), it tries once while the memory budget
+        // pauses commits; a scheduled refresh (maybeRefresh) keeps to the pause.
+        commitBeforeLucene("refresh", getProcessedLocalCheckpoint(), true);
         long covered = getProcessedLocalCheckpoint();
         super.refresh(source);
         rememberCovered(covered);
@@ -3585,7 +3896,7 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /** Write {@code op} of this copy's history into the batch, for {@link #fillTable}. */
-    private Added addFromHistory(Translog.Operation op, MapperService ignoring) {
+    Added addFromHistory(Translog.Operation op, MapperService ignoring) {
         Version v;
         String id;
         switch (op.opType()) {
@@ -3611,12 +3922,16 @@ public class InfinoEngine extends InternalEngine {
         }
         synchronized (idLock(id)) {
             synchronized (batchLock) {
-                // A newer write of the id waits in the batch already: this copy took it.
+                // A newer write of the id waits in the batch already, or is set aside for
+                // the memory budget: this copy took it.
                 Version newer = batch.latest(id);
+                if (newer == null) {
+                    newer = parked.latest(id);
+                }
                 if (newer != null && newer.seq() >= op.seqNo()) {
                     return Added.SKIPPED;
                 }
-                batch.add(id, Base.UNKNOWN, v);
+                batch.add(id, unpark(parked, superseded, batch, id, Base.UNKNOWN), v);
                 return batchFull() ? Added.FULL : Added.ADDED;
             }
         }
