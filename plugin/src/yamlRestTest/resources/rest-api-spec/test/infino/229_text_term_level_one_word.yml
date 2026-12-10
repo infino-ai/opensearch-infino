@@ -1,0 +1,570 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: tlw_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: tlw_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: tlw_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: tlw_luc
+        body:
+          - index: { _id: "1" }
+          - {"s": "web-03 served /api/orders"}
+          - index: { _id: "2" }
+          - {"s": "web-01.example.com up"}
+          - index: { _id: "3" }
+          - {"s": "Mail from www.google.com"}
+          - index: { _id: "4" }
+          - {"s": "user alice smith"}
+          - index: { _id: "5" }
+          - {"s": "WEB03 node"}
+          - index: { _id: "6" }
+          - {"s": "foo_bar baz:qux 1,000.5"}
+          - index: { _id: "7" }
+          - {"s": "the end."}
+  - do:
+      bulk:
+        refresh: true
+        index: tlw_def
+        body:
+          - index: { _id: "1" }
+          - {"s": "web-03 served /api/orders"}
+          - index: { _id: "2" }
+          - {"s": "web-01.example.com up"}
+          - index: { _id: "3" }
+          - {"s": "Mail from www.google.com"}
+          - index: { _id: "4" }
+          - {"s": "user alice smith"}
+          - index: { _id: "5" }
+          - {"s": "WEB03 node"}
+          - index: { _id: "6" }
+          - {"s": "foo_bar baz:qux 1,000.5"}
+          - index: { _id: "7" }
+          - {"s": "the end."}
+  - do:
+      bulk:
+        refresh: true
+        index: tlw_prx
+        body:
+          - index: { _id: "1" }
+          - {"s": "web-03 served /api/orders"}
+          - index: { _id: "2" }
+          - {"s": "web-01.example.com up"}
+          - index: { _id: "3" }
+          - {"s": "Mail from www.google.com"}
+          - index: { _id: "4" }
+          - {"s": "user alice smith"}
+          - index: { _id: "5" }
+          - {"s": "WEB03 node"}
+          - index: { _id: "6" }
+          - {"s": "foo_bar baz:qux 1,000.5"}
+          - index: { _id: "7" }
+          - {"s": "the end."}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: tlw_luc,tlw_def,tlw_prx
+        ignore_unavailable: true
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a term that is two words matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"term": {"s": "web-03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"term": {"s": "web-03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"term": {"s": "web-03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a term keeps case":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"term": {"s": "Web"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"term": {"s": "Web"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"term": {"s": "Web"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a term that is one word with a dot matches it":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"term": {"s": "example.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"term": {"s": "example.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"term": {"s": "example.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a case insensitive term folds case":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"term": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"term": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"term": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: terms match each value as one term":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"terms": {"s": ["web", "web-03"]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"terms": {"s": ["web", "web-03"]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"terms": {"s": ["web", "web-03"]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix with a hyphen matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "web-0"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "web-0"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "web-0"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix does not match inside a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix does not match after a colon inside a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "qux"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "qux"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "qux"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix with a space matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "alice s"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "alice s"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "alice s"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix with a dot inside a word matches it":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "example.c"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "example.c"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "example.c"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix between a digit and a letter matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "01.ex"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "01.ex"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "01.ex"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a prefix ending in a word's last dot matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"prefix": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"prefix": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"prefix": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a wildcard does not run over a hyphen":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"wildcard": {"s": "web*3"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"wildcard": {"s": "web*3"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"wildcard": {"s": "web*3"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a wildcard with a hyphen matches nothing":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"wildcard": {"s": "web-0*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"wildcard": {"s": "web-0*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"wildcard": {"s": "web-0*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a wildcard ending a word with a dot matches":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"wildcard": {"s": "*.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"wildcard": {"s": "*.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"wildcard": {"s": "*.com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a wildcard does not start inside a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"wildcard": {"s": "goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"wildcard": {"s": "goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"wildcard": {"s": "goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a wildcard question mark is one character of a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"wildcard": {"s": "web??"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"wildcard": {"s": "web??"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"wildcard": {"s": "web??"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp does not run over a hyphen":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "web.0[1-3]"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "web.0[1-3]"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "web.0[1-3]"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp matches a whole word only":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "google"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "google"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "google"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp keeps case":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "WEB03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "WEB03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "WEB03"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a case insensitive regexp folds case":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": {"value": "WEB03", "case_insensitive": true}}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp matches a word with a colon":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "[a-z]+:[a-z]+"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "[a-z]+:[a-z]+"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "[a-z]+:[a-z]+"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp does not take a dot after a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "end."}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp matches a word that starts after a digit and a dot":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "ex.*com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "ex.*com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "ex.*com"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a regexp matches digits that end before a dot and a letter":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"regexp": {"s": "01"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"regexp": {"s": "01"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"regexp": {"s": "01"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a query string wildcard does not start inside a word":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"query_string": {"query": "s:goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"query_string": {"query": "s:goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"query_string": {"query": "s:goo*"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on a text field match one word, as on a Lucene twin: a query string regexp does not run over a hyphen":
+  - do:
+      search:
+        index: tlw_luc
+        body: {"query": {"query_string": {"query": "s:/web.0[1-3]/"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_def
+        body: {"query": {"query_string": {"query": "s:/web.0[1-3]/"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: tlw_prx
+        body: {"query": {"query_string": {"query": "s:/web.0[1-3]/"}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }

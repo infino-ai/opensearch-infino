@@ -8,6 +8,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
 import org.opensearch.index.query.Operator;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
@@ -24,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** The SQL a query-DSL tree translates to, over a log table's columns. */
@@ -211,9 +213,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testAMatchsTextIsAskedForAsPlainWords() {
         assertEquals("token_match('os_logs_0', 'message', 'error timeout', 'or')", translate(QueryBuilders.matchQuery("message", "-error timeout")).from());
         assertEquals("token_match('os_logs_0', 'message', 'a b c', 'or')", translate(QueryBuilders.matchQuery("message", "+a \"b c")).from());
-        String where = translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("message", "-error"))).where();
+        String where = translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "-error").operator(Operator.AND))).where();
         assertTrue(where, where.contains("text_match(\"message\", 'error', 'and')"));
         assertFalse(where, where.contains("-error"));
+        // A term is not analyzed: -error is no term of the field, so it matches nothing, as on stock.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "-error")).where());
         // Text with no term matches nothing rather than reaching the engine empty.
         String none = translate(QueryBuilders.boolQuery().filter(QueryBuilders.matchQuery("message", "--"))).where();
         assertTrue(none, none.contains("1=0"));
@@ -2327,7 +2331,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         assertEquals("regexp_like(\"host.name\", '^(?:n.*)$')", translate(QueryBuilders.queryStringQuery("/n.*/").field("host.name")).where());
         assertEquals(
-            "(\"level\" LIKE 'n%' OR regexp_like(\"message\", '\\bn[^\\s]*', 'i') OR \"host.name\" LIKE 'n%')",
+            "(\"level\" LIKE 'n%' OR " + translate(QueryBuilders.wildcardQuery("message", "n*")).where() + " OR \"host.name\" LIKE 'n%')",
             translate(QueryBuilders.queryStringQuery("n*")).where()
         );
         IllegalArgumentException number = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("5*").field("status")));
@@ -2886,10 +2890,10 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(NOT COALESCE((\"level\" = 'info'), FALSE))", translate(QueryBuilders.queryStringQuery("-level:info")).where());
         assertEquals("(\"status\" >= -10 AND \"status\" <= 3)", translate(QueryBuilders.queryStringQuery("status:[-10 TO 3]")).where());
         // Wildcards and regular expressions: a term of a text column, the whole value of an exact one.
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("message:dis*")).where());
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("dis*").defaultField("message")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(QueryBuilders.queryStringQuery("message:dis*")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(QueryBuilders.queryStringQuery("dis*").defaultField("message")).where());
         assertEquals("\"host.name\" LIKE 'n%'", translate(QueryBuilders.queryStringQuery("host.name:n*")).where());
-        assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
+        assertEquals(translate(QueryBuilders.regexpQuery("message", "d.sk")).where(), translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
         assertEquals("regexp_like(\"level\", '^(?:err.*)$')", translate(QueryBuilders.queryStringQuery("level:/err.*/")).where());
         // Boosts change nothing; fuzziness and proximity are refused with the clause named; so is a bad string.
         assertEquals("token_match('os_logs_0', 'message', '+disk +cache', 'or')", translate(QueryBuilders.queryStringQuery("disk^2 AND cache").defaultField("message")).from());
@@ -2930,9 +2934,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     public void testPatternsOnTextColumnsMatchTerms() {
-        assertEquals("regexp_like(\"message\", '\\bdis', 'i')", translate(QueryBuilders.prefixQuery("message", "dis")).where());
-        assertEquals("regexp_like(\"message\", '\\bd[^\\s]sk\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?sk")).where());
-        assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.regexpQuery("message", "d.sk")).where());
+        assertWords(QueryBuilders.prefixQuery("message", "dis"), "a Disk full", true);
+        assertWords(QueryBuilders.prefixQuery("message", "dis"), "undisk", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?sk"), "the desk", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?sk"), "disks", false);
+        assertWords(QueryBuilders.regexpQuery("message", "d.sk"), "the disk", true);
+        assertWords(QueryBuilders.regexpQuery("message", "d.sk"), "d-sk", false);
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
     }
 
@@ -2945,15 +2952,112 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testPatternsOnTextColumnsKeepCase() {
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "Dis")).where());
         assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "d?SK")).where());
-        assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
-        assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
-        assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+        assertWords(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true), "display", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true), "the DISK", true);
+        assertWords(QueryBuilders.queryStringQuery("Dis*").defaultField("message"), "display", true);
         // A prefix is literal, so its * and ? are characters no word holds: stock finds nothing.
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis?")).where());
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis*")).where());
         // A wildcard whose own characters hold one no word has matches nothing, as on stock.
         assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "#ab*")).where());
-        assertEquals("regexp_like(\"message\", '\\bab[^\\s]*', 'i')", translate(QueryBuilders.wildcardQuery("message", "ab*")).where());
+        assertWords(QueryBuilders.wildcardQuery("message", "ab*"), "x abc", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "ab*"), "xab", false);
+    }
+
+    /** The value a text column's pattern predicate reads, as in {@code regexp_like("message", '...', 'i')}. */
+    private static final Pattern TEXT_PATTERN = Pattern.compile("regexp_like\\((lower\\()?\"message\"\\)?, '((?:[^']|'')*)'(, 'i')?\\)");
+
+    /**
+     * Whether the pattern predicate {@code where} on the message column holds
+     * for a document whose message is {@code text}, read with Java's regex
+     * engine, which reads the engine's expressions alike here.
+     */
+    private static boolean textMatches(String where, String text) {
+        // The predicate is one or more pattern matches under AND.
+        Matcher m = TEXT_PATTERN.matcher(where);
+        boolean any = false;
+        boolean all = true;
+        while (m.find()) {
+            any = true;
+            int flags = Pattern.UNICODE_CHARACTER_CLASS | (m.group(3) != null ? Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE : 0);
+            String value = m.group(1) != null ? text.toLowerCase(Locale.ROOT) : text;
+            // Java names the engine's Alphabetic property IsAlphabetic.
+            String regex = m.group(2).replace("''", "'").replace("\\p{Alphabetic}", "\\p{IsAlphabetic}");
+            all &= Pattern.compile(regex, flags).matcher(value).find();
+        }
+        if (!any) {
+            assertEquals(where, "1=0", where);
+            return false;
+        }
+        assertFalse(where, where.contains(" OR "));
+        return all;
+    }
+
+    private void assertWords(QueryBuilder q, String text, boolean expected) {
+        String where = translate(q).where();
+        assertEquals(q + " on [" + text + "]: " + where, expected, textMatches(where, text));
+    }
+
+    /**
+     * term, prefix, wildcard and regexp on a text column match one word of
+     * the text, as stock matches them against its indexed terms (#320):
+     * {@code web-03} is the words web and 03, {@code example.com} one word,
+     * {@code baz:qux} one word, {@code 1,000.5} one word. A pattern never runs
+     * over the characters between two words, nor matches inside a word.
+     */
+    public void testTermLevelQueriesOnTextMatchOneWord() {
+        String host = "web-03 served /api/orders";
+        String url = "web-01.example.com up";
+        // term: the value is one term, unanalyzed.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "Web")).where());
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "alice smith")).where());
+        assertTrue(translate(QueryBuilders.termQuery("message", "example.com")).where().contains("'example.com'"));
+        assertTrue(translate(QueryBuilders.termQuery("message", "WEB03").caseInsensitive(true)).where().contains("'WEB03'"));
+        // terms: each value is one term.
+        assertEquals("1=0", translate(QueryBuilders.termsQuery("message", "web-03", "Web")).where());
+        assertTrue(translate(QueryBuilders.termsQuery("message", "web", "web-03")).where().contains("'web'"));
+        // prefix
+        assertWords(QueryBuilders.prefixQuery("message", "web-0"), host, false);
+        assertWords(QueryBuilders.prefixQuery("message", "web"), host, true);
+        assertWords(QueryBuilders.prefixQuery("message", "com"), url, false);
+        assertWords(QueryBuilders.prefixQuery("message", "example.c"), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "example."), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "example."), "the example.", false);
+        assertWords(QueryBuilders.prefixQuery("message", "01.ex"), url, false);
+        assertWords(QueryBuilders.prefixQuery("message", "01"), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "qux"), "baz:qux", false);
+        assertWords(QueryBuilders.prefixQuery("message", "baz:q"), "baz:qux", true);
+        assertWords(QueryBuilders.prefixQuery("message", "000"), "1,000.5", false);
+        assertWords(QueryBuilders.prefixQuery("message", "1,0"), "1,000.5", true);
+        assertWords(QueryBuilders.prefixQuery("message", "bar"), "foo_bar", false);
+        assertWords(QueryBuilders.prefixQuery("message", "alice s"), "alice smith", false);
+        // wildcard
+        assertWords(QueryBuilders.wildcardQuery("message", "web*3"), host, false);
+        assertWords(QueryBuilders.wildcardQuery("message", "web*3"), "WEB03 node", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*com"), url, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*.com"), url, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*.com"), ".com", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "goo*"), "www.google.com", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "w?b"), host, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "end?"), "the end.", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "*"), "--", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "*"), "a", true);
+        // regexp: the whole word, case kept unless asked.
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), host, false);
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), "web_03", true);
+        assertWords(QueryBuilders.regexpQuery("message", "google"), "www.google.com", false);
+        assertWords(QueryBuilders.regexpQuery("message", "ex.*com"), url, true);
+        assertWords(QueryBuilders.regexpQuery("message", "01"), url, true);
+        assertWords(QueryBuilders.regexpQuery("message", "com"), url, false);
+        assertWords(QueryBuilders.regexpQuery("message", "end."), "the end.", false);
+        assertWords(QueryBuilders.regexpQuery("message", "[a-z]+:[a-z]+"), "baz:qux", true);
+        assertWords(QueryBuilders.regexpQuery("message", "WEB03"), "WEB03 node", false);
+        assertWords(QueryBuilders.regexpQuery("message", "WEB03").caseInsensitive(true), "WEB03 node", true);
+        assertWords(QueryBuilders.regexpQuery("message", "web03"), "WEB03 node", true);
+        // query_string reads its patterns the same way.
+        assertWords(QueryBuilders.queryStringQuery("message:goo*"), "www.google.com", false);
+        assertWords(QueryBuilders.queryStringQuery("message:/web.0[1-3]/"), host, false);
     }
 
     /**
@@ -3093,7 +3197,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a?b")).where(), translate(onLevel("a?b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a*b")).where(), translate(onLevel("a\\*b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a\\b")).where(), translate(onLevel("a\\\\b*")).where());
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(simple("dis*")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(simple("dis*")).where());
         // A refusal names the prefix as the query wrote it.
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
@@ -3124,7 +3228,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * {@code ag}.
      */
     public void testAnalyzedPrefixOnATextFieldIsSplitIntoWords() {
-        String ab = "regexp_like(\"message\", '\\bab[^\\s]*', 'i')";
+        String ab = translate(QueryBuilders.wildcardQuery("message", "ab*")).where();
         assertEquals(ab, translate(QueryBuilders.queryStringQuery("message:#ab*").analyzeWildcard(true)).where());
         assertEquals(ab, translate(simple("#ab*").analyzeWildcard(true)).where());
         for (org.opensearch.index.query.QueryBuilder qb : List.of(
@@ -3132,7 +3236,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             simple("user-ag*").analyzeWildcard(true)
         )) {
             String where = translate(qb).where();
-            assertTrue(where, where.contains("\\bag[^\\s]*"));
+            assertTrue(where, where.contains(translate(QueryBuilders.wildcardQuery("message", "ag*")).where()));
             assertTrue(where, where.contains("user"));
             assertFalse(where, where.contains("user-ag") || where.contains("user\\-ag"));
         }
@@ -3145,9 +3249,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertEquals(q, "1=0", translate(simple(q)).where());
         }
         assertEquals("1=0", translate(QueryBuilders.queryStringQuery("#ab*").defaultField("message")).where());
-        assertEquals("regexp_like(\"message\", '\\ba\\.b[^\\s]*', 'i')", translate(simple("a.b*")).where());
-        assertEquals("regexp_like(\"message\", '\\bit''s[^\\s]*', 'i')", translate(simple("it's*")).where());
-        assertEquals("regexp_like(\"message\", '\\ba_b[^\\s]*', 'i')", translate(simple("a_b*")).where());
+        assertWords(simple("a.b*"), "an a.bc", true);
+        assertWords(simple("it's*"), "it's here", true);
+        assertWords(simple("a_b*"), "an a_bc", true);
         // Over a keyword and a text field, only the keyword field's value can match it.
         String both = translate(QueryBuilders.simpleQueryStringQuery("dis\\?*").field("level").field("message")).where();
         assertTrue(both, both.contains(translate(QueryBuilders.prefixQuery("level", "dis?")).where()));
