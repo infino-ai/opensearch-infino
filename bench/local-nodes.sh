@@ -15,6 +15,7 @@
 #   COLUMN_CACHE  the engine's decoded-column cache per Infino node, bytes
 #              (default 4294967296, 4 GiB)
 #   ONLY       space-separated subset of "stock shard proxy" to start
+#              (`default`, shard mode's former name, is taken as `shard`)
 #   KEEP       1: keep each node's data and tables, only stop it, reinstall
 #              the plugin from ZIP and LIB, and start it again (to compare
 #              two builds over the same loaded index)
@@ -29,16 +30,22 @@ NODES=$(realpath -m "${NODES:-./nodes}")
 BASE_PORT=${BASE_PORT:-9250}
 HEAP=${HEAP:-2g}
 ONLY=${ONLY:-stock shard proxy}
+ONLY=$(for n in $ONLY; do [ "$n" = default ] && echo shard || echo "$n"; done)
 V=$(basename "$TARBALL" | sed -E 's/^opensearch-([0-9.]+)-.*/\1/')
+
+dir() {  # name: the node's directory; a shard node made before the rename lives under nodes/default
+  if [ "$1" = shard ] && [ ! -d "$NODES/shard" ] && [ -d "$NODES/default" ]; then echo "$NODES/default"; else echo "$NODES/$1"; fi
+}
 
 column_cache() {  # home: the engine reads infino.yaml from the node's home
   printf 'memory:\n  decoded_column_cache_bytes: %s\n' "${COLUMN_CACHE:-4294967296}" > "$1/infino.yaml"
 }
 
 restart() {  # name: reinstall the plugin into a node that keeps its data
-  local name=$1 home=$NODES/$1/opensearch-$V
-  if [ -f "$NODES/$name/pid" ]; then
-    local pid; pid=$(cat "$NODES/$name/pid")
+  local name=$1 d; d=$(dir "$1")
+  local home=$d/opensearch-$V
+  if [ -f "$d/pid" ]; then
+    local pid; pid=$(cat "$d/pid")
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
   fi
@@ -47,8 +54,12 @@ restart() {  # name: reinstall the plugin into a node that keeps its data
     "$home/bin/opensearch-plugin" install --batch "file://$(realpath "$ZIP")" >/dev/null
     sed -i "s#^-Dinfino.lib=.*#-Dinfino.lib=$(realpath "$LIB")#" "$home/config/jvm.options"
     column_cache "$home"
+    # A shard node made before proxy mode became the default sets no mode for its new indices.
+    if [ "$name" = shard ] && ! grep -q '^infino.index.mode:' "$home/config/opensearch.yml"; then
+      echo "infino.index.mode: shard" >> "$home/config/opensearch.yml"
+    fi
   fi
-  (cd "$home" && nohup bin/opensearch -d -p "$NODES/$name/pid" > "$NODES/$name/start.log" 2>&1)
+  (cd "$home" && nohup bin/opensearch -d -p "$d/pid" > "$d/start.log" 2>&1)
 }
 
 node() {  # name http transport
@@ -84,10 +95,11 @@ for n in $ONLY; do
     shard)   node shard "$BASE_PORT" $((BASE_PORT + 100)) ;;
     stock)   node stock $((BASE_PORT + 1)) $((BASE_PORT + 101)) ;;
     proxy)   node proxy $((BASE_PORT + 2)) $((BASE_PORT + 102)) ;;
+    *)       echo "ONLY names an unknown node: $n (stock, shard or proxy)" >&2; exit 1 ;;
   esac
 done
 for n in $ONLY; do
   case $n in shard) p=$BASE_PORT ;; stock) p=$((BASE_PORT + 1)) ;; proxy) p=$((BASE_PORT + 2)) ;; esac
   for _ in $(seq 1 90); do curl -s "localhost:$p" >/dev/null && break; sleep 2; done
-  echo "$n :$p pid $(cat "$NODES/$n/pid") $(curl -s "localhost:$p/_cat/plugins?h=component" | grep -c infino) infino plugin(s)"
+  echo "$n :$p pid $(cat "$(dir "$n")/pid") $(curl -s "localhost:$p/_cat/plugins?h=component" | grep -c infino) infino plugin(s)"
 done
