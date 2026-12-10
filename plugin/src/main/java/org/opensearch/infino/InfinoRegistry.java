@@ -23,6 +23,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.gateway.GatewayService;
@@ -119,6 +120,16 @@ final class InfinoRegistry {
     private static final Map<String, Long> retryAt = new ConcurrentHashMap<>();
     /** The rows with a retry scheduled: one each, however often a row fails meanwhile. */
     private static final Set<String> scheduled = ConcurrentHashMap.newKeySet();
+    /**
+     * The indices whose row a delete has not removed yet, with how many
+     * deletes of it have failed in a row. A delete the service turns away
+     * (its request rate) or does not answer returns a code rather than
+     * throwing; the row it leaves would bring the index back at the next
+     * boot or change of manager, so it is tried again as a failed write is.
+     */
+    private static final Map<String, Integer> unremoved = new ConcurrentHashMap<>();
+    /** The indices with a retry of their row's delete scheduled: one each. */
+    private static final Set<String> removalScheduled = ConcurrentHashMap.newKeySet();
     /** The wait before a failed row is written again; each further failure doubles it. */
     static final TimeValue FIRST_RETRY_DELAY = TimeValue.timeValueSeconds(1);
     /** The longest wait between tries of a row that keeps failing. */
@@ -216,7 +227,8 @@ final class InfinoRegistry {
      * rebuild what the registry names and the cluster lacks (until this node
      * has read the registry since it was last elected, and not while a read is
      * under way or waits to be tried again), then record every Infino-backed
-     * index whose metadata moved.
+     * index whose metadata moved, and remove the row of every one deleted
+     * ({@link #forgetDeleted}).
      * The engine is written on the generic pool, never on the applier.
      */
     static void onClusterChanged(ClusterChangedEvent event) {
@@ -236,6 +248,7 @@ final class InfinoRegistry {
         if (threadPool == null) {
             return;
         }
+        forgetDeleted(event, threadPool);
         // Not once per node life: a node elected again reads the registry again.
         boolean first = !restoreRead.get() && reading.compareAndSet(false, true);
         if (first) {
@@ -246,6 +259,32 @@ final class InfinoRegistry {
             return;
         }
         queueMoved(state.metadata(), threadPool);
+    }
+
+    /**
+     * Remove the row of every Infino-backed index the state deleted, on the
+     * generic pool. The node that deletes a shard of the index removes the
+     * row too, but only a shard that started has a store whose delete it
+     * sees: an index whose shard never started (its engine failed, or it was
+     * never allocated) is deleted with no such node, and its row would bring
+     * it back at the next boot or change of manager. An index created again
+     * under the name before the removal runs keeps its row.
+     */
+    static void forgetDeleted(ClusterChangedEvent event, ThreadPool threadPool) {
+        Metadata before = event.previousState().metadata();
+        for (Index index : event.indicesDeleted()) {
+            IndexMetadata md = before.index(index);
+            if (md == null || !md.getSettings().getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
+                continue;
+            }
+            String name = index.getName();
+            threadPool.generic().execute(() -> {
+                ClusterService clusterService = InfinoServices.clusterService();
+                if (clusterService == null || !clusterService.state().metadata().hasIndex(name)) {
+                    forget(name);
+                }
+            });
+        }
     }
 
     /**
@@ -662,20 +701,81 @@ final class InfinoRegistry {
         return held;
     }
 
-    /** The index is gone: so is its row. */
+    /**
+     * The index is gone: so is its row. Nothing of it is left to write; a
+     * delete that fails is tried again later ({@link #retryDelay}).
+     */
     static void forget(String name) {
         pending.remove(name);
         recorded.remove(name);
         failures.remove(name);
         retryAt.remove(name);
+        remove(name);
+    }
+
+    /**
+     * Delete {@code name}'s row. A delete that throws, or that the service
+     * turns away or does not answer, is logged and tried again after a delay
+     * that grows with each failure in a row; only a delete that succeeds
+     * ends the retries.
+     */
+    private static void remove(String name) {
+        Exception error;
         try {
             // A delete reads nothing back: no wait for the read window, which
             // would hold the cluster applier thread this runs on.
             declare();
-            InfinoNative.deleteOsids(TABLE, new String[] { name }, 1);
+            int rc = InfinoNative.deleteOsids(TABLE, new String[] { name }, 1);
+            if (rc == 0) {
+                unremoved.remove(name);
+                return;
+            }
+            error = InfinoNative.deleteFailed(TABLE, 1, rc);
         } catch (Exception e) {
-            log.warn("[infino] index {} could not be removed from the registry", name, e);
+            error = e;
         }
+        int failed = unremoved.merge(name, 1, Integer::sum);
+        TimeValue delay = retryDelay(failed);
+        log.warn("[infino] index {} could not be removed from the registry ({} tries); trying again in {}", name, failed, delay, error);
+        removeIn(name, delay);
+    }
+
+    /**
+     * Try the delete of {@code name}'s row again after {@code delay}, on the
+     * generic pool, unless a retry of it is already scheduled.
+     */
+    private static void removeIn(String name, TimeValue delay) {
+        ThreadPool threadPool = InfinoServices.threadPool();
+        if (threadPool == null) {
+            return; // no node: the next delete of the index's shard tries it again
+        }
+        if (removalScheduled.add(name)) {
+            try {
+                threadPool.schedule(() -> removeAgain(name), delay, ThreadPool.Names.GENERIC);
+            } catch (Exception e) {
+                // The pool is closing with the node: the next delete of the index's shard tries it again.
+                removalScheduled.remove(name);
+                log.debug("[infino] the removal of index {} from the registry could not be scheduled again", name, e);
+            }
+        }
+    }
+
+    /**
+     * A scheduled retry of the delete of {@code name}'s row. An index created
+     * again under the name meanwhile owns the row now: its row is not deleted.
+     */
+    private static void removeAgain(String name) {
+        removalScheduled.remove(name);
+        if (!unremoved.containsKey(name)) {
+            return;
+        }
+        ClusterService clusterService = InfinoServices.clusterService();
+        boolean taken = clusterService != null && clusterService.state().metadata().hasIndex(name);
+        if (taken || recorded.containsKey(name) || pending.containsKey(name) || writing.contains(name)) {
+            unremoved.remove(name);
+            return;
+        }
+        remove(name);
     }
 
     /** The registry's rows: one object per recorded index, by name, after what moved is written. */
