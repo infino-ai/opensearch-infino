@@ -12660,7 +12660,10 @@ mod tests {
             .conn
             .open_table("logs")
             .unwrap()
-            .append_rows(&[json!({ OSID: "old", SOURCE: r#"{"score":0.5}"#, SCORE: 0.5 })], None)
+            .append_rows(
+                &[json!({ OSID: "old", SOURCE: r#"{"score":0.5}"#, SCORE: 0.5 })],
+                None,
+            )
             .unwrap();
         let out = ensure(h, MAPPING);
         assert!(out.contains("\"created\":false"), "{out}");
@@ -12682,7 +12685,11 @@ mod tests {
     fn an_attached_index_names_a_missing_field_as_mapped() {
         let h = open_logs();
         let bridge = bridge_ref(h).unwrap();
-        let schema = Arc::new(Schema::new(vec![Field::new("title", DataType::LargeUtf8, false)]));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "title",
+            DataType::LargeUtf8,
+            false,
+        )]));
         let spec = IndexSpec::new().fts(FtsField::new("title".to_string()));
         bridge.conn.create_table("plain", schema, spec).unwrap();
         let out = attach_plain(
