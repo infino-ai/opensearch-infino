@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode index whose shard cannot start: a vector field of fewer
+ * A shard-mode index whose shard cannot start: a vector field of fewer
  * dimensions than the engine takes, which index creation does not refuse
  * yet, so the table cannot be declared and the engine fails to start. It runs
  * on the cluster with the k-NN plugin, which owns the vector mapping.
@@ -71,7 +71,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index + "?wait_for_active_shards=0",
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\","
                 + "\"number_of_shards\":1,\"number_of_replicas\":0,\"index.knn\":true},"
                 + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"knn_vector\",\"dimension\":"
                 + TOO_FEW_DIMENSIONS
