@@ -45,10 +45,13 @@ import java.util.function.Supplier;
  *       does not see the cluster's storage cannot read the registry until an
  *       administrator fixes it, so there the create goes on, and the storage
  *       checks answer it. A create of an index that is not Infino-backed (by
- *       its request, its templates, or the node's default) goes on: the
- *       registry holds only Infino-backed indices, and a plugin's own index
- *       (the security plugin's, say) must not wait on a registry that cannot
- *       be read;</li>
+ *       its request, its templates matched by the name it makes, or the
+ *       node's default) goes on: the registry holds only Infino-backed
+ *       indices. A system index (the security plugin's, say) is no exception
+ *       when it is Infino-backed, as it is under the default
+ *       {@code infino.index.default_enabled: true}: the registry brings it
+ *       back with its rows, and a create before the read would put a fresh
+ *       one over its table;</li>
  *   <li>for a name the restore under way is about to create (an index or one
  *       of its aliases), it is answered 503 with a {@code Retry-After}
  *       header, as OpenSearch answers a request the cluster's state is not

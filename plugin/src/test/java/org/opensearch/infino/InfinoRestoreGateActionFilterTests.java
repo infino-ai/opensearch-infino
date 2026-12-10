@@ -83,6 +83,8 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     /** A legacy template that makes the indices of {@link #DATED_PREFIX} Infino-backed, and the pattern it matches. */
     private static final String DATED_TEMPLATE = "infino-dated";
     private static final String DATED_PATTERN = DATED_PREFIX + "*";
+    /** The security plugin's index, a system index. */
+    private static final String SECURITY_INDEX = ".opendistro_security";
     /** Longer than the registry's first retry delay, so a retry scheduled before it has run. */
     private static final long PAST_FIRST_RETRY_MILLIS = InfinoRegistry.FIRST_RETRY_DELAY.millis() * 2;
 
@@ -376,6 +378,25 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
             assertFalse(name + " is not created before the read", answer.proceeded);
             assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
         }
+    }
+
+    /**
+     * The security plugin's index is Infino-backed under the node's default,
+     * and the registry brings it back with its rows: while the registry is
+     * unread, its create waits as any Infino-backed index's does. Where the
+     * default leaves it a plain index, it goes on at once.
+     */
+    public void testASystemIndexThatIsInfinoBackedWaitsForTheRead() throws Exception {
+        bridge.failing = true;
+        InfinoRegistry.rebuild(clusterService.state());
+
+        Answer backed = createAsync(new CreateIndexRequest(SECURITY_INDEX));
+        assertFalse("an Infino-backed system index waits for the read", backed.done());
+        assertBusy(() -> assertTrue(backed.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(backed.failure));
+
+        defaultEnabled = false;
+        assertTrue("a plain system index goes on", createAsync(new CreateIndexRequest(SECURITY_INDEX)).proceeded);
     }
 
     /**
