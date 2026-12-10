@@ -85,6 +85,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -605,6 +606,12 @@ final class InfinoQueryTranslator {
      * stock reads the word through the field's term query, in UTC.
      */
     private ZoneId wordZone;
+    /**
+     * The query string's {@code time_zone}, null when it sets none: a word
+     * on a date field the string names ({@code @timestamp:2026-10-24}) is
+     * read in it, as stock reads such a word as a range in that zone.
+     */
+    private ZoneId fieldZone;
     /**
      * Whether a text clause in filter context is a predicate rather than the
      * principal: so when another text clause scores the hits, which must
@@ -3538,6 +3545,11 @@ final class InfinoQueryTranslator {
     /** {@link QueryAnalysis} of the query string being translated; {@link QueryAnalysis#DEFAULTS} outside one. */
     private QueryAnalysis queryAnalysis = QueryAnalysis.DEFAULTS;
 
+    /** The query that names a refusal of the query string being translated: query_string or simple_query_string. */
+    private String queryKind = QUERY_STRING;
+    private static final String QUERY_STRING = "query_string";
+    private static final String SIMPLE_QUERY_STRING = "simple_query_string";
+
     /** How a field clause of a query string reads several tokens of one term: the query's default operator. */
     private String atomMode = "and";
 
@@ -3547,6 +3559,136 @@ final class InfinoQueryTranslator {
                 "[infino] a knn filter matching text on [" + column + "] (" + query + ") is not served: the engine narrows its vector search by column values, and a text match is a search of its own"
             );
         }
+        String inOneValue = phraseInOneValue(column, query);
+        String clause = textClauseOverValues(column, query, mode, positive);
+        return inOneValue == null ? clause : "(" + clause + " AND " + inOneValue + ")";
+    }
+
+    /**
+     * Where a phrase of {@code query} on text column {@code column} holds
+     * within one of a document's values, or null when nothing needs saying:
+     * no document gives the field several values (it has no list column),
+     * or the query has no phrase of two words or more. The table's text
+     * index reads a document's values as one run of words, while stock keeps
+     * a gap of positions between two values (the field's
+     * {@code position_increment_gap}, 100 by default), so a phrase never
+     * spans two of them: the words of {@code "brown fox"} found in the values
+     * {@code "quick brown"} and {@code "fox jumps"} are no match (with a gap
+     * of 0 they are, and nothing needs saying). A field
+     * filled by {@code copy_to} holds a value from each field copied to it,
+     * so it meets this on most documents. The index still finds the phrase's
+     * candidates, and each document that gave several values is kept only
+     * when one of them holds the words adjacent and in order, as the field's
+     * analyzer reads them ({@link #phraseInValuePattern}).
+     *
+     * <p>Refused where that cannot be said: a phrase among other clauses of
+     * one engine query, whose rows are not the phrase's own. A phrase with a
+     * word the exact pattern cannot find as the analyzer finds it (one that is
+     * no {@link #phrasePrefixWord}, such as {@code café} or a Chinese letter)
+     * is held within one value by {@link #phraseLooselyInValuePattern}.
+     */
+    private String phraseInOneValue(String column, String query) {
+        Column c = cols.get(fieldOf(column));
+        Column list = c == null || !c.name().equals(column) ? null : listOf(cols, c);
+        if (list == null || query.indexOf('"') < 0 || InfinoNative.noValueGap(table, fieldOf(column))) {
+            return null;
+        }
+        Matcher quoted = QUOTED_RUN.matcher(query);
+        List<String> phrase = null;
+        boolean several = false;
+        while (quoted.find()) {
+            List<String> words = pattern(c) ? InfinoPatternAnalyzer.tokens(quoted.group(1)) : standardWords(quoted.group(1));
+            if (words.size() > 1) {
+                several = phrase != null;
+                phrase = words;
+            }
+        }
+        if (phrase == null) {
+            return null;
+        }
+        String field = fieldOf(column);
+        if (several || !query.trim().equals(phrase(query.trim().substring(1, query.trim().length() - 1)))) {
+            throw new IllegalArgumentException(
+                "[infino] a phrase among other clauses on ["
+                    + field
+                    + "] is not served: some documents give the field several values, and the table finds a phrase within one value only for a phrase on its own"
+            );
+        }
+        boolean exact = pattern(c) || phrase.stream().allMatch(InfinoQueryTranslator::phrasePrefixWord);
+        String regex = exact ? phraseInValuePattern(phrase, pattern(c)) : phraseLooselyInValuePattern(phrase);
+        String each = anyValue(table, null, quoteIdent(list.name()), v -> regexpMatches(v, regex));
+        return "(" + quoteIdent(list.name()) + " IS NULL OR " + each + ")";
+    }
+
+    /** A double-quoted run of a query the engine reads, with the text inside it. */
+    private static final Pattern QUOTED_RUN = Pattern.compile("\"([^\"]*)\"");
+
+    /**
+     * A pattern that finds {@code words} as adjacent tokens of one value: the
+     * standard analyzer's ({@link #phrasePrefixPattern}, its last word a whole
+     * token, {@link #tokenEnd}), or with {@code pattern} the default pattern
+     * analyzer's, each a run of ASCII letters, digits and {@code _} between
+     * runs of any other characters.
+     */
+    static String phraseInValuePattern(List<String> words, boolean pattern) {
+        if (!pattern) {
+            String last = words.get(words.size() - 1);
+            return phrasePrefixPattern(words) + tokenEnd(wordClass(last.charAt(last.length() - 1)));
+        }
+        StringBuilder out = new StringBuilder("(?:^|" + PATTERN_GAP + ")");
+        for (int i = 0; i < words.size(); i++) {
+            if (i > 0) {
+                out.append(PATTERN_GAP).append('+');
+            }
+            for (char ch : words.get(i).toCharArray()) {
+                out.append(ch >= 'a' && ch <= 'z' ? "[" + ch + Character.toUpperCase(ch) + "]" : String.valueOf(ch));
+            }
+        }
+        return out.append("(?:$|").append(PATTERN_GAP).append(')').toString();
+    }
+
+    /**
+     * A pattern that finds {@code words} in order in one value, without
+     * regard to case, with nothing but characters that are no letter or digit
+     * between them: for a phrase with a word the standard analyzer and
+     * {@link #phraseInValuePattern} may split otherwise, such as {@code café},
+     * or a Chinese or Japanese letter, which is a word of its own with no
+     * space around it. It finds every value that holds the phrase, as it
+     * reads no word's edges; so a document the engine matches across two
+     * values is also kept when one value holds the words inside longer ones
+     * ({@code xcafé crème}), which is rare.
+     */
+    static String phraseLooselyInValuePattern(List<String> words) {
+        StringBuilder out = new StringBuilder("(?i)");
+        for (int i = 0; i < words.size(); i++) {
+            if (i > 0) {
+                out.append("[^\\p{L}\\p{N}]*");
+            }
+            words.get(i).codePoints().forEach(cp -> out.append(cp < 0x80 && Character.isLetterOrDigit(cp) ? Character.toString(cp) : classChar(cp)));
+        }
+        return out.toString();
+    }
+
+    /**
+     * Where a token whose last character is of class {@code end} ends: at the
+     * end of the text; before a character no word holds that is no format
+     * control and no joiner of its kind; or before such a joiner that has
+     * no character of the token's kind after it (a letter after a letter
+     * joiner, a digit after a digit joiner), which UAX #29 would keep in the
+     * token. Where the two may differ the token reads as going on, so the
+     * table misses a match rather than adds one.
+     */
+    private static String tokenEnd(int end) {
+        String joiners = classChars(joiners(end, end));
+        if (joiners.isEmpty()) {
+            return "(?:$|[^\\w" + FORMAT + "])";
+        }
+        String kind = end == LETTER ? "\\p{L}\\p{M}" : "\\p{Nd}";
+        return "(?:$|[^\\w" + FORMAT + joiners + "]|[" + joiners + "](?:$|[^" + kind + FORMAT + "]))";
+    }
+
+    /** {@link #textClause}, as the text index alone reads it: over all of a document's values as one run of words. */
+    private String textClauseOverValues(String column, String query, String mode, boolean positive) {
         // A clause in filter context scores nothing: it may still be the
         // principal the rows are read through, unranked, unless another text
         // clause scores the hits.
@@ -4291,8 +4433,12 @@ final class InfinoQueryTranslator {
         List<String> named = namedFields(fields, defaultField);
         boolean was = lenient;
         ZoneId wasZone = wordZone;
+        ZoneId wasFieldZone = fieldZone;
+        fieldZone = zone;
         QueryAnalysis wasAnalysis = queryAnalysis;
+        String wasKind = queryKind;
         queryAnalysis = analysis;
+        queryKind = simple ? SIMPLE_QUERY_STRING : QUERY_STRING;
         lenient = lenient(asked, named, !simple && IndexSettings.QUERY_STRING_LENIENT_SETTING.get(indexSettings()));
         // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
         wordZone = defaultField != null && !org.opensearch.common.regex.Regex.isSimpleMatchPattern(defaultField) ? zone : null;
@@ -4301,7 +4447,9 @@ final class InfinoQueryTranslator {
         } finally {
             lenient = was;
             wordZone = wasZone;
+            fieldZone = wasFieldZone;
             queryAnalysis = wasAnalysis;
+            queryKind = wasKind;
         }
     }
 
@@ -4733,9 +4881,7 @@ final class InfinoQueryTranslator {
         Column t = c.element();
         if (readable(t, value)) {
             if (t.isTimestamp()) {
-                String from = dateLiteral(value, t.dateFormat(), false, zone);
-                String to = dateLiteral(value, t.dateFormat(), true, zone);
-                return anyValue(c, v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")");
+                return anyValue(c, dateTerm(t, value, zone));
             }
             return equality(field, value);
         }
@@ -4975,11 +5121,12 @@ final class InfinoQueryTranslator {
         }
         String count = atLeast(optional, required);
         // A composed engine query reads the text columns alone: beside another column it would drop that column's matches.
-        String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
+        String engine = !valueTargets(targets, query) && !phraseAmongValues(b, targets) && composable(b, targets, op) ? engineQuery(b) : null;
         if (engine != null) {
             String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             return ranked == null ? null : "(" + ranked + " AND " + count + ")";
         }
+        notePhraseScoring(b, targets, positive, query, op);
         noteSplitScoring(b, targets, positive, query, op);
         List<String> and = new ArrayList<>();
         for (Node m : b.must()) {
@@ -5090,10 +5237,11 @@ final class InfinoQueryTranslator {
         if (n instanceof Bool b) {
             // A composed engine query reads the text columns alone; beside another
             // column each clause is its own predicate, which reaches that column too.
-            String engine = !valueTargets(targets, query) && composable(b, targets, op) ? engineQuery(b) : null;
+            String engine = !valueTargets(targets, query) && !phraseAmongValues(b, targets) && composable(b, targets, op) ? engineQuery(b) : null;
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
+            notePhraseScoring(b, targets, positive, query, op);
             noteSplitScoring(b, targets, positive, query, op);
             // Optional clauses alone that are each one plain word on the same
             // text column (`message:a b c` over a single text column) are that
@@ -5228,6 +5376,10 @@ final class InfinoQueryTranslator {
             if (r.to() != null) {
                 rb.to(r.to(), r.includeTo());
             }
+            if (fieldZone != null && c.element().isTimestamp()) {
+                // As stock: a range on a date field is read in the query string's time_zone, as its day word is.
+                rb.timeZone(fieldZone.getId());
+            }
             return range(rb);
         }
         return null;
@@ -5314,12 +5466,57 @@ final class InfinoQueryTranslator {
         }
         String word = !valueTargets(targets, query) && engineQuery(b) != null ? splitWord(b, targets, op) : null;
         if (word != null) {
-            splitScored = "[infino] query_string ["
+            splitScored = "[infino] " + queryKind + " ["
                 + query
                 + "] read by its score is not served: its word ["
                 + word
                 + "] is several tokens on a pattern field, so the table matches its clauses one by one and cannot score them as stock sums them;"
                 + " a request sorted by a field is served";
+        }
+    }
+
+    /**
+     * Whether clause list {@code b} holds a phrase of two words or more and a
+     * text column among {@code targets} keeps a list column, where some
+     * documents give the field several values ({@link #phraseInOneValue}).
+     * One engine query of the clauses would read the phrase across those
+     * values, where stock's never matches across two, and its rows are not
+     * the phrase's own to hold within one value; so each clause is read as its
+     * own predicate, the phrase held within one value as it is alone.
+     */
+    private boolean phraseAmongValues(Bool b, List<String> targets) {
+        for (String f : targets) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || !c.fts() || listOf(cols, c) == null || InfinoNative.noValueGap(table, fieldOf(c.name()))) {
+                continue;
+            }
+            for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
+                for (Node n : group) {
+                    if (n instanceof Term t && t.quoted() && t.field() == null
+                        && (pattern(c) ? InfinoPatternAnalyzer.tokens(t.text()) : standardWords(t.text())).size() > 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Notes, in {@link #splitScored}, a scoring clause list {@code b} that a
+     * phrase on a field of several values ({@link #phraseAmongValues}) kept
+     * from being one engine query, when its clauses no longer score as stock
+     * sums them (see {@link #noteSplitScoring}).
+     */
+    private void notePhraseScoring(Bool b, List<String> targets, boolean positive, String query, Operator op) {
+        if (!positive || filtering > 0 || splitScored != null || (b.should().isEmpty() && (op == Operator.AND || b.must().size() < 2))) {
+            return;
+        }
+        if (!valueTargets(targets, query) && engineQuery(b) != null && phraseAmongValues(b, targets)) {
+            splitScored = "[infino] " + queryKind + " ["
+                + query
+                + "] read by its score is not served: it holds a phrase among other clauses on a field some documents give several values,"
+                + " so the table matches its clauses one by one and cannot score them as stock sums them; a request sorted by a field is served";
         }
     }
 
@@ -5518,7 +5715,7 @@ final class InfinoQueryTranslator {
             return last;
         }
         if (positive && filtering == 0 && splitScored == null) {
-            splitScored = "[infino] query_string ["
+            splitScored = "[infino] " + queryKind + " ["
                 + query
                 + "] read by its score is not served: with analyze_wildcard its prefix ["
                 + pattern
@@ -5805,6 +6002,11 @@ final class InfinoQueryTranslator {
         if (!a.quoted() && (a.text().indexOf('*') >= 0 || a.text().indexOf('?') >= 0)) {
             return like(c, wildcardToLike(a.text()));
         }
+        if (!a.quoted() && fieldZone != null && c.element().isTimestamp()) {
+            // A word on the date field the string names is read in the query's time zone.
+            Function<String, String> span = dateTerm(c.element(), a.text(), fieldZone);
+            return span == null ? null : anyValue(c, span);
+        }
         return equality(a.field(), a.text());
     }
 
@@ -5841,8 +6043,38 @@ final class InfinoQueryTranslator {
             String lit = ipLiteral(value);
             return lit == null ? NONE : anyValue(c, v -> v + " = " + lit);
         }
+        if (c.element().isTimestamp()) {
+            Function<String, String> span = dateTerm(c.element(), value, null);
+            return span == null ? null : anyValue(c, span);
+        }
         String lit = scalar(c.element(), value, false);
         return lit == null ? null : anyValue(c, v -> v + " = " + lit);
+    }
+
+    /**
+     * The test a term on a date column puts to a value, as stock's date
+     * field reads a term: every instant from the value rounded down to the
+     * value rounded up, so a day ({@code 2026-10-24}) covers the whole day
+     * and an hour the whole hour, and a value given to the millisecond only
+     * that instant ({@code =}). Read in the column's format and in
+     * {@code zone} (UTC when null). Null when the value is no date there.
+     */
+    private Function<String, String> dateTerm(Column t, Object value, ZoneId zone) {
+        String from = dateLiteral(value, t.dateFormat(), false, zone);
+        String to = dateLiteral(value, t.dateFormat(), true, zone);
+        if (from == null || to == null) {
+            return null;
+        }
+        if (from.equals(to)) {
+            return v -> v + " = " + from;
+        }
+        return v -> "(" + v + " >= " + from + " AND " + v + " <= " + to + ")";
+    }
+
+    /** Whether {@code value} names one instant of a date column, so a term on it is an equality; a value no date is one too, and fails as one. */
+    private boolean instantTerm(Column t, Object value) {
+        String from = dateLiteral(value, t.dateFormat(), false, null);
+        return from == null || from.equals(dateLiteral(value, t.dateFormat(), true, null));
     }
 
     private String inList(String field, List<Object> values) {
@@ -5902,6 +6134,19 @@ final class InfinoQueryTranslator {
                 }
                 return "(" + String.join(" OR ", any) + ")";
             });
+        }
+        if (c.element().isTimestamp() && values.stream().anyMatch(v -> !instantTerm(c.element(), v))) {
+            // A value that names more than one instant (a day) is a range of
+            // its own, as each of a terms query's values is a term query.
+            List<Function<String, String>> spans = new ArrayList<>();
+            for (Object v : values) {
+                Function<String, String> span = dateTerm(c.element(), v, null);
+                if (span == null) {
+                    return null;
+                }
+                spans.add(span);
+            }
+            return anyValue(c, x -> "(" + String.join(" OR ", spans.stream().map(s -> s.apply(x)).distinct().toList()) + ")");
         }
         List<String> lits = new ArrayList<>();
         for (Object v : values) {
