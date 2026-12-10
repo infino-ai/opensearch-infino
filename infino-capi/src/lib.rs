@@ -129,6 +129,18 @@ const SCORE: &str = "score";
 /// [`OWN_COLUMN_PREFIX`] and the field's name: no mapping can name a field so.
 const RESERVED: [&str; 6] = [OSID, SOURCE, SEQ, VER, IGNORED, SCORE];
 const OWN_COLUMN_PREFIX: &str = ".";
+
+/// Whether a document's field named `name` goes to a column of its own
+/// ([`RESERVED`]) in a table that `holds_score` or not: a column named
+/// [`SCORE`], which only a table written before that name was reserved
+/// holds, and which holds the documents' field of that name. Such a table
+/// keeps the field there, so its rows written before and after read as one
+/// field; a second column would leave the older rows out of every query on
+/// it. Its searches keep the clash the name was reserved for, until the
+/// index is reindexed.
+fn takes_own_column(name: &str, holds_score: bool) -> bool {
+    RESERVED.contains(&name) && !(holds_score && name == SCORE)
+}
 /// Where a table's mapping declares, as `properties` declares fields, the
 /// columns the plugin's engine writes beside a document's fields in default
 /// mode ([`ROUTING`], [`OP`], [`GEN`]). Like [`RESERVED`], they hold no
@@ -814,7 +826,7 @@ impl Bridge {
         if let Some(columns) = kept.filter(|c| c.is_of(schema)) {
             return columns;
         }
-        let columns = Arc::new(Columns::of(schema));
+        let columns = Arc::new(Columns::indexed(schema, || self.table_schema(name)));
         if let Ok(mut all) = self.columns.write() {
             all.insert(name.to_string(), Arc::clone(&columns));
         }
@@ -2957,6 +2969,9 @@ struct Columns {
     /// Every dot prefix of a column's name, built the first time a path is
     /// looked for beneath the columns ([`Columns::holds_under`]).
     under: OnceLock<HashSet<String>>,
+    /// The columns the engine indexes as vectors ([`Columns::indexed`]),
+    /// which it holds no row without ([`missing_vector`]).
+    vectors: Vec<String>,
 }
 
 impl Columns {
@@ -2971,7 +2986,38 @@ impl Columns {
             schema: schema.clone(),
             at,
             under: OnceLock::new(),
+            vectors: Vec::new(),
         }
+    }
+
+    /// [`Columns::of`], knowing which columns the engine indexes as vectors:
+    /// those `read` gives a vector index. Only a vector declared when the
+    /// table is created is indexed; one a mapping adds later is a plain
+    /// column, which holds a null like any other. `read` runs only when the
+    /// table holds a vector column at all. A table whose indexes cannot be
+    /// read counts every vector column as indexed, so no document the
+    /// engine would refuse after its write was acknowledged gets through.
+    fn indexed<E>(schema: &Schema, read: impl FnOnce() -> Result<TableSchema, E>) -> Self {
+        let mut columns = Self::of(schema);
+        let is_vector = |dt: &DataType| matches!(dt, DataType::FixedSizeList(..));
+        if !schema.fields().iter().any(|f| is_vector(f.data_type())) {
+            return columns;
+        }
+        columns.vectors = match read() {
+            Ok(table) => table
+                .fields()
+                .iter()
+                .filter(|c| matches!(c.index, Some(ColumnIndex::Vector { .. })))
+                .map(|c| c.name.clone())
+                .collect(),
+            Err(_) => schema
+                .fields()
+                .iter()
+                .filter(|f| is_vector(f.data_type()))
+                .map(|f| f.name().clone())
+                .collect(),
+        };
+        columns
     }
 
     /// Whether these are the columns of `schema` ([`Bridge::columns`]).
@@ -3044,9 +3090,14 @@ fn declare_table(
     // The text fields the `pattern` analyzer indexes, by their columns.
     let listed = pattern_fields(mapping);
     let mut pattern: HashSet<String> = HashSet::new();
+    let conn = &bridge.conn;
+    let opened = conn.open_table(name);
+    let holds_score = opened
+        .as_ref()
+        .is_ok_and(|table| table.schema().field_with_name(SCORE).is_ok());
     for f in &mut mapped {
         let in_pattern = f.fts && listed.contains(&f.path);
-        if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
+        if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
         if in_pattern {
@@ -3062,7 +3113,6 @@ fn declare_table(
             fields.join(", ")
         ));
     }
-    let conn = &bridge.conn;
     if !check_only {
         bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
@@ -3074,7 +3124,7 @@ fn declare_table(
         // The cached handle, if any, predates whatever this changes.
         bridge.forget(name);
     }
-    match conn.open_table(name) {
+    match opened {
         Ok(table) => {
             let schema = table.schema();
             let table_schema = conn.schema(name).map_err(|e| e.to_string())?;
@@ -3236,10 +3286,12 @@ fn declare_table(
                 }
                 // A range field's two ends are columns only the plugin makes:
                 // over another's table, the field is kept in `_source` only.
+                // Named as the mapping names them, not by the column a
+                // field named like a reserved one would have.
                 let missing: Vec<&str> = mapped
                     .iter()
                     .filter(|f| !f.range_end && schema.field_with_name(&f.path).is_err())
-                    .map(|f| f.path.as_str())
+                    .map(|f| f.path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(&f.path))
                     .collect();
                 if !missing.is_empty() {
                     return Err(format!(
@@ -4611,8 +4663,10 @@ fn conform_doc(
     }
     // A field named like a reserved column goes to its own column once the
     // mapping declares it, and never to the reserved one.
+    let holds_score = columns.has(SCORE);
     for reserved in RESERVED
         .into_iter()
+        .filter(|r| takes_own_column(r, holds_score))
         .chain(engine.iter().map(String::as_str))
     {
         if let Some(value) = flat.remove(reserved) {
@@ -4633,7 +4687,7 @@ fn conform_doc(
         .keys()
         .filter(|path| {
             path.split_once('.').is_some_and(|(head, _)| {
-                RESERVED.contains(&head) || engine.iter().any(|e| e == head)
+                takes_own_column(head, holds_score) || engine.iter().any(|e| e == head)
             }) && !columns.has(path)
         })
         .cloned()
@@ -4801,16 +4855,17 @@ fn conform_doc(
     Ok(flat)
 }
 
-/// The first vector column `row` gives no vector, if any. The engine holds
-/// no row without one: it refuses the whole commit, so in default mode the
-/// document would be lost after OpenSearch acknowledged it.
+/// The first column the engine indexes as a vector that `row` gives no
+/// vector, if any. The engine holds no row without one: it refuses the
+/// whole commit, so in default mode the document would be lost after
+/// OpenSearch acknowledged it. A vector column added after the table was
+/// created has no index, and holds a null as any column does
+/// ([`Columns::indexed`]).
 fn missing_vector<'a>(row: &Map<String, Value>, columns: &'a Columns) -> Option<&'a str> {
     columns
-        .schema
-        .fields()
+        .vectors
         .iter()
-        .filter(|f| matches!(f.data_type(), DataType::FixedSizeList(..)))
-        .map(|f| f.name().as_str())
+        .map(String::as_str)
         .find(|name| row.get(*name).map_or(true, Value::is_null))
 }
 
@@ -6017,7 +6072,7 @@ pub unsafe extern "C" fn infino_index_batch(
         let indexed = conn.indexed(name);
         let engine = conn.engine_columns(name);
         let stamp = conn.stamp(name);
-        let columns = Columns::of(&schema);
+        let columns = Columns::indexed(&schema, || conn.table_schema(name));
 
         let mut failed: Vec<Value> = Vec::new();
         let mut rows: Vec<(usize, Map<String, Value>)> = Vec::with_capacity(n);
@@ -6260,7 +6315,7 @@ unsafe fn prepare(
                 if matches!(item.data_type(), DataType::Utf8 | DataType::LargeUtf8))
         });
 
-    let columns = Columns::of(&schema);
+    let columns = Columns::indexed(&schema, || Ok::<_, InfinoError>(table_schema.clone()));
 
     // Each row's id, source, routing value and ignored fields as borrowed
     // slices of the buffer, with its stamp and operation.
@@ -12392,6 +12447,113 @@ mod tests {
         assert_eq!(out["failed"][0]["permanent"], true, "{out}");
         let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
         assert_eq!(rows, json!([{"osid":"a"}]), "{rows}");
+        close(h);
+    }
+
+    /// A vector field a mapping adds after the table was made is a plain
+    /// column: the engine indexes only a vector declared at creation, and
+    /// holds a null in any other. A document without a value there is
+    /// written, as the engine and stock take it. Before, every such document
+    /// was refused, a new one and one written before the field alike.
+    #[test]
+    fn a_vector_added_after_creation_holds_documents_without_one() {
+        let h = open_storage();
+        let out = ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#);
+        assert!(out.contains("\"created\":true"), "{out}");
+        let out = index(h, &[("a", r#"{"tag":"x"}"#), ("b", r#"{"tag":"y"}"#)]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let out = ensure(h, VECTOR_MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        let cols = columns(h);
+        let emb = cols
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|col| col["name"] == "emb")
+            .cloned()
+            .unwrap_or_else(|| panic!("{cols}"));
+        assert_eq!(emb["vector"], false, "{cols}");
+        for without in [r#"{"tag":"z"}"#, r#"{"emb":null,"tag":"z"}"#] {
+            assert_eq!(check(h, without), "", "{without}");
+        }
+        let with = format!(r#"{{"emb":{A_VECTOR},"tag":"w"}}"#);
+        let out = index(h, &[("c", r#"{"tag":"x"}"#), ("d", &with)]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
+        assert_eq!(
+            rows,
+            json!([{"osid":"a"},{"osid":"b"},{"osid":"c"},{"osid":"d"}]),
+            "{rows}"
+        );
+        close(h);
+    }
+
+    /// A table made before `score` was reserved holds the documents' field
+    /// of that name in a column named `score`. Declared again, it keeps the
+    /// field there, so a query on the field finds the rows written before
+    /// and after. Before, a second column was added and new rows went there,
+    /// so every query on the field left out the older rows.
+    #[test]
+    fn a_table_holding_score_from_before_keeps_the_field_there() {
+        const MAPPING: &str = r#"{"properties":{"score":{"type":"float"}}}"#;
+        let h = open_storage();
+        let bridge = bridge_ref(h).unwrap();
+        // The table as a build before the name was reserved made it.
+        let mut fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+            Field::new(VER, DataType::Int64, true),
+        ];
+        let mapping: Value = serde_json::from_str(MAPPING).unwrap();
+        fields.extend(
+            mapped_fields(&mapping)
+                .into_iter()
+                .map(|f| Field::new(&f.path, f.data_type, true)),
+        );
+        bridge
+            .conn
+            .create_table(
+                "logs",
+                Arc::new(Schema::new(fields)),
+                IndexSpec::new().fts(FtsField::new(OSID.to_string())),
+            )
+            .unwrap();
+        bridge
+            .conn
+            .open_table("logs")
+            .unwrap()
+            .append_rows(&[json!({ OSID: "old", SOURCE: r#"{"score":0.5}"#, SCORE: 0.5 })], None)
+            .unwrap();
+        let out = ensure(h, MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        let own = format!("{OWN_COLUMN_PREFIX}{SCORE}");
+        assert!(!column_names(h).contains(&own), "{:?}", column_names(h));
+        assert_eq!(check(h, r#"{"score":0.75}"#), "");
+        let out = index(h, &[("new", r#"{"score":0.75}"#)]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs WHERE score > 0.25 ORDER BY osid");
+        assert_eq!(rows, json!([{"osid":"new"},{"osid":"old"}]), "{rows}");
+        close(h);
+    }
+
+    /// An attached index whose mapping names a field its table has no column
+    /// for is refused naming the field as the mapping does: a field named
+    /// like a reserved column too, not by the column of its own it would
+    /// have in a table of the plugin's.
+    #[test]
+    fn an_attached_index_names_a_missing_field_as_mapped() {
+        let h = open_logs();
+        let bridge = bridge_ref(h).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("title", DataType::LargeUtf8, false)]));
+        let spec = IndexSpec::new().fts(FtsField::new("title".to_string()));
+        bridge.conn.create_table("plain", schema, spec).unwrap();
+        let out = attach_plain(
+            h,
+            r#"{"properties":{"title":{"type":"text"},"score":{"type":"float"}}}"#,
+        );
+        assert!(out.contains("[score]"), "{out}");
+        assert!(!out.contains(".score"), "{out}");
         close(h);
     }
 
