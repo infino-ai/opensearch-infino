@@ -5736,6 +5736,56 @@ final class InfinoQueryTranslator {
     }
 
     /**
+     * The characters the standard analyzer keeps inside a word when they
+     * stand between two letters ({@code example.com}, {@code it's},
+     * {@code baz:qux}), and those it keeps between two digits
+     * ({@code 1,000.5}). Anywhere else they split the text, as every other
+     * character that is not a word character does.
+     */
+    private static final String MID_LETTER = ".'’:";
+    private static final String MID_NUMBER = ".'’,;";
+
+    /*
+     * The word bounds below read a text column's value lowercased, case and
+     * all: the index's terms are lowercase, and an expression that ignores
+     * case, or names a Unicode class such as \w, takes the engine longer to
+     * build than to run on a batch of rows. So they name ASCII characters
+     * only, reading any other character as one a word may hold, and a \b
+     * beside each bound tells a letter past ASCII from punctuation.
+     */
+    /** All the joining characters, as the inside of a character class. */
+    private static final String MIDS = ".'\\x{2019}:,;";
+    /** A word's own characters: ASCII letters (lowercased) and digits, {@code _}, and any character past ASCII. */
+    private static final String WORD_CHARS = "0-9a-z_\\x{80}-\\x{10FFFF}";
+    /** A character a word of a text column may hold: one of {@link #WORD_CHARS}, or one of {@link #MIDS}. */
+    private static final String TEXT_WORD = "[" + WORD_CHARS + MIDS + "]";
+    /** A letter: lowercased ASCII, or any character past ASCII. */
+    private static final String TEXT_LETTER = "a-z\\x{80}-\\x{10FFFF}";
+
+    /**
+     * Where a word of a text column starts, read off the lowercased text
+     * before it, by the word's first character: a letter, a digit, another
+     * word character ({@code _}), or one not known (a wildcard or a regexp).
+     * A character that joins letters ({@code .}) or digits ({@code ,})
+     * starts the word after it unless the character before it is of the same
+     * kind. Each is followed by {@code \b}, so the word's first character is
+     * a word character and the one before it is not.
+     */
+    private static final String START_LETTER = "(?:^|[^0-9a-z_.'\\x{2019}:]|(?:^|[^" + TEXT_LETTER + "])[.'\\x{2019}:])";
+    private static final String START_DIGIT = "(?:^|[^0-9a-z_.'\\x{2019},;]|(?:^|[^0-9])[.'\\x{2019},;])";
+    private static final String START_OTHER = "(?:^|[^0-9a-z_])";
+    private static final String START_ANY = "(?:^|[^0-9a-z_" + MIDS + "]|(?:^|[^" + WORD_CHARS + "])[" + MIDS + "])";
+    /** Where a word of a text column ends, read off the text after it, by the word's last character, as {@link #START_LETTER} reads its start; each follows a {@code \b}. */
+    private static final String END_LETTER = "(?:$|[^0-9a-z_.'\\x{2019}:]|[.'\\x{2019}:](?:$|[^" + TEXT_LETTER + "]))";
+    private static final String END_DIGIT = "(?:$|[^0-9a-z_.'\\x{2019},;]|[.'\\x{2019},;](?:$|[^0-9]))";
+    private static final String END_OTHER = "(?:$|[^0-9a-z_])";
+    private static final String END_ANY = "(?:$|[^0-9a-z_" + MIDS + "]|[" + MIDS + "](?:$|[^" + WORD_CHARS + "]))";
+
+    /** A wildcard's {@code *} and {@code ?}, among its literal characters (code points, never negative). */
+    private static final int ANY_RUN = -1;
+    private static final int ANY_ONE = -2;
+
+    /**
      * A prefix or wildcard query on a text column, whose {@code value} stock
      * does not analyze: it is matched as written against the indexed terms,
      * which the analyzer has lowercased. A letter that lowercasing changes is
@@ -5751,57 +5801,21 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * The characters the standard analyzer keeps inside a word when they
-     * stand between two letters ({@code example.com}, {@code it's},
-     * {@code baz:qux}), and those it keeps between two digits
-     * ({@code 1,000.5}). Anywhere else they split the text, as every other
-     * character that is not a word character does.
-     */
-    private static final String MID_LETTER = ".'\u2019:";
-    private static final String MID_NUMBER = ".'\u2019,;";
-    /** All of those, as the inside of a regex character class. */
-    private static final String MIDS = ".'\\x{2019}:,;";
-    /** A character a word of a text column may hold: a word character, or one of {@link #MIDS}. */
-    private static final String TEXT_WORD = "[\\w" + MIDS + "]";
-
-    /**
-     * Where a word of a text column starts, read off the text before it, by
-     * the word's first character: a letter, a digit, another word character
-     * ({@code _}), or one not known (a wildcard or a regexp). A character
-     * that joins letters ({@code .}) or digits ({@code ,}) starts the word
-     * after it unless the character before it is of the same kind. Each is
-     * followed by {@code \b}, so the word's first character is a word
-     * character.
-     */
-    private static final String START_LETTER = "(?:^|[^\\w.'\\x{2019}:]|(?:^|[^\\p{Alphabetic}])[.'\\x{2019}:])";
-    private static final String START_DIGIT = "(?:^|[^\\w.'\\x{2019},;]|(?:^|\\D)[.'\\x{2019},;])";
-    private static final String START_OTHER = "(?:^|\\W)";
-    private static final String START_ANY = "(?:^|[^\\w" + MIDS + "]|(?:^|\\W)[" + MIDS + "])";
-    /** Where a word of a text column ends, read off the text after it, by the word's last character, as {@link #START_LETTER} reads its start. */
-    private static final String END_LETTER = "(?:$|[^\\w.'\\x{2019}:]|[.'\\x{2019}:](?:$|[^\\p{Alphabetic}]))";
-    private static final String END_DIGIT = "(?:$|[^\\w.'\\x{2019},;]|[.'\\x{2019},;](?:$|\\D))";
-    private static final String END_OTHER = "(?:$|\\W)";
-    private static final String END_ANY = "(?:$|[^\\w" + MIDS + "]|[" + MIDS + "](?:$|\\W))";
-
-    /** A wildcard's {@code *} and {@code ?}, among its literal characters (code points, never negative). */
-    private static final int ANY_RUN = -1;
-    private static final int ANY_ONE = -2;
-
-    /**
      * A wildcard on a text column ({@code *} any run within a word,
      * {@code ?} one character of it, a backslash escaping the character after
-     * it when {@code escapes}): the rows where one word of the value matches
-     * it whole, as stock matches it against each indexed term. The pattern
-     * is read on the text, bounded where the standard analyzer starts and
-     * ends a word ({@link #START_LETTER}, {@link #END_LETTER}), so it never
-     * runs over a character that splits two words: {@code web*3} is no match
-     * for {@code web-03}, and {@code com*} none for {@code example.com}, one
-     * word. A pattern ending in {@code *} is a prefix and needs no end. A
-     * literal character no word holds, or a {@code .} between a letter and a
-     * digit, matches nothing. Next to a wildcard, a {@code .} or {@code ,} is
-     * taken to join the word, which reads {@code a*.b} on {@code a1.b} more
-     * widely than stock does; letters outside ASCII are read as letters, so
-     * Chinese text, whose every character is a word, is read more narrowly.
+     * it when {@code escapes}), without regard to case: the rows where one
+     * word of the value matches it whole, as stock matches it against each
+     * indexed term. The pattern is read on the lowercased text, bounded where
+     * the standard analyzer starts and ends a word ({@link #START_LETTER},
+     * {@link #END_LETTER}), so it never runs over a character that splits two
+     * words: {@code web*3} is no match for {@code web-03}, and {@code com*}
+     * none for {@code example.com}, one word. A pattern ending in {@code *}
+     * is a prefix and needs no end. A literal character no word holds, or a
+     * {@code .} between a letter and a digit, matches nothing. Next to a
+     * wildcard, a {@code .} or {@code ,} is taken to join the word, which
+     * reads {@code a*.b} on {@code a1.b} more widely than stock does, and
+     * every character past ASCII is read as a letter, so Chinese text, whose
+     * every character is a word, is read more narrowly ({@link #textWords}).
      */
     private static String textWordPattern(Column c, String wildcard, boolean escapes) {
         List<Integer> parts = new ArrayList<>();
@@ -5811,9 +5825,9 @@ final class InfinoQueryTranslator {
             if (escapes && cp == '\\' && i < wildcard.length()) {
                 cp = wildcard.codePointAt(i);
                 i += Character.charCount(cp);
-                parts.add(cp);
+                parts.add(Character.toLowerCase(cp));
             } else {
-                parts.add(cp == '*' ? ANY_RUN : cp == '?' ? ANY_ONE : cp);
+                parts.add(cp == '*' ? ANY_RUN : cp == '?' ? ANY_ONE : Character.toLowerCase(cp));
             }
         }
         boolean open = !parts.isEmpty() && parts.get(parts.size() - 1) == ANY_RUN;
@@ -5822,15 +5836,18 @@ final class InfinoQueryTranslator {
         }
         if (parts.isEmpty()) {
             // Any word at all; an empty wildcard matches none, as no term is empty.
-            return open ? textWordMatch(c, START_ANY + "\\b", true) : NONE;
+            return open ? textWords(c, START_ANY + "\\b", null) : NONE;
         }
         StringBuilder body = new StringBuilder();
+        StringBuilder loose = new StringBuilder();
         for (int k = 0; k < parts.size(); k++) {
             int p = parts.get(k);
             if (p == ANY_RUN) {
                 body.append(TEXT_WORD).append('*');
+                loose.append(".*");
             } else if (p == ANY_ONE) {
                 body.append(TEXT_WORD);
+                loose.append('.');
             } else if (mid(p)) {
                 int left = k > 0 ? parts.get(k - 1) : 0;
                 int right = k + 1 < parts.size() ? parts.get(k + 1) : open ? ANY_RUN : 0;
@@ -5838,41 +5855,57 @@ final class InfinoQueryTranslator {
                     return NONE;
                 }
                 body.append(classChar(p));
+                loose.append(classChar(p));
                 if (k + 1 == parts.size()) {
                     // A prefix ending in a joining character: the word goes on past it.
-                    body.append(Character.isDigit(left) ? "\\d" : Character.isAlphabetic(left) ? "\\p{Alphabetic}" : "\\w");
+                    body.append(Character.isDigit(left) ? "[0-9]" : Character.isAlphabetic(left) ? "[" + TEXT_LETTER + "]" : "[" + WORD_CHARS + "]");
                 }
             } else if (textWordChar(p)) {
-                body.append(p < 0x80 && (Character.isLetterOrDigit(p) || p == '_') ? String.valueOf((char) p) : classChar(p));
+                String ch = p < 0x80 && (Character.isLetterOrDigit(p) || p == '_') ? String.valueOf((char) p) : classChar(p);
+                body.append(ch);
+                loose.append(ch);
             } else {
                 return NONE;
             }
         }
-        String start = wordStart(parts.get(0));
-        String end = open ? "" : "\\b" + wordEnd(parts.get(parts.size() - 1));
-        String exact = textWordMatch(c, start + "\\b" + body + end, true);
-        return parts.get(0) < 0 ? exact : "(" + textWordMatch(c, "\\b" + body + (open ? "" : "\\b"), true) + " AND " + exact + ")";
+        String exact = wordStart(parts.get(0)) + "\\b" + body + (open ? "" : "\\b" + wordEnd(parts.get(parts.size() - 1)));
+        return textWords(c, exact, parts.get(0) < 0 ? null : "\\b" + loose + (open ? "" : "\\b"));
     }
 
     /**
      * A regexp on a text column: the rows where one word of the value
      * matches the whole expression, as stock matches it against each term.
      * The expression reads word characters only ({@link #tokenRegex}), bounded
-     * where the standard analyzer starts and ends a word. The terms are
-     * lowercase, and stock reads the expression as written unless
-     * {@code caseInsensitive}: an expression with an upper-case character
-     * then reads the lowercased text, case and all.
+     * where the standard analyzer starts and ends a word, on the lowercased
+     * text. Stock reads the expression as written against the lowercase
+     * terms, so an upper-case letter in it matches nothing, unless
+     * {@code caseInsensitive}, which lowercases its letters (not the one
+     * after a backslash, so {@code \W} keeps its meaning).
      */
     private static String textWordRegexp(Column c, String regex, boolean caseInsensitive) {
-        String words = "\\b(?:" + tokenRegex(regex, TEXT_CHARS) + ")\\b";
-        int first = regexEdge(regex, true);
-        String bounded = wordStart(first) + words + wordEnd(regexEdge(regex, false));
-        boolean keepsCase = !caseInsensitive && regex.codePoints().anyMatch(cp -> Character.toLowerCase(cp) != cp);
-        if (keepsCase) {
-            return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(bounded) + ")";
+        String read = caseInsensitive ? lowerLetters(regex) : regex;
+        String words = "\\b(?:" + tokenRegex(read, TEXT_CHARS) + ")\\b";
+        int first = regexEdge(read, true);
+        String exact = wordStart(first) + words + wordEnd(regexEdge(read, false));
+        boolean plain = read.codePoints().allMatch(cp -> Character.toLowerCase(cp) == cp);
+        return textWords(c, exact, first >= 0 && plain ? "\\b(?:" + read + ")\\b" : null);
+    }
+
+    /** {@code regex} with each letter lowercased, but for the character after a backslash, which names an escape. */
+    private static String lowerLetters(String regex) {
+        StringBuilder out = new StringBuilder(regex.length());
+        for (int i = 0; i < regex.length();) {
+            int cp = regex.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == '\\' && i < regex.length()) {
+                int escaped = regex.codePointAt(i);
+                i += Character.charCount(escaped);
+                out.appendCodePoint(cp).appendCodePoint(escaped);
+            } else {
+                out.appendCodePoint(Character.toLowerCase(cp));
+            }
         }
-        String exact = textWordMatch(c, bounded, true);
-        return first < 0 ? exact : "(" + textWordMatch(c, words, true) + " AND " + exact + ")";
+        return out.toString();
     }
 
     /**
@@ -5902,21 +5935,20 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * The rows where a text column's value holds a match of {@code regex},
-     * without regard to case when {@code caseless}.
+     * The rows where a text column's lowercased value holds a match of
+     * {@code exact}, read case and all.
      *
-     * <p>A pattern that starts with a letter or digit is written as two such
-     * matches under AND: the pattern bounded by {@code \b} alone first, then
-     * with the word's start read off the text before it. Without regard to
-     * case the engine finds a pattern quickly only when it starts with its
-     * literal text, as the first one does, while the second one, which
-     * starts with what may come before the word, is read character by
-     * character; the engine reads the second one only on the rows the first
-     * one keeps, when they are few. Every row the second one keeps the first
-     * one keeps too, so the two together match what the second one matches.
+     * <p>With {@code loose}, a looser pattern that every row {@code exact}
+     * keeps matches too, the two are under AND, {@code loose} first, read on
+     * the value as it is without regard to case. It starts with the pattern's
+     * own text, which the engine finds quickly, where {@code exact} starts
+     * with what comes before the word and is read character by character;
+     * the engine reads {@code exact} only on the rows {@code loose} keeps,
+     * when they are few.
      */
-    private static String textWordMatch(Column c, String regex, boolean caseless) {
-        return "regexp_like(" + quoteIdent(c.name()) + ", " + literal(regex) + (caseless ? ", 'i'" : "") + ")";
+    private static String textWords(Column c, String exact, String loose) {
+        String strict = "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(exact) + ")";
+        return loose == null ? strict : "(regexp_like(" + quoteIdent(c.name()) + ", " + literal(loose) + ", 'i') AND " + strict + ")";
     }
 
     /** Whether the standard analyzer keeps {@code ch} inside a word between two letters or two digits. */
