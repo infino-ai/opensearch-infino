@@ -2,7 +2,7 @@
 # map (or none maps), as Discover sends it: the index without the field
 # reads it as a field of that type with no values, so its rows sort as
 # missing and carry the type's stand-in, as on stock. On stock indices, in
-# proxy mode and in default mode: the same hits and sort values.
+# proxy mode and in shard mode: the same hits and sort values.
 
 ---
 setup:
@@ -34,13 +34,13 @@ setup:
       indices.create:
         index: su_def_a
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date } } }
   - do:
       indices.create:
         index: su_def_b
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, region: { type: keyword }, rank: { type: long } } }
   - do:
       bulk:
@@ -93,7 +93,7 @@ setup:
       indices.create:
         index: su_def_r
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, region: { type: integer_range } } }
   - do:
       bulk:
@@ -700,7 +700,7 @@ teardown:
       indices.create:
         index: su_def_o
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
   - do:
       bulk:

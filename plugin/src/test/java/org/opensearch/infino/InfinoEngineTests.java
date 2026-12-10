@@ -537,7 +537,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * nothing: each write keeps its base, and the commit counts as one with
      * no room, not as the hosted service's rate.
      */
-    public void testADefaultModeBudgetRefusalKeepsEachBaseAndIsNotTheRate() {
+    public void testAShardModeBudgetRefusalKeepsEachBaseAndIsNotTheRate() {
         String refused = "{\"error\":\"over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit\",\"status\":429,\"over_budget\":true}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
