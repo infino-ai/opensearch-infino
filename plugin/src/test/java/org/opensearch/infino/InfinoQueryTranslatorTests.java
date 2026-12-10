@@ -41,6 +41,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         return cols;
     }
 
+    /** Every counted clause is required: a plain AND, with no count. */
+    private static void assertAllOf(String where) {
+        assertTrue(where, where.contains(" AND ") && !where.contains("count(*)") && !where.contains("CASE"));
+    }
+
     private static Translation translate(org.opensearch.index.query.QueryBuilder qb) {
         return InfinoQueryTranslator.translate(qb, columns(), TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
     }
@@ -2014,24 +2019,73 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
+    public void testMatchMinimumShouldMatchCountsFromTheTokenIndex() {
+        // Each word's ids come from the token index and are counted per row: a text match inside a CASE would read
+        // and split every row's text, which on a large table takes seconds and the node's memory.
+        String match = translate(QueryBuilders.matchQuery("message", "alpha beta gamma").minimumShouldMatch("2")).where();
+        String multi = translate(QueryBuilders.multiMatchQuery("alpha beta gamma", "message").minimumShouldMatch("2")).where();
+        for (String where : List.of(match, multi)) {
+            assertTrue(where, where.contains("HAVING count(*) >= 2)"));
+            assertEquals(where, 3, where.split("token_match\\(", -1).length - 1);
+            assertFalse(where, where.contains("CASE"));
+        }
+    }
+
+    public void testMinimumShouldMatchOfEveryWordSearchesAsOperatorAnd() {
+        // Every word is operator AND to stock, hits and scores alike; the engine reads that in one search, where
+        // an OR search narrowed by an AND of text matches reads every hit, or every row.
+        List<Translation> all = List.of(
+            translate(QueryBuilders.matchQuery("message", "alpha beta").minimumShouldMatch("2")),
+            translate(QueryBuilders.matchQuery("message", "alpha beta").minimumShouldMatch("100%")),
+            translate(QueryBuilders.matchQuery("message", "alpha alpha beta").minimumShouldMatch("3")),
+            translate(QueryBuilders.multiMatchQuery("alpha beta", "message").minimumShouldMatch("2"))
+        );
+        Translation and = translate(QueryBuilders.matchQuery("message", "alpha beta").operator(Operator.AND));
+        assertEquals("and", and.principal().mode());
+        for (Translation t : all) {
+            assertEquals(t.toString(), "and", t.principal().mode());
+            assertEquals(t.toString(), and.where(), t.where());
+        }
+    }
+
+    public void testBoolMinimumShouldMatchCountsTextFromTheTokenIndex() {
+        BoolQueryBuilder b = QueryBuilders.boolQuery()
+            .should(QueryBuilders.matchQuery("message", "alpha"))
+            .should(QueryBuilders.matchQuery("message", "beta"))
+            .should(QueryBuilders.matchQuery("message", "gamma"));
+        // The count reads the token index, so an aggregation keeps it in a filter, where the engine plans its subquery.
+        String two = translate(b.minimumShouldMatch(2)).where();
+        assertTrue(two, two.contains("HAVING count(*) >= 2)"));
+        assertTrue(two, InfinoQueryTranslator.readsTextIndex(two));
+        // More than there are matches nothing, as stock does.
+        assertTrue(translate(b.minimumShouldMatch(5)).where().contains("1=0"));
+    }
+
     public void testQueryStringReadsMinimumShouldMatch() {
         // Two of three optional words: the engine query still ranks, and a count narrows it.
         Translation ranked = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("2"));
         assertEquals(new InfinoQueryTranslator.TextClause("message", "alpha beta gamma", "or"), ranked.principal());
         String two = ranked.where();
-        assertTrue(two, two.contains(">= 2)"));
-        assertEquals(3, two.split("THEN 1 ELSE 0 END", -1).length - 1);
+        // Each word's ids come from the token index, counted per row: a text match inside a CASE would read every row's text.
+        assertTrue(two, two.contains("HAVING count(*) >= 2)"));
+        assertEquals(3, two.split("token_match\\(", -1).length - 1);
+        assertFalse(two, two.contains("CASE"));
         // One of the optional words alone asks nothing more than the list: the plain translation, ranked, no count.
         Translation one = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("1"));
         Translation plain = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message"));
         assertEquals(plain.where(), one.where());
         assertEquals(plain.principal(), one.principal());
-        // More than there are matches nothing, as stock does; exactly as many is a count of all three.
+        // More than there are matches nothing, as stock does; exactly as many is all of them.
         assertEquals("1=0", translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("4")).where());
         assertEquals("1=0", translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("200%")).where());
         assertEquals("1=0", translate(QueryBuilders.queryStringQuery("+alpha beta gamma").defaultField("message").minimumShouldMatch("3")).where());
-        assertTrue(translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("3")).where().contains(">= 3)"));
-        assertTrue(translate(QueryBuilders.queryStringQuery("+alpha beta gamma").defaultField("message").minimumShouldMatch("2")).where().contains(">= 2)"));
+        for (String all : List.of(
+            translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("3")).where(),
+            translate(QueryBuilders.queryStringQuery("+alpha beta gamma").defaultField("message").minimumShouldMatch("2")).where()
+        )) {
+            assertTrue(all, all.contains("'beta', 'or') AND text_match(\"message\", 'gamma'"));
+            assertAllOf(all);
+        }
         // A malformed form is the request's error, reported as stock reports a query it cannot build.
         for (String bad : new String[] { "2<", "two" }) {
             QueryShardException e = expectThrows(
@@ -2042,7 +2096,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertTrue(e.getMessage(), e.getMessage().startsWith("failed to create query: "));
         }
         // Stock's reading of the forms: 100% of three is three, -1 of three is two.
-        assertTrue(translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("100%")).where().contains(">= 3)"));
+        assertAllOf(translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("100%")).where());
         assertTrue(translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("-1")).where().contains(">= 2)"));
         // One is a plain OR over the optional words, ANDed with the required one.
         String required = translate(QueryBuilders.queryStringQuery("+alpha beta gamma").defaultField("message").minimumShouldMatch("1")).where();
@@ -2084,10 +2138,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             translate(QueryBuilders.queryStringQuery("alpha \" \" beta").defaultField("message").minimumShouldMatch("75%")).where()
         );
         assertEquals(blank, translate(QueryBuilders.simpleQueryStringQuery("alpha \"\" beta").field("message").minimumShouldMatch("75%")).where());
-        assertTrue(
-            translate(QueryBuilders.queryStringQuery("alpha \"\" beta gamma").defaultField("message").minimumShouldMatch("3")).where()
-                .contains(">= 3)")
-        );
+        // Three of the three words that are not blank: all of them.
+        String three = translate(QueryBuilders.queryStringQuery("alpha \"\" beta gamma").defaultField("message").minimumShouldMatch("3"))
+            .where();
+        assertTrue(three, three.contains("'gamma', 'or') AND ") || three.contains(" AND text_match(\"message\", 'gamma', 'or')"));
+        assertAllOf(three);
         // On a keyword column the empty value is a clause: 75% of three is two.
         assertTrue(
             translate(QueryBuilders.queryStringQuery("level:alpha level:\"\" level:beta").minimumShouldMatch("75%")).where().contains(">= 2)")
@@ -2102,8 +2157,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         // Beside another clause it is one counted clause.
         String two = translate(QueryBuilders.queryStringQuery("foo-bar message:alpha").defaultField("level").minimumShouldMatch("2")).where();
-        assertTrue(two, two.contains("\"level\" = 'foo-bar'"));
-        assertTrue(two, two.contains(">= 2)"));
+        assertTrue(two, two.contains("\"level\" = 'foo-bar' AND "));
         // A run of words is one value there for stock: refused.
         IllegalArgumentException run = expectThrows(
             IllegalArgumentException.class,
@@ -2157,7 +2211,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(
             translate(QueryBuilders.queryStringQuery("message:alpha message:beta").field("message").field("level").minimumShouldMatch("2"))
                 .where()
-                .contains(">= 2)")
+                .contains("'alpha', 'and') AND text_match(")
         );
         // A word the analyzer may split is one clause or several in stock, by where it sits.
         IllegalArgumentException lone = expectThrows(
@@ -2170,9 +2224,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             () -> translate(QueryBuilders.queryStringQuery("alpha foo-bar").defaultField("message").minimumShouldMatch("2"))
         );
         // Quoted, it is one phrase clause in both.
-        assertTrue(
-            translate(QueryBuilders.queryStringQuery("alpha \"foo-bar\"").defaultField("message").minimumShouldMatch("2")).where().contains(">= 2)")
-        );
+        String quoted = translate(QueryBuilders.queryStringQuery("alpha \"foo-bar\"").defaultField("message").minimumShouldMatch("2")).where();
+        assertAllOf(quoted);
         // simple_query_string's own syntax makes other clauses of an operator: there -gamma is optional.
         IllegalArgumentException simple = expectThrows(
             IllegalArgumentException.class,
@@ -2181,11 +2234,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(simple.getMessage(), simple.getMessage().contains("[-gamma]"));
         // Inside a phrase a word is no operator in either syntax; after it, ~ still is.
         assertNotNull(translate(QueryBuilders.simpleQueryStringQuery("\"alpha OR beta\"").field("message").minimumShouldMatch("2")));
-        assertTrue(
-            translate(QueryBuilders.simpleQueryStringQuery("gamma \"alpha -beta\"").field("message").minimumShouldMatch("2"))
-                .where()
-                .contains(">= 2)")
-        );
+        String both = translate(QueryBuilders.simpleQueryStringQuery("gamma \"alpha -beta\"").field("message").minimumShouldMatch("2")).where();
+        assertAllOf(both);
         expectThrows(
             IllegalArgumentException.class,
             () -> translate(QueryBuilders.simpleQueryStringQuery("alpha OR beta").field("message").minimumShouldMatch("2"))
@@ -2206,17 +2256,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             IllegalArgumentException.class,
             () -> translate(QueryBuilders.queryStringQuery("alpha ไทยabc beta").defaultField("message").minimumShouldMatch("3"))
         );
-        assertTrue(
-            translate(QueryBuilders.queryStringQuery("alpha ไทย beta").defaultField("message").minimumShouldMatch("3")).where().contains(">= 3)")
-        );
-        assertTrue(
-            translate(QueryBuilders.queryStringQuery("alpha abc123 beta").defaultField("message").minimumShouldMatch("3")).where().contains(">= 3)")
-        );
+        assertAllOf(translate(QueryBuilders.queryStringQuery("alpha ไทย beta").defaultField("message").minimumShouldMatch("3")).where());
+        assertAllOf(translate(QueryBuilders.queryStringQuery("alpha abc123 beta").defaultField("message").minimumShouldMatch("3")).where());
         // The standard tokenizer splits a word longer than 255 characters there.
-        assertTrue(
-            translate(QueryBuilders.queryStringQuery("alpha " + "a".repeat(255) + " beta").defaultField("message").minimumShouldMatch("3"))
-                .where()
-                .contains(">= 3)")
+        assertAllOf(
+            translate(QueryBuilders.queryStringQuery("alpha " + "a".repeat(255) + " beta").defaultField("message").minimumShouldMatch("3")).where()
         );
         expectThrows(
             IllegalArgumentException.class,

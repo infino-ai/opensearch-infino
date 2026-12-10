@@ -51,6 +51,7 @@ def bulk_index(name, n):
 
 QUERIES = {
     "match(text:alpha)":        {"track_total_hits": True, "query": {"match": {"text": "alpha"}}},
+    "match(3 words, msm 2)":    {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie", "minimum_should_match": 2}}}},
     "terms(category)":          {"size": 0, "aggs": {"c": {"terms": {"field": "category"}}}},
     "metrics(sum,avg price)":   {"size": 0, "aggs": {"s": {"sum": {"field": "price"}}, "a": {"avg": {"field": "price"}}}},
     "range(price>500)":         {"track_total_hits": True, "query": {"range": {"price": {"gt": 500}}}},
