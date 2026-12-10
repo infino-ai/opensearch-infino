@@ -604,6 +604,11 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             new InfinoMultiGetActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, TABLES),
             new InfinoStatsActionFilter(InfinoServices::clusterService, TABLES),
             new InfinoExplicitTableActionFilter(),
+            new InfinoRestoreGateActionFilter(
+                InfinoServices::clusterService,
+                InfinoServices::indexNameExpressionResolver,
+                () -> defaultEnabled
+            ),
             new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver),
             new InfinoAnalyzerActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, () -> defaultEnabled)
         );
@@ -732,16 +737,26 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             try {
                 long start = System.nanoTime();
                 int rc = InfinoNative.optimize(table, indexSettings);
-                long millis = (System.nanoTime() - start) / 1_000_000L;
-                if (rc != 0) {
-                    log.warn("[infino] optimize of {} returned {} after {} ms", table, rc, millis);
-                } else {
-                    log.info("[infino] optimized {} in {} ms", table, millis);
-                }
+                logOptimized(table, rc, (System.nanoTime() - start) / 1_000_000L);
             } catch (Throwable t) {
                 log.warn("[infino] scheduled optimize of {} failed", table, t);
             }
         }, interval);
+    }
+
+    /**
+     * Log one scheduled optimize of {@code table}, which returned {@code rc}
+     * after {@code millis}: a failure as a warning, a success at debug. The
+     * pass runs every interval for every table, mostly finding nothing to
+     * do, and the engine does not say whether it changed the table, so a
+     * line per pass at info would fill a node's log.
+     */
+    static void logOptimized(String table, int rc, long millis) {
+        if (rc != 0) {
+            log.warn("[infino] optimize of {} returned {} after {} ms", table, rc, millis);
+        } else {
+            log.debug("[infino] optimized {} in {} ms", table, millis);
+        }
     }
 
     /**
