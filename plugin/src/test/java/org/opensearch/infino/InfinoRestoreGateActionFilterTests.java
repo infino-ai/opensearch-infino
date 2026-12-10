@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -290,6 +291,67 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     }
 
     /**
+     * The read of the registry is under way when this node loses the election
+     * and is elected again; the restore of that read then fails to create the
+     * registered index. That read counts for nothing, as what it saw may be
+     * stale: the node reads the registry again, and a create of the name is
+     * still refused. Were the stale read counted, the failure, noted by no one
+     * (it came from a read of an earlier term), would leave the name free.
+     */
+    public void testAReadHeldOpenAcrossALostElectionDoesNotCountAsRead() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        bridge.held = new CountDownLatch(1);
+        ClusterState asManager = clusterService.state();
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", asManager, asManager));
+        assertBusy(() -> assertEquals(1, bridge.reads.get()), BUSY_SECONDS, TimeUnit.SECONDS);
+
+        ClusterState follower = managedElsewhere(asManager);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", follower, asManager));
+        ClusterState again = electedAgain(follower);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", again, follower));
+        bridge.held.countDown();
+
+        // The stale read's restore fails; the read of this term then tries the index again.
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        restoreCreates.get(0).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+        assertBusy(() -> assertEquals(2, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals("the registry is read again in this term", 2, bridge.reads.get());
+        restoreCreates.get(1).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+        Answer refused = create(new CreateIndexRequest(INDEX));
+        assertFalse("not created over its table", refused.proceeded);
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(refused.failure));
+    }
+
+    /**
+     * The read of the registry is under way when this node loses the election
+     * and is elected again; meanwhile the registered index's row is deleted,
+     * as the node that deletes an index deletes its row. The restore of the
+     * stale read then fails to create the index: that failure is not noted,
+     * as the read is of an earlier term, and the read of this term finds no
+     * row of that name, so a client may create it.
+     */
+    public void testARestoreFailureOfAReadHeldOpenAcrossALostElectionIsNotNoted() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        bridge.held = new CountDownLatch(1);
+        ClusterState asManager = clusterService.state();
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", asManager, asManager));
+        assertBusy(() -> assertEquals(1, bridge.reads.get()), BUSY_SECONDS, TimeUnit.SECONDS);
+
+        ClusterState follower = managedElsewhere(asManager);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", follower, asManager));
+        ClusterState again = electedAgain(follower);
+        InfinoRegistry.onClusterChanged(new ClusterChangedEvent("test", again, follower));
+        bridge.held.countDown();
+
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        bridge.rows.remove(INDEX);
+        restoreCreates.get(0).getValue().onFailure(new IllegalStateException("mapping cannot be parsed"));
+        assertBusy(() -> assertEquals(2, bridge.reads.get()), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertBusy(() -> assertTrue("the registry names it no more", create(new CreateIndexRequest(INDEX)).proceeded), BUSY_SECONDS, TimeUnit.SECONDS);
+        assertEquals("the read of this term restores nothing", 1, restoreCreates.size());
+    }
+
+    /**
      * Indices are Infino-backed only by a template here, not by the node's
      * default. While the registry is unread, a create of today's index by
      * date math waits as a create of its resolved name does: the template
@@ -485,6 +547,8 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final class StubRegistry implements InvocationHandler {
         final Map<String, String> rows = new ConcurrentHashMap<>();
         volatile boolean failing;
+        /** While set, every read of the registry waits for it, as a slow read does. */
+        volatile CountDownLatch held;
         /** How many times the registry has been read, failed reads included. */
         final AtomicInteger reads = new AtomicInteger();
 
@@ -501,6 +565,14 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
                     return string("{}");
                 case "infino_sql": {
                     reads.incrementAndGet();
+                    CountDownLatch wait = held;
+                    if (wait != null) {
+                        try {
+                            wait.await(BUSY_SECONDS, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                     if (failing) {
                         return string("{\"error\":\"the service is down\"}");
                     }
