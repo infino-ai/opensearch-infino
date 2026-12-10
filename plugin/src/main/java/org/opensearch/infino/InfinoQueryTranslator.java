@@ -53,6 +53,7 @@ import org.opensearch.index.search.QueryParserHelper;
 import org.opensearch.infino.InfinoLuceneQuery.All;
 import org.opensearch.infino.InfinoLuceneQuery.Bool;
 import org.opensearch.infino.InfinoLuceneQuery.Node;
+import org.opensearch.infino.InfinoLuceneQuery.None;
 import org.opensearch.infino.InfinoLuceneQuery.Range;
 import org.opensearch.infino.InfinoLuceneQuery.Regex;
 import org.opensearch.infino.InfinoLuceneQuery.Term;
@@ -4427,7 +4428,10 @@ final class InfinoQueryTranslator {
         QueryAnalysis analysis
     ) {
         String q = query == null ? "" : query.trim();
-        if (q.isEmpty() || "*".equals(q) || "*:*".equals(q)) {
+        if (q.isEmpty()) {
+            return NONE;
+        }
+        if ("*".equals(q) || "*:*".equals(q)) {
             return ALL;
         }
         List<String> named = namedFields(fields, defaultField);
@@ -4492,6 +4496,9 @@ final class InfinoQueryTranslator {
         }
         searched = targets;
         InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
+        if (top.emptyGroup() && !simple) {
+            throw new InfinoLuceneQuery.Malformed("[" + q + "] has an empty group (), which stock fails to parse");
+        }
         Node parsed = top.node();
         refuseQueryAnalyzers(parsed, targets);
         if (minimumShouldMatch == null) {
@@ -5233,6 +5240,9 @@ final class InfinoQueryTranslator {
     private String node(Node n, List<String> targets, boolean positive, String query, Operator op) {
         if (n instanceof All) {
             return ALL;
+        }
+        if (n instanceof None) {
+            return NONE;
         }
         if (n instanceof Bool b) {
             // A composed engine query reads the text columns alone; beside another
