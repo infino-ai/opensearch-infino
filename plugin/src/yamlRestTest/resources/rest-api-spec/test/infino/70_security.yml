@@ -381,6 +381,86 @@
       hits.hits.0.fields.ip.0: /^[0-9a-f]{64}$/
 
 ---
+"Security parity: a copy_to target's doc values follow the target's own field and masking rules, as over Lucene":
+  - skip:
+      features: headers
+  # tag copies into the hidden secret and the masked ip; secret, hidden, copies into the visible seen.
+  - do:
+      indices.create:
+        index: sec_ct
+        body:
+          settings: { number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword, copy_to: [ secret, ip ] }
+              secret: { type: keyword, copy_to: seen }
+              ip: { type: keyword }
+              seen: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: sec_ctl
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword, copy_to: [ secret, ip ] }
+              secret: { type: keyword, copy_to: seen }
+              ip: { type: keyword }
+              seen: { type: keyword }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sec_ct, _id: "c1" }
+          - { tag: x, secret: alpha, ip: "10.0.0.1", n: 1 }
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sec_ctl, _id: "c1" }
+          - { tag: x, secret: alpha, ip: "10.0.0.1", n: 1 }
+  - match: { errors: false }
+  # The field rule hides secret, the values copied into it with it; seen keeps what secret copied.
+  - do:
+      headers: { Authorization: "Basic ZmxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_ctl
+        body: { _source: false, docvalue_fields: [ "secret", "seen", "tag" ] }
+  - is_false: hits.hits.0.fields.secret
+  - match: { hits.hits.0.fields.seen: [ alpha ] }
+  - match: { hits.hits.0.fields.tag: [ x ] }
+  - do:
+      headers: { Authorization: "Basic ZmxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_ct
+        body: { _source: false, docvalue_fields: [ "secret", "seen", "tag" ] }
+  - is_false: hits.hits.0.fields.secret
+  - match: { hits.hits.0.fields.seen: [ alpha ] }
+  - match: { hits.hits.0.fields.tag: [ x ] }
+  # The masked ip: its own value and the one tag copied leave as the same hashes on both.
+  - do:
+      headers: { Authorization: "Basic bWFza191c2VyOmFkbWlu" }
+      search:
+        index: sec_ctl
+        body: { _source: false, docvalue_fields: [ "ip", "tag" ] }
+  - length: { hits.hits.0.fields.ip: 2 }
+  - set: { hits.hits.0.fields.ip.0: lucene_ip0 }
+  - set: { hits.hits.0.fields.ip.1: lucene_ip1 }
+  - do:
+      headers: { Authorization: "Basic bWFza191c2VyOmFkbWlu" }
+      search:
+        index: sec_ct
+        body: { _source: false, docvalue_fields: [ "ip", "tag" ] }
+  - match: { hits.hits.0.fields.ip.0: $lucene_ip0 }
+  - match: { hits.hits.0.fields.ip.1: $lucene_ip1 }
+  - match: { hits.hits.0.fields.tag: [ x ] }
+  - match:
+      hits.hits.0.fields.ip.0: /^[0-9a-f]{64}$/
+
+---
 "Security parity: a filtered alias under a document or field rule reads as over Lucene":
   - skip:
       features: headers
