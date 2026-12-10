@@ -95,7 +95,7 @@ A node with `infino.default_mode.enabled: false` creates its indices in proxy mo
 
 Writes are group-committed, and each table is compacted every 60 seconds (`index.infino.optimize_interval`), so a steady stream of events doesn't leave it as thousands of small files.
 
-**Index size.** `_stats`, `_cat/indices` and the Index Management pages give an index's store size as the bytes its tables take on storage, once their writes are committed, plus its shards' own Lucene stores: about 200 bytes a shard in proxy mode, and each document's id in default mode. A table is counted on the primaries only, since every copy of a shard reads the same table, so `store.size` exceeds `pri.store.size` only by the replicas' Lucene stores. On a hosted account the node holds no table data to measure, and the size is the shards' Lucene stores alone.
+**Index size.** `_stats`, `_cat/indices` and the Index Management pages give an index's store size as the bytes of its tables' committed data files, plus its shards' own Lucene stores. The full-text term index is not counted, nor are files a delete or a compaction has replaced that wait for cleanup, so the table's directory on storage holds more (the term index alone is about 15 to 30% of it). The shards' Lucene stores are about 200 bytes a shard in proxy mode, and each document's id in default mode. A table is counted on the primaries only, since every copy of a shard reads the same table, so `store.size` exceeds `pri.store.size` only by the replicas' Lucene stores. On a hosted account the node holds no table data to measure, and the size is the shards' Lucene stores alone.
 
 ## Install on a cluster
 
