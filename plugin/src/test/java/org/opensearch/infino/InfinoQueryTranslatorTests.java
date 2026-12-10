@@ -125,6 +125,29 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"@timestamp\" > '2026-10-23T23:59:59.999Z')", t.where());
     }
 
+    public void testATermOnADateCoversEveryInstantTheValueNames() {
+        // As stock's date field reads a term: from the value rounded down to the value rounded up.
+        String day = "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')";
+        assertEquals(day, translate(QueryBuilders.termQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.matchQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24")).where());
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T10:00:00Z' AND \"@timestamp\" <= '2026-10-24T10:59:59.999Z')",
+            translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10")).where()
+        );
+        // A value to the millisecond is that instant alone.
+        assertEquals("\"@timestamp\" = '2026-10-24T10:00:00.250Z'", translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10:00:00.250Z")).where());
+        assertEquals(
+            "\"@timestamp\" IN ('2026-10-24T10:00:00.250Z', '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24T10:00:00.250Z", 1000L)).where()
+        );
+        // A terms query with a day among its values: each value its own span.
+        assertEquals(
+            "(" + day + " OR \"@timestamp\" = '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24", 1000L)).where()
+        );
+    }
+
     public void testPhrasesOnExactColumnsAreEqualities() {
         // A match_phrase on a keyword column is the value as given (Dashboards' filter pills), never a quoted query.
         assertEquals("\"level\" = 'error'", translate(QueryBuilders.matchPhraseQuery("level", "error")).where());
@@ -447,6 +470,174 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> InfinoSearch.sorts(java.util.List.of(dateText), columns(), NOW));
     }
 
+    /**
+     * A query string's word on the date field it names is read in the
+     * query's time_zone, as stock reads it; a quoted phrase is read through
+     * the field's term query, in UTC.
+     */
+    public void testAQueryStringDayOnANamedDateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-23T19:00:00Z' AND \"@timestamp\" <= '2026-10-24T18:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T04:00:00Z' AND \"@timestamp\" <= '2026-10-25T03:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:\"2026-10-24\"").timeZone("+05:00")).where()
+        );
+    }
+
+    /**
+     * A query string's range on a date field, bracketed or a comparison, is
+     * read in its time_zone too, as stock reads it: so one string reads all
+     * its dates in one zone.
+     */
+    public void testAQueryStringRangeOnADateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").lt("2026-10-24").timeZone("America/New_York")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:<2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").lte("2026-10-25").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:[2026-10-24 TO 2026-10-25]").timeZone("+05:00")).where()
+        );
+        // With none set, UTC, and on a number field the zone changes nothing.
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("status").gte(500)).where(),
+            translate(QueryBuilders.queryStringQuery("status:>=500").timeZone("+05:00")).where()
+        );
+        assertNotEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+    }
+
+    /** The sort on a field the table has no column for, asc, with {@code unmappedType} and {@code missing} (null for none). */
+    private static InfinoSearch.SortSpec unmappedSort(String unmappedType, Object missing) {
+        org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType(unmappedType);
+        if (missing != null) {
+            sort.missing(missing);
+        }
+        java.util.List<InfinoSearch.SortSpec> sorts = InfinoSearch.sorts(java.util.List.of(sort), columns(), NOW);
+        assertEquals(1, sorts.size());
+        return sorts.get(0);
+    }
+
+    public void testASortWithAnUnmappedTypeReadsAFieldWithNoColumnAsMissingEverywhere() {
+        // Without unmapped_type the sort is refused, as before.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoSearch.sorts(java.util.List.of(org.opensearch.search.sort.SortBuilders.fieldSort("region")), columns(), NOW)
+        );
+        // Every row missing, each carries the type's stand-in, as stock's do.
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("boolean", null).orStandIn(null));
+        assertEquals((long) Integer.MIN_VALUE, unmappedSort("boolean", "_first").orStandIn(null));
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("integer", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("long", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("date", null).orStandIn(null));
+        assertEquals(Double.POSITIVE_INFINITY, unmappedSort("double", null).orStandIn(null));
+        assertNull(unmappedSort("keyword", null).orStandIn(null));
+        assertEquals(java.util.List.of("CAST(NULL AS BIGINT) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort("boolean", null))));
+        // A missing value stands in for every row.
+        assertEquals("COALESCE(CAST(NULL AS BIGINT), 7)", unmappedSort("long", 7).expr());
+        // A type the table does not serve is refused, and the refusal does not call it unknown.
+        IllegalArgumentException bogus = expectThrows(IllegalArgumentException.class, () -> unmappedSort("bogus", null));
+        assertEquals("[infino] a sort on [region] with unmapped_type [bogus] is not served", bogus.getMessage());
+    }
+
+    /**
+     * The unmapped types stock serves with a null sort value, those it
+     * refuses, and unsigned_long, whose stand-in is past every long, as
+     * stock 3.9 answers each.
+     */
+    public void testASortWithAnUnmappedTypeServesAndRefusesAsStock() {
+        for (String type : java.util.List.of("integer_range", "long_range", "float_range", "double_range", "date_range", "ip_range", "join")) {
+            assertNull(type, unmappedSort(type, null).orStandIn(null));
+            assertEquals(type, java.util.List.of("CAST(NULL AS VARCHAR) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort(type, null))));
+        }
+        for (String type : java.util.List.of("text", "match_only_text")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> unmappedSort(type, null));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Text fields are not optimised for operations that require per-document field data"));
+            assertTrue(e.getMessage(), e.getMessage().contains("set fielddata=true on [__anonymous_" + type + "]"));
+        }
+        assertEquals("Field [scaling_factor] is required", expectThrows(IllegalArgumentException.class, () -> unmappedSort("scaled_float", null)).getMessage());
+        assertEquals(
+            "Field [__anonymous_constant_keyword] is missing required parameter [value]",
+            expectThrows(org.opensearch.OpenSearchParseException.class, () -> unmappedSort("constant_keyword", null)).getMessage()
+        );
+        assertEquals(
+            "[infino] a sort on [region] with unmapped_type [unsigned_long] is not served",
+            expectThrows(IllegalArgumentException.class, () -> unmappedSort("unsigned_long", null)).getMessage()
+        );
+    }
+
+    /**
+     * A field the index maps but the table keeps no column of is not
+     * unmapped: stock sorts by its values, so the sort is refused rather
+     * than read as the unmapped type.
+     */
+    public void testASortWithAnUnmappedTypeOnAMappedFieldWithNoColumnIsRefused() {
+        String table = "os_unmapped_sort_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"region\":{\"type\":\"integer_range\"}}}", true);
+        try {
+            org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType("boolean");
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("which the table has no column for"));
+            org.opensearch.search.sort.FieldSortBuilder other = org.opensearch.search.sort.SortBuilders.fieldSort("nowhere").unmappedType("boolean");
+            assertEquals(
+                (long) Integer.MAX_VALUE,
+                InfinoSearch.sorts(java.util.List.of(other), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+            );
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+    }
+
+    /**
+     * An object, a nested field and an object with {@code enabled: false}
+     * have no value of their own, and stock has no field type for them: a
+     * sort on one with an {@code unmapped_type} reads it as unmapped, as a
+     * sort on a field the index does not map.
+     */
+    public void testASortWithAnUnmappedTypeOnAnObjectPathReadsItAsUnmapped() {
+        String table = "os_unmapped_sort_objects_0";
+        InfinoNative.keepMapping(
+            table,
+            "{\"properties\":{\"obj\":{\"properties\":{\"a\":{\"type\":\"keyword\"}}},"
+                + "\"nst\":{\"type\":\"nested\",\"properties\":{\"b\":{\"type\":\"keyword\"}}},"
+                + "\"off\":{\"type\":\"object\",\"enabled\":false}}}",
+            true
+        );
+        try {
+            for (String field : List.of("obj", "nst", "off", "off.z")) {
+                org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort(field).unmappedType("boolean");
+                assertEquals(
+                    field,
+                    (long) Integer.MAX_VALUE,
+                    InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+                );
+            }
+            assertFalse(InfinoNative.maps(table, "obj"));
+            assertTrue(InfinoNative.maps(table, "obj.a"));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+    }
+
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {
         // The sort selects the stand-in under the column's name; the collapse value is the column's own.
         java.util.List<InfinoSearch.SortSpec> sorts = new ArrayList<>(statusSort(org.opensearch.search.sort.SortOrder.DESC, 3));
@@ -727,6 +918,120 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             unsortedHits(QueryBuilders.matchQuery("message", "disk"), columns())
         );
         assertEquals("SELECT osid, source FROM \"os_logs_0\" WHERE \"level\" = 'error' LIMIT 10", unsortedHits(QueryBuilders.termQuery("level", "error"), columns()));
+    }
+
+    /**
+     * A phrase on a text field some documents give several values (a list
+     * column beside its own) holds within one value, as stock keeps a gap of
+     * positions between two: the index finds the candidates, and a document
+     * with several values is kept only where one of them holds the words in
+     * order. A field no document gives several values reads as before.
+     */
+    public void testAPhraseOnAFieldOfSeveralValuesHoldsWithinOneValue() {
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        Translation t = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), cols, TABLE, NOW);
+        assertNotNull(t.principal());
+        assertTrue(t.where(), t.where().contains("\"message[]\" IS NULL OR osid IN (SELECT list_rows.list_id FROM "));
+        assertTrue(t.where(), t.where().contains("regexp_like(list_rows.list_value, "));
+        String alone = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk full"), columns(), TABLE, NOW).where();
+        assertFalse(alone, alone.contains("regexp_like"));
+        // One word is no phrase across values.
+        String one = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "disk"), cols, TABLE, NOW).where();
+        assertFalse(one, one.contains("regexp_like"));
+        // The same through a query string's quoted field term.
+        String quoted = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("message:\"disk full\""), cols, TABLE, NOW).where();
+        assertTrue(quoted, quoted.contains("regexp_like(list_rows.list_value, "));
+        // A phrase among other clauses: each clause read as its own predicate, the phrase held
+        // within one value; served sorted by a field, refused when read by its score.
+        for (String query : List.of("\"disk full\" OR error", "+\"disk full\" +error", "\"disk full\" -error")) {
+            Translation mixed = InfinoQueryTranslator.translate(
+                QueryBuilders.queryStringQuery(query).defaultField("message"),
+                cols,
+                TABLE,
+                NOW,
+                InfinoQueryTranslatorTests::aRowMatches
+            );
+            assertTrue(mixed.where(), mixed.where().contains("regexp_like(list_rows.list_value, "));
+            String refused = mixed.scoring().refused();
+            assertTrue(query + ": " + refused, refused != null && refused.contains("holds a phrase among other clauses"));
+            assertTrue(refused, refused.startsWith("[infino] query_string ["));
+        }
+        // A simple_query_string is refused under its own name.
+        String simple = InfinoQueryTranslator.translate(
+            QueryBuilders.simpleQueryStringQuery("\"disk full\" | error").field("message"),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        ).scoring().refused();
+        assertTrue(simple, simple != null && simple.startsWith("[infino] simple_query_string [\"disk full\" | error]"));
+        // Required clauses under AND are one ranked clause: served whether sorted or scored.
+        Translation required = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" error").defaultField("message").defaultOperator(Operator.AND),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertTrue(required.where(), required.where().contains("regexp_like(list_rows.list_value, "));
+        assertNull(required.scoring().refused());
+        // A field no document gives several values composes one engine query, as before.
+        Translation composed = InfinoQueryTranslator.translate(
+            QueryBuilders.queryStringQuery("\"disk full\" OR error").defaultField("message"),
+            columns(),
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertFalse(composed.where(), composed.where().contains("regexp_like"));
+        assertNull(composed.scoring().refused());
+        // A word the exact pattern cannot read as Lucene does is served, held within one value by the loose pattern.
+        for (String text : List.of("café full", "東京")) {
+            String loose = InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", text), cols, TABLE, NOW).where();
+            assertTrue(loose, loose.contains("regexp_like(list_rows.list_value, ") && loose.contains("(?i)"));
+        }
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseLooselyInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testTheLoosePatternOfAPhraseWithinOneValue() {
+        Pattern cafe = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(List.of("café", "crème")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(cafe.matcher("café crème").find());
+        assertTrue(cafe.matcher("un CAFÉ, CRÈME glacée").find());
+        assertFalse(cafe.matcher("café au crème").find());
+        assertFalse(cafe.matcher("crème café").find());
+        // Chinese letters are words of their own, with no space between them.
+        Pattern tokyo = Pattern.compile(
+            InfinoQueryTranslator.phraseLooselyInValuePattern(InfinoQueryTranslator.standardWords("東京")),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(tokyo.matcher("東京都").find());
+        assertFalse(tokyo.matcher("東 大 京").find());
+        assertFalse(tokyo.matcher("京都").find());
+    }
+
+    /** The pattern {@link InfinoQueryTranslator#phraseInValuePattern} finds a phrase by, matched as the engine's regex does. */
+    public void testThePatternOfAPhraseWithinOneValue() {
+        // Java names the emoji property otherwise than the engine's regex does.
+        Pattern standard = Pattern.compile(
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
+        );
+        assertTrue(standard.matcher("the Brown  Fox!").find());
+        assertTrue(standard.matcher("brown fox").find());
+        assertTrue(standard.matcher("brown fox.10").find());
+        assertFalse(standard.matcher("brown foxes").find());
+        assertFalse(standard.matcher("brown fox.trot").find());
+        assertFalse(standard.matcher("brownfox").find());
+        assertFalse(standard.matcher("abrown fox").find());
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        assertTrue(pattern.matcher("www.Google.com").find());
+        assertTrue(pattern.matcher("google--com:443").find());
+        assertFalse(pattern.matcher("google.community").find());
+        assertFalse(pattern.matcher("xgoogle.com").find());
     }
 
     /**
@@ -1981,7 +2286,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         // A number is a value of a number field too, and a date of a date field: the whole day it names.
         assertEquals(
-            "((\"@timestamp\" >= '1970-01-01T00:00:00.500Z' AND \"@timestamp\" <= '1970-01-01T00:00:00.500Z') OR \"level\" = '500' OR \"status\" = 500 "
+            "(\"@timestamp\" = '1970-01-01T00:00:00.500Z' OR \"level\" = '500' OR \"status\" = 500 "
                 + "OR \"host.name\" = '500' OR text_match(\"message\", '500', 'or'))",
             translate(QueryBuilders.multiMatchQuery("500")).where()
         );
@@ -2122,7 +2427,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String id = translate(QueryBuilders.multiMatchQuery("1234567890123456789")).where();
         assertTrue(id, id.contains("\"status\" = 1234567890123456789"));
         // Read as epoch milliseconds it is a date past 2262, compared as the milliseconds the column holds.
-        assertTrue(id, id.contains("\"@timestamp\" >= arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        assertTrue(id, id.contains("\"@timestamp\" = arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
         // So is a date word past 2262, and a range reaching there.
         String far = translate(QueryBuilders.multiMatchQuery("3000-01-01")).where();
         assertTrue(far, far.contains("\"@timestamp\" >= arrow_cast(32503680000000, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
@@ -2133,7 +2438,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", "1234567890123456789")).where());
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", 1234567890123456789L)).where());
         // A date the table compares is still read as one.
-        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" >="));
+        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" = "));
     }
 
     /**

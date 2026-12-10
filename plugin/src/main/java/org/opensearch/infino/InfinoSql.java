@@ -350,12 +350,14 @@ final class InfinoSql {
      * or masking rule applies; else the visible ones, each masked one as its
      * mask (or as stored, to be masked in the result, where SQL has no
      * function for the mask), without the source; never the engine's
-     * bookkeeping columns; the rows the document rule and any alias filter
-     * keep ({@link InfinoAccess#documentsWhere}).
+     * bookkeeping columns, nor the columns of the fields a {@code copy_to}
+     * fills ({@link #copied}); the rows the document rule and any alias
+     * filter keep ({@link InfinoAccess#documentsWhere}).
      */
     static Part part(String table, Map<String, Column> columns, InfinoAccess access, long nowMillis) {
         boolean restricted = access.restrictsFields() || access.masks();
-        boolean whole = !restricted && Collections.disjoint(columns.keySet(), STAMPS);
+        Set<String> copied = copied(table, columns);
+        boolean whole = !restricted && Collections.disjoint(columns.keySet(), STAMPS) && copied.isEmpty();
         Map<String, Column> visible = restricted ? access.columns(columns) : columns;
         Map<String, String> projected = new LinkedHashMap<>();
         Set<String> masked = new LinkedHashSet<>();
@@ -373,7 +375,10 @@ final class InfinoSql {
         }
         for (Column c : visible.values()) {
             String quoted = InfinoQueryTranslator.quoteIdent(c.name());
-            if (projected.containsKey(c.name()) || STAMPS.contains(c.name()) || (restricted && c.name().equals(InfinoQueryTranslator.SOURCE))) {
+            if (projected.containsKey(c.name())
+                || STAMPS.contains(c.name())
+                || copied.contains(c.name())
+                || (restricted && c.name().equals(InfinoQueryTranslator.SOURCE))) {
                 continue;
             }
             if (!c.masked()) {
@@ -396,6 +401,24 @@ final class InfinoSql {
         }
         String where = access.documentsWhere(columns, table, nowMillis);
         return new Part(table, projected, whole, where, masked, onOutput, unsearchable);
+    }
+
+    /**
+     * The columns of {@code table} that hold the values a {@code copy_to}
+     * fills a field with ({@link InfinoNative#copyTargets}), with their list
+     * columns: values no document's source gives there, which stock reads
+     * from no row's fields, so SQL reads none of them either.
+     */
+    static Set<String> copied(String table, Map<String, Column> columns) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String field : InfinoNative.copyTargets(table)) {
+            for (String name : List.of(field, field + InfinoQueryTranslator.LIST_SUFFIX)) {
+                if (columns.containsKey(name)) {
+                    out.add(name);
+                }
+            }
+        }
+        return out;
     }
 
     /**

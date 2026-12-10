@@ -1,0 +1,325 @@
+# Calendar hour buckets in Australia/Lord_Howe, whose clocks move by 30
+# minutes. In October they jump from 02:00 (+10:30) to 02:30 (+11:00): the
+# local hour 02:00 never starts, and stock keeps the dates from 02:30 to
+# 03:00 in the hour bucket before the change, which runs 90 minutes. In
+# April they fall back from 02:00 (+11:00) to 01:30 (+10:30): the repeated
+# half hour stays in the 01:00 (+11:00) bucket. On a stock index, in proxy
+# mode and in default mode: the same buckets, alone, under a metric and
+# under a range query.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: lh_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: lh_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: lh_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T14:29:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T14:30:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T14:45:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:00:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:15:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:29:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:30:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:45:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T15:59:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-10-03T16:00:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-04-04T14:00:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-04-04T14:45:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-04-04T15:00:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-04-04T15:29:00Z", n: 1 }
+          - { index: { _index: lh_luc } }
+          - { ts: "2026-04-04T15:30:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T14:29:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T14:30:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T14:45:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:00:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:15:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:29:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:30:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:45:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T15:59:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-10-03T16:00:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-04-04T14:00:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-04-04T14:45:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-04-04T15:00:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-04-04T15:29:00Z", n: 1 }
+          - { index: { _index: lh_px } }
+          - { ts: "2026-04-04T15:30:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T14:29:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T14:30:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T14:45:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:00:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:15:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:29:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:30:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:45:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T15:59:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-10-03T16:00:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-04-04T14:00:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-04-04T14:45:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-04-04T15:00:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-04-04T15:29:00Z", n: 1 }
+          - { index: { _index: lh_def } }
+          - { ts: "2026-04-04T15:30:00Z", n: 1 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: lh_luc,lh_px,lh_def
+        ignore_unavailable: true
+
+---
+"Hour buckets across a 30-minute clock change match stock":
+  - do:
+      search:
+        index: lh_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: lh_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - do:
+      search:
+        index: lh_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+
+---
+"Hour buckets under a metric across a 30-minute clock change match stock":
+  - do:
+      search:
+        index: lh_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.3.m.value: 1.0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.m.value: 1.0 }
+  - do:
+      search:
+        index: lh_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.3.m.value: 1.0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.m.value: 1.0 }
+  - do:
+      search:
+        index: lh_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-04-05T01:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.0.key: 1775311200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 4 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-04-05T02:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1775316600000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.2.key: 1791034200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
+  - match: { aggregations.h.buckets.3.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.3.key: 1791037800000 }
+  - match: { aggregations.h.buckets.3.doc_count: 8 }
+  - match: { aggregations.h.buckets.3.m.value: 1.0 }
+  - match: { aggregations.h.buckets.4.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.4.key: 1791043200000 }
+  - match: { aggregations.h.buckets.4.doc_count: 1 }
+  - match: { aggregations.h.buckets.4.m.value: 1.0 }
+
+---
+"Hour buckets under a range across a 30-minute clock change match stock":
+  - do:
+      search:
+        index: lh_luc
+        body: { size: 0, query: { range: { ts: { gte: "2026-10-03T12:00:00Z", lt: "2026-10-03T18:00:00Z" } } }, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.0.key: 1791034200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1791037800000 }
+  - match: { aggregations.h.buckets.1.doc_count: 8 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.2.key: 1791043200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
+  - do:
+      search:
+        index: lh_px
+        body: { size: 0, query: { range: { ts: { gte: "2026-10-03T12:00:00Z", lt: "2026-10-03T18:00:00Z" } } }, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.0.key: 1791034200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1791037800000 }
+  - match: { aggregations.h.buckets.1.doc_count: 8 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.2.key: 1791043200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
+  - do:
+      search:
+        index: lh_def
+        body: { size: 0, query: { range: { ts: { gte: "2026-10-03T12:00:00Z", lt: "2026-10-03T18:00:00Z" } } }, aggs: { h: { date_histogram: { field: ts, time_zone: "Australia/Lord_Howe", min_doc_count: 1, calendar_interval: hour }, aggs: { m: { max: { field: n } } } } } }
+  - length: { aggregations.h.buckets: 3 }
+  - match: { aggregations.h.buckets.0.key_as_string: "2026-10-04T00:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.0.key: 1791034200000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.m.value: 1.0 }
+  - match: { aggregations.h.buckets.1.key_as_string: "2026-10-04T01:00:00.000+10:30" }
+  - match: { aggregations.h.buckets.1.key: 1791037800000 }
+  - match: { aggregations.h.buckets.1.doc_count: 8 }
+  - match: { aggregations.h.buckets.1.m.value: 1.0 }
+  - match: { aggregations.h.buckets.2.key_as_string: "2026-10-04T03:00:00.000+11:00" }
+  - match: { aggregations.h.buckets.2.key: 1791043200000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.m.value: 1.0 }
