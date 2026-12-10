@@ -1181,17 +1181,20 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Whether any item writes to an index served here, from its table, as
+     * Whether any item may write to an index served here, from its table, as
      * the bulk stands: one in proxy mode, or one that does not exist yet and
-     * that the cluster would create in proxy mode. An index in shard mode
-     * is written by its shards, and its bulk goes on as it came.
+     * that the cluster may create in proxy mode ({@link #mayCreateInProxyMode}).
+     * An index in shard mode is written by its shards, and its bulk goes on
+     * as it came.
      */
     static boolean infinoBound(ClusterService clusters, BulkRequest bulk) {
         ClusterState state = clusters.state();
         Set<String> missing = new HashSet<>(missingIndices(clusters, bulk));
         for (String name : concreteIndices(state, bulk)) {
             IndexMetadata md = name == null ? null : state.metadata().index(name);
-            boolean served = md != null ? InfinoPlugin.inProxyMode(md.getSettings()) : missing.contains(name) && createdInProxyMode(clusters, name);
+            boolean served = md != null
+                ? InfinoPlugin.inProxyMode(md.getSettings())
+                : missing.contains(name) && mayCreateInProxyMode(state.metadata(), clusters.getSettings(), name);
             if (served) {
                 return true;
             }
@@ -1200,31 +1203,30 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Whether an index the cluster created under {@code name} now would be in
+     * Whether an index the cluster created under {@code name} now may be in
      * proxy mode: Infino-backed (the plugin stamps every new index unless the
-     * node turns that off) and given proxy mode, by a template or, when none
-     * names a mode, as the cluster manager gives one
-     * ({@link InfinoPlugin#modeForNewIndex}): proxy mode unless the node's
-     * {@code infino.index.mode} says shard or the cluster keeps shard mode
-     * from an earlier release; a template's own setting wins (see
-     * {@link InfinoPlugin#getAdditionalIndexSettingProviders}), the template
-     * found as index creation finds it: a composable one when one matches,
-     * else the legacy ones.
+     * node turns that off), and not given shard mode by a template, the
+     * template found as index creation finds it: a composable one when one
+     * matches, else the legacy ones. When no template names a mode, the
+     * cluster manager gives it its own {@code infino.index.mode} (see
+     * {@link InfinoPlugin#getAdditionalIndexSettingProviders}), which this
+     * node cannot see: a node whose own setting says shard would send the
+     * bulk on to the stock path, the cluster manager could create the index
+     * in proxy mode, and the documents would go to the proxy-mode index's
+     * Lucene shard, where no search finds them. So such an index counts as
+     * proxy mode here: the bulk creates it first and then goes where the
+     * index's real mode sends it ({@code createAndServe}).
      */
-    static boolean createdInProxyMode(ClusterService clusters, String name) {
-        Metadata metadata = clusters.state().metadata();
+    static boolean mayCreateInProxyMode(Metadata metadata, Settings node, String name) {
         String composable = MetadataIndexTemplateService.findV2Template(metadata, name, false);
         Settings fromTemplates = composable != null
             ? MetadataIndexTemplateService.resolveSettings(metadata, composable)
             : MetadataIndexTemplateService.resolveSettings(MetadataIndexTemplateService.findV1Templates(metadata, name, null));
-        Settings node = clusters.getSettings();
         if (!fromTemplates.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), InfinoPlugin.INFINO_DEFAULT_ENABLED.get(node))) {
             return false;
         }
-        String mode = fromTemplates.hasValue(InfinoPlugin.INFINO_MODE.getKey())
-            ? InfinoPlugin.INFINO_MODE.get(fromTemplates)
-            : InfinoPlugin.modeForNewIndex(node, metadata);
-        return InfinoPlugin.MODE_PROXY.equals(mode);
+        return !fromTemplates.hasValue(InfinoPlugin.INFINO_MODE.getKey())
+            || InfinoPlugin.MODE_PROXY.equals(InfinoPlugin.INFINO_MODE.get(fromTemplates));
     }
 
     /**

@@ -17,6 +17,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -268,5 +269,34 @@ public class InfinoBulkActionFilterTests extends OpenSearchTestCase {
         String openEnded = "<logs-{now/d>";
         expectThrows(RuntimeException.class, () -> resolver.resolveDateMathExpression(openEnded));
         assertNull(InfinoBulkActionFilter.notCreated(write(openEnded, false), Set.of(openEnded), Metadata.EMPTY_METADATA, resolver));
+    }
+
+    /** A cluster holding one legacy template over {@code logs-*} with these index settings. */
+    private static Metadata templated(Settings settings) {
+        return Metadata.builder().put(IndexTemplateMetadata.builder("logs").patterns(List.of("logs-*")).settings(settings).build()).build();
+    }
+
+    /**
+     * A bulk to a missing Infino-backed index whose templates name no mode
+     * creates the index before it is routed, whatever this node's own
+     * {@code infino.index.mode} says: the cluster manager stamps the mode
+     * from its own setting, and a node set to shard mode could otherwise send
+     * the bulk to the stock path while the cluster manager creates the index
+     * in proxy mode, where the documents would land in a shard no search
+     * reads. A template's mode is the cluster's, so it is trusted.
+     */
+    public void testAMissingIndexIsCreatedFirstUnlessATemplateSettlesItsMode() {
+        Settings shardNode = Settings.builder().put(InfinoPlugin.INFINO_INDEX_MODE.getKey(), InfinoPlugin.MODE_SHARD).build();
+        for (Settings node : List.of(Settings.EMPTY, shardNode)) {
+            assertTrue(InfinoBulkActionFilter.mayCreateInProxyMode(Metadata.EMPTY_METADATA, node, "logs-1"));
+            Settings proxy = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY).build();
+            assertTrue(InfinoBulkActionFilter.mayCreateInProxyMode(templated(proxy), node, "logs-1"));
+            for (String shard : List.of(InfinoPlugin.MODE_SHARD, InfinoPlugin.MODE_SHARD_FORMER_NAME)) {
+                Settings named = Settings.builder().put(InfinoPlugin.INFINO_MODE.getKey(), shard).build();
+                assertFalse(shard, InfinoBulkActionFilter.mayCreateInProxyMode(templated(named), node, "logs-1"));
+            }
+            Settings stock = Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build();
+            assertFalse(InfinoBulkActionFilter.mayCreateInProxyMode(templated(stock), node, "logs-1"));
+        }
     }
 }
