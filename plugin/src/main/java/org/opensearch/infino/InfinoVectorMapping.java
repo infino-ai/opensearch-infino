@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -14,7 +15,10 @@ import java.util.Map;
  * takes a smaller or larger one, so without this check the index would be
  * created and then every write and search on it would fail. A mapping with
  * such a field is refused instead, with a 400 that names the field and the
- * range, before the index is made or its mapping changed.
+ * range, before the index is made or its mapping changed. An index that
+ * got such a field before this check keeps it: the field was added after
+ * its table was made, so the engine holds it as a plain column, and the
+ * index opens, takes settings updates and serves it as before.
  */
 final class InfinoVectorMapping {
 
@@ -39,6 +43,10 @@ final class InfinoVectorMapping {
     private static final String MAPPING = "mapping";
     /** The type name a mapping may still be wrapped in. */
     private static final String DOC_TYPE = "_doc";
+    /** What starts a field's key among a mapping's refusals ({@link #refusals}). */
+    private static final String FIELD_KEY = "field:";
+    /** What starts a dynamic template's key among a mapping's refusals ({@link #refusals}). */
+    private static final String TEMPLATE_KEY = "template:";
 
     private InfinoVectorMapping() {}
 
@@ -49,19 +57,43 @@ final class InfinoVectorMapping {
      * plugin cannot read either (no number, or none at all, as a field
      * built from a model has) is left to that plugin.
      */
-    @SuppressWarnings("unchecked")
     static String refusal(Map<String, Object> mapping) {
+        return refusal(mapping, null);
+    }
+
+    /**
+     * {@link #refusal(Map)} of {@code update}, a mapping added to an index
+     * whose mapping is {@code current}: a field or dynamic template
+     * {@code current} already maps with the same dimension is left alone.
+     * It came before this check, as a column the engine holds without a
+     * vector index, and the index keeps serving it as it did.
+     */
+    static String refusal(Map<String, Object> update, Map<String, Object> current) {
+        Map<String, String> held = current == null ? Map.of() : refusals(current);
+        for (Map.Entry<String, String> e : refusals(update).entrySet()) {
+            if (!e.getValue().equals(held.get(e.getKey()))) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Each {@code knn_vector} field and dynamic template of {@code mapping}
+     * whose dimension is outside the engine's range, by its path or
+     * template name, in mapping order, with why it is refused.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> refusals(Map<String, Object> mapping) {
+        Map<String, String> out = new LinkedHashMap<>();
         if (mapping == null) {
-            return null;
+            return out;
         }
         if (mapping.size() == 1 && mapping.get(DOC_TYPE) instanceof Map<?, ?> typed) {
             mapping = (Map<String, Object>) typed;
         }
         if (mapping.get(PROPERTIES) instanceof Map<?, ?> properties) {
-            String why = walk((Map<String, Object>) properties, "");
-            if (why != null) {
-                return why;
-            }
+            walk((Map<String, Object>) properties, "", out);
         }
         if (mapping.get(DYNAMIC_TEMPLATES) instanceof List<?> templates) {
             for (Object t : templates) {
@@ -72,17 +104,17 @@ final class InfinoVectorMapping {
                     if (e.getValue() instanceof Map<?, ?> template && template.get(MAPPING) instanceof Map<?, ?> m) {
                         Integer dimension = outOfRange((Map<String, Object>) m);
                         if (dimension != null) {
-                            return "[infino] dynamic template [" + e.getKey() + "] " + why(dimension);
+                            out.put(TEMPLATE_KEY + e.getKey(), "[infino] dynamic template [" + e.getKey() + "] " + why(dimension));
                         }
                     }
                 }
             }
         }
-        return null;
+        return out;
     }
 
     @SuppressWarnings("unchecked")
-    private static String walk(Map<String, Object> properties, String prefix) {
+    private static void walk(Map<String, Object> properties, String prefix, Map<String, String> out) {
         for (Map.Entry<String, Object> e : properties.entrySet()) {
             if (!(e.getValue() instanceof Map<?, ?> raw)) {
                 continue;
@@ -91,16 +123,12 @@ final class InfinoVectorMapping {
             String path = prefix.isEmpty() ? e.getKey() : prefix + "." + e.getKey();
             Integer dimension = outOfRange(field);
             if (dimension != null) {
-                return "[infino] field [" + path + "] " + why(dimension);
+                out.put(FIELD_KEY + path, "[infino] field [" + path + "] " + why(dimension));
             }
             if (field.get(PROPERTIES) instanceof Map<?, ?> inner) {
-                String why = walk((Map<String, Object>) inner, path);
-                if (why != null) {
-                    return why;
-                }
+                walk((Map<String, Object>) inner, path, out);
             }
         }
-        return null;
     }
 
     /** The dimension of {@code field} when it is a {@code knn_vector} the engine cannot index; else null. */
@@ -112,11 +140,14 @@ final class InfinoVectorMapping {
         return dimension == null || (dimension >= MIN_DIMENSION && dimension <= MAX_DIMENSION) ? null : dimension;
     }
 
-    /** A mapping's dimension as the k-NN plugin reads it, a whole number or a string of one; null for anything else. */
+    /**
+     * A mapping's dimension as the k-NN plugin reads it: any number as its
+     * whole part ({@code 3.0} is 3), or a string of a whole number; null for
+     * anything else.
+     */
     private static Integer dimension(Object value) {
-        if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
-            long n = ((Number) value).longValue();
-            return n < Integer.MIN_VALUE || n > Integer.MAX_VALUE ? null : (int) n;
+        if (value instanceof Number n) {
+            return n.intValue();
         }
         if (value instanceof String s) {
             try {
