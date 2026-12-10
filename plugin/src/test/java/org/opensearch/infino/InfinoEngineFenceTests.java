@@ -55,6 +55,9 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         "infino_delete_osids"
     );
 
+    /** The primary term the shard starts at. */
+    private static final long FIRST_TERM = 1L;
+
     private Recording lib;
     private Store store;
     private Path translog;
@@ -73,6 +76,9 @@ public class InfinoEngineFenceTests extends EngineTestCase {
     @Override
     public void setUp() throws Exception {
         super.setUp();
+        // A real primary term counts promotions and stays small; the test framework's is random and
+        // may not fit the fence's epoch, which takes the high 32 bits of a sequence number.
+        primaryTerm.set(FIRST_TERM);
         lib = new Recording(InfinoNative.lib());
         InfinoNative.useLib(lib.lib());
         // On disk: a table in memory keeps no fence numbers, and takes every writer's commit.
