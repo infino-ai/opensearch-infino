@@ -91,9 +91,11 @@ An index is served in one of two modes, fixed when it is created:
 | Searches | Search, `_count`, each request of an `_msearch`, and get are answered from the table before any shard | Each shard's query phase is answered from its table |
 | Lucene | Holds nothing; the index's one shard stays empty | Holds each document's id only |
 
-A new index is in proxy mode unless its settings or a template set `index.infino.mode: shard`. To create a node's new indices in shard mode instead, set `infino.index.mode: shard` in `opensearch.yml`. Set it the same on every cluster-manager-eligible node. A cluster upgraded from a release that created shard-mode indices keeps creating new indices in shard mode, so a pattern, alias or data stream never mixes the two modes (a search over both is refused); this holds after the indices from before the upgrade are deleted, since each new one keeps it going. Set `infino.index.mode: proxy` on the nodes to create new indices in proxy mode anyway.
+A new index is in proxy mode unless its settings or a template set `index.infino.mode: shard`. To create new indices in shard mode instead, set `infino.index.mode: shard` in `opensearch.yml`. Set it the same on every node: the elected cluster manager's setting picks the mode, and any eligible node can be elected. A cluster upgraded from a release that created shard-mode indices does not keep doing so on its own; see [Upgrading a cluster that holds shard-mode indices](#upgrading-a-cluster-that-holds-shard-mode-indices).
 
-An index keeps the mode it was created in, across restarts and upgrades. An index created in shard mode by a release from before proxy mode became the default stays in shard mode. Such an index may hold `index.infino.mode: default`, shard mode's former name, which is still read as shard mode, in index settings, templates and requests alike. A new index that is given shard mode by the node or by the upgrade rule, not by its request or a template, is stamped `default` too, so a node of an earlier release can still open it during a rolling upgrade.
+An index keeps the mode it was created in, across restarts and upgrades. An index created in shard mode by a release from before proxy mode became the default stays in shard mode. Such an index may hold `index.infino.mode: default`, shard mode's former name, which is still read as shard mode, in index settings, templates and requests alike. A new index that gets shard mode from the node setting, not from its request or a template, is stamped `default` too, so a node of an earlier release can still open it during a rolling upgrade.
+
+During a rolling upgrade, ask for shard mode as `index.infino.mode: default` (or through the node setting), not `shard`, in index settings and templates, until every node is upgraded. An earlier release accepts only `proxy` or `default`, so its nodes cannot open an index that says `shard`.
 
 A node with `infino.shard_mode.enabled: false` serves proxy mode only. A search plugin that needs the node's query phase for itself, such as neural search, needs this (see [below](#neural-search)).
 
@@ -180,6 +182,16 @@ On local or bucket storage, upgrading to this version is one way for any index t
 On a hosted account none of this applies: keyword fields don't take the analyzer there, so tables stay readable by older builds.
 
 Indices whose `keyword` fields were all declared before the upgrade keep their tables as they are, and terms aggregations on them run as before.
+
+#### Upgrading a cluster that holds shard-mode indices
+
+Earlier releases created new indices in shard mode; this one creates them in proxy mode. If the cluster creates indices as it runs (a daily index, a rollover's new backing index, a data stream), add this line to each node's `opensearch.yml` as you upgrade it, before the node starts on this release:
+
+```yaml
+infino.index.mode: shard
+```
+
+Without it, new indices come up in proxy mode beside the old shard-mode ones under the same pattern, alias or data stream, and a search over both is refused. Existing indices keep their mode either way. Don't add the line to a node still on an earlier release: that release does not know the setting, and the node does not start.
 
 ## Hosted account and stateless nodes
 

@@ -8,13 +8,10 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.cluster.ClusterName;
-import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
-import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider;
-import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.lifecycle.LifecycleComponent;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
@@ -140,7 +137,9 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * The mode an Infino-backed index is created in when neither its request
      * nor a template names one: proxy unless the node says shard. An index
      * attached to a table made outside the plugin is in proxy mode whatever
-     * this says.
+     * this says. The cluster manager's setting decides, and a node that
+     * takes a bulk for a missing index cannot tell which mode it will get,
+     * so set it the same on every node.
      */
     public static final Setting<String> INFINO_INDEX_MODE = new Setting<>(
         "infino.index.mode",
@@ -474,8 +473,6 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     private final boolean defaultEnabled;
     private final boolean shardModeEnabled;
     private final String newIndexMode;
-    /** Whether the node sets {@link #INFINO_INDEX_MODE} itself, rather than leaving it at its default. */
-    private final boolean newIndexModeSet;
     private final InfinoAccount account;
 
     public InfinoPlugin(Settings settings) {
@@ -483,7 +480,6 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         this.defaultEnabled = INFINO_DEFAULT_ENABLED.get(settings);
         this.shardModeEnabled = servesShardMode(settings);
         this.newIndexMode = newIndexMode(settings);
-        this.newIndexModeSet = INFINO_INDEX_MODE.exists(settings);
         if (!shardModeEnabled && !SHARD_MODE_ENABLED.existsOrFallbackExists(settings)) {
             log.warn(
                 "[infino] [{}] is installed and takes the node's query-phase searcher, so this node serves proxy mode only, "
@@ -614,74 +610,13 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     }
 
     /**
-     * The mode an Infino-backed index created without one is given, on a
-     * cluster holding the indices of {@code metadata}: the node's
-     * {@code nodeMode}, except that a node which leaves
-     * {@link #INFINO_INDEX_MODE} unset ({@code nodeModeSet} false), and serves
-     * shard mode, keeps creating shard-mode indices while the cluster holds a
-     * shard-mode index whose mode was not asked for by name
-     * ({@link #shardModeByDefault}): one created by a release from before
-     * proxy mode became the default, or one this rule or the node gave shard
-     * mode since. Such a cluster's new indices land beside its old ones, under
-     * the same patterns, aliases and data streams (a daily index, a rollover's
-     * new backing index), and a search over shard-mode indices and others is
-     * refused: in proxy mode they would break every search over them after the
-     * upgrade. Each new index keeps the rule on, so it holds after retention
-     * deletes the indices from before the upgrade. A node that sets the
-     * setting gets the mode it names.
-     */
-    static String modeForNewIndex(String nodeMode, boolean nodeModeSet, boolean servesShardMode, Metadata metadata) {
-        if (nodeModeSet || !servesShardMode || metadata == null) {
-            return nodeMode;
-        }
-        for (IndexMetadata index : metadata) {
-            if (shardModeByDefault(index.getSettings())) {
-                return MODE_SHARD;
-            }
-        }
-        return nodeMode;
-    }
-
-    /**
-     * {@link #modeForNewIndex} for a node with these node settings: the mode a
-     * new Infino-backed index that names none would be created in, were this
-     * node the cluster manager.
-     */
-    static String modeForNewIndex(Settings node, Metadata metadata) {
-        return modeForNewIndex(newIndexMode(node), INFINO_INDEX_MODE.exists(node), servesShardMode(node), metadata);
-    }
-
-    /**
      * The value a mode chosen for a new index is stamped as. Shard mode is
      * stamped under its former name, {@link #MODE_SHARD_FORMER_NAME}: a node
      * of an earlier release reads only that name, so during a rolling upgrade
-     * it can still open the index, and {@link #shardModeByDefault} counts the
-     * index, which keeps {@link #modeForNewIndex} creating shard-mode indices.
+     * it can still open the index. This release reads it as shard mode.
      */
     static String stampedMode(String mode) {
         return MODE_SHARD.equals(mode) ? MODE_SHARD_FORMER_NAME : mode;
-    }
-
-    /**
-     * Whether an index is an Infino-backed one in shard mode that did not ask
-     * for it by name: its mode is {@link #MODE_SHARD_FORMER_NAME}, or it names
-     * none. That is every shard-mode index a release from before proxy mode
-     * became the default created, and every one this release gives shard mode
-     * when its request and templates name no mode ({@link #stampedMode}). An
-     * index created with {@code index.infino.mode: shard} asked for it.
-     */
-    static boolean shardModeByDefault(Settings indexSettings) {
-        if (!indexSettings.getAsBoolean(INFINO_ENABLED.getKey(), false)) {
-            return false;
-        }
-        String mode = indexSettings.get(INFINO_MODE.getKey());
-        return mode == null || MODE_SHARD_FORMER_NAME.equals(mode);
-    }
-
-    /** The metadata of the cluster state the node last applied, or null before the services are injected. */
-    private static Metadata appliedMetadata() {
-        ClusterService clusters = InfinoServices.clusterService();
-        return clusters == null ? null : clusters.state().metadata();
     }
 
     /**
@@ -936,9 +871,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * which is the state the plugin exists to keep off the node.
      *
      * <p>An Infino-backed index created without a mode is stamped with the
-     * mode {@link #modeForNewIndex} gives it: proxy mode unless the node says
-     * shard or the cluster keeps shard mode from an earlier release, shard
-     * mode stamped under its former name ({@link #stampedMode}). An index
+     * node's {@link #INFINO_INDEX_MODE}: proxy mode unless the node says
+     * shard, shard mode stamped under its former name ({@link #stampedMode}).
+     * The provider runs on the cluster manager, so it is that node's setting
+     * that counts; set it the same on every node. An index
      * attached to a table made outside the plugin is stamped proxy mode. The
      * mode is final, so the index keeps it on every node and across
      * upgrades, whatever a later release creates new indices in.
@@ -968,10 +904,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 if (enabled && !templateAndRequestSettings.hasValue(INFINO_MODE.getKey())) {
                     // An attached index has no shard writes to keep a Lucene skeleton of: it is served before any shard.
                     boolean attached = templateAndRequestSettings.getAsBoolean(INFINO_ATTACHED.getKey(), false);
-                    out.put(
-                        INFINO_MODE.getKey(),
-                        attached ? MODE_PROXY : stampedMode(modeForNewIndex(newIndexMode, newIndexModeSet, shardModeEnabled, appliedMetadata()))
-                    );
+                    out.put(INFINO_MODE.getKey(), attached ? MODE_PROXY : stampedMode(newIndexMode));
                 }
                 if (enabled) {
                     // The index's tables as it will hold them: the request and its templates over the defaults above.
