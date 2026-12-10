@@ -79,6 +79,9 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final String DATED_EXPRESSION = "<" + DATED_PREFIX + "{now/d}>";
     /** Resolves date-math index names, as the node's resolver does. */
     private static final IndexNameExpressionResolver RESOLVER = new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY));
+    /** A legacy template that makes the indices of {@link #DATED_PREFIX} Infino-backed, and the pattern it matches. */
+    private static final String DATED_TEMPLATE = "infino-dated";
+    private static final String DATED_PATTERN = DATED_PREFIX + "*";
     /** Longer than the registry's first retry delay, so a retry scheduled before it has run. */
     private static final long PAST_FIRST_RETRY_MILLIS = InfinoRegistry.FIRST_RETRY_DELAY.millis() * 2;
 
@@ -282,6 +285,33 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         for (String name : List.of(today, DATED_EXPRESSION)) {
             Answer answer = create(new CreateIndexRequest(name));
             assertFalse(name + " is not created over the table", answer.proceeded);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
+        }
+    }
+
+    /**
+     * Indices are Infino-backed only by a template here, not by the node's
+     * default. While the registry is unread, a create of today's index by
+     * date math waits as a create of its resolved name does: the template
+     * matches the resolved name, as it does when the manager creates it.
+     */
+    public void testADateMathCreateMatchesTemplatesByTheNameItMakes() throws Exception {
+        defaultEnabled = false;
+        IndexTemplateMetadata dated = IndexTemplateMetadata.builder(DATED_TEMPLATE)
+            .patterns(List.of(DATED_PATTERN))
+            .settings(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true))
+            .build();
+        ClusterState state = clusterService.state();
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(dated)).build());
+        bridge.failing = true;
+        InfinoRegistry.rebuild(clusterService.state());
+
+        String today = RESOLVER.resolveDateMathExpression(DATED_EXPRESSION);
+        for (String name : List.of(today, DATED_EXPRESSION)) {
+            Answer answer = createAsync(new CreateIndexRequest(name));
+            assertFalse(name + " waits for the read", answer.done());
+            assertBusy(() -> assertTrue(answer.done()), BUSY_SECONDS, TimeUnit.SECONDS);
+            assertFalse(name + " is not created before the read", answer.proceeded);
             assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(answer.failure));
         }
     }

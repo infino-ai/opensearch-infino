@@ -179,7 +179,14 @@ public class InfinoRestoreGateActionFilter implements ActionFilter {
                 )
             );
             case WAIT -> {
-                InfinoExplicitTableActionFilter.Made made = InfinoExplicitTableActionFilter.withTemplates(create, create.settings(), clusters);
+                // Templates match the name the create makes, as they do on the manager: a date-math
+                // name matches none of them as given.
+                InfinoExplicitTableActionFilter.Made made = InfinoExplicitTableActionFilter.withTemplates(
+                    name,
+                    create.settings(),
+                    InfinoExplicitTableActionFilter.mappingOf(create),
+                    clusters
+                );
                 if (!made.infinoBacked(defaultEnabled.getAsBoolean())) {
                     // The registry holds only Infino-backed indices: this one is none of its business.
                     proceed.run();
