@@ -9,13 +9,11 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode index whose shard cannot start: it names, through
- * {@code index.infino.table}, the table a live index is served from. Index
- * creation takes it, but a table backs one index, so the table cannot be
- * declared for it and the engine fails to start, for as long as the other
- * index lives. (A vector field of fewer dimensions than the engine takes
- * was the cause before; index creation now refuses that field.) It runs on
- * the cluster with the k-NN plugin, where it was added.
+ * A default-mode index whose shard cannot start, though index creation
+ * takes it: its table cannot be declared, so the engine fails to start.
+ * (A vector field of fewer dimensions than the engine takes was the cause
+ * before; index creation now refuses that field.) It runs on the cluster
+ * with the k-NN plugin, where it was added.
  */
 public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
 
@@ -23,6 +21,8 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
     private static final String OWNER_SUFFIX = "_owner";
     /** The prefix of the table an index is served from, before its name. */
     private static final String TABLE_PREFIX = "os_";
+    /** What the index that leaves a table behind for the unstartable one is called after it. */
+    private static final String EARLIER_SUFFIX = "_earlier";
     /** How long the cluster may take to try the shard a second time. */
     private static final long RETRIED_WITHIN_SECONDS = 120;
     /** Allocation tries of the shard that must have failed before the last failure is read. */
@@ -61,11 +61,10 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
      */
     public void testADeletedIndexWhoseShardNeverStartedLeavesNoRegistryRow() throws Exception {
         String index = "ssf_deleted";
-        createUnstartable(index);
+        createOverAnOlderTable(index);
         assertBusy(() -> assertEquals(true, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
         call("DELETE", "/" + index, null);
         assertBusy(() -> assertEquals(false, registered(index)), REGISTRY_WITHIN_SECONDS, TimeUnit.SECONDS);
-        call("DELETE", "/" + index + OWNER_SUFFIX, null);
     }
 
     /** Whether the registry holds a row for {@code index}. */
@@ -93,6 +92,36 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
                 + TABLE_PREFIX
                 + owner
                 + "\",\"number_of_shards\":1,\"number_of_replicas\":0}}"
+        );
+    }
+
+    /**
+     * Create {@code index}, without waiting for its shard, over a table an
+     * index deleted before it left behind with a field of another type. A
+     * table named explicitly outlives its index, and the new index is its
+     * only live one, so the index is served from it and registered; but the
+     * table holds {@code v} as a number the new mapping reads as a keyword,
+     * so it cannot be declared.
+     */
+    void createOverAnOlderTable(String index) throws IOException {
+        String earlier = index + EARLIER_SUFFIX;
+        String table = "\"index.infino.table\":\"" + TABLE_PREFIX + index + "\",";
+        call(
+            "PUT",
+            "/" + earlier,
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+                + table
+                + "\"number_of_shards\":1,\"number_of_replicas\":0},"
+                + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"long\"}}}}"
+        );
+        call("DELETE", "/" + earlier, null);
+        call(
+            "PUT",
+            "/" + index + "?wait_for_active_shards=0",
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+                + table
+                + "\"number_of_shards\":1,\"number_of_replicas\":0},"
+                + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"keyword\"}}}}"
         );
     }
 
