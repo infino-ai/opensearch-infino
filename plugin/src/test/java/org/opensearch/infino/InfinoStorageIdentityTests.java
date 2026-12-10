@@ -9,6 +9,8 @@ import com.sun.jna.Pointer;
 
 import org.junit.After;
 import org.opensearch.Version;
+import org.opensearch.cluster.ClusterChangedEvent;
+import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -245,6 +247,24 @@ public class InfinoStorageIdentityTests extends OpenSearchTestCase {
             clusterService.close();
             terminate(threadPool);
         }
+    }
+
+    /**
+     * A node that lost the cluster reports its storage again when it rejoins,
+     * even to the same manager: the manager dropped its report when it left,
+     * and without one its decider gives the node no shard.
+     */
+    public void testANodeThatLostTheClusterReportsAgainToTheSameManager() {
+        DiscoveryNode manager = node("a", true);
+        ClusterState joined = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(manager).add(node("b", true)).localNodeId("b").clusterManagerNodeId("a"))
+            .build();
+        ClusterState lost = ClusterState.builder(joined).nodes(DiscoveryNodes.builder(joined.nodes()).clusterManagerNodeId(null)).build();
+        InfinoStorageIdentity.reportedTo = manager.getEphemeralId();
+        InfinoStorageIdentity.onClusterChanged(new ClusterChangedEvent("still joined", joined, joined));
+        assertEquals("reported to the manager it still follows", manager.getEphemeralId(), InfinoStorageIdentity.reportedTo);
+        InfinoStorageIdentity.onClusterChanged(new ClusterChangedEvent("becoming candidate", lost, joined));
+        assertNull("to report again on rejoining", InfinoStorageIdentity.reportedTo);
     }
 
     private static String storageId(ClusterService clusterService) {
