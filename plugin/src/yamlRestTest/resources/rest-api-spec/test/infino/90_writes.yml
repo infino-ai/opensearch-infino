@@ -311,6 +311,73 @@
   - match: { _source.a: 11 }
 
 ---
+"Proxy-mode writes: an id with punctuation is looked up as one whole value":
+  # Ids that index as several terms (a uuid, `user-1`, an email, a URL, a quote) are found as
+  # whole values: written again each replaces its row, and a new id that shares pieces with a
+  # stored one (`user-10` beside `user-1`, a uuid with one group changed) is a new document.
+  - do:
+      indices.create:
+        index: px2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              a: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: px2, _id: "550e8400-e29b-41d4-a716-446655440000" }
+          - { a: 1 }
+          - index: { _index: px2, _id: "user-1" }
+          - { a: 2 }
+          - index: { _index: px2, _id: "ann.lee@example.com" }
+          - { a: 3 }
+          - index: { _index: px2, _id: "https://example.com/a?b=1" }
+          - { a: 4 }
+          - index: { _index: px2, _id: "it's" }
+          - { a: 5 }
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: px2, _id: "550e8400-e29b-41d4-a716-446655440000" }
+          - { a: 11 }
+          - index: { _index: px2, _id: "user-1" }
+          - { a: 12 }
+          - index: { _index: px2, _id: "ann.lee@example.com" }
+          - { a: 13 }
+          - index: { _index: px2, _id: "https://example.com/a?b=1" }
+          - { a: 14 }
+          - index: { _index: px2, _id: "it's" }
+          - { a: 15 }
+          - index: { _index: px2, _id: "user-10" }
+          - { a: 16 }
+          - index: { _index: px2, _id: "550e8400-e29b-41d4-a716-446655440001" }
+          - { a: 17 }
+          - index: { _index: px2, _id: "1-user" }
+          - { a: 18 }
+  - match: { errors: false }
+  - match: { items.0.index.result: updated }
+  - match: { items.1.index.result: updated }
+  - match: { items.2.index.result: updated }
+  - match: { items.3.index.result: updated }
+  - match: { items.4.index.result: updated }
+  - match: { items.5.index.result: created }
+  - match: { items.6.index.result: created }
+  - match: { items.7.index.result: created }
+  - do:
+      count:
+        index: px2
+  - match: { count: 8 }
+  - do:
+      get:
+        index: px2
+        id: "user-1"
+  - match: { _source.a: 12 }
+
+---
 "A write to a data stream in proxy mode lands in its write index's table":
   - do:
       indices.put_index_template:

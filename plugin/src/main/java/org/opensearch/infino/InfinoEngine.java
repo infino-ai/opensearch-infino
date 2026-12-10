@@ -346,7 +346,8 @@ public class InfinoEngine extends InternalEngine {
      * left out of its row. A write the copies need not hold first (a replay
      * of the shard's own history) is not gated. {@code mapped} holds the
      * values OpenSearch's mapper read from the source's date and integer
-     * fields, for a document the table's columns refuse without them
+     * fields, for a document the table's columns refuse without them, or one
+     * with an ignored field that keeps some of its values
      * ({@link InfinoMappedValues}); null for any other.
      */
     record Version(long seq, boolean gated, String source, String routing, long stamp, List<String> ignored, String mapped) {
@@ -708,14 +709,16 @@ public class InfinoEngine extends InternalEngine {
          * bound wait ({@link Replay#backlog}), so it does not hold every
          * operation of the history in memory until the node runs out.
          *
-         * <p>When the hosted service did not answer the last commit (an
-         * outage, which passes on its own), the replay waits on its own
-         * thread for the next try, tries the commit then, and goes on once a
-         * commit takes a write: the shard recovers by itself when the
-         * service is back. It stops when the engine closes.
+         * <p>When the last commit was turned away for now or not answered
+         * (an outage, the request rate, no room in the memory budget, which
+         * pass on their own), the replay waits on its own thread for the
+         * next try, tries the commit then, and goes on once a commit takes a
+         * write: the shard recovers by itself once that passes. It stops
+         * when the engine closes.
          *
          * <p>Any other failure (the table refusing what the writes carry, a
-         * request too large) recurs on every try, so the replay stops with
+         * request too large, a document that can never fit the memory
+         * budget) recurs on every try, so the replay stops with
          * its reason: the shard's recovery fails, and the history stays in
          * the translog for the next try.
          */
@@ -733,11 +736,11 @@ public class InfinoEngine extends InternalEngine {
                 }
                 if (replay.closing()) {
                     throw new IllegalStateException(
-                        "[infino] " + replay.name() + " stopped: the engine is closing while the hosted service has not answered the last " + count + " commits (" + last + "), and " + backlog + " wait in memory"
+                        "[infino] " + replay.name() + " stopped: the engine is closing while the last " + count + " commits were turned away for now or not answered (" + last + "), and " + backlog + " wait in memory"
                     );
                 }
                 if (!waited) {
-                    log.warn("[infino] {} waits for the hosted service, which has not answered the last {} commits ({}); {} wait in memory", replay.name(), count, last, backlog);
+                    log.warn("[infino] {} waits: the last {} commits were turned away for now or not answered ({}); {} wait in memory", replay.name(), count, last, backlog);
                     waited = true;
                 }
                 long left = dueNanos - clock.getAsLong();
@@ -755,6 +758,10 @@ public class InfinoEngine extends InternalEngine {
                     }
                     log.debug("[infino] a commit {} waits for failed", replay.name(), e);
                 }
+                if (count == before) {
+                    // Held back by a pause, it made no call: wait before the next try.
+                    park.accept(HOLD_POLL_NANOS);
+                }
             }
             if (waited) {
                 log.info("[infino] {} goes on: the table takes its commits again", replay.name());
@@ -763,8 +770,10 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * When a table's next commit may call the hosted service, after the
-     * service turned commits away for the account's request rate: each
+     * When a table's next commit may call, after the hosted service turned
+     * commits away for the account's request rate (or, in
+     * {@link #budgetPause}, the memory budget had no room for a commit that
+     * then took none of its writes): each
      * commit turned away in a row doubles the pause, from
      * {@link #RATE_LIMIT_PAUSE_MIN_NANOS} up to
      * {@link #RATE_LIMIT_PAUSE_MAX_NANOS}, and the pause taken is a random
@@ -813,9 +822,9 @@ public class InfinoEngine extends InternalEngine {
             return pause > 0 && now - notBefore < 0 ? notBefore - now : 0;
         }
 
-        /** Record a commit made at {@code now}: whether the service turned it away for the rate. */
-        synchronized void after(boolean rateLimited, long now) {
-            if (!rateLimited) {
+        /** Record a commit made at {@code now}: whether it was turned away. */
+        synchronized void after(boolean turnedAway, long now) {
+            if (!turnedAway) {
                 pause = 0;
                 return;
             }
@@ -998,6 +1007,13 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean closing = false;
     /** When the next commit may call the hosted service, after a rate limit. */
     private final RateLimit rateLimit = new RateLimit();
+    /**
+     * Commits held back, as {@link #rateLimit} does, after a commit the
+     * node's memory budget had no room for took none of its writes
+     * ({@link #pausesForRoom}): each try would convert its rows and be
+     * refused again while the budget is full.
+     */
+    private final RateLimit budgetPause = new RateLimit();
     /** Whether the shard's checkpoints could not be read, already logged. */
     private final AtomicBoolean untrackedLogged = new AtomicBoolean();
 
@@ -2217,14 +2233,30 @@ public class InfinoEngine extends InternalEngine {
         // so it may be tried again. A document the columns refuse is checked
         // again with the values the mapper read from its date and integer
         // fields (a date in a format of the field's own, a fraction an integer
-        // field coerces), which its row then holds.
+        // field coerces), which its row then holds. A document with an ignored
+        // field that keeps some of its values (its own malformed one beside one
+        // a copy_to added) is given them first, a replay too: its row keeps the
+        // values the mapper read of that field, which the columns alone may
+        // not read in the field's format (see InfinoMappedValues#ofIgnored).
         String mapped = null;
+        if (source != null && !ignored.isEmpty()) {
+            try {
+                mapped = InfinoMappedValues.ofIgnored(index.parsedDoc(), config().getMapperService(), ignored);
+            } catch (RuntimeException e) {
+                // Values the mapper's document does not yield are no values: the row reads the source alone.
+                mapped = null;
+            }
+        }
         if (source != null && !index.origin().isRecovery()) {
             String why;
             try {
                 InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
-                why = InfinoNative.checkDoc(table, source, ignored);
-                if (why != null) {
+                why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
+                if (why != null && mapped != null) {
+                    // Refused with them: the values never cost a document the columns take alone.
+                    mapped = null;
+                    why = InfinoNative.checkDocFits(table, source, ignored);
+                } else if (why != null) {
                     try {
                         mapped = InfinoMappedValues.of(index.parsedDoc(), config().getMapperService());
                     } catch (RuntimeException e) {
@@ -2232,7 +2264,7 @@ public class InfinoEngine extends InternalEngine {
                         mapped = null;
                     }
                     if (mapped != null) {
-                        why = InfinoNative.checkDoc(table, InfinoMappedValues.framed(source, mapped), ignored);
+                        why = InfinoNative.checkDocFits(table, InfinoMappedValues.framed(source, mapped), ignored);
                     }
                 }
             } catch (InfinoNative.InfinoException e) {
@@ -2485,11 +2517,24 @@ public class InfinoEngine extends InternalEngine {
      * order they were taken. The translog is synced first (see the class
      * comment). A failure keeps the writes for the next commit and is thrown;
      * false when the table took the commit but not every write of it, which
-     * waits for the next commit (see {@link #notTaken}), or when the hosted
-     * service's rate limit holds commits back ({@link RateLimit}): then no
-     * call is made, and the writes wait, but at a close, which tries once.
+     * waits for the next commit (see {@link #notTaken}), or when a pause
+     * holds commits back (the hosted service's rate, {@link #rateLimit}, or
+     * the memory budget, {@link #budgetPause}): then no call is made, and the
+     * writes wait, but at a close, which tries once.
      */
     private boolean commitBatch() {
+        return commitBatch(false);
+    }
+
+    /**
+     * {@link #commitBatch()}, past the memory budget's pause when
+     * {@code pastPause}: a refresh asked for ({@link #refresh}) tries once,
+     * so a search after it finds the writes when the table takes them. The
+     * engine refuses such a try before it builds anything. The hosted
+     * service's rate pause holds even then: a client that refreshes each
+     * write would otherwise call at its own rate.
+     */
+    private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
             if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites()) {
                 fillAfterHandOff();
@@ -2499,7 +2544,8 @@ public class InfinoEngine extends InternalEngine {
                     return true;
                 }
             }
-            if (!closing && rateLimit.waits(System.nanoTime())) {
+            long now = System.nanoTime();
+            if (!closing && (rateLimit.waits(now) || (!pastPause && budgetPause.waits(now)))) {
                 return false;
             }
             try {
@@ -2552,10 +2598,12 @@ public class InfinoEngine extends InternalEngine {
             }
             Batch retry = null;
             String unavailable = null;
+            String neverFits = null;
             try {
                 Written w = commit(b);
                 retry = w.retry();
                 unavailable = w.unavailable();
+                neverFits = w.neverFits();
             } catch (RuntimeException e) {
                 stalls.noteStall(unanswered(e), "the commit failed: " + e.getMessage());
                 throw e;
@@ -2569,7 +2617,7 @@ public class InfinoEngine extends InternalEngine {
                     }
                 }
             }
-            noteCommit(stalls, b, retry, unavailable);
+            noteCommit(stalls, b, retry, unavailable, neverFits);
             // Every write through `through` is in the table now, but for those
             // to retry and those a later take carries, which wait in the batch.
             long covered = through;
@@ -2586,32 +2634,69 @@ public class InfinoEngine extends InternalEngine {
         }
     }
 
+    /** Whether a document was turned away for the hosted service's request rate, which backs the next commits off ({@link RateLimit}). */
+    static boolean forTheRate(InfinoNative.PreparedFailure f) {
+        return f.overBudget() == false && f.status() == RestStatus.TOO_MANY_REQUESTS;
+    }
+
+    /**
+     * Whether the node's memory budget had no room for a document beside
+     * what else the engine held, which pauses the next commits when the
+     * commit took none of its writes ({@link #pausesForRoom}); not one that
+     * can never fit, which no pause lets in.
+     */
+    static boolean forRoom(InfinoNative.PreparedFailure f) {
+        return f.overBudget() && f.neverFits() == false;
+    }
+
+    /**
+     * Whether a commit of {@code sent} pauses the next ones for room: only
+     * when the budget had no room and it took none of its writes, which is
+     * then a stall a replay is held for ({@link Stalls#hold}) once enough
+     * come in a row. One that took some goes on committing. A replay is not
+     * held during the first pause, since a paused commit makes no call and
+     * notes no stall, as with the hosted service's rate pause.
+     */
+    static boolean pausesForRoom(Batch sent, Written w) {
+        return w.noRoom() && tookNone(sent, w.retry());
+    }
+
     /**
      * Note what a commit of {@code sent} did in {@code stalls}: a stall when
-     * it took none of its writes ({@link #tookNone}), unanswered when the
-     * hosted service did not take it ({@code unavailable}, the reason
-     * {@link #write} gives, else null), and progress when it took any.
+     * it took none of its writes ({@link #tookNone}), one that passes when
+     * it was turned away for now or not answered ({@code unavailable}, the
+     * reason {@link #write} gives, else null), and progress when it took any.
+     * A stall that is a document that can never fit the memory budget
+     * ({@code neverFits}, else null) names the setting.
      */
-    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable) {
+    static void noteCommit(Stalls stalls, Batch sent, Batch retry, String unavailable, String neverFits) {
         if (!tookNone(sent, retry)) {
             stalls.noteProgress();
         } else if (unavailable != null) {
-            stalls.noteStall(true, "the hosted service did not take it: " + unavailable);
+            stalls.noteStall(true, "it was turned away for now or not answered: " + unavailable);
         } else {
-            stalls.noteStall(false, "the table took none of the " + sent.entries.size() + " ids it was sent");
+            stalls.noteStall(false, neverFits != null ? neverFits : "the table took none of the " + sent.entries.size() + " ids it was sent");
         }
     }
 
     /**
      * The status a document an append did not take was turned away with,
      * when it tells the client to send it again: 429 when the hosted service
-     * turned it away for the account's request rate, 503 when the service or
-     * a gateway could not serve it (502, 503, 504). Null for a refusal of
-     * the document itself. Read off the reason here; #301 carries it on the
-     * failure itself ({@code PreparedFailure.status}).
+     * turned it away for the account's request rate or the engine had no
+     * room for it in the node's memory budget, 503 when the service or a
+     * gateway could not serve it (502, 503, 504). Null for a refusal of the
+     * document itself. A budget refusal is marked by the bridge
+     * ({@link InfinoNative.PreparedFailure#overBudget}); the service's
+     * statuses are read off the reason.
      */
     static RestStatus retryStatus(InfinoNative.PreparedFailure f) {
-        if (f.permanent() || f.reason() == null) {
+        if (f.permanent()) {
+            return null;
+        }
+        if (f.overBudget()) {
+            return RestStatus.TOO_MANY_REQUESTS;
+        }
+        if (f.reason() == null) {
             return null;
         }
         int at = f.reason().indexOf(SERVICE_STATUS_MARKER);
@@ -2825,10 +2910,18 @@ public class InfinoEngine extends InternalEngine {
      * hold every sync and refresh for the whole wait.
      */
     private boolean commitThrough(long through) {
+        return commitThrough(through, false);
+    }
+
+    /** {@link #commitThrough(long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private boolean commitThrough(long through, boolean pastPause) {
         long deadline = System.nanoTime() + COPIES_WAIT_NANOS;
         long pause = COPIES_POLL_MIN_NANOS;
+        boolean first = pastPause;
         while (waiting(through)) {
-            if (!commitBatch()) {
+            boolean took = commitBatch(first);
+            first = false;
+            if (!took) {
                 return false;
             }
             if (!waiting(through)) {
@@ -2880,7 +2973,9 @@ public class InfinoEngine extends InternalEngine {
             () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
             this::withMapped
         );
-        rateLimit.after(w.rateLimited(), System.nanoTime());
+        long now = System.nanoTime();
+        rateLimit.after(w.rateLimited(), now);
+        budgetPause.after(pausesForRoom(b, w), now);
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
             // misses its writes. A batch returned whole goes back to wait, as it is.
@@ -2958,12 +3053,13 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * What {@link #write} did: the writes to retry, the ids it wrote or
-     * deleted, how many of each, and whether the hosted service turned any
-     * call away for the account's request rate; and, when the hosted service
-     * could not be reached or did not answer, why (null otherwise), the
-     * whole batch being the writes to retry then.
+     * deleted, how many of each, whether the hosted service turned any call
+     * away for the account's request rate, and whether the node's memory
+     * budget had no room for any; when the commit was turned away for now
+     * or not answered, why; and when a document can never fit the budget,
+     * that (null otherwise, each).
      */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, String unavailable) {}
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable, String neverFits) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -3032,6 +3128,8 @@ public class InfinoEngine extends InternalEngine {
         }
         Batch retry = new Batch();
         boolean rateLimited = false;
+        boolean noRoom = false;
+        String neverFits = null;
         // Whether the lookup answered: then `replaced` says which looked-up ids hold a row.
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
@@ -3079,12 +3177,17 @@ public class InfinoEngine extends InternalEngine {
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
-                    rateLimited |= f.status() == RestStatus.TOO_MANY_REQUESTS;
+                    rateLimited |= forTheRate(f);
+                    noRoom |= forRoom(f);
+                    if (f.neverFits() && neverFits == null) {
+                        neverFits = "a document cannot be written until [" + InfinoPlugin.MEMORY_BUDGET_KEY + "] is raised: " + f.reason();
+                    }
                 }
                 // Every document it did not take was turned away for the moment (a 429 for the
                 // account's request rate, say): the service did not take the commit, as when it
-                // does not answer, so a replay waits it out rather than stopping.
-                if (!result.failed().isEmpty() && result.failed().stream().allMatch(f -> retryStatus(f) != null)) {
+                // does not answer, so a replay waits it out rather than stopping. A document that
+                // can never fit the memory budget is refused on every try, so a replay stops.
+                if (!result.failed().isEmpty() && result.failed().stream().allMatch(f -> retryStatus(f) != null && f.neverFits() == false)) {
                     unavailable = "it turned every document away for now: " + result.failed().get(0).reason();
                 }
             }
@@ -3092,7 +3195,9 @@ public class InfinoEngine extends InternalEngine {
             if (e.retryStatus() == null) {
                 throw e;
             }
-            rateLimited = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            boolean turnedAway = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
+            rateLimited = turnedAway && e.overBudget() == false;
+            noRoom = turnedAway && e.overBudget();
             // The hosted service could not be reached or did not answer (a 502, 503
             // or 504, or no answer at all: the bridge marks each alike), or turned a
             // call away for the account's request rate (429). The whole batch is kept
@@ -3100,12 +3205,14 @@ public class InfinoEngine extends InternalEngine {
             // have committed the append and only its answer was lost.
             // The write's sync is not failed for it (see commitBeforeSync): a
             // client that retried an auto-id bulk would get its documents twice.
-            // A call turned away for the rate wrote nothing, so each write keeps
-            // its base, and one this commit looked up takes what the lookup found,
-            // so the next commit does not look it up again; one that was not
-            // answered may have landed, so each is looked up.
-            log.warn("[infino] the hosted service did not take a commit of {} writes and {} deletes to {}; the next commit tries again: {}", ids.size(), deleted.size(), table, e.getMessage());
-            if (!rateLimited) {
+            // A call turned away (a 429, for the rate or the node's memory
+            // budget) wrote nothing, so each write keeps its base, and one
+            // this commit looked up takes what the lookup found, so the next
+            // commit does not look it up again; one that was not answered may
+            // have landed, so each is looked up. The rate backs the next
+            // commits off, and no room in the budget pauses them.
+            log.warn("[infino] table {} did not take a commit of {} writes and {} deletes; the next commit tries again: {}", table, ids.size(), deleted.size(), e.getMessage());
+            if (!turnedAway) {
                 for (Entry entry : b.entries.values()) {
                     entry.base = Base.UNKNOWN;
                 }
@@ -3119,7 +3226,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, unavailable);
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable, neverFits);
     }
 
     /**
@@ -3204,6 +3311,17 @@ public class InfinoEngine extends InternalEngine {
                 );
                 continue;
             }
+            if (f.neverFits()) {
+                // OpenSearch acknowledged it, so it is kept and tried again, never dropped.
+                log.error(
+                    "[infino] table {} cannot take document {} (operation {}) until [{}] is raised; it is kept for the next commit: {}",
+                    table,
+                    id,
+                    v.seq(),
+                    InfinoPlugin.MEMORY_BUDGET_KEY,
+                    f.reason()
+                );
+            }
             if (f.status() == RestStatus.TOO_MANY_REQUESTS || f.staleSchema()) {
                 retry.add(id, replaced.contains(id) ? Base.PRESENT : Base.ABSENT, v);
                 limited += f.staleSchema() ? 0 : 1;
@@ -3215,7 +3333,7 @@ public class InfinoEngine extends InternalEngine {
         }
         if (again > 0) {
             log.warn(
-                "[infino] table {} did not take {} documents of a commit ({} turned away for the account's request rate); the next commit tries again: {}",
+                "[infino] table {} did not take {} documents of a commit ({} turned away for now, for the account's request rate or the node's memory budget); the next commit tries again: {}",
                 table,
                 again,
                 limited,
@@ -3245,8 +3363,13 @@ public class InfinoEngine extends InternalEngine {
      * later commit takes.
      */
     private void commitBeforeLucene(String why, long through) {
+        commitBeforeLucene(why, through, false);
+    }
+
+    /** {@link #commitBeforeLucene(String, long)}, its first commit past the memory budget's pause when {@code pastPause} ({@link #commitBatch(boolean)}). */
+    private void commitBeforeLucene(String why, long through, boolean pastPause) {
         try {
-            if (!commitThrough(through)) {
+            if (!commitThrough(through, pastPause)) {
                 log.debug("[infino] {} holds operations through {} that {} does not yet at its {}", shardId, through, table, why);
             }
         } catch (RuntimeException e) {
@@ -3269,7 +3392,9 @@ public class InfinoEngine extends InternalEngine {
             super.refresh(source); // from within the base engine's constructor: nothing is pending or recorded yet
             return;
         }
-        commitBeforeLucene("refresh", getProcessedLocalCheckpoint());
+        // Asked for (refresh=true, _refresh), it tries once while the memory budget
+        // pauses commits; a scheduled refresh (maybeRefresh) keeps to the pause.
+        commitBeforeLucene("refresh", getProcessedLocalCheckpoint(), true);
         long covered = getProcessedLocalCheckpoint();
         super.refresh(source);
         rememberCovered(covered);
