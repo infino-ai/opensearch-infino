@@ -10,6 +10,8 @@ import org.opensearch.index.query.MatchNoneQueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,6 +54,36 @@ public class InfinoAccessTests extends OpenSearchTestCase {
             assertTrue(InfinoAccess.searching(InfinoAccess.DEFAULT_SECURITY_INDEX).unrestricted());
         } finally {
             InfinoAccess.securityRuns(true);
+        }
+    }
+
+    /**
+     * With the security plugin installed but disabled, a request that carries
+     * a user (the job scheduler reads its lock index as its plugin user) reads
+     * and writes under no rule, as on a node without the security plugin. A
+     * disabled security plugin registers no rules, so asking it for them
+     * refused the read and stopped every scheduled job.
+     */
+    public void testARequestWithAUserIsUnrestrictedWhileTheSecurityPluginDoesNotRun() {
+        ThreadPool pool = new TestThreadPool(getTestName());
+        try {
+            InfinoServices.bind(null, pool);
+            InfinoAccess.securityRuns(false);
+            pool.getThreadContext().putTransient(InfinoSecurityCalls.USER, new PluginUser());
+            assertSame(InfinoAccess.NONE, InfinoAccess.reading(".opendistro-job-scheduler-lock", "get"));
+            assertSame(InfinoAccess.NONE, InfinoAccess.searching(".opendistro-job-scheduler-lock"));
+            assertSame(InfinoAccess.NONE, InfinoAccess.rules("logs", "write"));
+        } finally {
+            InfinoAccess.securityRuns(true);
+            InfinoServices.bind(null, null);
+            terminate(pool);
+        }
+    }
+
+    /** A user as the security plugin's user object answers the plugin: a plugin user. */
+    public static final class PluginUser {
+        public boolean isPluginUser() {
+            return true;
         }
     }
 

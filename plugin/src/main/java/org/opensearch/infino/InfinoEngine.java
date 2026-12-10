@@ -1389,11 +1389,13 @@ public class InfinoEngine extends InternalEngine {
         } catch (Throwable t) {
             // A bridge that cannot load or a table that cannot be declared fails
             // this shard; as an Error it would take the node down.
-            throw new EngineCreationFailureException(
+            EngineCreationFailureException failure = new EngineCreationFailureException(
                 config.getShardId(),
                 "[infino] cannot declare the table of " + config.getShardId().getIndexName(),
                 t instanceof Exception e ? e : new RuntimeException(t)
             );
+            closeAfterFailedStart(failure);
+            throw failure;
         }
         // A reader's cover is recorded as the internal manager opens it, before
         // the external manager can hand it to a search (see CoverRecorder).
@@ -1430,6 +1432,26 @@ public class InfinoEngine extends InternalEngine {
         BY_TABLE.put(table, this);
         scheduleLeaseRefresh();
         log.info("[infino] engine attached to table {} for {}", table, config.getShardId());
+    }
+
+    /**
+     * Close what the Lucene engine this one extends opened before this
+     * engine's own start failed: its index writer, its translog and its
+     * reference to the shard's store. Nothing else closes them, since the
+     * shard never gets the engine, and that store reference keeps the shard
+     * locked: every later start of the shard on this node then waits for the
+     * lock and fails, so the shard stays unassigned even once the cause of
+     * the failure clears. The Lucene engine closes the same things when its
+     * own start fails. Only the parent's close runs here, since this
+     * engine's own state (its table, its lease refresh) was never set up. A
+     * failure to close is kept on {@code failure}, which the caller throws.
+     */
+    private void closeAfterFailedStart(EngineCreationFailureException failure) {
+        try {
+            super.close();
+        } catch (IOException | RuntimeException e) {
+            failure.addSuppressed(e);
+        }
     }
 
     /**
