@@ -1,0 +1,513 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: sqskw_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: sqskw_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: sqskw_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: sqskw_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "info"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "cache", "level": "/"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x", "level": "axbc"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "x", "level": "a*bc"}
+          - index: { _id: "6" }
+          - {"n": 6, "message": "is it dis?", "level": "warn"}
+          - index: { _id: "7" }
+          - {"n": 7, "message": "x a*bc", "level": "warn"}
+          - index: { _id: "8" }
+          - {"n": 8, "message": "x#abc", "level": "warn"}
+  - do:
+      bulk:
+        refresh: true
+        index: sqskw_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "info"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "cache", "level": "/"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x", "level": "axbc"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "x", "level": "a*bc"}
+          - index: { _id: "6" }
+          - {"n": 6, "message": "is it dis?", "level": "warn"}
+          - index: { _id: "7" }
+          - {"n": 7, "message": "x a*bc", "level": "warn"}
+          - index: { _id: "8" }
+          - {"n": 8, "message": "x#abc", "level": "warn"}
+  - do:
+      bulk:
+        refresh: true
+        index: sqskw_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "info"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "cache", "level": "/"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x", "level": "axbc"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "x", "level": "a*bc"}
+          - index: { _id: "6" }
+          - {"n": 6, "message": "is it dis?", "level": "warn"}
+          - index: { _id: "7" }
+          - {"n": 7, "message": "x a*bc", "level": "warn"}
+          - index: { _id: "8" }
+          - {"n": 8, "message": "x#abc", "level": "warn"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: sqskw_luc,sqskw_def,sqskw_prx
+        ignore_unavailable: true
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word matches a keyword field's whole value":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a slash matches a keyword field's whole value":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "/", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "/", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "/", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word is dropped on a text field alone":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "#", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word stays required on the keyword field beside a text field":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word is dropped under AND on a text field alone":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a prefix reads a question mark as text":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "a?b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "a?b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "a?b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a prefix reads an escaped star as a star":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "5" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "5" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "5" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a prefix reads a question mark as text on a text field":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "dis?*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "dis?*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "dis?*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: *:* is no match-all":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "*:*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "*:*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "*:*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: an empty string matches nothing":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a blank string matches nothing":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "   ", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "   ", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "   ", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a lone star matches every document":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "*", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word that no row holds on the keyword field fails a required clause":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "full + %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "full + %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "full + %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "* + disk", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "* + disk", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "* + disk", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk + %", "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk + %", "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk + %", "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word that no row holds adds nothing when optional":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk | %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk | %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk | %", "fields": ["message", "level"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a clause with no word that no row holds excludes nothing when prohibited":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "disk -%", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "disk -%", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "disk -%", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"simple_query_string over keyword fields as on a Lucene twin: a prefix with a character no word holds matches nothing on a text field":
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "a\\*b*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_luc
+        body: {"query": {"simple_query_string": {"query": "dis\\?*", "fields": ["level", "message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_def
+        body: {"query": {"simple_query_string": {"query": "dis\\?*", "fields": ["level", "message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: sqskw_prx
+        body: {"query": {"simple_query_string": {"query": "dis\\?*", "fields": ["level", "message"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }

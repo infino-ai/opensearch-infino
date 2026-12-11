@@ -711,6 +711,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 () -> defaultEnabled
             ),
             new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver),
+            new InfinoSnapshotActionFilter(),
             new InfinoAnalyzerActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, () -> defaultEnabled)
         );
     }

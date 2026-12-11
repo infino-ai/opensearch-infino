@@ -1,0 +1,125 @@
+# A snapshot of an Infino-backed index would report success and restore an
+# index with no documents, since the documents live in the index's table,
+# which the snapshot does not hold. Until snapshots carry the table, a
+# snapshot that would include one (in proxy or shard mode; named, through
+# a wildcard or an alias, or by naming no index at all) is refused with a
+# 400 that names it. A snapshot of indices the plugin does not back is taken
+# and restored as stock takes and restores it.
+setup:
+  - do:
+      indices.create:
+        index: sn-px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      indices.create:
+        index: sn-shard
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          aliases: { sn-alias: {} }
+  - do:
+      indices.create:
+        index: sn-luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: sn-luc, _id: "1" } }
+          - { n: 1 }
+          - { index: { _index: sn-luc, _id: "2" } }
+          - { n: 2 }
+  - do:
+      snapshot.create_repository:
+        repository: sn-repo
+        body:
+          type: fs
+          settings: { location: "sn-repo-loc" }
+
+---
+teardown:
+  - do:
+      snapshot.delete:
+        repository: sn-repo
+        snapshot: sn-luc-snap
+        ignore: 404
+  - do:
+      snapshot.delete_repository:
+        repository: sn-repo
+        ignore: 404
+  - do:
+      indices.delete:
+        index: sn-px,sn-shard,sn-luc,sn-restored-luc
+        ignore_unavailable: true
+
+---
+"A snapshot that would hold an Infino-backed index is refused":
+  - do:
+      catch: bad_request
+      snapshot.create:
+        repository: sn-repo
+        snapshot: sn-px-snap
+        wait_for_completion: true
+        body: { indices: "sn-px" }
+  - match: { error.type: status_exception }
+  - match: { error.reason: "/not\\ supported\\ yet.*sn-px/" }
+
+  - do:
+      catch: bad_request
+      snapshot.create:
+        repository: sn-repo
+        snapshot: sn-shard-snap
+        wait_for_completion: true
+        body: { indices: "sn-alias" }
+  - match: { error.reason: "/sn-shard/" }
+
+  - do:
+      catch: bad_request
+      snapshot.create:
+        repository: sn-repo
+        snapshot: sn-wild-snap
+        wait_for_completion: true
+        body: { indices: "sn-*" }
+  - match: { error.reason: "/sn-px/" }
+  - match: { error.reason: "/sn-shard/" }
+
+  # No indices is every index. Other suites' indices may fill the names the refusal lists.
+  - do:
+      catch: bad_request
+      snapshot.create:
+        repository: sn-repo
+        snapshot: sn-all-snap
+        wait_for_completion: true
+  - match: { error.reason: "/not\\ supported\\ yet/" }
+
+  # Nothing was written to the repository.
+  - do:
+      snapshot.get:
+        repository: sn-repo
+        snapshot: "_all"
+  - length: { snapshots: 0 }
+
+---
+"A snapshot that leaves every Infino-backed index out is taken and restored":
+  - do:
+      snapshot.create:
+        repository: sn-repo
+        snapshot: sn-luc-snap
+        wait_for_completion: true
+        body: { indices: "sn-*,-sn-px,-sn-shard", include_global_state: false }
+  - match: { snapshot.state: SUCCESS }
+  - match: { snapshot.indices: [ sn-luc ] }
+
+  - do:
+      snapshot.restore:
+        repository: sn-repo
+        snapshot: sn-luc-snap
+        wait_for_completion: true
+        body: { indices: "sn-luc", rename_pattern: "sn-luc", rename_replacement: "sn-restored-luc" }
+  - match: { snapshot.shards.failed: 0 }
+
+  - do:
+      count:
+        index: sn-restored-luc
+  - match: { count: 2 }
