@@ -7424,7 +7424,14 @@ pub unsafe extern "C" fn infino_take_over(
         if let Err(refused) = conn.refuse_write(name) {
             return err_json(&refused);
         }
-        if epoch < 0 || epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
+        // The table keeps a writer's fence for good only once its epoch is
+        // above zero: an epoch-0 entry expires like any idempotency token, and
+        // the table would then take an old writer's commits again. Epoch 0 is
+        // also the plugin's "no writer" (`InfinoFence.NONE`).
+        if epoch <= 0 {
+            return err_json(&format!("epoch {epoch} cannot take the writes over: an epoch starts at 1"));
+        }
+        if epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
             return err_json(&format!("epoch {epoch} does not fit a sequence number"));
         }
         let table = match conn.table(name) {
@@ -8648,6 +8655,30 @@ mod tests {
     fn take_over(h: *mut Bridge, scope: &str, epoch: u64) -> Value {
         let out = take(unsafe { infino_take_over(h, c("logs").as_ptr(), c(scope).as_ptr(), epoch as i64) });
         serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// Epoch 0 takes no writes over: the table keeps a fence for good only
+    /// above epoch 0, and 0 is the plugin's "no writer". The refusal commits
+    /// nothing, so epoch 1 still takes the table over at its first number.
+    #[test]
+    fn epoch_zero_cannot_take_the_writes_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-epoch-zero-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!h.is_null());
+        assert!(ensure(h, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+
+        let refused = take_over(h, scope, 0);
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("epoch 0")), "{refused}");
+        assert_eq!(refused.get("seq"), None, "{refused}");
+        assert_eq!(take_over(h, scope, 1)["seq"], json!(1u64 << COUNTER_BITS));
+        close(h);
     }
 
     /// Whether `h` still writes `logs`, as the bridge answers it.
