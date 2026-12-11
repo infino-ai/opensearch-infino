@@ -750,10 +750,15 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * after {@code millis}: a failure as a warning, a success at debug. The
      * pass runs every interval for every table, mostly finding nothing to
      * do, and the engine does not say whether it changed the table, so a
-     * line per pass at info would fill a node's log.
+     * line per pass at info would fill a node's log. A node another took
+     * the table's writes over from is refused the compaction
+     * ({@link InfinoNative#OPTIMIZE_FENCED}): that is no failure, the
+     * writer compacts the table, so it is logged at debug too.
      */
     static void logOptimized(String table, int rc, long millis) {
-        if (rc != 0) {
+        if (rc == InfinoNative.OPTIMIZE_FENCED) {
+            log.debug("[infino] optimize of {} skipped: another node writes the table and compacts it", table);
+        } else if (rc != 0) {
             log.warn("[infino] optimize of {} returned {} after {} ms", table, rc, millis);
         } else {
             log.debug("[infino] optimized {} in {} ms", table, millis);

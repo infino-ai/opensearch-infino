@@ -10,6 +10,7 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
+import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteResponse;
@@ -17,6 +18,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
+import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.lucene.uid.Versions;
@@ -24,6 +26,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexSettings;
@@ -309,6 +312,20 @@ public final class InfinoWriter {
         }
         /** The UUID of the index whose writes {@link #nextSeq} was read for. */
         String seqIndex;
+        /**
+         * The epoch this node took the table's writes over at as the copy
+         * {@link Reads#allocation} ({@link InfinoFence}), or
+         * {@link InfinoFence#NONE}. Under {@link #seqLock}.
+         */
+        long epoch = InfinoFence.NONE;
+        /**
+         * The copy this node wrote the table as when the table refused it
+         * because another node took its writes over, and this node's cluster
+         * state has not caught up. Its writes are refused without a call to
+         * the table until the cluster state names another copy. Under
+         * {@link #seqLock}.
+         */
+        String fencedOut;
         /**
          * The ids this node deleted, each to the version its delete took it
          * to: a write within {@code index.gc_deletes} continues from it, as
@@ -727,8 +744,24 @@ public final class InfinoWriter {
                     answer(s.waiter(), applied);
                 }
             } catch (Exception e) {
-                log.warn("[infino] append of {} bulks to {} failed", staged.size(), table, e);
                 RestStatus retry = e instanceof InfinoNative.InfinoException ie ? ie.retryStatus() : null;
+                if (e instanceof UnavailableShardsException) {
+                    // Nothing of these bulks was written here: each write is answered 503,
+                    // for the client to send again, to the node that writes the table now.
+                    log.debug("[infino] {} bulks to {} were not written: the primary moved to another node", staged.size(), table);
+                    retry = RestStatus.SERVICE_UNAVAILABLE;
+                } else if (noteFenced(batch, e)) {
+                    // Another node writes the table now: each write is answered 503
+                    // for the client to send again, to the node that writes the table
+                    // now. Their new documents were not committed, but the replace of
+                    // ids that already exist can land before the takeover and the
+                    // append after it be refused; a retried index op then writes those
+                    // documents again, as after an index op that timed out.
+                    log.warn("[infino] {} bulks to {} were refused: another node has taken over the table's writes", staged.size(), table, e);
+                    retry = RestStatus.SERVICE_UNAVAILABLE;
+                } else {
+                    log.warn("[infino] append of {} bulks to {} failed", staged.size(), table, e);
+                }
                 for (Staged s : staged) {
                     if (retry == null) {
                         s.waiter().listener().onFailure(e);
@@ -863,12 +896,38 @@ public final class InfinoWriter {
         boolean latest;
         long latestSet;
         try {
-            String allocation = writerAllocation(staged);
+            Writer writer = writer(staged);
+            String allocation = writer.allocation();
             // The appends running at once write one index ({@link #take}).
             String index = staged.isEmpty() ? null : staged.get(0).waiter().shardId().getIndex().getUUID();
             synchronized (batch.seqLock) {
+                if (!writer.here()) {
+                    // The copy that writes the table is on another node now: a bulk
+                    // staged here before the cluster state moved, as on a node that
+                    // was paused, writes nothing here and takes nothing over.
+                    throw movedAway(staged.get(0).waiter().shardId());
+                }
+                if (allocation != null && allocation.equals(batch.fencedOut)) {
+                    throw fencedOut(table);
+                }
                 boolean newIndex = index != null && !index.equals(batch.seqIndex);
                 if (batch.nextSeq == UNREAD || newIndex || !Objects.equals(allocation, batch.reads.allocation())) {
+                    // This node starts writing the table: it takes the writes over
+                    // before it reads anything. Past the takeover no commit of the
+                    // node before it lands, so the reads below see all it committed,
+                    // and its appends still running are refused.
+                    if (writer.epoch() != InfinoFence.NONE) {
+                        try {
+                            InfinoNative.takeOver(table, InfinoFence.scope(staged.get(0).waiter().shardId().getIndex()), writer.epoch());
+                        } catch (InfinoNative.InfinoException e) {
+                            if (e.fenced()) {
+                                batch.fencedOut = allocation;
+                            }
+                            throw e;
+                        }
+                    }
+                    batch.epoch = writer.epoch();
+                    batch.fencedOut = null;
                     // Held from here, so the read below and the batch's lookups go
                     // through one connection; and no realtime read takes this node
                     // as caught up while the allocation changes.
@@ -1123,8 +1182,10 @@ public final class InfinoWriter {
         try {
             // The deletes are a mutation of their own after the append, which has
             // committed by now: when they fail, the appended writes are answered as
-            // written and only the deletes as failed, so a client retries just those,
-            // and a delete retried removes what it names.
+            // written and only the writes of the ids the deletes name as failed, so a
+            // client retries just those, and a delete retried removes what it names.
+            // An id here appended no row: its last write deletes it, and its writes
+            // before that were folded into the delete ({@link #answer}).
             RestStatus ended = endedBy(refused);
             if (!tombstones.isEmpty() && ended != null) {
                 // The hosted service ended the append (a rate limit, or no answer): the
@@ -1149,12 +1210,15 @@ public final class InfinoWriter {
                 }
                 if (rc != 0) {
                     RuntimeException failed = InfinoNative.deleteFailed(table, tombstones.size(), rc);
+                    noteFenced(batch, failed);
                     log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
                     return new Applied(refused, written, Set.copyOf(tombstones), failed);
                 }
                 if (latest) {
                     readsCaughtUp(batch, latestSet);
                 }
+            } else if (!appended.committed()) {
+                checkWriter(table, batch, written);
             }
             return new Applied(refused, written, Set.of(), null);
         } finally {
@@ -1328,13 +1392,92 @@ public final class InfinoWriter {
     /** What an append did: the documents the bridge did not take, by id, and whether it committed any row. */
     private record Appended(Map<String, InfinoNative.PreparedFailure> refused, boolean committed) {}
 
-    /** The copy of the batch's index that writes its table, as this node's cluster state names it; null when unknown. */
-    private static String writerAllocation(List<Staged> staged) {
+    /**
+     * The copy of an index that writes its table, as a node's cluster state
+     * names it, the epoch this node takes the writes over at when it starts
+     * writing as that copy ({@link InfinoFence}), and whether the copy is on
+     * this node: null, {@link InfinoFence#NONE} and true when unknown.
+     */
+    record Writer(String allocation, long epoch, boolean here) {
+        static final Writer UNKNOWN = new Writer(null, InfinoFence.NONE, true);
+    }
+
+    /** The copy of the batch's index that writes its table, as this node's cluster state names it. */
+    private static Writer writer(List<Staged> staged) {
         ClusterService clusters = InfinoServices.clusterService();
         if (clusters == null || staged.isEmpty()) {
-            return null;
+            return Writer.UNKNOWN;
         }
-        return InfinoBulkActionFilter.writerAllocation(clusters.state(), staged.get(0).waiter().shardId().getIndex());
+        return writer(clusters.state(), staged.get(0).waiter().shardId().getIndex());
+    }
+
+    /**
+     * The copy of {@code index} that writes its table in {@code state}, and
+     * its epoch: the version of {@code state}, the first in which this node
+     * found the copy writing (a node asks only when the copy changed). A
+     * later cluster state names a later writer, so the writer that took over
+     * last holds the highest epoch; a node that wakes with an old cluster
+     * state holds an old one.
+     */
+    static Writer writer(ClusterState state, Index index) {
+        String allocation = InfinoBulkActionFilter.writerAllocation(state, index);
+        String node = InfinoBulkActionFilter.writerNode(state, index);
+        boolean here = node == null || node.equals(state.nodes().getLocalNodeId());
+        return new Writer(allocation, allocation == null ? InfinoFence.NONE : state.version(), here);
+    }
+
+    /** What a bulk staged on this node is refused with once the copy that writes its table is on another node: a client retries it. */
+    static UnavailableShardsException movedAway(ShardId shard) {
+        return new UnavailableShardsException(shard, "the primary moved to another node before the bulk was written here");
+    }
+
+    /**
+     * Whether {@code e} is the table refusing this node because another node
+     * took its writes over. Then the copy this node wrote it as is
+     * fenced out, and its writes are refused without a call to the table
+     * until the cluster state names another ({@link Batch#fencedOut}).
+     */
+    private static boolean noteFenced(Batch batch, Exception e) {
+        if (!(e instanceof InfinoNative.InfinoException ie) || !ie.fenced()) {
+            return false;
+        }
+        synchronized (batch.seqLock) {
+            // A takeover the table refused has named the copy it tried already.
+            if (batch.fencedOut == null) {
+                batch.fencedOut = batch.reads.allocation();
+            }
+        }
+        return true;
+    }
+
+    /** What this node's writes to {@code table} are refused with once another node has fenced it out. */
+    static InfinoNative.InfinoException fencedOut(String table) {
+        return InfinoNative.InfinoException.fenced("[infino] this node no longer writes table " + table + ": another node has taken over its writes");
+    }
+
+    /**
+     * Before writes a batch did not commit are answered (deletes of absent
+     * documents, conflicts, refusals), make sure no other node has taken
+     * over the table: a node that was paused or cut off answers from what it
+     * read of the table, which a newer writer may have changed since, and a
+     * commit that would have told it so was never tried
+     * ({@link InfinoNative#checkWriter}). A batch with no write, or a node
+     * that took nothing over, checks nothing.
+     */
+    private static void checkWriter(String table, Batch batch, Map<Outcome, Written> written) {
+        long epoch;
+        synchronized (batch.seqLock) {
+            epoch = batch.epoch;
+        }
+        if (epoch == InfinoFence.NONE || written.isEmpty()) {
+            return;
+        }
+        try {
+            InfinoNative.checkWriter(table);
+        } catch (RuntimeException e) {
+            noteFenced(batch, e);
+            throw e;
+        }
     }
 
     /**
@@ -1583,6 +1726,22 @@ public final class InfinoWriter {
             }
             Write write = o.write();
             Written done = applied.written().get(o);
+            if (applied.undeleted().contains(write.id())) {
+                // The id's delete failed after the append: a 429 or 503 when the hosted
+                // service turned it away or did not answer, a 503 when another node took
+                // the table over, else a 500. Every write of the id in the batch fails
+                // with it, not only the delete: the writes before the delete were folded
+                // into it and appended no row, so the table still holds the id as it
+                // stood before the batch. Answering such a write as written acknowledged
+                // a write that was lost, and a conflict or a missing document reported
+                // from the batch's own view of the id may no longer hold.
+                w.items()[o.slot()] = new BulkItemResponse(
+                    o.slot(),
+                    o.item().opType(),
+                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), ExceptionsHelper.status(applied.deleteFailure()))
+                );
+                continue;
+            }
             if (done.rejection() != null) {
                 // A create over a document, a condition the document does not meet, or an
                 // update of a missing document or into one the columns refuse: the failure
@@ -1597,16 +1756,6 @@ public final class InfinoWriter {
             if (done.noop() != null) {
                 // An update whose script wrote nothing: stock's no-op answer.
                 w.items()[o.slot()] = new BulkItemResponse(o.slot(), o.item().opType(), done.noop());
-                continue;
-            }
-            boolean deletes = write.deletes() || done.deleted();
-            if (deletes && applied.undeleted().contains(write.id())) {
-                // A 429 or 503 when the hosted service turned the delete away or did not answer, else a 500.
-                w.items()[o.slot()] = new BulkItemResponse(
-                    o.slot(),
-                    o.item().opType(),
-                    new BulkItemResponse.Failure(w.indexName(), write.id(), applied.deleteFailure(), ExceptionsHelper.status(applied.deleteFailure()))
-                );
                 continue;
             }
             InfinoNative.PreparedFailure notTaken = applied.refused().get(write.id());

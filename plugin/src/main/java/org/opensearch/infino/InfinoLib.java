@@ -133,7 +133,8 @@ public interface InfinoLib extends Library {
     /**
      * Tombstone every row under one of {@code osids}: 0, or a negative code,
      * -3 when the hosted service turned the delete away for the account's
-     * request rate and -4 when it could not be reached or did not answer
+     * request rate, -4 when it could not be reached or did not answer, and
+     * -5 when another node has taken over the table's writes
      * (see {@link InfinoNative#deleteFailed}).
      */
     int infino_delete_osids(Pointer h, String name, String[] osids, int count);
@@ -164,6 +165,21 @@ public interface InfinoLib extends Library {
     int infino_drop(Pointer h, String name);
 
     int infino_optimize(Pointer h, String name);
+
+    /**
+     * Take over table {@code name}'s writes as the writer of {@code epoch}
+     * under {@code scope}: {@code {"seq": first}}, {@code {"unsupported": true}},
+     * or an error object, marked {@code "fenced": true} when a later writer
+     * took the table over (see {@link InfinoNative#takeOver}).
+     */
+    Pointer infino_take_over(Pointer h, String name, String scope, long epoch);
+
+    /**
+     * Whether this node still writes table {@code name}: {@code {"writes": true}},
+     * or an error object, marked {@code "fenced": true} when a later writer
+     * committed (see {@link InfinoNative#checkWriter}).
+     */
+    Pointer infino_check_writer(Pointer h, String name);
 
     int infino_optimize_edges(Pointer h, String name);
 
