@@ -252,6 +252,48 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * The byte bound holds for the node's batches together: a table whose own
+     * batch is empty is refused while another table's staged bytes fill it,
+     * so tables loading at once cannot stage a bound each.
+     */
+    public void testTheByteBoundIsSharedByEveryTable() {
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]");
+            default -> null;
+        }));
+        try {
+            AtomicInteger appendsStarted = new AtomicInteger();
+            long oneRow = "{\"a\":1}".length();
+            InfinoWriter writer = new InfinoWriter(() -> task -> appendsStarted.incrementAndGet(), 100, oneRow, 1);
+            writer.submit("t", rows(pending(), "a"));
+            writer.submit("u", rows(pending(), "b"));
+            assertEquals("each table's first bulk starts its append", 2, appendsStarted.get());
+
+            writer.submit("t", rows(ActionListener.wrap(r -> {}, e -> fail(e.toString())), "c"));
+            AtomicReference<Exception> refused = new AtomicReference<>();
+            writer.submit("u", rows(ActionListener.wrap(r -> fail("a refused bulk answered"), refused::set), "d"));
+
+            Exception e = refused.get();
+            assertNotNull("table u staged past the node's bound", e);
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            assertTrue(e.getMessage(), e.getMessage().contains("node's batches hold " + oneRow + " bytes"));
+            assertEquals(2, appendsStarted.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** A bulk that indexes these ids, one small row each. */
+    private static InfinoWriter.Waiter rows(ActionListener<BulkResponse> listener, String... ids) {
+        List<InfinoWriter.Outcome> outcomes = new ArrayList<>();
+        for (int slot = 0; slot < ids.length; slot++) {
+            outcomes.add(new InfinoWriter.Outcome(slot, new IndexRequest("i").id(ids[slot]), new InfinoWriter.Write(ids[slot], "{\"a\":1}", true, false), null));
+        }
+        return new InfinoWriter.Waiter(new ShardId("i", "_na_", 0), "i", outcomes, new BulkItemResponse[ids.length], System.nanoTime(), listener);
+    }
+
     /** Under its bound, a bulk joins the batch behind a running append, and starts no second one. */
     public void testABulkUnderTheBoundJoinsTheRunningAppendsBatch() {
         AtomicInteger appendsStarted = new AtomicInteger();

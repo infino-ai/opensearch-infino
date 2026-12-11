@@ -50,6 +50,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -123,7 +124,7 @@ public final class InfinoWriter {
     private static final Logger log = InfinoLog.getLogger(InfinoWriter.class);
     /** Documents a batch may hold while an append runs; past this, arriving bulks are refused with 429 until the append takes them. */
     private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 1_000_000);
-    /** Source bytes a batch may hold while an append runs; an eighth of the heap by default. */
+    /** Source bytes the node's batches may hold together while appends run; an eighth of the heap by default. */
     private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", Runtime.getRuntime().maxMemory() / 8);
     /** The version of a row written without one. */
     private static final long VERSION = InfinoDocumentVersion.VERSION;
@@ -261,7 +262,6 @@ public final class InfinoWriter {
         final Lock lock = new ReentrantLock();
         final List<Staged> staged = new ArrayList<>();
         int docs = 0;
-        long bytes = 0;
         /** Appends running for the table. */
         int running = 0;
         /** The UUID of the index the running appends write, while {@link #running} is above 0 ({@link InfinoWriter#take}). */
@@ -363,6 +363,8 @@ public final class InfinoWriter {
     private final int maxBatchDocs;
     private final long maxBatchBytes;
     private final IntSupplier maxAppends;
+    /** Source bytes staged in every table's batch, held against {@link #maxBatchBytes}. */
+    private final AtomicLong stagedBytes = new AtomicLong();
     private final Map<String, Batch> batches = new ConcurrentHashMap<>();
 
     public InfinoWriter(ThreadPool threadPool) {
@@ -551,18 +553,20 @@ public final class InfinoWriter {
         boolean admitted;
         List<List<Staged>> starts = new ArrayList<>();
         int pending;
+        long held;
         try {
             // A batch past its bound refuses more until a running append
             // takes it. It never waits here: this is a write-pool thread, and
             // an append can wait on the hosted service for minutes; threads
             // waiting on it would hold the pool every write on the node needs.
             pending = batch.docs;
-            admitted = !refuse(batch.running > 0, batch.docs, batch.bytes);
+            held = stagedBytes.get();
+            admitted = !refuse(batch.running > 0, batch.docs, held);
             if (admitted) {
                 batch.forgotten = false;
                 batch.staged.add(staged);
                 batch.docs += staged.docs();
-                batch.bytes += bytes;
+                stagedBytes.addAndGet(bytes);
                 while (batch.running < maxAppends()) {
                     List<Staged> next = take(batch);
                     if (next.isEmpty()) {
@@ -582,11 +586,17 @@ public final class InfinoWriter {
             waiter.listener()
                 .onFailure(
                     new OpenSearchRejectedExecutionException(
-                        "[infino] "
-                            + pending
-                            + " writes to table "
-                            + table
-                            + " are waiting for the running appends; the bulk is refused until an append takes them"
+                        pending >= maxBatchDocs
+                            ? "[infino] "
+                                + pending
+                                + " writes to table "
+                                + table
+                                + " are waiting for the running appends; the bulk is refused until an append takes them"
+                            : "[infino] the node's batches hold "
+                                + held
+                                + " bytes waiting for running appends; the bulk to table "
+                                + table
+                                + " is refused until an append takes them"
                     )
                 );
             return;
@@ -671,7 +681,7 @@ public final class InfinoWriter {
         }
     }
 
-    /** Whether a bulk arriving now is refused: an append is running and the batch behind it is past its bound. */
+    /** Whether a bulk arriving now is refused: an append is running, and the batch behind it or the node's staged bytes are past their bound. */
     private boolean refuse(boolean running, int docs, long bytes) {
         return running && (docs >= maxBatchDocs || bytes >= maxBatchBytes);
     }
@@ -691,7 +701,7 @@ public final class InfinoWriter {
      * staged behind writes to the old one, and they wait until the old
      * one's appends end.
      */
-    private static List<Staged> take(Batch batch) {
+    private List<Staged> take(Batch batch) {
         List<Staged> taken = new ArrayList<>();
         String index = batch.running > 0 ? batch.runningIndex : null;
         for (Staged s : batch.staged) {
@@ -719,7 +729,7 @@ public final class InfinoWriter {
         batch.runningIndex = index;
         for (Staged s : taken) {
             batch.docs -= s.docs();
-            batch.bytes -= s.bytes();
+            stagedBytes.addAndGet(-s.bytes());
             for (String id : s.named()) {
                 batch.busy.merge(id, 1, Integer::sum);
             }
