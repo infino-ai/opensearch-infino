@@ -5836,18 +5836,15 @@ final class InfinoQueryTranslator {
         }
         if (parts.isEmpty()) {
             // Any word at all; an empty wildcard matches none, as no term is empty.
-            return open ? textWords(c, START_ANY + "\\b", null) : NONE;
+            return open ? textWords(c, START_ANY + "\\b") : NONE;
         }
         StringBuilder body = new StringBuilder();
-        StringBuilder loose = new StringBuilder();
         for (int k = 0; k < parts.size(); k++) {
             int p = parts.get(k);
             if (p == ANY_RUN) {
                 body.append(TEXT_WORD).append('*');
-                loose.append(".*");
             } else if (p == ANY_ONE) {
                 body.append(TEXT_WORD);
-                loose.append('.');
             } else if (mid(p)) {
                 int left = k > 0 ? parts.get(k - 1) : 0;
                 int right = k + 1 < parts.size() ? parts.get(k + 1) : open ? ANY_RUN : 0;
@@ -5855,7 +5852,6 @@ final class InfinoQueryTranslator {
                     return NONE;
                 }
                 body.append(classChar(p));
-                loose.append(classChar(p));
                 if (k + 1 == parts.size()) {
                     // A prefix ending in a joining character: the word goes on past it.
                     body.append(Character.isDigit(left) ? "[0-9]" : Character.isAlphabetic(left) ? "[" + TEXT_LETTER + "]" : "[" + WORD_CHARS + "]");
@@ -5863,13 +5859,12 @@ final class InfinoQueryTranslator {
             } else if (textWordChar(p)) {
                 String ch = p < 0x80 && (Character.isLetterOrDigit(p) || p == '_') ? String.valueOf((char) p) : classChar(p);
                 body.append(ch);
-                loose.append(ch);
             } else {
                 return NONE;
             }
         }
         String exact = wordStart(parts.get(0)) + "\\b" + body + (open ? "" : "\\b" + wordEnd(parts.get(parts.size() - 1)));
-        return textWords(c, exact, parts.get(0) < 0 ? null : "\\b" + loose + (open ? "" : "\\b"));
+        return textWords(c, exact);
     }
 
     /**
@@ -5886,9 +5881,7 @@ final class InfinoQueryTranslator {
         String read = caseInsensitive ? lowerLetters(regex) : regex;
         String words = "\\b(?:" + tokenRegex(read, TEXT_CHARS) + ")\\b";
         int first = regexEdge(read, true);
-        String exact = wordStart(first) + words + wordEnd(regexEdge(read, false));
-        boolean plain = read.codePoints().allMatch(cp -> Character.toLowerCase(cp) == cp);
-        return textWords(c, exact, first >= 0 && plain ? "\\b(?:" + read + ")\\b" : null);
+        return textWords(c, wordStart(first) + words + wordEnd(regexEdge(read, false)));
     }
 
     /** {@code regex} with each letter lowercased, but for the character after a backslash, which names an escape. */
@@ -5936,19 +5929,14 @@ final class InfinoQueryTranslator {
 
     /**
      * The rows where a text column's lowercased value holds a match of
-     * {@code exact}, read case and all.
-     *
-     * <p>With {@code loose}, a looser pattern that every row {@code exact}
-     * keeps matches too, the two are under AND, {@code loose} first, read on
-     * the value as it is without regard to case. It starts with the pattern's
-     * own text, which the engine finds quickly, where {@code exact} starts
-     * with what comes before the word and is read character by character;
-     * the engine reads {@code exact} only on the rows {@code loose} keeps,
-     * when they are few.
+     * {@code exact}, read case and all. It is the only test: a looser
+     * pre-check under AND (a plain word boundary, without regard to case)
+     * costs more than it saves, as the engine reads both sides of the AND on
+     * every row, and the case-insensitive flag makes a pattern slower to read
+     * than lowercasing the value first.
      */
-    private static String textWords(Column c, String exact, String loose) {
-        String strict = "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(exact) + ")";
-        return loose == null ? strict : "(regexp_like(" + quoteIdent(c.name()) + ", " + literal(loose) + ", 'i') AND " + strict + ")";
+    private static String textWords(Column c, String exact) {
+        return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(exact) + ")";
     }
 
     /** Whether the standard analyzer keeps {@code ch} inside a word between two letters or two digits. */
