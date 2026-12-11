@@ -1,7 +1,7 @@
 name: CI
 
-# The check a pull request must pass before it merges: the native bridge built from the lockfile,
-# then the plugin's `gradle check` (precommit, unit tests, and the REST suites on a test cluster
+# The check a pull request must pass before it merges: the native bridge built from the lockfile
+# and its tests, then the plugin's `gradle check` (precommit, unit tests, and the REST suites on a test cluster
 # with the bridge) against the default OpenSearch release. Other releases are covered by
 # scripts/check-all.sh.
 
@@ -38,6 +38,12 @@ jobs:
       - name: Build the native bridge
         working-directory: infino-capi
         run: cargo build --release --locked
+
+      # The bridge's own tests, in the release profile the build above compiled the
+      # dependencies in.
+      - name: Test the native bridge
+        working-directory: infino-capi
+        run: cargo test --release --locked
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:

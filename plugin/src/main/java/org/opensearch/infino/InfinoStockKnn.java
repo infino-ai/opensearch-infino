@@ -54,8 +54,8 @@ final class InfinoStockKnn {
     static final String L2 = "l2";
     static final String INNER_PRODUCT = "innerproduct";
     static final String COSINE = "cosinesimil";
-    /** The space type the bridge declares a vector column with when the mapping names none. */
-    private static final String BRIDGE_DEFAULT_SPACE = COSINE;
+    /** The space type the bridge declares a vector column with when the mapping names none: the k-NN plugin's default. */
+    private static final String BRIDGE_DEFAULT_SPACE = L2;
 
     /** A {@code knn} query as the table serves it; {@code filter} is null when the query has none. */
     record Query(String field, float[] vector, int k, QueryBuilder filter) {}
@@ -125,10 +125,11 @@ final class InfinoStockKnn {
         if (mapping == null) {
             throw new IllegalStateException("[infino] knn on [" + field + "]: the index mapping could not be read, so its space type is unknown");
         }
-        Object node = mapping.sourceAsMap();
+        Object props = InfinoSearchChecks.properties(mapping);
+        Object node = null;
         for (String part : field.split("\\.")) {
-            Object props = node instanceof Map<?, ?> m ? m.get("properties") : null;
             node = props instanceof Map<?, ?> p ? p.get(part) : null;
+            props = node instanceof Map<?, ?> m ? m.get("properties") : null;
         }
         if (!(node instanceof Map<?, ?> def)) {
             throw new IllegalArgumentException("[infino] knn on [" + field + "]: the field is not in the index mapping");

@@ -114,7 +114,21 @@ record InfinoAccess(
         if (securityRuns && index.equals(securityIndex) && !InfinoSecurity.readsSecurityIndex()) {
             return NO_ROWS;
         }
-        return InfinoSecurity.access(index, what);
+        return rules(index, what);
+    }
+
+    /**
+     * The security plugin's document, field and masking rules for the request
+     * over {@code index}; {@code what} names the request in a refusal. None
+     * while the security plugin does not run on this node (disabled, in
+     * SSL-only mode or not installed), as stock applies none then. A request
+     * can still carry a user there: the job scheduler reads its lock index as
+     * its own plugin user with the security plugin disabled, and a disabled
+     * security plugin registers no rules to read, so asking for them would
+     * refuse the read and stop every scheduled job.
+     */
+    static InfinoAccess rules(String index, String what) {
+        return securityRuns ? InfinoSecurity.access(index, what) : NONE;
     }
 
     /** Whether the request reads no row of the index (see {@link #reading}). */
@@ -347,9 +361,13 @@ record InfinoAccess(
         return out;
     }
 
-    /** A value at {@code path} with the rules applied, or null when nothing of it is visible. */
+    /**
+     * A value at {@code path} with the rules applied, or null when nothing of
+     * it is visible: also how a value copied into the field shows, by the
+     * field's own rules, as stock reads the field's doc values.
+     */
     @SuppressWarnings("unchecked")
-    private Object value(String path, Object v) {
+    Object value(String path, Object v) {
         boolean visible = !restrictsFields() || fieldVisible.test(path);
         if (v instanceof Map<?, ?> nested) {
             Map<String, Object> inner = object(path, (Map<String, Object>) nested);

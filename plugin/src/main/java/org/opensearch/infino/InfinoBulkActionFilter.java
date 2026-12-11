@@ -63,6 +63,7 @@ import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.GetResult;
 import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.infino.InfinoWriter.Outcome;
@@ -92,6 +93,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -817,7 +820,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * Create the indices the bulk's items name that do not exist, then serve
      * it from the tables with {@code answered} (the items its pipelines
      * answered), or run {@code instead} when none of its indices is
-     * Infino-backed.
+     * Infino-backed ({@link #serveCreated}).
      */
     private static void createAndServe(
         BulkRequest bulk,
@@ -828,16 +831,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         ActionListener<BulkResponse> listener,
         Runnable instead
     ) {
-        Runnable serve = () -> {
-            List<String> concrete = concreteIndices(clusters.state(), bulk);
-            Map<String, IndexMetadata> infino = infinoIndices(clusters, concrete);
-            if (infino.isEmpty()) {
-                instead.run();
-            } else {
-                dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
-            }
-        };
         List<String> missing = missingIndices(clusters, bulk, answered);
+        Served served = (concrete, infino) -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
+        Runnable serve = () -> serveCreated(bulk, clusters, missing, answered, served, instead, listener::onFailure);
         if (missing.isEmpty()) {
             try {
                 serve.run();
@@ -849,6 +845,192 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         // The creations answer on a cluster-state or transport thread: the bulk goes on on the write
         // pool, as the stock bulk does once its indices are created, and a failure of its own answers it.
         createMissing(missing, bulk, answered, () -> InfinoServices.fork(ThreadPool.Names.WRITE, listener::onFailure, serve));
+    }
+
+    /** How {@link #serveCreated} hands a bulk on to its indices ({@link #dispatch} but in a unit test). */
+    @FunctionalInterface
+    interface Served {
+        void to(List<String> concrete, Map<String, IndexMetadata> infino);
+    }
+
+    /**
+     * Serve a bulk once the indices just {@code created} for it are in this
+     * node's cluster state: from the tables ({@code served}) when any of its
+     * indices is Infino-backed, else through {@code instead}, the stock bulk
+     * as the bulk came.
+     *
+     * <p>The stock bulk never runs while the bulk depends on an index this
+     * node has not applied, or once any item is {@code answered}. An index
+     * created in proxy mode keeps nothing in its shard that a read finds, so
+     * a document the stock bulk wrote there would be acknowledged and lost.
+     * Two cases reach here without the index: its creation failed (a cluster
+     * manager timeout, say), which answered its items with that failure, as
+     * the stock bulk answers them; or the creation succeeded, or another
+     * writer created it first, and this node has not applied it yet. Then
+     * the bulk waits for this node to apply it, up to the bulk's timeout, and
+     * past it answers those items unavailable (503), which a client retries.
+     * Whether the index would be in proxy mode is not guessed: every index
+     * the bulk created is waited for. A bulk with any item answered goes on
+     * past the stock bulk ({@link #dispatch}, which keeps each answer and
+     * sends the rest to the stock bulk as a bulk of their own), since the
+     * stock bulk, given the bulk as it came, would write those items too.
+     */
+    static void serveCreated(
+        BulkRequest bulk,
+        ClusterService clusters,
+        List<String> created,
+        BulkItemResponse[] answered,
+        Served served,
+        Runnable instead,
+        Consumer<Exception> onFailure
+    ) {
+        ClusterState state = clusters.state();
+        IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
+        List<String> waiting = notApplied(state, resolver, created, bulk, answered);
+        if (!waiting.isEmpty()) {
+            Runnable again = () -> InfinoServices.fork(
+                ThreadPool.Names.WRITE,
+                onFailure,
+                () -> serveCreated(bulk, clusters, created, answered, served, instead, onFailure)
+            );
+            awaitCreated(state, waiting, resolver, bulk, answered, clusters, onFailure, again);
+            return;
+        }
+        List<String> concrete = concreteIndices(state, bulk);
+        Map<String, IndexMetadata> infino = infinoIndices(clusters, concrete);
+        if (infino.isEmpty() && noneAnswered(answered)) {
+            instead.run();
+        } else {
+            served.to(concrete, infino);
+        }
+    }
+
+    /** Whether no slot of {@code answered} holds an answer. */
+    private static boolean noneAnswered(BulkItemResponse[] answered) {
+        for (BulkItemResponse item : answered) {
+            if (item != null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The names of {@code created} that an item of {@code bulk} not yet
+     * {@code answered} writes to and that {@code state} does not hold, as an
+     * index, alias or data stream. A date math name is looked up as the index
+     * it resolves to; one whose date math does not parse is left to the stock
+     * bulk, which reports it.
+     */
+    static List<String> notApplied(
+        ClusterState state,
+        IndexNameExpressionResolver resolver,
+        List<String> created,
+        BulkRequest bulk,
+        BulkItemResponse[] answered
+    ) {
+        Set<String> written = new HashSet<>();
+        for (int slot = 0; slot < bulk.requests().size(); slot++) {
+            String name = bulk.requests().get(slot).index();
+            if (answered[slot] == null && name != null) {
+                written.add(name);
+            }
+        }
+        List<String> out = new ArrayList<>();
+        for (String name : created) {
+            if (!written.contains(name)) {
+                continue;
+            }
+            String index;
+            try {
+                index = resolver == null ? name : resolver.resolveDateMathExpression(name);
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!state.metadata().getIndicesLookup().containsKey(index)) {
+                out.add(name);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Wait up to the bulk's timeout for a cluster state newer than
+     * {@code seen} that holds each of {@code names} ({@link #notApplied}),
+     * then run {@code again}; past it, answer the items that write to those
+     * still missing as unavailable ({@link #notAppliedYet}) and run
+     * {@code again}.
+     */
+    private static void awaitCreated(
+        ClusterState seen,
+        List<String> names,
+        IndexNameExpressionResolver resolver,
+        BulkRequest bulk,
+        BulkItemResponse[] answered,
+        ClusterService clusters,
+        Consumer<Exception> onFailure,
+        Runnable again
+    ) {
+        TimeValue timeout = bulk.timeout();
+        // Observed from the state the names were missing from, so one applied since is seen at once.
+        awaitState(seen, clusters, timeout, state -> notApplied(state, resolver, names, bulk, answered).isEmpty(), again, () -> {
+            for (String name : notApplied(clusters.state(), resolver, names, bulk, answered)) {
+                failItemsOf(name, notAppliedYet(name, timeout), bulk, answered);
+            }
+            again.run();
+        }, onFailure);
+    }
+
+    /**
+     * Wait up to {@code timeout} for a cluster state newer than {@code seen}
+     * that {@code ready} accepts, then run {@code next}. Past the timeout, or
+     * with none to wait, run {@code timedOut}; when the node closes, fail
+     * with {@code onFailure}.
+     */
+    private static void awaitState(
+        ClusterState seen,
+        ClusterService clusters,
+        TimeValue timeout,
+        Predicate<ClusterState> ready,
+        Runnable next,
+        Runnable timedOut,
+        Consumer<Exception> onFailure
+    ) {
+        if (timeout.nanos() <= 0) {
+            timedOut.run();
+            return;
+        }
+        ClusterStateObserver observer = new ClusterStateObserver(seen, clusters, timeout, log, InfinoServices.threadContext());
+        observer.waitForNextChange(new ClusterStateObserver.Listener() {
+            @Override
+            public void onNewClusterState(ClusterState state) {
+                next.run();
+            }
+
+            @Override
+            public void onClusterServiceClose() {
+                onFailure.accept(new NodeClosedException(clusters.localNode()));
+            }
+
+            @Override
+            public void onTimeout(TimeValue waited) {
+                timedOut.run();
+            }
+        }, ready);
+    }
+
+    /**
+     * What an item is answered with when the index it writes to was created
+     * but this node did not apply it within the bulk's timeout: unavailable,
+     * which a client sends again, rather than written where no read finds it.
+     */
+    static OpenSearchStatusException notAppliedYet(String index, TimeValue timeout) {
+        return new OpenSearchStatusException(
+            "[infino] index [{}] was created, but this node did not apply it within the bulk's timeout [{}]; retry the request",
+            RestStatus.SERVICE_UNAVAILABLE,
+            index,
+            timeout
+        );
     }
 
     /**
@@ -1208,30 +1390,15 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
-        if (timeout.nanos() <= 0) {
-            listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout));
-            return;
-        }
-        ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
-        observer.waitForNextChange(new ClusterStateObserver.Listener() {
-            @Override
-            public void onNewClusterState(ClusterState state) {
-                retry.run();
-            }
-
-            @Override
-            public void onClusterServiceClose() {
-                listener.onFailure(new NodeClosedException(clusters.localNode()));
-            }
-
-            @Override
-            public void onTimeout(TimeValue timeout) {
-                listener.onFailure(
-                    new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout)
-                );
-            }
-        }, state -> writerNode(state, shard) != null);
+        awaitState(
+            clusters.state(),
+            clusters,
+            timeout,
+            state -> writerNode(state, shard) != null,
+            retry,
+            () -> listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout)),
+            listener::onFailure
+        );
     }
 
     /**
@@ -1263,7 +1430,13 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      */
     static boolean infinoBound(ClusterService clusters, BulkRequest bulk) {
         ClusterState state = clusters.state();
-        Set<String> missing = new HashSet<>(missingIndices(clusters, bulk));
+        IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
+        // By the index each names, as concreteIndices gives it: a template matches the
+        // resolved name, as index creation resolves date math before it looks one up.
+        Set<String> missing = new HashSet<>();
+        for (String name : missingIndices(clusters, bulk)) {
+            missing.add(dateMathResolved(resolver, name));
+        }
         for (String name : concreteIndices(state, bulk)) {
             IndexMetadata md = name == null ? null : state.metadata().index(name);
             boolean served = md != null ? InfinoPlugin.inProxyMode(md.getSettings()) : missing.contains(name) && createdInProxyMode(clusters, name);
@@ -1386,17 +1559,19 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * The concrete index each item writes to, by slot: the name it gives, or
-     * for an alias or a data stream its write index, as the stock path
-     * resolves it. A name that resolves to no single write index keeps its
-     * name, so the stock path reports it; so does a write stock refuses on
-     * a data stream (any op but {@code create}, or a custom routing).
+     * The concrete index each item writes to, by slot: the name it gives,
+     * its date math resolved ({@link #dateMathResolved}), or for an alias or
+     * a data stream its write index, as the stock path resolves it. A name
+     * that resolves to no single write index keeps its name, so the stock
+     * path reports it; so does a write stock refuses on a data stream (any
+     * op but {@code create}, or a custom routing).
      */
     static List<String> concreteIndices(ClusterState state, BulkRequest bulk) {
         IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
         List<String> out = new ArrayList<>(bulk.requests().size());
         for (DocWriteRequest<?> item : bulk.requests()) {
-            String name = item.index();
+            // As the stock bulk: date math first, then the alias or data stream it names.
+            String name = dateMathResolved(resolver, item.index());
             boolean appendToStream = item.opType() == DocWriteRequest.OpType.CREATE
                 && item.routing() == null
                 && state.metadata().dataStreams().containsKey(name);
@@ -1410,6 +1585,24 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             out.add(name);
         }
         return out;
+    }
+
+    /**
+     * {@code name} with its date math resolved (as {@code <logs-{now/d}>}
+     * names {@code logs-2026.12.10}), as the stock bulk resolves it before it
+     * looks up the index, alias or data stream; a name without date math is
+     * itself. Left as it came when there is no {@code resolver} or its date
+     * math does not parse, which the stock bulk reports.
+     */
+    static String dateMathResolved(IndexNameExpressionResolver resolver, String name) {
+        if (resolver == null || name == null) {
+            return name;
+        }
+        try {
+            return resolver.resolveDateMathExpression(name);
+        } catch (RuntimeException e) {
+            return name;
+        }
     }
 
     /**
@@ -1663,7 +1856,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             }
         }
         for (String name : infino.keySet()) {
-            if (!InfinoSecurity.access(name, "write").unrestricted()) {
+            if (!InfinoAccess.rules(name, "write").unrestricted()) {
                 throw InfinoAccess.refused("a write to " + name + " under a document, field or masking rule is not served");
             }
         }
@@ -1936,18 +2129,23 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                     outcomes.add(new Outcome(slot, item, null, failure(slot, item, indexName, new MapperParsingException(unreadable), RestStatus.BAD_REQUEST)));
                     continue;
                 }
-                List<String> ignored;
+                ParsedDocument parsed;
                 try {
-                    ignored = InfinoIgnored.parse(ignoring, indexName, index.id(), source, index.routing());
+                    parsed = InfinoIgnored.parsed(ignoring, indexName, index.id(), source, index.routing());
                 } catch (RuntimeException e) {
                     // The mapper refuses it, as a shard's would: a malformed value in a field that does not ignore one.
                     outcomes.add(new Outcome(slot, item, null, failure(slot, item, indexName, e)));
                     continue;
                 }
+                List<String> ignored = InfinoIgnored.of(parsed);
                 // A generated id is new by definition; an explicit id is looked up at flush,
                 // to replace its row, or to refuse a create that would duplicate it.
                 boolean create = index.opType() == DocWriteRequest.OpType.CREATE;
-                outcomes.add(new Outcome(slot, item, new Write(index.id(), source, !generated, create && !generated, ignored), null));
+                Write write = new Write(index.id(), source, !generated, create && !generated, ignored);
+                // An ignored field that keeps some of its values keeps those the mapper read,
+                // taken from this same parse rather than a second one.
+                String values = InfinoMappedValues.ofIgnored(parsed, ignoring, ignored);
+                outcomes.add(new Outcome(slot, item, values == null ? write : write.withValues(values), null));
             } else if (item instanceof DeleteRequest delete) {
                 outcomes.add(new Outcome(slot, item, new Write(delete.id(), null, true), null));
             } else if (item instanceof UpdateRequest update) {

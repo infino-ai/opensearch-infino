@@ -126,7 +126,17 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
     }
 
     /** The settings and the mapping an index made by a request starts with; the mapping is null where the request makes no index outright. */
-    record Made(Settings settings, String mapping) {}
+    record Made(Settings settings, String mapping) {
+        /**
+         * Whether the index is Infino-backed: as its settings say, else as the
+         * node's default ({@link InfinoPlugin#INFINO_DEFAULT_ENABLED}) makes it.
+         */
+        boolean infinoBacked(boolean defaultEnabled) {
+            return settings.hasValue(InfinoPlugin.INFINO_ENABLED.getKey())
+                ? settings.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)
+                : defaultEnabled;
+        }
+    }
 
     /** What a request other than a create gives the indices it makes, from the request alone; null when it gives no settings. */
     private static Made alone(ActionRequest request, Settings settings) {
@@ -147,6 +157,22 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
      * it finds.
      */
     static Made merged(CreateIndexRequest create, Settings requested, ClusterService clusters) {
+        Made made = withTemplates(create, requested, clusters);
+        return made.settings().isEmpty() ? null : made;
+    }
+
+    /** As {@link #merged}, also when neither gives any setting. */
+    static Made withTemplates(CreateIndexRequest create, Settings requested, ClusterService clusters) {
+        return withTemplates(create.index(), requested, mappingOf(create), clusters);
+    }
+
+    /**
+     * As {@link #withTemplates(CreateIndexRequest, Settings, ClusterService)}
+     * for an index the templates match by the name {@code index} (a data
+     * stream's backing index matches by the stream's name), given the
+     * settings {@code requested} and the mapping {@code mapping}, as JSON.
+     */
+    static Made withTemplates(String index, Settings requested, String mapping, ClusterService clusters) {
         Settings.Builder settings = Settings.builder();
         List<String> mappings = new ArrayList<>();
         if (clusters != null) {
@@ -154,14 +180,14 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
                 ClusterState state = clusters.state();
                 Metadata metadata = state.metadata();
                 boolean hidden = requested != null && IndexMetadata.INDEX_HIDDEN_SETTING.get(requested);
-                String composable = MetadataIndexTemplateService.findV2Template(metadata, create.index(), hidden);
+                String composable = MetadataIndexTemplateService.findV2Template(metadata, index, hidden);
                 if (composable != null) {
                     settings.put(MetadataIndexTemplateService.resolveSettings(metadata, composable));
-                    for (var mapping : MetadataIndexTemplateService.collectMappings(state, composable, create.index())) {
-                        mappings.add(mapping.string());
+                    for (var templated : MetadataIndexTemplateService.collectMappings(state, composable, index)) {
+                        mappings.add(templated.string());
                     }
                 } else {
-                    List<IndexTemplateMetadata> legacy = MetadataIndexTemplateService.findV1Templates(metadata, create.index(), hidden);
+                    List<IndexTemplateMetadata> legacy = MetadataIndexTemplateService.findV1Templates(metadata, index, hidden);
                     for (int i = legacy.size() - 1; i >= 0; i--) {
                         settings.put(legacy.get(i).settings());
                         if (legacy.get(i).mappings() != null) {
@@ -170,7 +196,7 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
                     }
                 }
             } catch (Exception e) {
-                log.debug("[infino] the templates of [{}] could not be read to judge its create request", create.index(), e);
+                log.debug("[infino] the templates of [{}] could not be read to judge its create request", index, e);
                 settings = Settings.builder();
                 mappings.clear();
             }
@@ -178,12 +204,12 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
         if (requested != null) {
             settings.put(requested);
         }
-        mappings.add(mappingOf(create));
+        mappings.add(mapping);
         Settings all = settings.normalizePrefix(INDEX_SETTING_PREFIX).build();
-        return all.isEmpty() ? null : new Made(all, mergedMapping(mappings));
+        return new Made(all, mergedMapping(mappings));
     }
 
-    private static String mappingOf(CreateIndexRequest create) {
+    static String mappingOf(CreateIndexRequest create) {
         return create.mappings() == null || create.mappings().isEmpty() ? "{}" : create.mappings();
     }
 

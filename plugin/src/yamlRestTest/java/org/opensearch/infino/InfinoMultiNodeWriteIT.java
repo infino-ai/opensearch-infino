@@ -22,9 +22,12 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -77,10 +80,24 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final int RETRIES = 20;
     /** How many times the moving-primary test moves the primary to the other node. */
     private static final int MOVES = 4;
+    /** Fewer bytes than the stats test's table takes, and more than a proxy-mode shard's own Lucene store. */
+    private static final long TABLE_BYTES_AT_LEAST = 1000;
     /** The timeout given to a write whose shard has no active primary. */
     private static final String UNASSIGNED_TIMEOUT = "1s";
     /** How soon such a write is answered at most: well inside the default timeout of a minute. */
     private static final long UNASSIGNED_ANSWER_SECONDS = 20;
+    /** New proxy indices the first-write test sends its bursts to. */
+    private static final int FIRST_WRITE_INDICES = 20;
+    /** Writers sending their first bulk to one new index at once, spread over the nodes. */
+    private static final int FIRST_WRITERS = 32;
+    /** Documents in each writer's bulk. */
+    private static final int FIRST_WRITE_DOCS = 50;
+    /** A bulk timeout too short for the index's creation or its mapping update to finish in. */
+    private static final String FIRST_WRITE_TIMEOUT = "10ms";
+    /** The status of an item written as a new document. */
+    private static final int CREATED = 201;
+    /** The statuses of a bulk refused whole while its index is not ready (503), or under load (429): any other fails the test. */
+    private static final Set<Integer> BULK_REFUSED_WHOLE = Set.of(503, 429);
 
     /** A client per node, each reaching that node alone. */
     private final List<RestClient> nodeClients = new ArrayList<>();
@@ -420,6 +437,108 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
             Map<String, Object> counted = entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_count")));
             assertEquals("one document per id", RACED_IDS, ((Number) counted.get("count")).intValue());
         }, STALENESS_WAIT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Writers on both nodes send their first bulk to the same new proxy index
+     * at once, with a timeout too short for the index's creation or its
+     * dynamic mapping update. Each item is either written to the table or
+     * answered with a failure; the index's shard indexes nothing. Before, a
+     * bulk whose creation failed, or that reached a node before it applied
+     * the new index, went to the stock bulk, which wrote the shard (where
+     * proxy mode never reads) and acknowledged the documents.
+     */
+    @SuppressWarnings("unchecked")
+    public void testFirstWritesToANewProxyIndexAreAcknowledgedOnlyFromTheTable() throws Exception {
+        // Names of this run's own: a repeated run never meets an index an earlier one deleted.
+        String run = randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        String prefix = "first_write_" + run + "_";
+        Request template = new Request("PUT", "/_index_template/first_write_" + run);
+        template.setJsonEntity(
+            "{\"index_patterns\":[\""
+                + prefix
+                + "*\"],\"priority\":500,\"template\":{\"settings\":{\"index.infino.enabled\":true,"
+                + "\"index.infino.mode\":\"proxy\",\"number_of_shards\":1,\"number_of_replicas\":0}}}"
+        );
+        client().performRequest(template);
+        Map<String, Set<String>> acked = new ConcurrentHashMap<>();
+        // Every burst at once, so the creations and mapping updates of several indices queue together.
+        ExecutorService pool = Executors.newFixedThreadPool(FIRST_WRITERS);
+        try {
+            List<Future<?>> writers = new ArrayList<>();
+            for (int w = 0; w < FIRST_WRITERS; w++) {
+                for (int i = 0; i < FIRST_WRITE_INDICES; i++) {
+                    String index = prefix + i;
+                    acked.computeIfAbsent(index, k -> ConcurrentHashMap.newKeySet());
+                    int writer = w;
+                    writers.add(pool.submit(() -> {
+                        StringBuilder body = new StringBuilder();
+                        for (int d = 0; d < FIRST_WRITE_DOCS; d++) {
+                            body.append("{\"index\":{\"_index\":\"").append(index).append("\",\"_id\":\"w").append(writer).append('-').append(d).append("\"}}\n");
+                            // A field of the writer's own, so each bulk sends a dynamic mapping update.
+                            body.append("{\"msg\":\"doc ").append(d).append("\",\"f").append(writer).append("\":").append(d).append("}\n");
+                        }
+                        Request bulk = new Request("POST", "/_bulk");
+                        bulk.addParameter("timeout", FIRST_WRITE_TIMEOUT);
+                        bulk.setJsonEntity(body.toString());
+                        Map<String, Object> answer;
+                        try {
+                            answer = entityAsMap(performOn(writer % NODES, bulk));
+                        } catch (ResponseException e) {
+                            int status = e.getResponse().getStatusLine().getStatusCode();
+                            if (BULK_REFUSED_WHOLE.contains(status)) {
+                                // Refused whole, nothing acknowledged: allowed, the index was not ready in time.
+                                return null;
+                            }
+                            throw e;
+                        }
+                        for (Object item : (List<Object>) answer.get("items")) {
+                            Map<String, Object> written = (Map<String, Object>) ((Map<String, Object>) item).get("index");
+                            if (((Number) written.get("status")).intValue() == CREATED) {
+                                acked.get(index).add(String.valueOf(written.get("_id")));
+                            }
+                        }
+                        return null;
+                    }));
+                }
+            }
+            for (Future<?> f : writers) {
+                f.get();
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        // Each index's count below must equal what it acknowledged; with nothing acknowledged
+        // anywhere that holds trivially, and the test would test nothing.
+        int ackedTotal = acked.values().stream().mapToInt(Set::size).sum();
+        assertTrue("some first writes are acknowledged", ackedTotal > 0);
+        int storedTotal = 0;
+        for (Map.Entry<String, Set<String>> e : acked.entrySet()) {
+            String index = e.getKey();
+            // Every create may have failed: the index is made now, so the checks below can read it.
+            try {
+                client().performRequest(new Request("PUT", "/" + index));
+            } catch (ResponseException alreadyThere) {
+                // Created by the burst.
+            }
+            client().performRequest(new Request("POST", "/" + index + "/_refresh"));
+            assertBusy(() -> {
+                Map<String, Object> counted = entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_count")));
+                assertEquals(index + ": the table holds every acknowledged document and no other", e.getValue().size(), ((Number) counted.get("count")).intValue());
+            }, STALENESS_WAIT_SECONDS, TimeUnit.SECONDS);
+            storedTotal += ((Number) entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_count"))).get("count")).intValue();
+            if (!e.getValue().isEmpty()) {
+                Request byIds = new Request("GET", "/" + index + "/_count");
+                byIds.setJsonEntity("{\"query\":{\"ids\":{\"values\":[\"" + String.join("\",\"", e.getValue()) + "\"]}}}");
+                assertEquals(index, e.getValue().size(), ((Number) entityAsMap(client().performRequest(byIds)).get("count")).intValue());
+            }
+            Request stats = new Request("GET", "/" + index + "/_stats/indexing");
+            Map<String, Object> indexing = (Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) ((Map<String, Object>) entityAsMap(client().performRequest(stats)).get("indices")).get(index)).get("primaries")).get("indexing"));
+            assertEquals(index + ": the shard of a proxy index indexes nothing", 0, ((Number) indexing.get("index_total")).intValue());
+        }
+        assertEquals("every acknowledged document is stored, and no other", ackedTotal, storedTotal);
+        client().performRequest(new Request("DELETE", "/_index_template/first_write_" + run));
+        client().performRequest(new Request("DELETE", "/" + prefix + "*"));
     }
 
     /**
@@ -815,6 +934,39 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
         search.setJsonEntity("{\"size\":0,\"track_total_hits\":true}");
         Map<String, Object> hits = (Map<String, Object>) on(node, search).get("hits");
         return ((Number) ((Map<String, Object>) hits.get("total")).get("value")).longValue();
+    }
+
+    /**
+     * A table is counted on the primary alone: the replica on the other node
+     * reads the same table, so the total store exceeds the primaries' only by
+     * the replica's own Lucene store, about 200 bytes in proxy mode.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAReplicaDoesNotCountItsTableAgain() throws IOException {
+        String index = "multi_stats";
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity("{\"settings\":{\"index.infino.mode\":\"proxy\",\"number_of_shards\":1,\"number_of_replicas\":1}}");
+        client().performRequest(create);
+        Request health = new Request("GET", "/_cluster/health/" + index);
+        health.addParameter("wait_for_status", "green");
+        client().performRequest(health);
+        for (int i = 0; i < ALTERNATING_WRITES; i++) {
+            Request put = new Request("PUT", "/" + index + "/_doc/d" + i);
+            put.addParameter("refresh", "true");
+            put.setJsonEntity("{\"body\":\"a document long enough to give its table some bytes " + i + "\"}");
+            on(i % NODES, put);
+        }
+        Map<String, Object> stats = (Map<String, Object>) ((Map<String, Object>) on(0, new Request("GET", "/" + index + "/_stats/store")).get("indices")).get(index);
+        long primaries = storeBytes(stats, "primaries");
+        long total = storeBytes(stats, "total");
+        assertTrue("the primary counts its table: " + stats, primaries > TABLE_BYTES_AT_LEAST);
+        assertTrue("the replica adds its Lucene store alone: " + stats, total - primaries < TABLE_BYTES_AT_LEAST);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long storeBytes(Map<String, Object> stats, String copies) {
+        Map<String, Object> store = (Map<String, Object>) ((Map<String, Object>) stats.get(copies)).get("store");
+        return ((Number) store.get("size_in_bytes")).longValue();
     }
 
     private void createIndex(String index) throws IOException {

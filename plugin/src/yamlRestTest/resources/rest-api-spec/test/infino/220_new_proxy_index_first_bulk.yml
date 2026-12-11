@@ -1,0 +1,65 @@
+# The first bulk into a proxy index that does not exist yet, with a timeout
+# too short for the index's creation or its dynamic mapping update, never
+# writes the index's Lucene shard, which proxy mode never reads. Each item is
+# either written to the table or answered with a failure the client retries;
+# none is acknowledged from the shard. The bulk is sent again with the
+# default timeout, and then every document is in the table and the shard
+# has indexed nothing.
+setup:
+  - do:
+      indices.put_index_template:
+        name: nb-proxy-template
+        body:
+          index_patterns: [ "nb-proxy-*" ]
+          priority: 200
+          template:
+            settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: nb-proxy-*
+        ignore_unavailable: true
+  - do:
+      indices.delete_index_template:
+        name: nb-proxy-template
+        ignore: 404
+
+---
+"A first bulk with a tiny timeout never lands in a new proxy index's shard":
+  - do:
+      bulk:
+        timeout: 1ms
+        body:
+          - { index: { _index: nb-proxy-a, _id: "1" } }
+          - { msg: "first doc", n: 1, tag: alpha }
+          - { index: { _index: nb-proxy-a, _id: "2" } }
+          - { msg: "second doc", n: 2, extra: { nested_field: x } }
+          - { index: { _index: nb-proxy-b, _id: "3" } }
+          - { msg: "third doc", n: 3, when: "2026-12-08T00:00:00Z" }
+
+  # The same documents again, by id, with the default timeout: each one is written now.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: nb-proxy-a, _id: "1" } }
+          - { msg: "first doc", n: 1, tag: alpha }
+          - { index: { _index: nb-proxy-a, _id: "2" } }
+          - { msg: "second doc", n: 2, extra: { nested_field: x } }
+          - { index: { _index: nb-proxy-b, _id: "3" } }
+          - { msg: "third doc", n: 3, when: "2026-12-08T00:00:00Z" }
+  - match: { errors: false }
+
+  - do:
+      count:
+        index: nb-proxy-a,nb-proxy-b
+  - match: { count: 3 }
+
+  - do:
+      indices.stats:
+        index: nb-proxy-a,nb-proxy-b
+        metric: indexing
+  - match: { indices.nb-proxy-a.primaries.indexing.index_total: 0 }
+  - match: { indices.nb-proxy-b.primaries.indexing.index_total: 0 }
