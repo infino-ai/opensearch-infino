@@ -968,6 +968,159 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /** The hosted service's answer to a read of a table its planner does not know, as the bridge gives it. */
+    private static String notFound(String table) {
+        return "{\"error\":\"backend: query_sql: server returned 400: query error: Error during planning: table 'datafusion.public."
+            + table
+            + "' not found\",\"status\":400}";
+    }
+
+    /** {@link #notFound} as the exception the bridge's answer is thrown as. */
+    private static InfinoNative.InfinoException notFoundError(String table) {
+        return new InfinoNative.InfinoException(
+            "backend: query_sql: server returned 400: query error: Error during planning: table 'datafusion.public." + table + "' not found",
+            RestStatus.BAD_REQUEST
+        );
+    }
+
+    /** A mapping for a table the tests declare ({@link InfinoNative#keepMapping}), as a declaration keeps it. */
+    private static final String DECLARED_MAPPING = "{\"properties\":{\"n\":{\"type\":\"long\"}}}";
+
+    /** The planner's "not found" names the table, qualified or not; another table's, or another error, is not it. */
+    public void testTableNotFoundNamesTheTable() {
+        assertTrue(InfinoNative.tableNotFound(notFoundError("os__opendistro_security"), "os__opendistro_security"));
+        assertTrue(InfinoNative.tableNotFound(new InfinoNative.InfinoException("table 't1' not found"), "t1"));
+        assertFalse("another table", InfinoNative.tableNotFound(notFoundError("os__other"), "os__opendistro_security"));
+        assertFalse("a table whose name ends with it", InfinoNative.tableNotFound(notFoundError("xt1"), "t1"));
+        assertFalse("another error", InfinoNative.tableNotFound(new InfinoNative.InfinoException("server returned 500: t1"), "t1"));
+    }
+
+    /**
+     * A read of a table this node declared that the backend answers it does
+     * not hold is read again after each delay until it is found: the read's
+     * answer is returned, after one pause per "not found".
+     */
+    public void testAReadOfADeclaredTableNotFoundYetIsReadAgain() {
+        String table = "declared_found_on_third_read";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger reads = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        long answer = InfinoWriter.onceSeen(table, () -> {
+            if (reads.incrementAndGet() < 3) {
+                throw notFoundError(table);
+            }
+            return 41L;
+        }, new long[] { 10, 20, 40 }, pauses::add);
+        assertEquals(41L, answer);
+        assertEquals(3, reads.get());
+        assertEquals(List.of(10L, 20L), pauses);
+    }
+
+    /**
+     * A declared table still not found after the last delay fails the append
+     * with 503, so a client sends its writes again, after one read more than
+     * there are delays; an interrupted wait fails it the same way and keeps
+     * the interrupt.
+     */
+    public void testADeclaredTableNeverFoundFailsWith503() {
+        String table = "declared_never_found";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger reads = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
+            reads.incrementAndGet();
+            throw notFoundError(table);
+        }, new long[] { 10, 20 }, pauses::add));
+        assertEquals(3, reads.get());
+        assertEquals(List.of(10L, 20L), pauses);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, e.retryStatus());
+        assertTrue(e.getMessage(), e.getMessage().contains("nothing was written"));
+        assertTrue(e.getMessage(), e.getMessage().contains("not found"));
+
+        reads.set(0);
+        try {
+            InfinoNative.InfinoException cut = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
+                reads.incrementAndGet();
+                throw notFoundError(table);
+            }, new long[] { 10, 20 }, millis -> { throw new InterruptedException(); }));
+            assertEquals(1, reads.get());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, cut.retryStatus());
+            assertTrue("the interrupt is kept", Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /**
+     * A "not found" of a table this node did not declare, and any other
+     * failure of a declared one, is thrown at once, unread again.
+     */
+    public void testOnlyANotFoundOfADeclaredTableIsReadAgain() {
+        String declared = "declared_other_failure";
+        InfinoNative.keepMapping(declared, DECLARED_MAPPING, true);
+        String undeclared = "never_declared_here";
+        assertFalse(InfinoNative.declaredHere(undeclared));
+        List<Long> pauses = new ArrayList<>();
+        long[] delays = { 10, 20 };
+
+        InfinoNative.InfinoException notOurs = notFoundError(undeclared);
+        assertSame(notOurs, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(undeclared, () -> {
+            throw notOurs;
+        }, delays, pauses::add)));
+
+        InfinoNative.InfinoException other = new InfinoNative.InfinoException("server returned 500: boom");
+        assertSame(other, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(declared, () -> {
+            throw other;
+        }, delays, pauses::add)));
+
+        InfinoNative.InfinoException anotherTable = notFoundError("some_other_table");
+        assertSame(anotherTable, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(declared, () -> {
+            throw anotherTable;
+        }, delays, pauses::add)));
+        assertEquals("nothing was read again", List.of(), pauses);
+    }
+
+    /**
+     * The first append to a table this node just declared, whose first reads
+     * the backend answers with "table not found", reads the table again and
+     * writes the bulk: each document is answered 201, in one append. Before,
+     * the bulk failed whole, and a client that sends it once, as the
+     * security plugin sends its default users and roles, never wrote it.
+     */
+    public void testTheFirstAppendToADeclaredTableNotFoundYetIsWritten() {
+        String table = "declared_then_unseen";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        AtomicInteger appends = new AtomicInteger();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            // The first two reads of the table's highest sequence number find no table; the third finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() <= 2 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> {
+                appends.incrementAndGet();
+                yield nativeString("{\"ok\":2,\"failed\":[]}");
+            }
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            for (BulkItemResponse item : answered.get().getItems()) {
+                assertEquals(RestStatus.CREATED, item.status());
+            }
+            assertEquals("one append, after the table was found", 1, appends.get());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     private static Pointer nativeString(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         Memory m = new Memory(bytes.length + 1);

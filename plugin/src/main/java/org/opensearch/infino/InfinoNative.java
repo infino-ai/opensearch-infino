@@ -1846,6 +1846,39 @@ public final class InfinoNative {
     }
 
     /**
+     * Whether this node declared {@code table} ({@link #ensureTable}) and has
+     * not dropped it since: the declaration keeps the table's mapping, and
+     * only the drop lets it go.
+     */
+    static boolean declaredHere(String table) {
+        return MAPPINGS.containsKey(table);
+    }
+
+    /** A planner's answer that it knows no table of the name it quotes, qualified by catalog and schema or not. */
+    private static final Pattern TABLE_NOT_FOUND = Pattern.compile("table '([^']+)' not found");
+
+    /**
+     * Whether {@code e} is the engine answering that table {@code name} does
+     * not exist: "table 'datafusion.public.{@code name}' not found", as the
+     * hosted service's planner words it, or the table's name unqualified.
+     */
+    static boolean tableNotFound(InfinoException e, String name) {
+        String message = e.getMessage();
+        if (message == null || name == null) {
+            return false;
+        }
+        Matcher m = TABLE_NOT_FOUND.matcher(message);
+        while (m.find()) {
+            String named = m.group(1);
+            String last = named.substring(named.lastIndexOf('.') + 1).replace("\"", "");
+            if (last.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Compact the table; for an edge index's ({@link InfinoPlugin#INFINO_EDGES}),
      * also build the adjacency index the engine's graph walks read over its rows.
      */
