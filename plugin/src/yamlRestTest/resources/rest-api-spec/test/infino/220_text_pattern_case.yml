@@ -1,0 +1,291 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: pcase_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "s": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: pcase_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "s": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: pcase_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "s": {"type": "text"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: pcase_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "s": "Google search"}
+          - index: { _id: "2" }
+          - {"n": 2, "s": "googling the mail"}
+          - index: { _id: "3" }
+          - {"n": 3, "s": "GOOGLE mail inbox"}
+          - index: { _id: "4" }
+          - {"n": 4, "s": "nothing here"}
+          - index: { _id: "5" }
+          - {"n": 5, "s": "the goo"}
+  - do:
+      bulk:
+        refresh: true
+        index: pcase_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "s": "Google search"}
+          - index: { _id: "2" }
+          - {"n": 2, "s": "googling the mail"}
+          - index: { _id: "3" }
+          - {"n": 3, "s": "GOOGLE mail inbox"}
+          - index: { _id: "4" }
+          - {"n": 4, "s": "nothing here"}
+          - index: { _id: "5" }
+          - {"n": 5, "s": "the goo"}
+  - do:
+      bulk:
+        refresh: true
+        index: pcase_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "s": "Google search"}
+          - index: { _id: "2" }
+          - {"n": 2, "s": "googling the mail"}
+          - index: { _id: "3" }
+          - {"n": 3, "s": "GOOGLE mail inbox"}
+          - index: { _id: "4" }
+          - {"n": 4, "s": "nothing here"}
+          - index: { _id: "5" }
+          - {"n": 5, "s": "the goo"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: pcase_luc,pcase_def,pcase_prx
+        ignore_unavailable: true
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: an uppercase prefix matches no lowercased term":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"prefix": {"s": "GOOG"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"prefix": {"s": "GOOG"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"prefix": {"s": "GOOG"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: a lowercase prefix matches any case of the text":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"prefix": {"s": "goog"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"prefix": {"s": "goog"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"prefix": {"s": "goog"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: case_insensitive folds the prefix":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"prefix": {"s": {"value": "GOOG", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"prefix": {"s": {"value": "GOOG", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"prefix": {"s": {"value": "GOOG", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: an uppercase wildcard matches nothing":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"wildcard": {"s": "GOOG*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"wildcard": {"s": "GOOG*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"wildcard": {"s": "GOOG*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: an uppercase letter after a wildcard matches nothing":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"wildcard": {"s": "*OGLE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"wildcard": {"s": "*OGLE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"wildcard": {"s": "*OGLE"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: a lowercase wildcard matches any case of the text":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"wildcard": {"s": "goog*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"wildcard": {"s": "goog*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"wildcard": {"s": "goog*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: case_insensitive folds the wildcard":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"wildcard": {"s": {"value": "G?OGLE", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"wildcard": {"s": {"value": "G?OGLE", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"wildcard": {"s": {"value": "G?OGLE", "case_insensitive": true}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: under must_not an uppercase prefix keeps every document":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"bool": {"must_not": {"prefix": {"s": "GOOG"}}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"bool": {"must_not": {"prefix": {"s": "GOOG"}}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"bool": {"must_not": {"prefix": {"s": "GOOG"}}}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+
+---
+"prefix and wildcard on a text field keep case as on a Lucene twin: a query_string pattern is lowercased first, as stock does":
+  - do:
+      search:
+        index: pcase_luc
+        body: {"query": {"query_string": {"query": "GOOG*", "default_field": "s"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_def
+        body: {"query": {"query_string": {"query": "GOOG*", "default_field": "s"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: pcase_prx
+        body: {"query": {"query_string": {"query": "GOOG*", "default_field": "s"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }

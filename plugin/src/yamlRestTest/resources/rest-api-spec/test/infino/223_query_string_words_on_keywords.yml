@@ -1,0 +1,228 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: qsword_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "status": {"type": "keyword"}, "message": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: qsword_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "status": {"type": "keyword"}, "message": {"type": "text"}}}
+  - do:
+      indices.create:
+        index: qsword_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "status": {"type": "keyword"}, "message": {"type": "text"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: qsword_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "status": "200", "message": "slow request"}
+          - index: { _id: "2" }
+          - {"n": 2, "status": "404", "message": "fast reply"}
+          - index: { _id: "3" }
+          - {"n": 3, "status": "500", "message": "slow disk"}
+          - index: { _id: "4" }
+          - {"n": 4, "status": "200", "message": "ok"}
+          - index: { _id: "5" }
+          - {"n": 5, "status": "301", "message": "ok"}
+  - do:
+      bulk:
+        refresh: true
+        index: qsword_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "status": "200", "message": "slow request"}
+          - index: { _id: "2" }
+          - {"n": 2, "status": "404", "message": "fast reply"}
+          - index: { _id: "3" }
+          - {"n": 3, "status": "500", "message": "slow disk"}
+          - index: { _id: "4" }
+          - {"n": 4, "status": "200", "message": "ok"}
+          - index: { _id: "5" }
+          - {"n": 5, "status": "301", "message": "ok"}
+  - do:
+      bulk:
+        refresh: true
+        index: qsword_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "status": "200", "message": "slow request"}
+          - index: { _id: "2" }
+          - {"n": 2, "status": "404", "message": "fast reply"}
+          - index: { _id: "3" }
+          - {"n": 3, "status": "500", "message": "slow disk"}
+          - index: { _id: "4" }
+          - {"n": 4, "status": "200", "message": "ok"}
+          - index: { _id: "5" }
+          - {"n": 5, "status": "301", "message": "ok"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: qsword_luc,qsword_def,qsword_prx
+        ignore_unavailable: true
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: OR over a keyword field":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "200 OR 404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "200 OR 404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "200 OR 404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "4" }
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: + and - over a keyword field":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "+200 -404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "+200 -404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "+200 -404", "default_field": "status"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "4" }
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: OR over a text and a keyword field":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "slow OR 404", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "slow OR 404", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "slow OR 404", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: AND over a text and a keyword field":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "slow AND 200", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "slow AND 200", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "slow AND 200", "fields": ["message", "status"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: OR over _index":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "qsword_luc OR nosuch", "default_field": "_index"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "qsword_def OR nosuch", "default_field": "_index"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "qsword_prx OR nosuch", "default_field": "_index"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - match: { hits.hits.2._id: "3" }
+  - match: { hits.hits.3._id: "4" }
+  - match: { hits.hits.4._id: "5" }
+
+---
+"query_string words joined by operators reach keyword fields and _index as on a Lucene twin: OR over a text field and _index":
+  - do:
+      search:
+        index: qsword_luc
+        body: {"query": {"query_string": {"query": "slow OR nosuch", "fields": ["message", "_index"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: qsword_def
+        body: {"query": {"query_string": {"query": "slow OR nosuch", "fields": ["message", "_index"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: qsword_prx
+        body: {"query": {"query_string": {"query": "slow OR nosuch", "fields": ["message", "_index"]}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
