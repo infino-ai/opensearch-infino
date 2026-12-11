@@ -53,6 +53,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -361,7 +362,7 @@ public final class InfinoWriter {
     private final Supplier<Executor> flushes;
     private final int maxBatchDocs;
     private final long maxBatchBytes;
-    private final int maxAppends;
+    private final IntSupplier maxAppends;
     private final Map<String, Batch> batches = new ConcurrentHashMap<>();
 
     public InfinoWriter(ThreadPool threadPool) {
@@ -369,10 +370,16 @@ public final class InfinoWriter {
             () -> threadPool.executor(InfinoPlugin.APPEND_POOL),
             MAX_BATCH_DOCS,
             MAX_BATCH_BYTES,
-            MAX_CONCURRENT_APPENDS > 0
-                ? MAX_CONCURRENT_APPENDS
-                : defaultAppends(InfinoNative.hosted(), threadPool.info(InfinoPlugin.APPEND_POOL).getMax())
+            appendsOn(threadPool.info(InfinoPlugin.APPEND_POOL).getMax())
         );
+    }
+
+    /** The set appends per table, or the default read when an append starts, so an account set or forgotten later applies. */
+    private static IntSupplier appendsOn(int appendPoolSize) {
+        if (MAX_CONCURRENT_APPENDS > 0) {
+            return () -> MAX_CONCURRENT_APPENDS;
+        }
+        return () -> defaultAppends(InfinoNative.hosted(), appendPoolSize);
     }
 
     /**
@@ -404,10 +411,19 @@ public final class InfinoWriter {
      * other tables' appends.
      */
     InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, int maxAppends) {
+        this(flushes, maxBatchDocs, maxBatchBytes, () -> maxAppends);
+    }
+
+    InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, IntSupplier maxAppends) {
         this.flushes = flushes;
         this.maxBatchDocs = maxBatchDocs;
         this.maxBatchBytes = maxBatchBytes;
-        this.maxAppends = Math.max(1, maxAppends);
+        this.maxAppends = maxAppends;
+    }
+
+    /** Appends to one table that may run at once now. */
+    int maxAppends() {
+        return Math.max(1, maxAppends.getAsInt());
     }
 
     /** The rows of one bulk's writes, prepared in its order; null when it carries none, or the table is unknown. */
@@ -547,7 +563,7 @@ public final class InfinoWriter {
                 batch.staged.add(staged);
                 batch.docs += staged.docs();
                 batch.bytes += bytes;
-                while (batch.running < maxAppends) {
+                while (batch.running < maxAppends()) {
                     List<Staged> next = take(batch);
                     if (next.isEmpty()) {
                         break;
@@ -637,7 +653,7 @@ public final class InfinoWriter {
             try {
                 release(batch, next);
                 batch.running--;
-                while (batch.running < maxAppends) {
+                while (batch.running < maxAppends()) {
                     List<Staged> more = take(batch);
                     if (more.isEmpty()) {
                         break;
@@ -758,7 +774,7 @@ public final class InfinoWriter {
                     batch.running++;
                 }
                 // Releasing these ids may have unblocked bulks for slots another append left free.
-                while (batch.running < maxAppends) {
+                while (batch.running < maxAppends()) {
                     List<Staged> next = take(batch);
                     if (next.isEmpty()) {
                         break;

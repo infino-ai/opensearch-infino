@@ -235,6 +235,23 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         assertEquals("a one-thread pool still runs an append", 1, InfinoWriter.defaultAppends(true, 1));
     }
 
+    /** A node's writer reads the account when an append starts: one set or forgotten after boot changes how many run. */
+    public void testTheAppendLimitFollowsTheAccount() {
+        ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.appendPool(Settings.EMPTY));
+        try {
+            int pool = threadPool.info(InfinoPlugin.APPEND_POOL).getMax();
+            InfinoWriter writer = new InfinoWriter(threadPool);
+            assertEquals(InfinoWriter.defaultAppends(false, pool), writer.maxAppends());
+            InfinoNative.configure(InfinoNative.Target.hosted("https://service.example", "logs", "ik_x"));
+            assertEquals(InfinoWriter.defaultAppends(true, pool), writer.maxAppends());
+            InfinoNative.configure(InfinoNative.Target.node());
+            assertEquals(InfinoWriter.defaultAppends(false, pool), writer.maxAppends());
+        } finally {
+            InfinoNative.configure(InfinoNative.Target.node());
+            terminate(threadPool);
+        }
+    }
+
     /** Under its bound, a bulk joins the batch behind a running append, and starts no second one. */
     public void testABulkUnderTheBoundJoinsTheRunningAppendsBatch() {
         AtomicInteger appendsStarted = new AtomicInteger();
