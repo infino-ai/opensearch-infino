@@ -444,7 +444,11 @@ public final class InfinoTables {
 
     /**
      * Refuse to declare a table for {@code md} when its mapping uses a
-     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#refusal}).
+     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#analysisRefusal}).
+     * A vector's dimension is not judged here: a table made with one the
+     * engine does not index is refused by the engine, and an index that got
+     * one later (before the requests adding it were judged) holds it as a
+     * plain column, and must still open.
      * The requests that make or change an index are judged before they run;
      * this holds for every other way an index gets its mapping and settings
      * (a snapshot restore, the registry recreating an index, a release
@@ -453,7 +457,7 @@ public final class InfinoTables {
      */
     static void refuseUnservedAnalysis(IndexMetadata md) {
         MappingMetadata mapping = md.mapping();
-        String why = mapping == null ? null : InfinoAnalyzerActionFilter.refusal(mapping.sourceAsMap(), md.getSettings());
+        String why = mapping == null ? null : InfinoAnalyzerActionFilter.analysisRefusal(mapping.sourceAsMap(), md.getSettings());
         if (why != null) {
             throw new IllegalArgumentException(why);
         }

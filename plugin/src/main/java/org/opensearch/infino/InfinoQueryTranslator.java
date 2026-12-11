@@ -164,7 +164,8 @@ final class InfinoQueryTranslator {
     static final String LIST_SUFFIX = "[]";
     /**
      * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ},
-     * {@link #VER} or {@link #IGNORED} for the column holding it: no mapping names a field so.
+     * {@link #VER}, {@link #IGNORED} or {@code score} (the column the engine's search functions add to every row)
+     * for the column holding it: no mapping names a field so.
      */
     static final String OWN_COLUMN_PREFIX = ".";
     /**

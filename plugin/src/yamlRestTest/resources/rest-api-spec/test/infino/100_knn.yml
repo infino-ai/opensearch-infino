@@ -333,3 +333,626 @@
       search:
         index: sec6
         body: { size: 2, query: { infino_hybrid: { text_column: ip, query: wool, vector_column: secret, vector: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 2 } } }
+
+---
+"A knn_vector outside the engine's 16 to 4096 dimensions is refused at creation and on a mapping update, as a Lucene index takes it (#225)":
+  # The engine indexes vectors of 16 to 4096 dimensions. The k-NN plugin
+  # takes others, so an Infino-backed index of 3 was created and then every
+  # write and search on it failed (in default mode its shard never started).
+  # It is refused with a 400 that names the field and the range instead, and
+  # no index is left behind. The Lucene twin shows what stock does.
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: dim_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: dim_luc
+        id: "1"
+        refresh: true
+        body: { f: [ 1.0, 2.0, 3.0 ] }
+  - match: { result: created }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.type: illegal_argument_exception }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      indices.exists:
+        index: dim_prx
+  - is_false: ''
+  # Past the engine's largest too.
+  - do:
+      catch: /knn_vector of dimension \[4097\]/
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 4097, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  # A dynamic template that would map one.
+  - do:
+      catch: /dynamic template \[vectors\] is a knn_vector of dimension \[3\]/
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ] }
+  # A mapping update that adds one, to an index of the smallest vector the engine takes.
+  - do:
+      indices.create:
+        index: dim_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { e: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      catch: bad_request
+      indices.put_mapping:
+        index: dim_prx
+        body: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      index:
+        index: dim_prx
+        id: "1"
+        refresh: true
+        body: { e: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      catch: bad_request
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.type: illegal_argument_exception }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      indices.exists:
+        index: dim_def
+  - is_false: ''
+  # Past the engine's largest too.
+  - do:
+      catch: /knn_vector of dimension \[4097\]/
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { f: { type: knn_vector, dimension: 4097, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  # A dynamic template that would map one.
+  - do:
+      catch: /dynamic template \[vectors\] is a knn_vector of dimension \[3\]/
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ] }
+  # A mapping update that adds one, to an index of the smallest vector the engine takes.
+  - do:
+      indices.create:
+        index: dim_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { e: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - do:
+      catch: bad_request
+      indices.put_mapping:
+        index: dim_def
+        body: { properties: { f: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { error.reason: "/.*field.\\[f\\].is.a.knn_vector.of.dimension.\\[3\\];.an.Infino-backed.index.holds.vectors.of.16.to.4096.dimensions.*/" }
+  - do:
+      index:
+        index: dim_def
+        id: "1"
+        refresh: true
+        body: { e: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      indices.put_mapping:
+        index: dim_luc
+        body: { properties: { g: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { acknowledged: true }
+  # Stock takes a dynamic template that maps one too, and a document it maps.
+  - do:
+      indices.create:
+        index: dim_luc_dt
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 3, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ] }
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: dim_luc_dt
+        id: "1"
+        refresh: true
+        body: { v_a: [ 1.0, 2.0, 3.0 ] }
+  - match: { result: created }
+
+---
+"A document without its vector is refused before it is acknowledged, in both modes, as a Lucene index stores it (#402)":
+  # The engine holds no row without its vector, and refused such a document
+  # at the commit: in default mode after OpenSearch acknowledged it, so it
+  # was lost. It is refused with a 400 before the acknowledgement instead,
+  # on index, bulk and update, as proxy mode refused it already. Stock
+  # stores it, as the Lucene twin shows.
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: nv_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      indices.create:
+        index: nv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }, tag: { type: keyword } } }
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: nv_luc
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { result: created }
+  - do:
+      get:
+        index: nv_luc
+        id: a
+  - match: { found: true }
+  # Stock stores a null vector, a bulk document without one, an update
+  # that drops it and an upsert without one too.
+  - do:
+      headers:
+        Content-Type: application/json
+      index:
+        index: nv_luc
+        id: n
+        body: { emb: null, tag: null-vector }
+  - match: { result: created }
+  - do:
+      bulk:
+        refresh: true
+        index: nv_luc
+        body:
+          - index: { _id: "v" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x }
+          - index: { _id: "b" }
+          - { tag: no-vector }
+  - match: { errors: false }
+  - do:
+      update:
+        index: nv_luc
+        id: v
+        refresh: true
+        body: { doc: { emb: null } }
+  - match: { result: updated }
+  - do:
+      update:
+        index: nv_luc
+        id: u
+        refresh: true
+        body: { doc: { tag: z }, doc_as_upsert: true }
+  - match: { result: created }
+  - do:
+      count:
+        index: nv_luc
+  - match: { count: 5 }
+  # nv_prx
+  - do:
+      catch: bad_request
+      index:
+        index: nv_prx
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { error.reason: "/.*field.\\[emb\\]:.the.document.gives.no.vector.*/" }
+  - do:
+      catch: missing
+      get:
+        index: nv_prx
+        id: a
+  - do:
+      catch: bad_request
+      index:
+        index: nv_prx
+        id: n
+        body: { emb: null, tag: null-vector }
+  - do:
+      bulk:
+        refresh: true
+        index: nv_prx
+        body:
+          - index: { _id: "v" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x }
+          - index: { _id: "b" }
+          - { tag: no-vector }
+  - match: { errors: true }
+  - match: { items.0.index.status: 201 }
+  - match: { items.1.index.status: 400 }
+  - do:
+      count:
+        index: nv_prx
+  - match: { count: 1 }
+  # An update that keeps the vector is written; one that drops it is refused, and the document keeps it.
+  - do:
+      update:
+        index: nv_prx
+        id: v
+        refresh: true
+        body: { doc: { tag: y } }
+  - match: { result: updated }
+  - do:
+      catch: bad_request
+      update:
+        index: nv_prx
+        id: v
+        refresh: true
+        body: { doc: { emb: null } }
+  - do:
+      get:
+        index: nv_prx
+        id: v
+  - match: { _source.tag: y }
+  - length: { _source.emb: 16 }
+  # An upsert without a vector is refused.
+  - do:
+      catch: bad_request
+      update:
+        index: nv_prx
+        id: u
+        refresh: true
+        body: { doc: { tag: z }, doc_as_upsert: true }
+  - do:
+      count:
+        index: nv_prx
+  - match: { count: 1 }
+  # nv_def
+  - do:
+      catch: bad_request
+      index:
+        index: nv_def
+        id: a
+        refresh: true
+        body: { tag: no-vector }
+  - match: { error.reason: "/.*field.\\[emb\\]:.the.document.gives.no.vector.*/" }
+  - do:
+      catch: missing
+      get:
+        index: nv_def
+        id: a
+  - do:
+      catch: bad_request
+      index:
+        index: nv_def
+        id: n
+        body: { emb: null, tag: null-vector }
+  - do:
+      bulk:
+        refresh: true
+        index: nv_def
+        body:
+          - index: { _id: "v" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x }
+          - index: { _id: "b" }
+          - { tag: no-vector }
+  - match: { errors: true }
+  - match: { items.0.index.status: 201 }
+  - match: { items.1.index.status: 400 }
+  - do:
+      count:
+        index: nv_def
+  - match: { count: 1 }
+  # An update that keeps the vector is written; one that drops it is refused, and the document keeps it.
+  - do:
+      update:
+        index: nv_def
+        id: v
+        refresh: true
+        body: { doc: { tag: y } }
+  - match: { result: updated }
+  - do:
+      catch: bad_request
+      update:
+        index: nv_def
+        id: v
+        refresh: true
+        body: { doc: { emb: null } }
+  - do:
+      get:
+        index: nv_def
+        id: v
+  - match: { _source.tag: y }
+  - length: { _source.emb: 16 }
+  # An upsert without a vector is refused.
+  - do:
+      catch: bad_request
+      update:
+        index: nv_def
+        id: u
+        refresh: true
+        body: { doc: { tag: z }, doc_as_upsert: true }
+  - do:
+      count:
+        index: nv_def
+  - match: { count: 1 }
+
+---
+"A knn_vector added after the index was made holds documents without a vector, in both modes, as a Lucene index does":
+  # The engine indexes only a vector declared when its table is made; one a
+  # mapping update or a dynamic template adds later is a plain column, which
+  # holds a document without a vector as any column does. Such documents
+  # were refused before, though stock and the engine both take them: an
+  # update of a document written before the field, a new document without
+  # it, and under a dynamic template a document with another vector field.
+  # lv_luc
+  - do:
+      indices.create:
+        index: lv_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: lv_luc
+        body:
+          - index: { _id: "a" }
+          - { tag: x }
+          - index: { _id: "b" }
+          - { tag: y }
+  - match: { errors: false }
+  - do:
+      indices.put_mapping:
+        index: lv_luc
+        body: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { acknowledged: true }
+  - do:
+      update:
+        index: lv_luc
+        id: a
+        refresh: true
+        body: { doc: { tag: z } }
+  - match: { result: updated }
+  - do:
+      index:
+        index: lv_luc
+        id: c
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      index:
+        index: lv_luc
+        id: d
+        refresh: true
+        body: { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: w }
+  - match: { result: created }
+  - do:
+      count:
+        index: lv_luc
+  - match: { count: 4 }
+  - do:
+      get:
+        index: lv_luc
+        id: a
+  - match: { _source.tag: z }
+  # lv_prx
+  - do:
+      indices.create:
+        index: lv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: lv_prx
+        body:
+          - index: { _id: "a" }
+          - { tag: x }
+          - index: { _id: "b" }
+          - { tag: y }
+  - match: { errors: false }
+  - do:
+      indices.put_mapping:
+        index: lv_prx
+        body: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { acknowledged: true }
+  - do:
+      update:
+        index: lv_prx
+        id: a
+        refresh: true
+        body: { doc: { tag: z } }
+  - match: { result: updated }
+  - do:
+      index:
+        index: lv_prx
+        id: c
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      index:
+        index: lv_prx
+        id: d
+        refresh: true
+        body: { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: w }
+  - match: { result: created }
+  - do:
+      count:
+        index: lv_prx
+  - match: { count: 4 }
+  - do:
+      get:
+        index: lv_prx
+        id: a
+  - match: { _source.tag: z }
+  # lv_def
+  - do:
+      indices.create:
+        index: lv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: lv_def
+        body:
+          - index: { _id: "a" }
+          - { tag: x }
+          - index: { _id: "b" }
+          - { tag: y }
+  - match: { errors: false }
+  - do:
+      indices.put_mapping:
+        index: lv_def
+        body: { properties: { emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } }
+  - match: { acknowledged: true }
+  - do:
+      update:
+        index: lv_def
+        id: a
+        refresh: true
+        body: { doc: { tag: z } }
+  - match: { result: updated }
+  - do:
+      index:
+        index: lv_def
+        id: c
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      index:
+        index: lv_def
+        id: d
+        refresh: true
+        body: { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: w }
+  - match: { result: created }
+  - do:
+      count:
+        index: lv_def
+  - match: { count: 4 }
+  - do:
+      get:
+        index: lv_def
+        id: a
+  - match: { _source.tag: z }
+  # dv_luc
+  - do:
+      indices.create:
+        index: dv_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ], properties: { tag: { type: keyword } } }
+  - do:
+      index:
+        index: dv_luc
+        id: "1"
+        refresh: true
+        body: { v_a: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_luc
+        id: "2"
+        refresh: true
+        body: { v_b: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_luc
+        id: "3"
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      count:
+        index: dv_luc
+  - match: { count: 3 }
+  # dv_prx
+  - do:
+      indices.create:
+        index: dv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ], properties: { tag: { type: keyword } } }
+  - do:
+      index:
+        index: dv_prx
+        id: "1"
+        refresh: true
+        body: { v_a: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_prx
+        id: "2"
+        refresh: true
+        body: { v_b: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_prx
+        id: "3"
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      count:
+        index: dv_prx
+  - match: { count: 3 }
+  # dv_def
+  - do:
+      indices.create:
+        index: dv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic_templates: [ { vectors: { match: "v_*", mapping: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } } } } ], properties: { tag: { type: keyword } } }
+  - do:
+      index:
+        index: dv_def
+        id: "1"
+        refresh: true
+        body: { v_a: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_def
+        id: "2"
+        refresh: true
+        body: { v_b: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ] }
+  - match: { result: created }
+  - do:
+      index:
+        index: dv_def
+        id: "3"
+        refresh: true
+        body: { tag: x }
+  - match: { result: created }
+  - do:
+      count:
+        index: dv_def
+  - match: { count: 3 }

@@ -307,3 +307,237 @@
   - match: { hits.hits.0._id: c }
   - match: { hits.hits.1._id: b }
   - match: { hits.hits.2._id: a }
+
+---
+"A field named score is the documents' own, and _score is still the hit's score, in both modes as on a Lucene index (#392)":
+  # Web pages and ranking data often carry a field named score. The engine's
+  # search functions add a column of that name to every row, so the table
+  # keeps the field in a column of its own. Before, every proxy write failed
+  # to plan its statement, and in default mode a match answered the field as
+  # each hit's _score. The field ranks the documents the other way from BM25,
+  # and its values are exact in a float.
+  - do:
+      indices.create:
+        index: scf_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { body: { type: text }, title: { type: text }, score: { type: float } } }
+  - do:
+      indices.create:
+        index: scf_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { body: { type: text }, title: { type: text }, score: { type: float } } }
+  - do:
+      indices.create:
+        index: scf_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { body: { type: text }, title: { type: text }, score: { type: float } } }
+  - do:
+      bulk:
+        refresh: true
+        index: scf_luc
+        body:
+          - index: { _id: "1" }
+          - { body: "solar panels", title: "roof", score: 0.75 }
+          - index: { _id: "2" }
+          - { body: "solar solar solar", title: "farm", score: 0.25 }
+          - index: { _id: "3" }
+          - { body: "wind turbine", title: "solar ready", score: 0.5 }
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: scf_prx
+        body:
+          - index: { _id: "1" }
+          - { body: "solar panels", title: "roof", score: 0.75 }
+          - index: { _id: "2" }
+          - { body: "solar solar solar", title: "farm", score: 0.25 }
+          - index: { _id: "3" }
+          - { body: "wind turbine", title: "solar ready", score: 0.5 }
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: scf_def
+        body:
+          - index: { _id: "1" }
+          - { body: "solar panels", title: "roof", score: 0.75 }
+          - index: { _id: "2" }
+          - { body: "solar solar solar", title: "farm", score: 0.25 }
+          - index: { _id: "3" }
+          - { body: "wind turbine", title: "solar ready", score: 0.5 }
+  - match: { errors: false }
+  # scf_luc: a match ranks by BM25, and the field is still the document's.
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { match: { body: solar } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.0._source.score: 0.25 }
+  - gt: { hits.hits.0._score: 0.0 }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { multi_match: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { query_string: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { bool: { must: [ { match: { body: solar } } ], filter: [ { range: { score: { gte: 0.5 } } } ] } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { bool: { should: [ { match: { body: solar } }, { match: { title: solar } } ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_luc
+        body: { size: 0, query: { match: { body: solar } }, aggs: { s: { avg: { field: score } } } }
+  - match: { aggregations.s.value: 0.5 }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { match_all: {} }, sort: [ { score: asc } ] }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "1" }
+  # An update of the field.
+  - do:
+      update:
+        index: scf_luc
+        id: "1"
+        refresh: true
+        body: { doc: { score: 0.125 } }
+  - do:
+      search:
+        index: scf_luc
+        body: { query: { range: { score: { lte: 0.2 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._source.score: 0.125 }
+  # scf_prx: a match ranks by BM25, and the field is still the document's.
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { match: { body: solar } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.0._source.score: 0.25 }
+  - gt: { hits.hits.0._score: 0.0 }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { multi_match: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { query_string: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { bool: { must: [ { match: { body: solar } } ], filter: [ { range: { score: { gte: 0.5 } } } ] } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { bool: { should: [ { match: { body: solar } }, { match: { title: solar } } ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_prx
+        body: { size: 0, query: { match: { body: solar } }, aggs: { s: { avg: { field: score } } } }
+  - match: { aggregations.s.value: 0.5 }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { match_all: {} }, sort: [ { score: asc } ] }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "1" }
+  # An update of the field.
+  - do:
+      update:
+        index: scf_prx
+        id: "1"
+        refresh: true
+        body: { doc: { score: 0.125 } }
+  - do:
+      search:
+        index: scf_prx
+        body: { query: { range: { score: { lte: 0.2 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._source.score: 0.125 }
+  # scf_def: a match ranks by BM25, and the field is still the document's.
+  - do:
+      search:
+        index: scf_def
+        body: { query: { match: { body: solar } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "1" }
+  - match: { hits.hits.0._source.score: 0.25 }
+  - gt: { hits.hits.0._score: 0.0 }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { multi_match: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { query_string: { query: solar, fields: [ body, title ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { bool: { must: [ { match: { body: solar } } ], filter: [ { range: { score: { gte: 0.5 } } } ] } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { bool: { should: [ { match: { body: solar } }, { match: { title: solar } } ] } } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: scf_def
+        body: { size: 0, query: { match: { body: solar } }, aggs: { s: { avg: { field: score } } } }
+  - match: { aggregations.s.value: 0.5 }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { match_all: {} }, sort: [ { score: asc } ] }
+  - match: { hits.hits.0._id: "2" }
+  - match: { hits.hits.1._id: "3" }
+  - match: { hits.hits.2._id: "1" }
+  # An update of the field.
+  - do:
+      update:
+        index: scf_def
+        id: "1"
+        refresh: true
+        body: { doc: { score: 0.125 } }
+  - do:
+      search:
+        index: scf_def
+        body: { query: { range: { score: { lte: 0.2 } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._source.score: 0.125 }
