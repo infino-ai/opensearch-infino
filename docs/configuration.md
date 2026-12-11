@@ -52,7 +52,8 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | Property | Default | |
 |---|---|---|
 | `infino.lib` | `libinfino_capi.so` on the library path | The native bridge. On macOS, name the `.dylib`. |
-| `infino.uri` | `memory://` | Where the tables live without an account: `file://`, `s3://` or `gs://`. |
+| `infino.uri` | `memory://` | Where the tables live without an account: `file://`, `s3://`, `gs://` or `az://container/prefix`. |
+| `infino.azure.account` | none | The Azure storage account an `az://` URI's container is in. Required for `az://`; the VM's managed identity signs the requests. |
 | `infino.engine.batch.docs` | `50000` | Default mode: the most documents a shard's batch holds before it commits on its own, between refreshes. |
 | `infino.engine.batch.bytes` | 64 MiB | Default mode: the most source bytes a shard's batch holds before it commits on its own. |
 | `infino.engine.copies.wait.ms` | `60000` | Default mode: how long a refresh, flush or hand-off waits for the shard's copies to hold the operations it covers. |
