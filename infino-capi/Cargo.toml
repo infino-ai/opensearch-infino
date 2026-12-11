@@ -51,7 +51,15 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # those threads and is as fast here. Cargo builds the binding once with the
 # union of every dependent's features, so naming it here moves the engine's too.
 # `extended` gives the option calls the bridge sets its purge delay with.
-libmimalloc-sys = { version = "0.1", features = ["v2", "extended"] }
+# `local_dynamic_tls` builds mimalloc's thread-locals with the local-dynamic
+# TLS model instead of initial-exec. One initial-exec variable marks the whole
+# library STATIC_TLS, so glibc must fit every thread-local of the library (the
+# engine's included) into the small fixed block it keeps for libraries loaded
+# after startup, as the JVM loads this one through JNA. Once they outgrow that
+# block the load fails with "cannot allocate memory in static TLS block".
+# Without STATIC_TLS, glibc allocates the thread-locals per thread on demand,
+# at any size.
+libmimalloc-sys = { version = "0.1", features = ["v2", "extended", "local_dynamic_tls"] }
 
 # The engine's own release profile: thin LTO across the engine and its
 # dependencies, one codegen unit. A dependency's profile does not apply to
