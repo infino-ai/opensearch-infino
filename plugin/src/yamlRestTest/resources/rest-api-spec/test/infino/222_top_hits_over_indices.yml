@@ -1,7 +1,7 @@
 # top_hits sorted by a field over several indices: the hits of all of
 # them merged by the sort, as stock merges them, not the first index's.
 # Three indices per mode, the oldest first in the pattern's order. On
-# stock indices, in proxy mode and in default mode: the same hits.
+# stock indices, in proxy mode and in shard mode: the same hits.
 
 ---
 setup:
@@ -45,19 +45,19 @@ setup:
       indices.create:
         index: th_def_a
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
   - do:
       indices.create:
         index: th_def_b
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
   - do:
       indices.create:
         index: th_def_c
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
   - do:
       bulk:
@@ -128,13 +128,13 @@ setup:
       indices.create:
         index: thm_def_a
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
   - do:
       indices.create:
         index: thm_def_b
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, host: { type: keyword }, latency: { type: long } } }
   - do:
       bulk:

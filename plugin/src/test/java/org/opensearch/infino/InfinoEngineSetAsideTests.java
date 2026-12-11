@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * A default-mode engine on the node's own storage, with a document that
+ * A shard-mode engine on the node's own storage, with a document that
  * alone needs more than the memory budget allows after OpenSearch
  * acknowledged it, as when the budget is lowered: the other writes land,
  * later commits do not send it again, and when the engine opens again its
@@ -60,7 +60,7 @@ public class InfinoEngineSetAsideTests extends EngineTestCase {
         return Settings.builder()
             .put(super.indexSettings())
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .build();
     }
 

@@ -2,8 +2,8 @@
 # stock records each value into an HdrHistogram at the request's significant
 # digits and reads its percentiles off that histogram, whose buckets the
 # digits set, so a value read any other way would differ. The same documents
-# go to a Lucene twin, a default-mode and a proxy-mode index, two shards
-# each, so the default-mode index answers over both shards at once.
+# go to a Lucene twin, a shard-mode and a proxy-mode index, two shards
+# each, so the shard-mode index answers over both shards at once.
 ---
 "HDR percentiles and percentile ranks match a Lucene twin":
   - do:
@@ -20,7 +20,7 @@
       indices.create:
         index: hdr_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 2, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 }
           mappings:
             properties:
               g: { type: keyword }

@@ -1,5 +1,5 @@
 # Terms nested three deep under a parent keyed by something other than a
-# column's own value, on a stock index, in proxy mode and in default mode:
+# column's own value, on a stock index, in proxy mode and in shard mode:
 # the same buckets. The deepest level is restricted to the pairs of keys its
 # parents kept, and a pair holding the stand-in for a missing value, or
 # led by a negative number, must still be read.
@@ -22,7 +22,7 @@ setup:
       indices.create:
         index: ncp_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { s: { type: keyword }, n: { type: long } } }
   - do:
       bulk:

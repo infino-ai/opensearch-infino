@@ -45,7 +45,7 @@ import java.util.function.Supplier;
  * the plugin does not back goes on to the shards as it is. Each document
  * carries the version, sequence number and primary term a single get
  * reports, and an item that asks for another version fails alone; the items
- * of a default-mode shard whose primary is on another node are sent on to
+ * of a shard of a shard-mode index whose primary is on another node are sent on to
  * that node, as one multi-get per node.
  */
 public class InfinoMultiGetActionFilter implements ActionFilter {
@@ -144,7 +144,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
 
     /**
      * Answer a multi-get that arrived at {@code arrival} from the tables as
-     * {@code layout} has it: here, but for the items of default-mode shards
+     * {@code layout} has it: here, but for the items of shards of shard-mode indices
      * whose primary is on another node, and on the hosted service of
      * proxy-mode indices another node writes
      * ({@link InfinoGetActionFilter#proxyReadsAtWriter}), which go there as
@@ -171,14 +171,14 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                 MultiGetRequest.Item item = mget.getItems().get(i);
                 Exception failed = layout.failed()[i];
                 IndexMetadata md = failed == null ? layout.indices().get(item.index()) : null;
-                boolean defaultMode = md != null && InfinoPlugin.inDefaultMode(md.getSettings());
-                if (md != null && (defaultMode || InfinoGetActionFilter.proxyReadsAtWriter())) {
+                boolean shardMode = md != null && InfinoPlugin.inShardMode(md.getSettings());
+                if (md != null && (shardMode || InfinoGetActionFilter.proxyReadsAtWriter())) {
                     InfinoGetActionFilter.Route route = InfinoGetActionFilter.route(
                         state,
-                        defaultMode ? InfinoGetActionFilter.shardOf(md, item.id(), item.routing()) : new ShardId(md.getIndex(), 0)
+                        shardMode ? InfinoGetActionFilter.shardOf(md, item.id(), item.routing()) : new ShardId(md.getIndex(), 0)
                     );
                     // A proxy-mode item with no writer to go to is read here, after a whole read window.
-                    failed = defaultMode ? route.failure() : null;
+                    failed = shardMode ? route.failure() : null;
                     if (route.node() != null) {
                         elsewhere.computeIfAbsent(route.node(), k -> new ArrayList<>()).add(i);
                         continue;
@@ -289,7 +289,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
         Map<String, IndexMetadata> indices = layout.indices();
         // One fetch per table, over all of its ids: through the document
         // rule when the security plugin has one for this user. An index in
-        // default mode with several shards has a table per shard, so each
+        // shard mode with several shards has a table per shard, so each
         // id goes to its shard's, and its rows are read with the shard's own
         // get of each, as for a single get (InfinoGetActionFilter#reads): a
         // realtime read counts a write its shard has not committed yet.
@@ -315,13 +315,13 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             }
             idsByTable.computeIfAbsent(table, k -> new ArrayList<>()).add(item.id());
             indexOfTable.put(table, item.index());
-            if (InfinoPlugin.inDefaultMode(md.getSettings())) {
+            if (InfinoPlugin.inShardMode(md.getSettings())) {
                 defaultTables.add(table);
             }
         }
         Map<String, Map<String, InfinoNative.Doc>> docsOf = new HashMap<>();
         Map<String, Map<String, InfinoGetActionFilter.Read>> readsOf = new HashMap<>();
-        // A default-mode table that cannot be read here (its engine is not open)
+        // A shard-mode table that cannot be read here (its engine is not open)
         // fails its own items alone, with the reason, as a shard does.
         Map<String, Exception> tableFailed = new HashMap<>();
         for (Map.Entry<String, List<String>> e : idsByTable.entrySet()) {
@@ -352,7 +352,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             }
         }
         // The ignored fields of each proxy-mode table's ids, read once per
-        // table as its documents were; a default-mode read sees a pending
+        // table as its documents were; a shard-mode read sees a pending
         // write's (see reads).
         Map<String, Map<String, List<String>>> ignoredOf = new HashMap<>();
         for (Map.Entry<String, List<String>> e : idsByTable.entrySet()) {

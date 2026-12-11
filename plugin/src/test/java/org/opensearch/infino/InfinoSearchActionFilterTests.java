@@ -50,7 +50,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode search some shard refused is refused whole; any other shard
+ * A shard-mode search some shard refused is refused whole; any other shard
  * failure stays a partial result. A search refused because a shard is
  * rebuilding its skeleton answers 503 with a Retry-After header.
  */
@@ -241,7 +241,7 @@ public class InfinoSearchActionFilterTests extends OpenSearchTestCase {
 
     /**
      * The filter honours the partial results the client asked for: over a
-     * default-mode index, a search one of whose shards the budget refused
+     * shard-mode index, a search one of whose shards the budget refused
      * answers 200 from the others when it asked for partial results, and
      * 429 when it left that to the default, which the search sets on the
      * request before the shards answer. A refused search that opened a
@@ -257,7 +257,7 @@ public class InfinoSearchActionFilterTests extends OpenSearchTestCase {
                         .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
                         .put(IndexMetadata.SETTING_INDEX_UUID, "uuid")
                         .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-                        .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+                        .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
                 )
                 .numberOfShards(3)
                 .numberOfReplicas(0)

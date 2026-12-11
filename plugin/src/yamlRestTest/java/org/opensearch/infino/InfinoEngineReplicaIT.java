@@ -23,7 +23,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 /**
- * A default-mode index with a replica, on a two-node cluster over one
+ * A shard-mode index with a replica, on a two-node cluster over one
  * catalog. A replica added after writes the primary has not flushed
  * recovers by replaying them from the primary's history, which needs the
  * source each copy keeps for recovery; a replica that takes over as primary
@@ -45,7 +45,7 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
      * that should have read the latest commit fail every time.
      */
     private static final long STALENESS_WAIT_SECONDS = 10 + TimeUnit.MILLISECONDS.toSeconds(Long.getLong("tests.infino.read.staleness.ms", 0L));
-    /** The retention lease a default-mode table holds on its shard's history (the engine's {@code TABLE_LEASE}). */
+    /** The retention lease a shard-mode table holds on its shard's history (the engine's {@code TABLE_LEASE}). */
     private static final String TABLE_LEASE = "infino_table";
     /** Distinct users among the documents written before the refresh. */
     private static final int USERS = 20;
@@ -522,7 +522,7 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index,
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"index.refresh_interval\":-1,"
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"index.refresh_interval\":-1,"
                 + "\"number_of_shards\":2,\"number_of_replicas\":0,\"index.routing.allocation.total_shards_per_node\":1},"
                 + "\"mappings\":{\"properties\":{\"n\":{\"type\":\"long\"},\"user\":{\"type\":\"keyword\"}}}}"
         );
@@ -641,18 +641,18 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
         }, STALENESS_WAIT_SECONDS, TimeUnit.SECONDS);
     }
 
-    /** A default-mode index of one shard, with {@code extra} settings after the others. */
+    /** A shard-mode index of one shard, with {@code extra} settings after the others. */
     private void createIndex(String index, int replicas, String extra) throws IOException {
         createIndex(index, replicas, extra, "\"n\":{\"type\":\"long\"}");
     }
 
-    /** A default-mode index of one shard, with {@code extra} settings after the others and the field mappings {@code properties}. */
+    /** A shard-mode index of one shard, with {@code extra} settings after the others and the field mappings {@code properties}. */
     private void createIndex(String index, int replicas, String extra, String properties) throws IOException {
         // Refresh off: only a write's own translog sync commits it to the table.
         call(
             "PUT",
             "/" + index,
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"index.refresh_interval\":-1,"
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"index.refresh_interval\":-1,"
                 + "\"number_of_shards\":1,\"number_of_replicas\":"
                 + replicas
                 + extra

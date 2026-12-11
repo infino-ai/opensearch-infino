@@ -92,11 +92,11 @@ final class InfinoScrolls {
         }
     }
 
-    /** How many sort values the hits of a scroll OpenSearch serves over default-mode indices hand the client, until it expires. */
+    /** How many sort values the hits of a scroll OpenSearch serves over shard-mode indices hand the client, until it expires. */
     private record HandedOut(int sortValues, long expiresAtMillis) {}
 
     private static final Map<String, Scroll> OPEN = new ConcurrentHashMap<>();
-    /** By the scroll ids OpenSearch issued for scrolls over default-mode indices (see {@link #handsOut}). */
+    /** By the scroll ids OpenSearch issued for scrolls over shard-mode indices (see {@link #handsOut}). */
     private static final Map<String, HandedOut> HANDED_OUT = new ConcurrentHashMap<>();
     private static volatile Scheduler.Cancellable sweep;
 
@@ -147,7 +147,7 @@ final class InfinoScrolls {
 
     /**
      * Record that the hits of the scroll OpenSearch issued {@code scrollId}
-     * for, over default-mode indices, hand the client {@code sortValues} sort
+     * for, over shard-mode indices, hand the client {@code sortValues} sort
      * values: its shards' hits carry the id their tables break ties on after
      * them. Kept until the scroll's keep-alive passes; each page renews it.
      */

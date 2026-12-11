@@ -16,7 +16,7 @@ setup:
       indices.create:
         index: sid_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               k: { type: keyword }
@@ -70,7 +70,7 @@ teardown:
   - match: { hits.hits.1._source.k: "second" }
 
 ---
-"default mode: the top hit of a sorted page has the id error":
+"shard mode: the top hit of a sorted page has the id error":
   - do:
       search:
         index: sid_default

@@ -1093,15 +1093,15 @@
   - lt: { hits.hits.0._score: 1.001000 }
 
 ---
-"A request sorted by _score ascending takes the least score across indices, in default and proxy mode, as Lucene twins order it":
+"A request sorted by _score ascending takes the least score across indices, in shard and proxy mode, as Lucene twins order it":
   # Two indices per mode, the least sum in one and the greatest in the other:
-  # the shards' (default mode) and the indices' (proxy mode) hits merge by the
+  # the shards' (shard mode) and the indices' (proxy mode) hits merge by the
   # score ascending, as stock's coordinator merges them.
   - do:
       indices.create:
         index: asc_def_a
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: strict, properties: { level: { type: keyword }, status: { type: long } } }
   - do:
       bulk:
@@ -1115,7 +1115,7 @@
       indices.create:
         index: asc_def_b
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: strict, properties: { level: { type: keyword }, status: { type: long } } }
   - do:
       bulk:

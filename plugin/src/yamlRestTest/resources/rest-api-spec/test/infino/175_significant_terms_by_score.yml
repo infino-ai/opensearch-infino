@@ -4,7 +4,7 @@
   # are less common here than overall and score 0. The rare r2 (1, only in
   # a) scores highest, then r1 (2 of 4). With shard_size 2 a cut by count
   # would keep c and m and return nothing; stock scores every term and keeps
-  # r2 and r1. The same documents go to a Lucene twin, a default-mode and a
+  # r2 and r1. The same documents go to a Lucene twin, a shard-mode and a
   # proxy-mode index.
   - do:
       indices.create:
@@ -19,7 +19,7 @@
       indices.create:
         index: sbs_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               group: { type: keyword }
@@ -508,7 +508,7 @@
       indices.create:
         index: sbf_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               group: { type: keyword }

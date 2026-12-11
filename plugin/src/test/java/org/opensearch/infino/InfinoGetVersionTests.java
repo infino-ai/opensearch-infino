@@ -50,7 +50,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
- * A default-mode get reports the version, sequence number and primary term
+ * A shard-mode get reports the version, sequence number and primary term
  * the shard's skeleton holds for the document, as a stock get does, with the
  * row those numbers belong to: never the sequence number the table stored
  * beside the row, which a replace leaves at the first write's. It waits for
@@ -396,7 +396,7 @@ public class InfinoGetVersionTests extends OpenSearchTestCase {
     }
 
     /**
-     * A default-mode read is served where the shard's primary is: here, on
+     * A shard-mode read is served where the shard's primary is: here, on
      * the node holding it, or sent on to that node; a shard with no active
      * primary answers 503.
      */

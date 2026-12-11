@@ -76,7 +76,7 @@ import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 
 /**
- * The engine of an index in default mode ({@code index.infino.mode: default}):
+ * The engine of an index in shard mode ({@code index.infino.mode: shard}):
  * OpenSearch's own write path (sequence numbers, translog, acknowledgement,
  * the refresh and flush cycle) over a Lucene index that holds only each
  * document's identity, with every document's content in the index's table.
@@ -2075,7 +2075,7 @@ public class InfinoEngine extends InternalEngine {
     record WrittenNumbers(long version, long seqNo, long primaryTerm) {}
 
     /**
-     * What a default-mode get reads of the shard behind a table on this
+     * What a shard-mode get reads of the shard behind a table on this
      * node's copy of it ({@link #shardReads}).
      */
     interface ShardReads {

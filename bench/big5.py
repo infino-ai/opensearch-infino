@@ -34,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX = "big5"
 # Each search's body and its URL parameters (pre_filter_shard_size, ...).
 SEARCHES = {s["name"]: (s["body"], s.get("params", {})) for s in json.load(open(os.path.join(HERE, "big5-searches.json")))}
-PORTS = {"default": 0, "stock": 1, "proxy": 2}
+PORTS = {"shard": 0, "stock": 1, "proxy": 2}
 # Tries of one _bulk batch while the node answers 429, a second apart.
 BULK_TRIES = 20
 

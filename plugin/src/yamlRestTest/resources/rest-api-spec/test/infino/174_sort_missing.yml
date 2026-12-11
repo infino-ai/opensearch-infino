@@ -1,5 +1,5 @@
 "A page after a row missing the first sort value continues among the missing rows, as a Lucene twin pages it":
-  # A default-mode hit hands back the least long as the sort value of a row
+  # A shard-mode hit hands back the least long as the sort value of a row
   # missing it under a descending sort (the greatest ascending), as stock
   # does. Sent back as search_after, it stands for a missing value: the next
   # page holds the missing rows past that row only, not every missing row.

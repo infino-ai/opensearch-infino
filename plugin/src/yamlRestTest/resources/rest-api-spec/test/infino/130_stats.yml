@@ -1,6 +1,6 @@
 ---
 # A proxy-mode index's shards hold no documents, so its stats are the table's; a
-# default-mode index's shards count their own, as a stock index's do.
+# shard-mode index's shards count their own, as a stock index's do.
 "Index stats and _cat/indices count the documents in the table":
   - do:
       indices.create:
@@ -75,12 +75,12 @@
   - match: { $body: /^\d\d\d\d+\s*$/ }
 
 ---
-# A default-mode shard's Lucene store keeps only ids, so its size counts its table's too.
-"Index stats size a default-mode index by its shards' tables as well as their stores":
+# A shard-mode shard's Lucene store keeps only ids, so its size counts its table's too.
+"Index stats size a shard-mode index by its shards' tables as well as their stores":
   - do:
       indices.create:
         index: st3
-        body: { settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 2, number_of_replicas: 0 } }
+        body: { settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 } }
   - do:
       bulk:
         refresh: true

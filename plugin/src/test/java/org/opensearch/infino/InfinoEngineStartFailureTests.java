@@ -27,7 +27,7 @@ import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * A default-mode engine whose start fails because its table cannot be
+ * A shard-mode engine whose start fails because its table cannot be
  * declared (the service answers 429, say): the failure leaves the shard free
  * to start again on this node once the cause clears.
  */
@@ -41,7 +41,7 @@ public class InfinoEngineStartFailureTests extends EngineTestCase {
         return Settings.builder()
             .put(super.indexSettings())
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .build();
     }
 

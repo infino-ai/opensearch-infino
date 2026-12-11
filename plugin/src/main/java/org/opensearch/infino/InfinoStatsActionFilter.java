@@ -114,7 +114,7 @@ public class InfinoStatsActionFilter implements ActionFilter {
             }
             String name = shard.getShardRouting().getIndexName();
             IndexMetadata md = state.metadata().index(name);
-            // A default-mode index's shards keep each document's id, and count
+            // A shard-mode index's shards keep each document's id, and count
             // them as a stock index's do.
             if (md == null || !InfinoPlugin.inProxyMode(md.getSettings())) {
                 continue;

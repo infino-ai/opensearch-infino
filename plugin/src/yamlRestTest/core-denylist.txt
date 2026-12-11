@@ -28,7 +28,7 @@
 # A check stock makes that the plugin skips, so the plugin answers or accepts
 # a request stock rejects, is a [gap]. A feature the plugin silently ignores
 # while answering is a [bug] until the plugin refuses the request.
-# gap, by-design and bug may be narrowed to one mode: [gap:proxy], [bug:default].
+# gap, by-design and bug may be narrowed to one mode: [gap:proxy], [bug:shard].
 # Without a mode they apply to both. coreYamlRestTestLucene skips only
 # [cluster] entries.
 #
@@ -44,8 +44,8 @@
 
 # --- Bugs: failures existing features should not have. Remove the entry with the fix.
 
-# --- A delete without refresh, in default mode
-delete/50_refresh/Refresh  # [bug:default] a delete sent without refresh hides the document from the next search, before any refresh (https://github.com/infino-ai/opensearch-infino/issues/157)
+# --- A delete without refresh, in shard mode
+delete/50_refresh/Refresh  # [bug:shard] a delete sent without refresh hides the document from the next search, before any refresh (https://github.com/infino-ai/opensearch-infino/issues/157)
 
 # --- Requests stock rejects are accepted, or answered with another status
 search/260_sort_mixed/*  # [bug] a sort across long, double and unsigned_long indices stock rejects with a 400 is answered (https://github.com/infino-ai/opensearch-infino/issues/57)
@@ -220,7 +220,7 @@ search/400_combined_fields/*  # [gap] not served: query combined_fields
 
 # --- Checks stock makes that the plugin skips: it answers or accepts what stock rejects
 search/330_fetch_fields/Test date formatting  # [gap] the plugin does not make stock's check: a fields request stock rejects with a 400 is answered (https://github.com/infino-ai/opensearch-infino/issues/57)
-search/110_field_collapsing/field collapsing and scroll  # [gap] the plugin does not make stock's check: a collapse stock rejects with a 400 is answered in default mode, and refused with another message in proxy mode (https://github.com/infino-ai/opensearch-infino/issues/57)
+search/110_field_collapsing/field collapsing and scroll  # [gap] the plugin does not make stock's check: a collapse stock rejects with a 400 is answered in shard mode, and refused with another message in proxy mode (https://github.com/infino-ai/opensearch-infino/issues/57)
 search/110_field_collapsing/field collapsing with search_after - basic functionality  # [gap] the plugin does not make stock's check: a collapse stock rejects with a 400 is answered (https://github.com/infino-ai/opensearch-infino/issues/57)
 search/40_indices_boost/Indices boost for nonexistent index/alias  # [gap] the plugin does not make stock's check: indices_boost on a missing index is not rejected (https://github.com/infino-ai/opensearch-infino/issues/57)
 bulk/10_basic/Empty _id  # [gap:proxy] the plugin does not make stock's check: a bulk item stock rejects is accepted (https://github.com/infino-ai/opensearch-infino/issues/57)

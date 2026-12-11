@@ -1,0 +1,75 @@
+# Runs on a cluster whose node leaves infino.index.mode unset (the
+# nodeModeYamlRestTest task), so a new index that names no mode gets the
+# plugin's default, proxy mode. An index in shard mode, under its former
+# name or its new one, changes nothing for the indices created after it.
+---
+"A new index that names no mode is in proxy mode, whatever the cluster already holds":
+  - do:
+      indices.create:
+        index: nm_old
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: default
+            number_of_shards: 1
+            number_of_replicas: 0
+  - do:
+      indices.get_settings:
+        index: nm_old
+  - match: { nm_old.settings.index.infino.mode: default }
+
+  - do:
+      indices.create:
+        index: nm_named_shard
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: shard
+            number_of_shards: 1
+            number_of_replicas: 0
+
+  - do:
+      indices.create:
+        index: nm_new
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+  - do:
+      indices.get_settings:
+        index: nm_new
+  - match: { nm_new.settings.index.infino.enabled: "true" }
+  - match: { nm_new.settings.index.infino.mode: proxy }
+
+  # An index a bulk creates is in proxy mode too, and its documents are found.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: nm_auto, _id: "1" }
+          - { message: "created by a bulk" }
+  - match: { errors: false }
+  - do:
+      indices.get_settings:
+        index: nm_auto
+  - match: { nm_auto.settings.index.infino.mode: proxy }
+  - do:
+      count:
+        index: nm_auto
+  - match: { count: 1 }
+
+  # Deleting the shard-mode indices changes nothing either.
+  - do:
+      indices.delete:
+        index: nm_old,nm_named_shard
+  - do:
+      indices.create:
+        index: nm_after
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+  - do:
+      indices.get_settings:
+        index: nm_after
+  - match: { nm_after.settings.index.infino.mode: proxy }

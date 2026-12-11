@@ -62,7 +62,7 @@ import static org.mockito.Mockito.when;
 public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
 
     private static final String PROXY = "px";
-    private static final String DEFAULT = "def";
+    private static final String SHARD = "sh";
     private static final String PLAIN = "luc";
     private static final String ALIAS = "logs";
 
@@ -79,11 +79,16 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
             PROXY,
             Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY).build()
         );
-        IndexMetadata def = IndexMetadata.builder(index(DEFAULT, Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build()))
+        IndexMetadata shard = IndexMetadata.builder(
+            index(
+                SHARD,
+                Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD).build()
+            )
+        )
             .putAlias(AliasMetadata.builder(ALIAS))
             .build();
         IndexMetadata plain = index(PLAIN, Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build());
-        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(proxy, false).put(def, false).put(plain, false)).build();
+        return ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(proxy, false).put(shard, false).put(plain, false)).build();
     }
 
     private static OpenSearchStatusException refusal(String... indices) {
@@ -98,7 +103,7 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
             assertNotNull(refused);
             assertEquals(RestStatus.BAD_REQUEST, refused.status());
             assertTrue(refused.getMessage(), refused.getMessage().contains(PROXY));
-            assertTrue(refused.getMessage(), refused.getMessage().contains(DEFAULT));
+            assertTrue(refused.getMessage(), refused.getMessage().contains(SHARD));
             assertFalse(refused.getMessage(), refused.getMessage().contains(PLAIN));
             assertTrue(refused.getMessage(), refused.getMessage().contains("not supported yet"));
         }
@@ -108,15 +113,15 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
     public void testTheIndicesAreResolvedAsTheSnapshotResolvesThem() {
         assertNotNull(refusal(PROXY));
         assertNotNull(refusal(ALIAS));
-        assertNotNull(refusal("d*"));
+        assertNotNull(refusal("s*"));
         assertNull(refusal(PLAIN));
-        assertNull(refusal("*", "-" + PROXY, "-" + DEFAULT));
+        assertNull(refusal("*", "-" + PROXY, "-" + SHARD));
         assertNull(refusal("lu*"));
-        // A wildcard reaches aliases too: logs points at the default-mode index.
+        // A wildcard reaches aliases too: logs points at the shard-mode index.
         assertNotNull(refusal("lo*"));
         OpenSearchStatusException refused = refusal("*", "-" + PROXY);
         assertNotNull(refused);
-        assertTrue(refused.getMessage(), refused.getMessage().contains("[" + DEFAULT + "]"));
+        assertTrue(refused.getMessage(), refused.getMessage().contains("[" + SHARD + "]"));
     }
 
     /** A snapshot of a name that does not resolve goes on, for the stock action to report. */
@@ -279,10 +284,10 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         InfinoSnapshotActionFilter.SnapshotSettings snapshotted = name -> PLAIN.equals(name)
             ? Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), false).build()
             : Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build();
-        OpenSearchStatusException refused = InfinoSnapshotActionFilter.restoreRefusal(List.of(PROXY, DEFAULT, PLAIN), snapshotted);
+        OpenSearchStatusException refused = InfinoSnapshotActionFilter.restoreRefusal(List.of(PROXY, SHARD, PLAIN), snapshotted);
         assertNotNull(refused);
         assertEquals(RestStatus.BAD_REQUEST, refused.status());
-        assertTrue(refused.getMessage(), refused.getMessage().contains("[" + PROXY + ", " + DEFAULT + "]"));
+        assertTrue(refused.getMessage(), refused.getMessage().contains("[" + PROXY + ", " + SHARD + "]"));
         assertNotNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(PROXY), snapshotted));
         assertNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(PLAIN), snapshotted));
         assertNull(InfinoSnapshotActionFilter.restoreRefusal(List.of(), snapshotted));

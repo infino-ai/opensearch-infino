@@ -59,7 +59,7 @@ import java.util.List;
 import java.util.function.Supplier;
 
 /**
- * The query phase of a default-mode shard ({@code index.infino.mode: default}),
+ * The query phase of a shard of a shard-mode index ({@code index.infino.mode: shard}),
  * answered from the shard's table; every other shard gets the stock phase.
  *
  * <p>The shard plans from the search as the client wrote it (see
@@ -117,10 +117,10 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
 
     private final QueryPhaseSearcher fallback = new QueryPhaseSearcherWrapper();
 
-    /** Whether a shard's index is served by its table in default mode. */
+    /** Whether a shard's index is served by its table in shard mode. */
     static boolean isEngineShard(SearchContext context) {
         try {
-            return InfinoPlugin.inDefaultMode(context.indexShard().indexSettings().getSettings());
+            return InfinoPlugin.inShardMode(context.indexShard().indexSettings().getSettings());
         } catch (RuntimeException e) {
             return false;
         }
@@ -262,7 +262,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     private static void serve(SearchContext context, ContextIndexSearcher searcher) throws IOException {
         InfinoQueryExt carried = InfinoQueryExt.carried(context.request().source());
         if (carried == null) {
-            throw new IllegalStateException("[infino] a search of a default-mode index reached its shard without the search as written");
+            throw new IllegalStateException("[infino] a search of a shard-mode index reached its shard without the search as written");
         }
         ShardId shardId = context.indexShard().shardId();
         Index index = shardId.getIndex();

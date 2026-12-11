@@ -716,7 +716,7 @@
   - match: { aggregations.o.buckets.3.key_as_string: "2300-06-15T06:00:00.000+05:30" }
 
 ---
-"Zoned date keys across both of London's clock changes match a Lucene twin, in default and proxy mode":
+"Zoned date keys across both of London's clock changes match a Lucene twin, in shard and proxy mode":
   # In Europe/London 2026-10-25 01:00-02:00 local happens twice (BST, then
   # GMT): stock's rounding starts two buckets there, at 00:00Z and 01:00Z,
   # whose key_as_string shows the offset. 2026-03-29 01:00-02:00 local does

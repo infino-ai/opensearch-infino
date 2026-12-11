@@ -20,7 +20,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * A search of default-mode indices as the client wrote it, carried to their
+ * A search of shard-mode indices as the client wrote it, carried to their
  * shards in the {@code ext} section of the source, with an id of its own.
  *
  * <p>The shards plan from this copy with proxy mode's planner: the

@@ -1,7 +1,7 @@
 # Terms nested seven deep, size 2, each level with two cardinality
 # sub-aggregations, over five indices whose values differ, as an
 # application's hierarchy view sends it: on a stock index, in proxy mode and
-# in default mode the same buckets and counts. Every level is restricted to
+# in shard mode the same buckets and counts. Every level is restricted to
 # the buckets its parents kept, and over several indices each level keeps
 # more of them, so the restriction must not grow with them into a
 # statement the table refuses.
@@ -72,31 +72,31 @@ setup:
       indices.create:
         index: nc_def_0
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: nc_def_1
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: nc_def_2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: nc_def_3
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: nc_def_4
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, b: { type: keyword }, c: { type: keyword }, d: { type: keyword }, e: { type: keyword }, f: { type: keyword }, g: { type: keyword } } }
   - do:
       bulk:

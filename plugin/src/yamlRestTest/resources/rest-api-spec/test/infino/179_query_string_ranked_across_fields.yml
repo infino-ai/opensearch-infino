@@ -3,7 +3,7 @@
   # Stock reads a run of words with no operator between them as one
   # clause, a dis_max (tie_breaker 0) over the fields of each field's BM25
   # for the run; a field:word, or a word split off by OR, is a clause of its
-  # own; a hit scores the sum over its clauses. Proxy and default mode rank
+  # own; a hit scores the sum over its clauses. Proxy and shard mode rank
   # the same way across the columns. Every document is under 16 tokens, so
   # the engine keeps the same lengths as Lucene and the order is the same.
   # d03 and d07 have no title.

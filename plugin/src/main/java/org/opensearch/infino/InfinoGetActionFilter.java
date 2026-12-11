@@ -62,7 +62,7 @@ import java.util.function.Supplier;
  * the shard that holds nothing. The index may be named through an alias.
  * {@code _source} includes and excludes are applied.
  *
- * <p>A default-mode document carries the version, sequence number and primary
+ * <p>A shard-mode document carries the version, sequence number and primary
  * term its shard reports for it, as a stock get does, read from the shard's
  * skeleton together with the document's row ({@link #reads}): a write
  * conditioned on what the get reported is checked against the same numbers,
@@ -138,18 +138,18 @@ public class InfinoGetActionFilter implements ActionFilter {
             return;
         }
         long arrival = System.nanoTime();
-        boolean defaultMode = InfinoPlugin.inDefaultMode(index.getSettings());
+        boolean shardMode = InfinoPlugin.inShardMode(index.getSettings());
         @SuppressWarnings("unchecked")
         ActionListener<GetResponse> answer = (ActionListener<GetResponse>) listener;
-        if (defaultMode || proxyReadsAtWriter()) {
-            Route route = route(state, defaultMode ? shardOf(index, get.id(), get.routing()) : new ShardId(index.getIndex(), 0));
+        if (shardMode || proxyReadsAtWriter()) {
+            Route route = route(state, shardMode ? shardOf(index, get.id(), get.routing()) : new ShardId(index.getIndex(), 0));
             if (route.node() != null) {
                 forward(route.node(), GetAction.INSTANCE, get, answer);
                 return;
             }
             // A proxy-mode get with no writer to go to (no active primary, or it moved since the
             // get was sent here) is read here, after a whole read window (proxyUntilVisible).
-            if (route.failure() != null && defaultMode) {
+            if (route.failure() != null && shardMode) {
                 listener.onFailure(route.failure());
                 return;
             }
@@ -158,7 +158,7 @@ public class InfinoGetActionFilter implements ActionFilter {
         // refresh first may wait out the hosted service's read window: that get goes on the
         // generic pool, which grows with demand, so it holds no thread of the get pool.
         String pool = get.refresh() ? ThreadPool.Names.GENERIC : ThreadPool.Names.GET;
-        InfinoServices.fork(pool, listener::onFailure, () -> serve(get, index, defaultMode, arrival, 0, answer));
+        InfinoServices.fork(pool, listener::onFailure, () -> serve(get, index, shardMode, arrival, 0, answer));
     }
 
     /**
@@ -169,7 +169,7 @@ public class InfinoGetActionFilter implements ActionFilter {
      * {@code get} pool sleeps; after {@link #VISIBILITY_WAITS} such waits it
      * answers 503.
      */
-    private void serve(GetRequest get, IndexMetadata index, boolean defaultMode, long arrival, int waits, ActionListener<GetResponse> listener) {
+    private void serve(GetRequest get, IndexMetadata index, boolean shardMode, long arrival, int waits, ActionListener<GetResponse> listener) {
         try {
             // The document as the security plugin lets this user see it: under a
             // document rule it is looked up through the rule, and its source is
@@ -182,7 +182,7 @@ public class InfinoGetActionFilter implements ActionFilter {
             InfinoNative.Doc doc;
             InfinoEngine.WrittenNumbers written = null;
             Exception conflict;
-            if (defaultMode) {
+            if (shardMode) {
                 Read read = reads(InfinoEngine.shardReads(table), List.of(get.id()), get.realtime(), docReader(table, access, arrival)).get(get.id());
                 if (read.failure() != null) {
                     listener.onFailure(read.failure());
@@ -216,7 +216,7 @@ public class InfinoGetActionFilter implements ActionFilter {
                         InfinoMappingSource.of(index.mapping()),
                         get.fetchSourceContext(),
                         routingOf(index, doc),
-                        ignoredOf(index, table, get.id(), doc, defaultMode || get.realtime())
+                        ignoredOf(index, table, get.id(), doc, shardMode || get.realtime())
                     )
                 )
             );
@@ -229,7 +229,7 @@ public class InfinoGetActionFilter implements ActionFilter {
                 ThreadPool.Names.GET,
                 wait.nanos,
                 listener::onFailure,
-                () -> serve(get, index, defaultMode, arrival, waits + 1, listener)
+                () -> serve(get, index, shardMode, arrival, waits + 1, listener)
             );
         } catch (Exception e) {
             logFailure(log, e, "[infino] get of {} from {} failed", get.id(), get.index());
@@ -261,13 +261,13 @@ public class InfinoGetActionFilter implements ActionFilter {
         return InfinoReadWindow.active();
     }
 
-    /** The shard of a default-mode {@code index} that holds {@code id}, written with {@code routing} (null for none). */
+    /** The shard of a shard-mode {@code index} that holds {@code id}, written with {@code routing} (null for none). */
     static ShardId shardOf(IndexMetadata index, String id, String routing) {
         return new ShardId(index.getIndex(), OperationRouting.generateShardId(index, id, routing));
     }
 
     /**
-     * Where this node serves a default-mode read of a shard from: here when
+     * Where this node serves a shard-mode read of a shard from: here when
      * it holds the shard's primary ({@code node} and {@code failure} both
      * null), else the {@code node} that does; or the {@code failure} it is
      * answered with, while the shard has no active primary, or when the read
@@ -275,7 +275,7 @@ public class InfinoGetActionFilter implements ActionFilter {
      */
     record Route(DiscoveryNode node, Exception failure) {}
 
-    /** {@link Route} of a default-mode read of {@code shard}, by {@code state}. */
+    /** {@link Route} of a shard-mode read of {@code shard}, by {@code state}. */
     static Route route(ClusterState state, ShardId shard) {
         String primary = InfinoBulkActionFilter.writerNode(state, shard);
         if (primary == null) {
@@ -337,7 +337,7 @@ public class InfinoGetActionFilter implements ActionFilter {
     }
 
     /**
-     * A default-mode document as a get reads it: {@code written}, the
+     * A shard-mode document as a get reads it: {@code written}, the
      * version, sequence number and primary term its shard's skeleton holds
      * for it, which a stock get reports, and {@code doc}, its row (each null
      * when no document is found); or the {@code failure} the read of it is
@@ -361,7 +361,7 @@ public class InfinoGetActionFilter implements ActionFilter {
     static final String WRITES_KEEP_LANDING = "[infino] writes kept landing on this document while it was read; try again shortly: ";
 
     /**
-     * How a default-mode get reads documents' rows from {@code table}, by id,
+     * How a shard-mode get reads documents' rows from {@code table}, by id,
      * as the latest write of each left it (see {@link #reads}): a write the
      * shard has not committed yet is read from its batch. Under a document
      * rule the rows are read through the rule, which sees only what the
@@ -387,7 +387,7 @@ public class InfinoGetActionFilter implements ActionFilter {
     }
 
     /**
-     * The numbers a default-mode get of {@code id} reports: its latest
+     * The numbers a shard-mode get of {@code id} reports: its latest
      * write's; null when no document is found. A get that is not realtime
      * finds only a document the latest refresh made visible, and reports its
      * latest write too: the table keeps no row older than its latest commit,
@@ -402,7 +402,7 @@ public class InfinoGetActionFilter implements ActionFilter {
     }
 
     /**
-     * Default-mode documents of {@code ids}, by id, each with what its
+     * Shard-mode documents of {@code ids}, by id, each with what its
      * shard's skeleton holds of its latest write ({@link #numbers}) and its
      * row ({@code docs}), read on the node holding the shard's primary. The
      * skeleton is read first, then the rows once every write it found is
@@ -490,7 +490,7 @@ public class InfinoGetActionFilter implements ActionFilter {
 
     /**
      * A document as a read sees it, with the sequence number it was written
-     * under: in default mode a write its shard has acknowledged and not yet
+     * under: in shard mode a write its shard has acknowledged and not yet
      * committed counts when {@code realtime}, as a stock get reads the
      * translog, and otherwise only what the latest refresh made visible; in
      * proxy mode an acknowledged write has committed to the table, and a
@@ -498,7 +498,7 @@ public class InfinoGetActionFilter implements ActionFilter {
      * Null when it is missing or deleted.
      */
     static InfinoNative.Doc docOf(IndexMetadata index, String table, String id, boolean realtime) {
-        if (!InfinoPlugin.inDefaultMode(index.getSettings())) {
+        if (!InfinoPlugin.inShardMode(index.getSettings())) {
             return proxyDocs(index, table, List.of(id), InfinoAccess.NONE, System.nanoTime()).get(id);
         }
         return realtime ? InfinoEngine.currentDoc(table, id) : InfinoEngine.refreshedDoc(table, id);
@@ -572,7 +572,7 @@ public class InfinoGetActionFilter implements ActionFilter {
 
     /** Refresh the shard behind {@code table} before a get that asks for it; proxy mode has nothing to refresh. */
     static void refresh(IndexMetadata index, String table) {
-        if (InfinoPlugin.inDefaultMode(index.getSettings())) {
+        if (InfinoPlugin.inShardMode(index.getSettings())) {
             InfinoEngine.refreshFor(table, "refresh_flag_get");
         }
     }
@@ -595,18 +595,18 @@ public class InfinoGetActionFilter implements ActionFilter {
     }
 
     /**
-     * The routing value a found default-mode document was written with, which
+     * The routing value a found shard-mode document was written with, which
      * a stock get reports as {@code _routing} and the document was read with;
      * null when it was written with none, when it was not found, or in proxy
      * mode, which routes nothing.
      */
     static String routingOf(IndexMetadata index, InfinoNative.Doc doc) {
-        return doc == null || !InfinoPlugin.inDefaultMode(index.getSettings()) ? null : doc.routing();
+        return doc == null || !InfinoPlugin.inShardMode(index.getSettings()) ? null : doc.routing();
     }
 
     /**
      * The paths of the fields the mapper ignored in a found document, which a
-     * stock get reports as {@code _ignored}: a realtime default-mode read sees
+     * stock get reports as {@code _ignored}: a realtime shard-mode read sees
      * a pending write's; a proxy-mode read off the writer reads the table's
      * latest commit, as its document is read ({@link #proxyDocs}); none when
      * it was not found or ignored none.
@@ -615,7 +615,7 @@ public class InfinoGetActionFilter implements ActionFilter {
         if (doc == null) {
             return List.of();
         }
-        if (InfinoPlugin.inDefaultMode(index.getSettings())) {
+        if (InfinoPlugin.inShardMode(index.getSettings())) {
             return realtime ? InfinoEngine.currentIgnored(table, id) : InfinoNative.ignoredOf(table, id);
         }
         return proxyIgnoredOf(index, table, List.of(id)).getOrDefault(id, List.of());
@@ -631,7 +631,7 @@ public class InfinoGetActionFilter implements ActionFilter {
      * source as the user may see it (the read reported to the audit log when
      * it watches the index), with the request's source filter applied, the
      * version, sequence number and primary term {@code written} has of a
-     * default-mode document, as its shard reports them (null in proxy mode,
+     * shard-mode document, as its shard reports them (null in proxy mode,
      * where the document carries the sequence number and version the table
      * stored with it, at the primary term of {@link InfinoDocumentVersion}),
      * {@code routing} (null for none) as its {@code _routing}, and

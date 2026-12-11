@@ -1,6 +1,6 @@
 # On a scored page with a filter or a must_not, hits with equal scores come
 # in the order they were written, as a Lucene twin orders them by their place
-# in the index, in proxy and in default mode. Every document holds disk in
+# in the index, in proxy and in shard mode. Every document holds disk in
 # message once, or fan, and disk in title, so every hit of a query on disk
 # scores the same. Each test is one shape of scored statement a filter or a
 # must_not can produce. The ids are not in the order they were written, so

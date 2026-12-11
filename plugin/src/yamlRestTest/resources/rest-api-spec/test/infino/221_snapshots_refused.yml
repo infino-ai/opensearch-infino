@@ -1,7 +1,7 @@
 # A snapshot of an Infino-backed index would report success and restore an
 # index with no documents, since the documents live in the index's table,
 # which the snapshot does not hold. Until snapshots carry the table, a
-# snapshot that would include one (in proxy or default mode; named, through
+# snapshot that would include one (in proxy or shard mode; named, through
 # a wildcard or an alias, or by naming no index at all) is refused with a
 # 400 that names it. A snapshot of indices the plugin does not back is taken
 # and restored as stock takes and restores it.
@@ -13,9 +13,9 @@ setup:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       indices.create:
-        index: sn-def
+        index: sn-shard
         body:
-          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           aliases: { sn-alias: {} }
   - do:
       indices.create:
@@ -50,7 +50,7 @@ teardown:
         ignore: 404
   - do:
       indices.delete:
-        index: sn-px,sn-def,sn-luc,sn-restored-luc
+        index: sn-px,sn-shard,sn-luc,sn-restored-luc
         ignore_unavailable: true
 
 ---
@@ -69,10 +69,10 @@ teardown:
       catch: bad_request
       snapshot.create:
         repository: sn-repo
-        snapshot: sn-def-snap
+        snapshot: sn-shard-snap
         wait_for_completion: true
         body: { indices: "sn-alias" }
-  - match: { error.reason: "/sn-def/" }
+  - match: { error.reason: "/sn-shard/" }
 
   - do:
       catch: bad_request
@@ -82,7 +82,7 @@ teardown:
         wait_for_completion: true
         body: { indices: "sn-*" }
   - match: { error.reason: "/sn-px/" }
-  - match: { error.reason: "/sn-def/" }
+  - match: { error.reason: "/sn-shard/" }
 
   # No indices is every index. Other suites' indices may fill the names the refusal lists.
   - do:
@@ -107,7 +107,7 @@ teardown:
         repository: sn-repo
         snapshot: sn-luc-snap
         wait_for_completion: true
-        body: { indices: "sn-*,-sn-px,-sn-def", include_global_state: false }
+        body: { indices: "sn-*,-sn-px,-sn-shard", include_global_state: false }
   - match: { snapshot.state: SUCCESS }
   - match: { snapshot.indices: [ sn-luc ] }
 

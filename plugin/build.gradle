@@ -154,7 +154,7 @@ def knnSuite = 'infino/100_knn'
 def knnTests = 'org.opensearch.infino.Infino*KnnIT'
 def knnData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-knn"
 
-// Default mode with a replica needs a second node: a copy recovers from the
+// Shard mode with a replica needs a second node: a copy recovers from the
 // primary's history, and a replica takes over as primary. That test runs in
 // a task of its own, on a two-node cluster over one catalog both nodes
 // share, as the hosted service's tables are shared by every node.
@@ -188,6 +188,13 @@ def multiNodeData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-c
 def unsharedTask = 'unsharedStorageTest'
 def storageTests = 'org.opensearch.infino.InfinoUnsharedStorageIT'
 def unsharedData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-unshared"
+// The plugin's suites run on clusters whose nodes create shard-mode indices
+// (see testClusters.all below). One suite checks what a new index gets on a
+// node that leaves infino.index.mode unset; it runs in a task of its own, on
+// a cluster that keeps the default, over its own catalog.
+def nodeModeTask = 'nodeModeYamlRestTest'
+def nodeModeSuite = 'infino/98_mode_without_node_setting'
+def nodeModeData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-node-mode"
 
 // The test cluster runs the security plugin, enabled, with the demo node
 // certificates on the transport layer and plain HTTP with basic
@@ -226,7 +233,7 @@ def coreDenylist = { -> coreDenylistFile.readLines()
     .collect { it.trim() }
     .findAll { it && !it.startsWith('#') }
     .collect { line ->
-        def m = line =~ /^(.+?)\s+#\s*\[(gap|by-design|bug|cluster)(?::(default|proxy))?\]\s*\S.*$/
+        def m = line =~ /^(.+?)\s+#\s*\[(gap|by-design|bug|cluster)(?::(shard|proxy))?\]\s*\S.*$/
         if (!m.matches() || (m.group(2) == 'cluster' && m.group(3))) {
             throw new GradleException("core-denylist.txt: no [tag] and reason: ${line}")
         }
@@ -270,6 +277,16 @@ def ruleFrameworkModule = tasks.register('ruleFrameworkModule', Zip) {
 }
 
 testClusters.all {
+    // New indices are in proxy mode unless the node says otherwise. The
+    // plugin's own suites were written with shard mode as every index's
+    // mode and name proxy mode where they want it, so their clusters create
+    // shard-mode indices; the proxy core suite's cluster keeps the default,
+    // so the default itself is what that suite runs on. The lucene baseline
+    // runs without the plugin, which owns the setting. The node-mode suite
+    // checks the default too.
+    if (!(it.name in [coreProxyTask, coreLuceneTask, nodeModeTask])) {
+        setting 'infino.index.mode', 'shard'
+    }
     // Installed as a plugin, ahead of the security plugin: the test cluster
     // lays its modules down only after the plugin installer has run, and the
     // installer checks the security plugin's dependencies against what is
@@ -361,6 +378,13 @@ testClusters.matching { it.name == multiNodeTask }.all {
     systemProperty 'infino.data', System.getProperty('infino.data', multiNodeData)
 }
 
+testClusters.maybeCreate(nodeModeTask)
+testClusters.matching { it.name == nodeModeTask }.all {
+    plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
+    systemProperty 'infino.uri', System.getProperty('infino.uri', "file://${nodeModeData}")
+    systemProperty 'infino.data', System.getProperty('infino.data', nodeModeData)
+}
+
 testClusters.maybeCreate(unsharedTask)
 testClusters.matching { it.name == unsharedTask }.all {
     numberOfNodes = 2
@@ -375,7 +399,7 @@ testClusters.matching { it.name == unsharedTask }.all {
 // The stock suites' clusters, one per mode, each over its own catalog. The
 // lucene one is the same cluster without the plugin: a test failing there
 // fails for the cluster (the security plugin, the single node), not for Infino.
-[(coreTask): 'default', (coreProxyTask): 'proxy', (coreLuceneTask): 'lucene'].each { name, mode ->
+[(coreTask): 'shard', (coreProxyTask): 'proxy', (coreLuceneTask): 'lucene'].each { name, mode ->
     def data = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-core-${mode}"
     testClusters.maybeCreate(name)
     testClusters.matching { it.name == name }.all {
@@ -388,9 +412,6 @@ testClusters.matching { it.name == unsharedTask }.all {
         // minute: the stock suites send such writes, and a stalled refresh should
         // fail its test rather than spend the suite's timeout.
         systemProperty 'infino.engine.copies.wait.ms', '3000'
-        if (mode == 'proxy') {
-            setting 'infino.default_mode.enabled', 'false'
-        }
     }
     tasks.register(name, RestIntegTestTask) {
         description = mode == 'lucene'
@@ -423,7 +444,7 @@ tasks.named('yamlRestTest').configure {
     // tests.config names the one file beyond its own the test security manager lets a
     // test read, and no test of this suite reads a config file of its own.
     systemProperty 'tests.config', "${layout.buildDirectory.get().asFile.absolutePath}/testclusters/yamlRestTest-0/logs/yamlRestTest.log"
-    systemProperty 'tests.rest.denylist', "${knnSuite}/*"
+    systemProperty 'tests.rest.denylist', "${knnSuite}/*,${nodeModeSuite}/*"
     filter {
         excludeTestsMatching coreTests
         excludeTestsMatching knnTests
@@ -460,7 +481,7 @@ def knnYamlRestTest = tasks.register(knnTask, RestIntegTestTask) {
 }
 
 def engineReplicaTest = tasks.register(replicaTask, RestIntegTestTask) {
-    description = 'Runs the default-mode replica tests on a two-node cluster.'
+    description = 'Runs the shard-mode replica tests on a two-node cluster.'
     group = 'verification'
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
@@ -473,7 +494,7 @@ def engineReplicaTest = tasks.register(replicaTask, RestIntegTestTask) {
 }
 
 def engineReplicaStaleReadTest = tasks.register(replicaStaleTask, RestIntegTestTask) {
-    description = 'Runs the default-mode replica tests on a two-node cluster whose reads trail other nodes\' commits by up to 30s.'
+    description = 'Runs the shard-mode replica tests on a two-node cluster whose reads trail other nodes\' commits by up to 30s.'
     group = 'verification'
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
@@ -484,6 +505,20 @@ def engineReplicaStaleReadTest = tasks.register(replicaStaleTask, RestIntegTestT
     }
     doFirst {
         delete replicaStaleData
+    }
+}
+
+def nodeModeYamlRestTest = tasks.register(nodeModeTask, RestIntegTestTask) {
+    description = 'Runs the suite over the mode of new indices on a cluster that leaves infino.index.mode unset.'
+    group = 'verification'
+    testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
+    classpath = sourceSets.yamlRestTest.runtimeClasspath
+    systemProperty 'tests.rest.suite', nodeModeSuite
+    filter {
+        includeTestsMatching yamlSuiteRunner
+    }
+    doFirst {
+        delete nodeModeData
     }
 }
 
@@ -521,4 +556,5 @@ tasks.named('check').configure {
     dependsOn engineReplicaStaleReadTest
     dependsOn multiNodeTest
     dependsOn unsharedStorageTest
+    dependsOn nodeModeYamlRestTest
 }

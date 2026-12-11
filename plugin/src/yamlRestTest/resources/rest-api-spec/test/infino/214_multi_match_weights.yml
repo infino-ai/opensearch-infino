@@ -5,7 +5,7 @@
   # the other fields rank the hits, and a hit only it matches scores 0,
   # after every ranked hit. A query boost of 0 scores every hit 0. A field
   # pattern reaches each field it matches, at the pattern's boost. Proxy
-  # and default mode answer the same. Every document is under 16 tokens,
+  # and shard mode answer the same. Every document is under 16 tokens,
   # so the engine keeps the same lengths as Lucene and the scores agree.
   - do:
       indices.create:

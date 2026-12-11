@@ -26,7 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * An aggregation over default-mode shards that the coordinating node answers
+ * An aggregation over shards of shard-mode indices that the coordinating node answers
  * once, over every reached shard's table, instead of reducing the shards'
  * parts: a cardinality or percentiles result is built from the engine's exact
  * values, and two such results cannot be merged into the exact value over

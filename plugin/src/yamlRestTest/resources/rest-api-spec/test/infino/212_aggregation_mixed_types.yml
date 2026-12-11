@@ -167,7 +167,7 @@
   - match: { error.root_cause.0.type: illegal_argument_exception }
   - match: { error.root_cause.0.reason: '/^Text\ fields\ are\ not\ optimised\ .*\ set\ fielddata=true\ on\ \[service\]/' }
 ---
-"Panels over a mapped and a dynamically mapped index, default mode":
+"Panels over a mapped and a dynamically mapped index, shard mode":
   - skip:
       features: allowed_warnings
   - do:
@@ -537,7 +537,7 @@
   - match: { aggregations.p.values.0\.0: 5.0 }
   - match: { aggregations.p.values.100\.0: 6.0 }
 ---
-"Fields both indices can aggregate, mapped as different types, default mode":
+"Fields both indices can aggregate, mapped as different types, shard mode":
   - do:
       indices.create:
         index: amx_a_def
@@ -815,7 +815,7 @@
       cluster.put_settings:
         body: { transient: { search.default_allow_partial_results: null } }
 ---
-"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, default mode":
+"An index that fails the aggregations, over a scroll, a repeated request and allow_partial_search_results, shard mode":
   - do:
       indices.create:
         index: amp_a_def
