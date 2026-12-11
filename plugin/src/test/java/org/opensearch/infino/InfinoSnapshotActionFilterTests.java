@@ -331,6 +331,16 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
 
     /** A repository holding {@link #SNAP}, with {@code indices} and whether each was Infino-backed when snapshotted. */
     private static RepositoriesService repositoryHolding(Map<String, Boolean> indices) throws Exception {
+        return repositoryHolding(indices, Map.of());
+    }
+
+    /**
+     * A repository holding {@link #SNAP}, with {@code indices} and whether
+     * each was Infino-backed when snapshotted, and the {@code dataStreams}
+     * the snapshot holds, read from its global metadata.
+     */
+    private static RepositoriesService repositoryHolding(Map<String, Boolean> indices, Map<String, DataStream> dataStreams)
+        throws Exception {
         SnapshotId snapshot = new SnapshotId(SNAP, "uuid");
         Map<IndexId, List<SnapshotId>> held = new LinkedHashMap<>();
         for (String name : indices.keySet()) {
@@ -347,8 +357,11 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         );
         Repository repository = mock(Repository.class);
         when(repository.getSnapshotInfo(snapshot)).thenReturn(
-            new SnapshotInfo(snapshot, new ArrayList<>(indices.keySet()), List.of(), SnapshotState.SUCCESS)
+            new SnapshotInfo(snapshot, new ArrayList<>(indices.keySet()), new ArrayList<>(dataStreams.keySet()), SnapshotState.SUCCESS)
         );
+        Metadata global = mock(Metadata.class);
+        when(global.dataStreams()).thenReturn(dataStreams);
+        when(repository.getSnapshotGlobalMetadata(snapshot)).thenReturn(global);
         for (IndexId id : held.keySet()) {
             when(repository.getSnapshotIndexMetaData(data, snapshot, id)).thenReturn(
                 index(id.getName(), Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), indices.get(id.getName())).build())
@@ -412,6 +425,36 @@ public class InfinoSnapshotActionFilterTests extends OpenSearchTestCase {
         RepositoriesService missing = mock(RepositoriesService.class);
         when(missing.repository(eq(REPO))).thenThrow(new RepositoryMissingException(REPO));
         assertEquals(1, new Restore().run(missing, () -> {}).proceeded.get());
+    }
+
+    /**
+     * A restore naming a data stream whose backing index was Infino-backed
+     * is refused: the filter reads the stream's backing indices from the
+     * snapshot's global metadata and checks them. The plain index named
+     * beside it keeps the selection from falling back to every index.
+     */
+    public void testARestoreThroughTheFilterOfADataStreamWithAnInfinoBackedIndexIsRefused() throws Exception {
+        String backing = ".ds-logs-000001";
+        Map<String, DataStream> streams = Map.of(
+            "logs",
+            new DataStream("logs", new DataStream.TimestampField("@timestamp"), List.of(new Index(backing, "logs-uuid")))
+        );
+        Restore r = new Restore().run(repositoryHolding(Map.of(backing, true, PLAIN, false), streams), () -> {}, "logs", PLAIN);
+        assertEquals(0, r.proceeded.get());
+        assertTrue(String.valueOf(r.failed.get()), r.failed.get() instanceof OpenSearchStatusException);
+        assertEquals(RestStatus.BAD_REQUEST, ((OpenSearchStatusException) r.failed.get()).status());
+        assertTrue(r.failed.get().getMessage(), r.failed.get().getMessage().contains(backing));
+    }
+
+    /**
+     * A restore of a name the snapshot does not hold is sent on once, for
+     * the stock restore to answer 404, not refused with the 503 that asks
+     * the client to try again.
+     */
+    public void testARestoreThroughTheFilterOfAMissingIndexIsSentOnOnce() throws Exception {
+        Restore r = new Restore().run(repositoryHolding(Map.of(PROXY, true, PLAIN, false)), () -> {}, "missing");
+        assertEquals("sent on once", 1, r.proceeded.get());
+        assertNull(String.valueOf(r.failed.get()), r.failed.get());
     }
 
     /** A restore sent on whose sending throws reaches the stock action once, and the client gets the failure. */
