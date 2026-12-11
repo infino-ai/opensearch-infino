@@ -127,9 +127,10 @@ final class InfinoStorageIdentity {
     /**
      * The cluster manager this node last reported to, by its ephemeral id: a
      * manager that restarts keeps its node id but holds no reports. Null when
-     * the last report failed or was not sent.
+     * the last report failed or was not sent, or once this node lost the
+     * cluster (a manager drops the report of a node that leaves).
      */
-    private static volatile String reportedTo;
+    static volatile String reportedTo;
     /** Whether this node's storage was switched through the account route, and the cluster has not taken its token yet. */
     private static volatile boolean adopting;
     /** Whether a read of this node's storage is under way or scheduled. */
@@ -158,6 +159,14 @@ final class InfinoStorageIdentity {
     static void onClusterChanged(ClusterChangedEvent event) {
         ClusterState state = event.state();
         expected = CLUSTER_STORAGE_ID.get(state.metadata().settings());
+        if (state.nodes().getClusterManagerNode() == null) {
+            // This node lost the cluster: cut off, paused or slow to answer,
+            // it was removed, and the manager dropped its report with it. It
+            // may rejoin the same manager, whose ephemeral id is unchanged, so
+            // it reports again to whichever manager it rejoins. Without the
+            // report the manager's decider gives this node no shard at all.
+            reportedTo = null;
+        }
         Seen seen = own;
         if (seen == null) {
             readSoon(TimeValue.ZERO);
