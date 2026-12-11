@@ -57,7 +57,7 @@ case "$INFINO_STORAGE" in
       mkdir -p "$INFINO_DATA"
       java_opts="$java_opts -Dinfino.data=$INFINO_DATA"
     fi
-    storage="local $uri"
+    storage="local $uri${INFINO_AZURE_ACCOUNT:+ account=$INFINO_AZURE_ACCOUNT}"
     echo "infino: storage=local uri=$uri"
     ;;
   memory)
