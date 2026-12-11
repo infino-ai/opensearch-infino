@@ -900,6 +900,14 @@ final class InfinoQueryTranslator {
             // Beside another scoring clause the sum is no longer the query string's alone.
             unscored[0] = true;
         }
+        Across shoulds = ranked == null && principal == null && !unscored[0] && !stray[0] && bonuses.isEmpty() && texts.size() > 1
+            ? requiredShoulds(root, summed)
+            : null;
+        if (shoulds != null) {
+            // A bool whose should clauses are its only text clauses and one of them
+            // must match: each clause's BM25, summed where each matches, as stock sums them.
+            return new Scoring(null, offset[0], List.of(), false, false, false, shoulds, false, null);
+        }
         if (ranked == null && (unscored[0] || texts.size() > 1)) {
             // A should clause the table cannot score (or a second text clause,
             // which would add its BM25 beside the first) would leave some of the
@@ -1032,6 +1040,58 @@ final class InfinoQueryTranslator {
             clauses.add(List.of(new TextClause(t.column(), t.query(), "or")));
         }
         return new Across(List.copyOf(clauses), null);
+    }
+
+    /**
+     * How the hits of {@code root} rank when it is a bool whose should clauses
+     * are text clauses that each score as the plain BM25 of their words
+     * ({@code summed}, one per should clause, {@link #summable}) and at least
+     * one of them must match (minimum_should_match 1, or no must or filter
+     * clause): the sum over the clauses a hit matches, the clauses on one
+     * column read as one search of their words ({@link Across}), within the
+     * rows the query keeps. {@code match} is the
+     * predicate the should clauses are in the translation, which the summed
+     * search keeps by itself. Null when that does not hold: then no ranked
+     * read scores the hits as stock sums them, and they are left unranked.
+     */
+    private Across requiredShoulds(QueryBuilder root, List<TextClause> summed) {
+        if (!(root instanceof BoolQueryBuilder b)
+            || b.boost() != 1f
+            || summed.size() != b.should().size()
+            || summed.contains(null)
+            || summed.size() > MAX_ACROSS_SEARCHES) {
+            return null;
+        }
+        boolean nothingRequired = b.must().isEmpty() && b.filter().isEmpty();
+        if (minimumShouldMatch(b.minimumShouldMatch(), b.should().size(), nothingRequired) != 1) {
+            return null;
+        }
+        // One clause per column, its should clauses' words joined: under or, a
+        // hit matches any of them and scores the sum of its words' BM25, which
+        // is the sum over the clauses it matches (a word in two clauses counts
+        // twice, as the engine weighs a repeated word). One search per column
+        // ranks them, rather than one per clause.
+        Map<String, List<String>> words = new LinkedHashMap<>();
+        for (TextClause t : summed) {
+            if (!plainQuery(t.query())) {
+                return null;
+            }
+            words.computeIfAbsent(t.column(), c -> new ArrayList<>()).add(t.query());
+        }
+        List<List<TextClause>> clauses = new ArrayList<>();
+        for (Map.Entry<String, List<String>> e : words.entrySet()) {
+            clauses.add(List.of(new TextClause(e.getKey(), String.join(" ", e.getValue()), "or")));
+        }
+        String match;
+        try {
+            match = alone().anyOf(b.should());
+        } catch (IllegalArgumentException | OpenSearchSecurityException e) {
+            return null;
+        }
+        if (match == null || ALL.equals(match) || NONE.equals(match)) {
+            return null;
+        }
+        return new Across(List.copyOf(clauses), match);
     }
 
     /**
