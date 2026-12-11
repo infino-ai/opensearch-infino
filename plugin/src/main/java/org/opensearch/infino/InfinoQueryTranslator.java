@@ -85,6 +85,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
@@ -2283,6 +2284,9 @@ final class InfinoQueryTranslator {
                 if (!InfinoPatternAnalyzer.token(t.caseInsensitive() ? value.toLowerCase(Locale.ROOT) : value)) {
                     return NONE;
                 }
+            } else if (c != null && c.fts() && t.value() != null && !standardTerm(String.valueOf(t.value()), t.caseInsensitive())) {
+                // Stock looks the value up as one term, unanalyzed: web-03 or Web is no term of the field.
+                return NONE;
             }
             if (c != null && c.fts()) {
                 String terms = plainTerms(String.valueOf(t.value()));
@@ -2308,7 +2312,21 @@ final class InfinoQueryTranslator {
                 return tokens.isEmpty() ? NONE : textClause(tc.name(), String.join(" ", tokens), "or", false);
             }
             InfinoRangeField ranges = rangeField(ts.fieldName());
-            return ranges != null ? rangesHolding(ranges, values) : inList(ts.fieldName(), values);
+            if (ranges != null) {
+                return rangesHolding(ranges, values);
+            }
+            Column text = column(ts.fieldName());
+            if (text != null && text.fts()) {
+                // On a text column too each value is one term: those the standard analyzer keeps whole, under OR.
+                List<String> terms = new ArrayList<>();
+                for (Object v : values) {
+                    if (v != null && standardTerm(String.valueOf(v), false)) {
+                        terms.add(String.valueOf(v));
+                    }
+                }
+                return terms.isEmpty() ? NONE : textClause(text.name(), String.join(" ", terms), "or", false);
+            }
+            return inList(ts.fieldName(), values);
         }
         if (qb instanceof RangeQueryBuilder r) {
             return range(r);
@@ -2327,7 +2345,7 @@ final class InfinoQueryTranslator {
                 Wildcard literal = new Wildcard(p.fieldName(), InfinoLuceneQuery.escapeWildcard(p.value()), true);
                 return inNoWord(literal)
                     ? NONE
-                    : unanalyzedTermPattern(c, p.value(), wildcardToRegex(literal.pattern(), true), true, p.caseInsensitive());
+                    : unanalyzedWordPattern(c, p.value(), literal.pattern() + "*", p.caseInsensitive());
             }
             if (p.caseInsensitive() && c != null) {
                 return caselessLike(caseless(c, "prefix"), escapeLike(p.value()) + "%");
@@ -2343,7 +2361,7 @@ final class InfinoQueryTranslator {
                 Wildcard dsl = new Wildcard(w.fieldName(), w.value(), true);
                 return inNoWord(dsl)
                     ? NONE
-                    : unanalyzedTermPattern(c, w.value(), wildcardToRegex(w.value(), true), openEnd(dsl), w.caseInsensitive());
+                    : unanalyzedWordPattern(c, w.value(), w.value(), w.caseInsensitive());
             }
             // A backslash escapes the character after it, as Lucene's wildcard reads it.
             String pattern = escapedWildcardToLike(w.value());
@@ -2361,7 +2379,7 @@ final class InfinoQueryTranslator {
                 return patternRegexp(c, re.value(), re.caseInsensitive());
             }
             if (c.fts()) {
-                return termPattern(c, "(?:" + re.value() + ")", false);
+                return textWordRegexp(c, re.value(), re.caseInsensitive());
             }
             // A Lucene regexp is anchored to the whole value.
             String anchored = literal("^(?:" + re.value() + ")$");
@@ -4113,7 +4131,7 @@ final class InfinoQueryTranslator {
      * A match_phrase_prefix, as stock builds it on a text field: the words
      * the standard analyzer makes of the query, adjacent and in order, the
      * last one the start of a word. One word is the prefix of a word, as a
-     * prefix query on the field is ({@link #termPattern}). Over several, the
+     * prefix query on the field is ({@link #textWordPattern}). Over several, the
      * words before the last are a phrase the token index finds, as a
      * match_phrase does, and the whole run is a pattern on each of the
      * field's values, so the last word follows the others in the same value.
@@ -4351,6 +4369,16 @@ final class InfinoQueryTranslator {
             out.append(ch == '.' ? "\\." : classChars(String.valueOf(ch)));
         }
         return out.append(')').toString();
+    }
+
+    /**
+     * Whether {@code value} is a term a text column's index may hold: the
+     * standard analyzer keeps it whole, as one word, and lowercase, so it is
+     * the term itself. Under {@code caseInsensitive} its case does not count.
+     */
+    static boolean standardTerm(String value, boolean caseInsensitive) {
+        List<String> words = InfinoLuceneQuery.standardTokens(value);
+        return words.size() == 1 && words.get(0).equals(caseInsensitive ? value.toLowerCase(Locale.ROOT) : value);
     }
 
     /** The words Lucene's standard tokenizer makes of {@code text}, in order. */
@@ -5445,7 +5473,7 @@ final class InfinoQueryTranslator {
             if (r.field() == null) {
                 return anyOf(
                     targets,
-                    c -> pattern(c) ? queryStringRegexp(c, r.pattern()) : termPattern(c, "(?:" + r.pattern() + ")", false),
+                    c -> queryStringRegexp(c, r.pattern(), pattern(c)),
                     c -> wholeValueMatches(c, r.pattern()),
                     "the regular expression [/" + r.pattern() + "/]",
                     null
@@ -5455,11 +5483,8 @@ final class InfinoQueryTranslator {
             if (c == null) {
                 return NONE;
             }
-            if (pattern(c)) {
-                return queryStringRegexp(c, r.pattern());
-            }
             if (c.fts()) {
-                return termPattern(c, "(?:" + r.pattern() + ")", false);
+                return queryStringRegexp(c, r.pattern(), pattern(c));
             }
             return c.element().isString() ? wholeValueMatches(c, r.pattern()) : null;
         }
@@ -5714,34 +5739,275 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * A term of a text column's text matching {@code regex}: the pattern is
-     * bounded at a word boundary on the left and, unless it ends open, on the
-     * right, and read without regard to case, since the index lowercases
-     * its terms.
+     * The characters the standard analyzer keeps inside a word when they
+     * stand between two letters ({@code example.com}, {@code it's},
+     * {@code baz:qux}), and those it keeps between two digits
+     * ({@code 1,000.5}). Anywhere else they split the text, as every other
+     * character that is not a word character does.
      */
-    private static String termPattern(Column c, String regex, boolean openEnd) {
-        return termPattern(quoteIdent(c.name()), regex, openEnd);
-    }
+    private static final String MID_LETTER = ".'’:";
+    private static final String MID_NUMBER = ".'’,;";
+
+    /*
+     * The word bounds below read a text column's value lowercased, case and
+     * all: the index's terms are lowercase, and an expression that ignores
+     * case, or names a Unicode class such as \w, takes the engine longer to
+     * build than to run on a batch of rows. So they name ASCII characters
+     * only, reading any other character as one a word may hold, and a \b
+     * beside each bound tells a letter past ASCII from punctuation.
+     */
+    /** All the joining characters, as the inside of a character class. */
+    private static final String MIDS = ".'\\x{2019}:,;";
+    /** A word's own characters: ASCII letters (lowercased) and digits, {@code _}, and any character past ASCII. */
+    private static final String WORD_CHARS = "0-9a-z_\\x{80}-\\x{10FFFF}";
+    /** A character a word of a text column may hold: one of {@link #WORD_CHARS}, or one of {@link #MIDS}. */
+    private static final String TEXT_WORD = "[" + WORD_CHARS + MIDS + "]";
+    /** A letter: lowercased ASCII, or any character past ASCII. */
+    private static final String TEXT_LETTER = "a-z\\x{80}-\\x{10FFFF}";
 
     /**
-     * {@link #termPattern(Column, String, boolean)} for a prefix or wildcard
-     * query on a text column, whose {@code value} stock does not analyze: it
-     * is matched as written against the indexed terms, which the analyzer
-     * has lowercased. A letter that lowercasing changes is in no term, so
-     * such a value matches nothing, unless the query sets
+     * Where a word of a text column starts, read off the lowercased text
+     * before it, by the word's first character: a letter, a digit, another
+     * word character ({@code _}), or one not known (a wildcard or a regexp).
+     * A character that joins letters ({@code .}) or digits ({@code ,})
+     * starts the word after it unless the character before it is of the same
+     * kind. Each is followed by {@code \b}, so the word's first character is
+     * a word character and the one before it is not.
+     */
+    private static final String START_LETTER = "(?:^|[^0-9a-z_.'\\x{2019}:]|(?:^|[^" + TEXT_LETTER + "])[.'\\x{2019}:])";
+    private static final String START_DIGIT = "(?:^|[^0-9a-z_.'\\x{2019},;]|(?:^|[^0-9])[.'\\x{2019},;])";
+    private static final String START_OTHER = "(?:^|[^0-9a-z_])";
+    private static final String START_ANY = "(?:^|[^0-9a-z_" + MIDS + "]|(?:^|[^" + WORD_CHARS + "])[" + MIDS + "])";
+    /** Where a word of a text column ends, read off the text after it, by the word's last character, as {@link #START_LETTER} reads its start; each follows a {@code \b}. */
+    private static final String END_LETTER = "(?:$|[^0-9a-z_.'\\x{2019}:]|[.'\\x{2019}:](?:$|[^" + TEXT_LETTER + "]))";
+    private static final String END_DIGIT = "(?:$|[^0-9a-z_.'\\x{2019},;]|[.'\\x{2019},;](?:$|[^0-9]))";
+    private static final String END_OTHER = "(?:$|[^0-9a-z_])";
+    private static final String END_ANY = "(?:$|[^0-9a-z_" + MIDS + "]|[" + MIDS + "](?:$|[^" + WORD_CHARS + "]))";
+
+    /** A wildcard's {@code *} and {@code ?}, among its literal characters (code points, never negative). */
+    private static final int ANY_RUN = -1;
+    private static final int ANY_ONE = -2;
+
+    /**
+     * A prefix or wildcard query on a text column, whose {@code value} stock
+     * does not analyze: it is matched as written against the indexed terms,
+     * which the analyzer has lowercased. A letter that lowercasing changes is
+     * in no term, so such a value matches nothing, unless the query sets
      * {@code case_insensitive}. A query_string pattern is not read here:
      * stock lowercases it first.
      */
-    private static String unanalyzedTermPattern(Column c, String value, String regex, boolean openEnd, boolean caseInsensitive) {
+    private static String unanalyzedWordPattern(Column c, String value, String wildcard, boolean caseInsensitive) {
         if (!caseInsensitive && value.codePoints().anyMatch(cp -> Character.toLowerCase(cp) != cp)) {
             return NONE;
         }
-        return termPattern(c, regex, openEnd);
+        return textWordPattern(c, wildcard, true);
+    }
+
+    /**
+     * A wildcard on a text column ({@code *} any run within a word,
+     * {@code ?} one character of it, a backslash escaping the character after
+     * it when {@code escapes}), without regard to case: the rows where one
+     * word of the value matches it whole, as stock matches it against each
+     * indexed term. The pattern is read on the lowercased text, bounded where
+     * the standard analyzer starts and ends a word ({@link #START_LETTER},
+     * {@link #END_LETTER}), so it never runs over a character that splits two
+     * words: {@code web*3} is no match for {@code web-03}, and {@code com*}
+     * none for {@code example.com}, one word. A pattern ending in {@code *}
+     * is a prefix and needs no end. A literal character no word holds, or a
+     * {@code .} between a letter and a digit, matches nothing. Next to a
+     * wildcard, a {@code .} or {@code ,} is taken to join the word, which
+     * reads {@code a*.b} on {@code a1.b} more widely than stock does, and
+     * every character past ASCII is read as a letter, so Chinese text, whose
+     * every character is a word, is read more narrowly ({@link #textWords}).
+     */
+    private static String textWordPattern(Column c, String wildcard, boolean escapes) {
+        List<Integer> parts = new ArrayList<>();
+        for (int i = 0; i < wildcard.length();) {
+            int cp = wildcard.codePointAt(i);
+            i += Character.charCount(cp);
+            if (escapes && cp == '\\' && i < wildcard.length()) {
+                cp = wildcard.codePointAt(i);
+                i += Character.charCount(cp);
+                parts.add(Character.toLowerCase(cp));
+            } else {
+                parts.add(cp == '*' ? ANY_RUN : cp == '?' ? ANY_ONE : Character.toLowerCase(cp));
+            }
+        }
+        boolean open = !parts.isEmpty() && parts.get(parts.size() - 1) == ANY_RUN;
+        while (!parts.isEmpty() && parts.get(parts.size() - 1) == ANY_RUN) {
+            parts.remove(parts.size() - 1);
+        }
+        if (parts.isEmpty()) {
+            // Any word at all; an empty wildcard matches none, as no term is empty.
+            return open ? textWords(c, START_ANY + "\\b") : NONE;
+        }
+        StringBuilder body = new StringBuilder();
+        for (int k = 0; k < parts.size(); k++) {
+            int p = parts.get(k);
+            if (p == ANY_RUN) {
+                body.append(TEXT_WORD).append('*');
+            } else if (p == ANY_ONE) {
+                body.append(TEXT_WORD);
+            } else if (mid(p)) {
+                int left = k > 0 ? parts.get(k - 1) : 0;
+                int right = k + 1 < parts.size() ? parts.get(k + 1) : open ? ANY_RUN : 0;
+                if (!joins(left, p, right)) {
+                    return NONE;
+                }
+                body.append(classChar(p));
+                if (k + 1 == parts.size()) {
+                    // A prefix ending in a joining character: the word goes on past it.
+                    body.append(Character.isDigit(left) ? "[0-9]" : Character.isAlphabetic(left) ? "[" + TEXT_LETTER + "]" : "[" + WORD_CHARS + "]");
+                }
+            } else if (textWordChar(p)) {
+                String ch = p < 0x80 && (Character.isLetterOrDigit(p) || p == '_') ? String.valueOf((char) p) : classChar(p);
+                body.append(ch);
+            } else {
+                return NONE;
+            }
+        }
+        String exact = wordStart(parts.get(0)) + "\\b" + body + (open ? "" : "\\b" + wordEnd(parts.get(parts.size() - 1)));
+        return textWords(c, exact);
+    }
+
+    /**
+     * A regexp on a text column: the rows where one word of the value
+     * matches the whole expression, as stock matches it against each term.
+     * The expression reads word characters only ({@link #tokenRegex}), bounded
+     * where the standard analyzer starts and ends a word, on the lowercased
+     * text. Stock reads the expression as written against the lowercase
+     * terms, so an upper-case letter in it matches nothing, unless
+     * {@code caseInsensitive}, which lowercases its letters (not the one
+     * after a backslash, so {@code \W} keeps its meaning).
+     */
+    private static String textWordRegexp(Column c, String regex, boolean caseInsensitive) {
+        String read = caseInsensitive ? lowerLetters(regex) : regex;
+        String words = "\\b(?:" + tokenRegex(read, TEXT_CHARS) + ")\\b";
+        int first = regexEdge(read, true);
+        return textWords(c, wordStart(first) + words + wordEnd(regexEdge(read, false)));
+    }
+
+    /** {@code regex} with each letter lowercased, but for the character after a backslash, which names an escape. */
+    private static String lowerLetters(String regex) {
+        StringBuilder out = new StringBuilder(regex.length());
+        for (int i = 0; i < regex.length();) {
+            int cp = regex.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == '\\' && i < regex.length()) {
+                int escaped = regex.codePointAt(i);
+                i += Character.charCount(escaped);
+                out.appendCodePoint(cp).appendCodePoint(escaped);
+            } else {
+                out.appendCodePoint(Character.toLowerCase(cp));
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * The first ({@code first}) or last character every match of a Lucene
+     * regexp starts or ends with, when the expression says so plainly: a
+     * letter, digit or {@code _} written as itself at that end, not made
+     * optional, in an expression with no {@code |}. Otherwise -1, for a
+     * character not known, so {@link #wordStart} and {@link #wordEnd} read
+     * the word's bounds without it. Knowing it tells {@code example} in
+     * {@code web-01.example.com} from {@code com} inside it.
+     */
+    private static int regexEdge(String regex, boolean first) {
+        if (regex.isEmpty() || regex.indexOf('|') >= 0) {
+            return -1;
+        }
+        int at = first ? 0 : regex.length() - 1;
+        char ch = regex.charAt(at);
+        boolean plain = ch < 0x80 && (Character.isLetterOrDigit(ch) || ch == '_');
+        if (!plain) {
+            return -1;
+        }
+        if (first) {
+            char next = regex.length() > 1 ? regex.charAt(1) : 0;
+            return next == '*' || next == '?' || next == '{' ? -1 : ch;
+        }
+        return at > 0 && regex.charAt(at - 1) == '\\' ? -1 : ch;
+    }
+
+    /**
+     * The rows where a text column's lowercased value holds a match of
+     * {@code exact}, read case and all. It is the only test: a looser
+     * pre-check under AND (a plain word boundary, without regard to case)
+     * costs more than it saves, as the engine reads both sides of the AND on
+     * every row, and the case-insensitive flag makes a pattern slower to read
+     * than lowercasing the value first.
+     */
+    private static String textWords(Column c, String exact) {
+        return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(exact) + ")";
+    }
+
+    /** Whether the standard analyzer keeps {@code ch} inside a word between two letters or two digits. */
+    private static boolean mid(int ch) {
+        return ch >= 0 && (MID_LETTER.indexOf(ch) >= 0 || MID_NUMBER.indexOf(ch) >= 0);
+    }
+
+    /**
+     * Whether joining character {@code m} stays inside a word between
+     * {@code left} and {@code right}: a wildcard ({@link #ANY_RUN},
+     * {@link #ANY_ONE}), a literal, or 0 for the pattern's edge, where no
+     * word starts or ends with it.
+     */
+    private static boolean joins(int left, int m, int right) {
+        if (left == 0 || right == 0) {
+            return false;
+        }
+        boolean letters = (left < 0 || Character.isAlphabetic(left)) && (right < 0 || Character.isAlphabetic(right));
+        boolean digits = (left < 0 || Character.isDigit(left)) && (right < 0 || Character.isDigit(right));
+        return (letters && MID_LETTER.indexOf(m) >= 0) || (digits && MID_NUMBER.indexOf(m) >= 0);
+    }
+
+    /** Whether a word of a text column may hold {@code ch}: a word character, or one of {@link #MIDS}. */
+    private static boolean textWordChar(int ch) {
+        if (ch < 0) {
+            return false;
+        }
+        if (Character.isLetterOrDigit(ch) || ch == '_' || mid(ch)) {
+            return true;
+        }
+        int type = Character.getType(ch);
+        return type == Character.NON_SPACING_MARK
+            || type == Character.COMBINING_SPACING_MARK
+            || type == Character.ENCLOSING_MARK
+            || type == Character.CONNECTOR_PUNCTUATION;
+    }
+
+    /** {@link #START_LETTER} and its siblings, by a pattern's first part. */
+    private static String wordStart(int first) {
+        if (first < 0) {
+            return START_ANY;
+        }
+        return Character.isAlphabetic(first) ? START_LETTER : Character.isDigit(first) ? START_DIGIT : START_OTHER;
+    }
+
+    /** {@link #END_LETTER} and its siblings, by a pattern's last part. */
+    private static String wordEnd(int last) {
+        if (last < 0) {
+            return END_ANY;
+        }
+        return Character.isAlphabetic(last) ? END_LETTER : Character.isDigit(last) ? END_DIGIT : END_OTHER;
     }
 
     /** A character class of the pattern analyzer's word characters, and of the others, which part its tokens. */
     private static final String PATTERN_WORD = "[A-Za-z0-9_]";
     private static final String PATTERN_GAP = "[^A-Za-z0-9_]";
+
+    /**
+     * The characters a field's analyzer may keep inside one of its words: as
+     * a regex character class, as a test on one character, and how a refusal
+     * names the field.
+     */
+    private record WordChars(String any, IntPredicate holds, String field) {}
+
+    /** The pattern analyzer's word characters ({@link #PATTERN_WORD}). */
+    private static final WordChars PATTERN_CHARS = new WordChars(PATTERN_WORD, ch -> ch < 0x80 && InfinoPatternAnalyzer.word((char) ch), "a pattern field");
+    /** The standard analyzer's word characters ({@link #TEXT_WORD}). */
+    private static final WordChars TEXT_CHARS = new WordChars(TEXT_WORD, InfinoQueryTranslator::textWordChar, "a text field");
 
     /**
      * A prefix ({@code wildcard} false) or a wildcard on a column indexed with
@@ -5901,7 +6167,8 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * A query string's regexp on a {@code pattern} column. Stock first
+     * A query string's regexp on a {@code pattern} column, or on another
+     * text column when not {@code patternField}. Stock first
      * normalizes the whole expression with the field's analyzer, which
      * lowercases it character by character, escapes included, so
      * {@code \W} reads as {@code \w} and {@code FOO} as {@code foo}; it then
@@ -5910,11 +6177,11 @@ final class InfinoQueryTranslator {
      * nothing there, as stock's query string reads the clause it cannot
      * build, the query's other clauses still matching.
      */
-    private static String queryStringRegexp(Column c, String regex) {
+    private static String queryStringRegexp(Column c, String regex, boolean patternField) {
         StringBuilder lower = new StringBuilder(regex.length());
         regex.codePoints().map(Character::toLowerCase).forEach(lower::appendCodePoint);
         try {
-            return patternRegexp(c, lower.toString(), false);
+            return patternField ? patternRegexp(c, lower.toString(), false) : textWordRegexp(c, lower.toString(), false);
         } catch (IllegalArgumentException e) {
             if (e.getMessage().startsWith(INVALID_ESCAPE)) {
                 return NONE;
@@ -5936,6 +6203,11 @@ final class InfinoQueryTranslator {
      * expression that is not well formed.
      */
     static String tokenRegex(String regex) {
+        return tokenRegex(regex, PATTERN_CHARS);
+    }
+
+    /** {@link #tokenRegex(String)} over the word characters of {@code words}. */
+    private static String tokenRegex(String regex, WordChars words) {
         StringBuilder out = new StringBuilder();
         int n = regex.length();
         int i = 0;
@@ -5945,18 +6217,18 @@ final class InfinoQueryTranslator {
             switch (ch) {
                 case '\\' -> {
                     if (i >= n) {
-                        throw refusedRegexp(regex, "ends in a backslash");
+                        throw refusedRegexp(regex, words, "ends in a backslash");
                     }
                     int esc = regex.codePointAt(i);
                     i += Character.charCount(esc);
                     checkEscape(esc);
-                    out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + PATTERN_WORD + "]" : tokenChar(esc));
+                    out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + words.any() + "]" : tokenChar(esc, words));
                 }
-                case '.' -> out.append(PATTERN_WORD);
-                case '[' -> i = tokenClass(regex, i, out);
+                case '.' -> out.append(words.any());
+                case '[' -> i = tokenClass(regex, i, out, words);
                 case '(' -> {
                     if (i < n && regex.charAt(i) == '?') {
-                        throw refusedRegexp(regex, "has a group starting with ?");
+                        throw refusedRegexp(regex, words, "has a group starting with ?");
                     }
                     out.append('(');
                 }
@@ -5964,13 +6236,13 @@ final class InfinoQueryTranslator {
                 case '{' -> {
                     int end = regex.indexOf('}', i);
                     if (end < 0 || !REPEAT.matcher(regex.substring(i, end)).matches()) {
-                        throw refusedRegexp(regex, "has a repeat that is not {n}, {n,} or {n,m}");
+                        throw refusedRegexp(regex, words, "has a repeat that is not {n}, {n,} or {n,m}");
                     }
                     out.append(regex, i - 1, end + 1);
                     i = end + 1;
                 }
-                case '~', '&', '<', '>', '@', '#', '"' -> throw refusedRegexp(regex, "uses the operator [" + (char) ch + "], which a pattern field does not serve");
-                default -> out.append(tokenChar(ch));
+                case '~', '&', '<', '>', '@', '#', '"' -> throw refusedRegexp(regex, words, "uses the operator [" + (char) ch + "], which " + words.field() + " does not serve");
+                default -> out.append(tokenChar(ch, words));
             }
         }
         return out.toString();
@@ -5999,8 +6271,11 @@ final class InfinoQueryTranslator {
     private static final Pattern REPEAT = Pattern.compile("[0-9]+(,[0-9]*)?");
 
     /** A literal character of a regexp over token characters: itself, or a class that holds none when no token has it. */
-    private static String tokenChar(int ch) {
-        return ch < 0x80 && InfinoPatternAnalyzer.word((char) ch) ? String.valueOf((char) ch) : NO_CHAR;
+    private static String tokenChar(int ch, WordChars words) {
+        if (!words.holds().test(ch)) {
+            return NO_CHAR;
+        }
+        return ch < 0x80 && (Character.isLetterOrDigit(ch) || ch == '_') ? String.valueOf((char) ch) : classChar(ch);
     }
 
     /**
@@ -6008,7 +6283,7 @@ final class InfinoQueryTranslator {
      * {@code start}, appended to {@code out} narrowed to token characters;
      * the index after its {@code ]}.
      */
-    private static int tokenClass(String regex, int start, StringBuilder out) {
+    private static int tokenClass(String regex, int start, StringBuilder out, WordChars words) {
         int n = regex.length();
         int i = start;
         boolean negated = i < n && regex.charAt(i) == '^';
@@ -6018,7 +6293,7 @@ final class InfinoQueryTranslator {
         StringBuilder items = new StringBuilder();
         while (true) {
             if (i >= n) {
-                throw refusedRegexp(regex, "has an unclosed character class");
+                throw refusedRegexp(regex, words, "has an unclosed character class");
             }
             if (regex.charAt(i) == ']') {
                 break;
@@ -6027,7 +6302,7 @@ final class InfinoQueryTranslator {
             i += Character.charCount(lo);
             if (lo == '\\') {
                 if (i >= n) {
-                    throw refusedRegexp(regex, "ends in a backslash");
+                    throw refusedRegexp(regex, words, "ends in a backslash");
                 }
                 lo = regex.codePointAt(i);
                 i += Character.charCount(lo);
@@ -6043,21 +6318,21 @@ final class InfinoQueryTranslator {
                 i += 1 + Character.charCount(hi);
                 if (hi == '\\') {
                     if (i >= n) {
-                        throw refusedRegexp(regex, "ends in a backslash");
+                        throw refusedRegexp(regex, words, "ends in a backslash");
                     }
                     hi = regex.codePointAt(i);
                     i += Character.charCount(hi);
                 }
                 if (hi < lo) {
-                    throw refusedRegexp(regex, "has a character range whose end is before its start");
+                    throw refusedRegexp(regex, words, "has a character range whose end is before its start");
                 }
                 items.append('-').append(classChar(hi));
             }
         }
         if (items.isEmpty()) {
-            throw refusedRegexp(regex, "has an empty character class");
+            throw refusedRegexp(regex, words, "has an empty character class");
         }
-        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(PATTERN_WORD).append(']');
+        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(words.any()).append(']');
         return i + 1;
     }
 
@@ -6066,14 +6341,8 @@ final class InfinoQueryTranslator {
         return String.format(Locale.ROOT, "\\x{%X}", ch);
     }
 
-    private static IllegalArgumentException refusedRegexp(String regex, String why) {
-        return new IllegalArgumentException("[infino] the regular expression [" + regex + "] on a pattern field is not served: it " + why);
-    }
-
-    /** {@link #termPattern(Column, String, boolean)} over a column expression: a column, or one value of a list column. */
-    private static String termPattern(String value, String regex, boolean openEnd) {
-        String bounded = "\\b" + regex + (openEnd ? "" : "\\b");
-        return "regexp_like(" + value + ", " + literal(bounded) + ", 'i')";
+    private static IllegalArgumentException refusedRegexp(String regex, WordChars words, String why) {
+        return new IllegalArgumentException("[infino] the regular expression [" + regex + "] on " + words.field() + " is not served: it " + why);
     }
 
     /** Whether a column expression holds a match of {@code regex} anywhere, case as the pattern's own flags say. */
@@ -6106,9 +6375,9 @@ final class InfinoQueryTranslator {
         String prefix = analyzedPrefix(w);
         if (prefix != null) {
             List<String> tokens = InfinoLuceneQuery.standardTokens(prefix);
-            return splitPrefix(c, tokens, t -> termPattern(c, wildcardToRegex(t + "*"), true), op, positive, query, written(w), "a text field");
+            return splitPrefix(c, tokens, t -> textWordPattern(c, t + "*", false), op, positive, query, written(w), "a text field");
         }
-        return inNoWord(w) ? NONE : termPattern(c, wildcardToRegex(w.pattern(), w.escapes()), openEnd(w));
+        return inNoWord(w) ? NONE : textWordPattern(c, w.pattern(), w.escapes());
     }
 
     /**
@@ -6208,38 +6477,6 @@ final class InfinoQueryTranslator {
             slashes++;
         }
         return slashes % 2 == 0;
-    }
-
-    /** A Lucene wildcard as a regular expression: {@code *} any run within a term, {@code ?} one character, the rest literal. */
-    private static String wildcardToRegex(String s) {
-        return wildcardToRegex(s, false);
-    }
-
-    /** {@link #wildcardToRegex(String)}, a backslash escaping the character after it when {@code escapes}, as a wildcard query reads it. */
-    private static String wildcardToRegex(String s, boolean escapes) {
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
-            if (escapes && ch == '\\' && i + 1 < s.length()) {
-                ch = s.charAt(++i);
-                if ("\\.[]{}()+-?^$|*".indexOf(ch) >= 0) {
-                    out.append('\\');
-                }
-                out.append(ch);
-                continue;
-            }
-            switch (ch) {
-                case '*' -> out.append("[^\\s]*");
-                case '?' -> out.append("[^\\s]");
-                default -> {
-                    if ("\\.[]{}()<>+-=!?^$|".indexOf(ch) >= 0) {
-                        out.append('\\');
-                    }
-                    out.append(ch);
-                }
-            }
-        }
-        return out.toString();
     }
 
     /** The predicate of a field-scoped atom, or null when the column cannot take it. */
