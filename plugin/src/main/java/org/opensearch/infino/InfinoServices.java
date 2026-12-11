@@ -22,6 +22,7 @@ import org.opensearch.indices.IndicesService;
 import org.opensearch.ingest.IngestService;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
+import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
@@ -56,6 +57,7 @@ public final class InfinoServices extends AbstractLifecycleComponent {
     private static volatile TransportService transportService;
     private static volatile IndicesService indicesService;
     private static volatile MappingUpdatedAction mappingUpdatedAction;
+    private static volatile RepositoriesService repositoriesService;
 
     /** For tests that start the services without a node: binds nothing. */
     InfinoServices() {}
@@ -89,6 +91,8 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         InfinoServices.indicesService = injector.getInstance(IndicesService.class);
         // How a shard sends the mapping its dynamic fields add, which a proxy-mode write sends too (see InfinoDynamicMapping).
         InfinoServices.mappingUpdatedAction = injector.getInstance(MappingUpdatedAction.class);
+        // The snapshot repositories, whose snapshots a restore of an Infino-backed index is checked against (see InfinoSnapshotActionFilter).
+        InfinoServices.repositoriesService = injector.getInstance(RepositoriesService.class);
         InfinoClient.bind(injector);
         // The security plugin's components, when it runs, come from the same injector.
         InfinoSecurity.bind(injector);
@@ -110,6 +114,11 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         // InfinoStorageIdentity).
         InfinoStorageIdentity.register(InfinoServices.transportService);
         clusterService.addListener(InfinoStorageIdentity::onClusterChanged);
+    }
+
+    /** The node's snapshot repositories, or null before the services are injected. */
+    static RepositoriesService repositoriesService() {
+        return repositoriesService;
     }
 
     /** Whether the cluster would create an index a write names before it exists, as it decides for a stock bulk. */
