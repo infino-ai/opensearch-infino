@@ -2311,6 +2311,10 @@ final class InfinoQueryTranslator {
                 }
                 return tokens.isEmpty() ? NONE : textClause(tc.name(), String.join(" ", tokens), "or", false);
             }
+            InfinoRangeField ranges = rangeField(ts.fieldName());
+            if (ranges != null) {
+                return rangesHolding(ranges, values);
+            }
             Column text = column(ts.fieldName());
             if (text != null && text.fts()) {
                 // On a text column too each value is one term: those the standard analyzer keeps whole, under OR.
@@ -2322,8 +2326,7 @@ final class InfinoQueryTranslator {
                 }
                 return terms.isEmpty() ? NONE : textClause(text.name(), String.join(" ", terms), "or", false);
             }
-            InfinoRangeField ranges = rangeField(ts.fieldName());
-            return ranges != null ? rangesHolding(ranges, values) : inList(ts.fieldName(), values);
+            return inList(ts.fieldName(), values);
         }
         if (qb instanceof RangeQueryBuilder r) {
             return range(r);
