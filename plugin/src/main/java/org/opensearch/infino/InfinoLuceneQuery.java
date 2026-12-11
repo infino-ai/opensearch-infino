@@ -4,10 +4,25 @@
 
 package org.opensearch.infino;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+import org.apache.lucene.queryparser.simple.SimpleQueryParser;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.opensearch.index.query.Operator;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Reads the Lucene query-string syntax into a boolean tree: terms and
@@ -42,7 +57,7 @@ final class InfinoLuceneQuery {
         }
     }
 
-    sealed interface Node permits Term, Wildcard, Regex, Range, All, Bool {}
+    sealed interface Node permits Term, Wildcard, Regex, Range, All, None, Bool {}
 
     /**
      * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
@@ -56,8 +71,16 @@ final class InfinoLuceneQuery {
         }
     }
 
-    /** A term with {@code *} or {@code ?} in it. */
-    record Wildcard(String field, String pattern) implements Node {}
+    /**
+     * A term with {@code *} or {@code ?} in it. With {@code escapes}, a
+     * backslash makes the character after it literal, as a wildcard query
+     * reads it: a simple_query_string's prefix is written that way.
+     */
+    record Wildcard(String field, String pattern, boolean escapes) implements Node {
+        Wildcard(String field, String pattern) {
+            this(field, pattern, false);
+        }
+    }
 
     /** A {@code /pattern/}. */
     record Regex(String field, String pattern) implements Node {}
@@ -67,6 +90,9 @@ final class InfinoLuceneQuery {
 
     /** {@code *} or {@code *:*}: everything. */
     record All() implements Node {}
+
+    /** A query with no clauses, such as an empty string; stock's parser makes it match nothing. */
+    record None() implements Node {}
 
     /** A clause list: the required, the optional and the prohibited clauses. */
     record Bool(List<Node> must, List<Node> should, List<Node> mustNot) implements Node {}
@@ -121,7 +147,7 @@ final class InfinoLuceneQuery {
      * way; the difference shows only where something counts the list's
      * optional clauses.
      */
-    record Parsed(Node node, boolean requiredAlone) {}
+    record Parsed(Node node, boolean requiredAlone, boolean emptyGroup) {}
 
     /** As {@link #parse}, with {@link Parsed#requiredAlone()}. */
     static Parsed parseTop(String query, Operator op) {
@@ -142,7 +168,242 @@ final class InfinoLuceneQuery {
         if (p.pos < p.tokens.size() - 1) {
             throw new Malformed("[" + query + "] has text after the end of the query: [" + p.tokens.get(p.pos).text() + "]");
         }
-        return new Parsed(n, p.requiredAlone);
+        return new Parsed(n, p.requiredAlone, p.emptyGroup);
+    }
+
+    /**
+     * The tree of a simple_query_string, read in its own syntax by Lucene's
+     * {@link SimpleQueryParser}, as stock reads it, with the operators
+     * {@code flags} turns on (stock's {@code flags} bits; -1 for all). Only
+     * {@code + | - " * ( ) ~}, a backslash and white space are operators:
+     * {@code [ ] { } : ^} and the words AND, OR and NOT are plain text, and
+     * there are no field prefixes or ranges. {@code +} and {@code |} join
+     * the clauses on either side (the default operator joins the rest), each
+     * operator taking over the clauses before it, and {@code -x} is the
+     * documents without x: under OR, {@code a -b} is a, or not b. A
+     * clause whose text the standard analyzer makes no word of ({@code %},
+     * and {@code *} beside other clauses) becomes what {@code wordless}
+     * says; under {@link Wordless#KEPT} it stays a term only where
+     * {@code readsWhole} says one of the fields reads its text whole.
+     * With {@code prune} (no minimum_should_match counts the clauses), a
+     * clause that matches nothing is folded into the list around it. A
+     * query with no clause left matches nothing. A prefix ({@code dis*}) is
+     * its text taken literally: simple syntax has no {@code ?} operator, and
+     * an escaped star is a star.
+     */
+    static Parsed parseSimple(String query, Operator op, int flags, Wordless wordless, Predicate<String> readsWhole, boolean prune) {
+        SimpleTree tree = new SimpleTree(flags, op, wordless, readsWhole);
+        return new Parsed(simpleNode(tree.parse(query), prune && wordless == Wordless.KEPT), false, false);
+    }
+
+    /** What a simple_query_string clause with no word becomes. */
+    enum Wordless {
+        /** Dropped: every field the query reaches is a text field, and stock adds nothing for it. */
+        DROPPED,
+        /**
+         * Kept as a term where a field reads its text whole: stock reads it on
+         * a keyword field with that field's analyzer, which keeps the whole
+         * value, and on a number, date, boolean or ip field, or {@code _index},
+         * as one value. Where none of the fields reads it (the text fields
+         * make nothing of it, a number field cannot read it under
+         * {@code lenient}, a keyword field was left out because no row
+         * matches there) the clause matches nothing: under {@code +} it fails
+         * the whole list, as stock's clause on those fields does.
+         */
+        KEPT
+    }
+
+    /** The field name the simple parser is given; the leaves it makes name no field of their own. */
+    private static final String SIMPLE_FIELD = "f";
+
+    /** The analyzer that decides whether a simple clause has any word, as the table's text columns read it. */
+    private static final Analyzer STANDARD = new StandardAnalyzer();
+
+    /** Matches nothing: no clause is required or optional, and every row is prohibited. */
+    private static final Node NOTHING = new Bool(List.of(), List.of(), List.of(new All()));
+
+    /** Lucene's simple parser, its leaves made into this tree's nodes rather than Lucene queries. */
+    private static final class SimpleTree extends SimpleQueryParser {
+        /** What a clause with no word becomes. */
+        private final Wordless wordless;
+
+        /** Whether one of the fields reads a clause's text whole, so a clause with no word is kept there. */
+        private final Predicate<String> readsWhole;
+
+        SimpleTree(int flags, Operator op, Wordless wordless, Predicate<String> readsWhole) {
+            super(STANDARD, Map.of(SIMPLE_FIELD, 1f), flags);
+            this.wordless = wordless;
+            this.readsWhole = readsWhole;
+            setDefaultOperator(op == Operator.AND ? BooleanClause.Occur.MUST : BooleanClause.Occur.SHOULD);
+        }
+
+        @Override
+        protected Query newDefaultQuery(String text) {
+            return clause(text, new Term(null, text, false, 0, 0));
+        }
+
+        @Override
+        protected Query newFuzzyQuery(String text, int fuzziness) {
+            return clause(text, new Term(null, text, false, 0, fuzziness));
+        }
+
+        @Override
+        protected Query newPhraseQuery(String text, int slop) {
+            return clause(text, new Term(null, text, true, slop, 0));
+        }
+
+        @Override
+        protected Query newPrefixQuery(String text) {
+            return new Leaf(new Wildcard(null, escapeWildcard(text) + "*", true));
+        }
+
+        /** The clause {@code term} of {@code text}, or what {@link #wordless} makes of it when {@code text} has no word; null when dropped. */
+        private Query clause(String text, Term term) {
+            if (hasWord(text)) {
+                return new Leaf(term);
+            }
+            if (wordless == Wordless.DROPPED) {
+                return null;
+            }
+            // A blank phrase stays for the translator to read (it is not counted).
+            return new Leaf(text.isBlank() || readsWhole.test(text) ? term : NOTHING);
+        }
+    }
+
+    /** {@code text} as a wildcard pattern that matches it literally: each backslash, star and question mark escaped. */
+    static String escapeWildcard(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 1);
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '\\' || ch == '*' || ch == '?') {
+                out.append('\\');
+            }
+            out.append(ch);
+        }
+        return out.toString();
+    }
+
+    /** Whether the standard analyzer makes a word of {@code text}. */
+    private static boolean hasWord(String text) {
+        return !standardTokens(text).isEmpty();
+    }
+
+    /** The words the standard analyzer makes of {@code text}, lowercased, in order, as a text column's index holds them. */
+    static List<String> standardTokens(String text) {
+        List<String> tokens = new ArrayList<>();
+        try (TokenStream ts = STANDARD.tokenStream(SIMPLE_FIELD, text)) {
+            CharTermAttribute term = ts.addAttribute(CharTermAttribute.class);
+            ts.reset();
+            while (ts.incrementToken()) {
+                tokens.add(term.toString());
+            }
+            ts.end();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return tokens;
+    }
+
+    /** A leaf of the simple parser's tree, carrying its node. */
+    private static final class Leaf extends Query {
+        final Node node;
+
+        Leaf(Node node) {
+            this.node = node;
+        }
+
+        @Override
+        public String toString(String field) {
+            return node.toString();
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {}
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof Leaf l && l.node.equals(node);
+        }
+
+        @Override
+        public int hashCode() {
+            return node.hashCode();
+        }
+    }
+
+    /**
+     * The simple parser's query as a tree. Its {@code -x} is x prohibited
+     * beside an optional match-all; that is the prohibited x alone, and
+     * among required clauses it is x prohibited there, as the query_string
+     * tree writes it.
+     */
+    private static Node simpleNode(Query q, boolean pruned) {
+        if (q instanceof Leaf l) {
+            return l.node;
+        }
+        if (q instanceof MatchAllDocsQuery) {
+            return new All();
+        }
+        if (q instanceof MatchNoDocsQuery) {
+            return NOTHING;
+        }
+        if (!(q instanceof BooleanQuery b)) {
+            throw new IllegalStateException("simple_query_string parsed to an unexpected [" + q.getClass().getSimpleName() + "]");
+        }
+        List<Node> must = new ArrayList<>();
+        List<Node> should = new ArrayList<>();
+        List<Node> mustNot = new ArrayList<>();
+        boolean nothingOptional = false;
+        boolean allRequired = false;
+        for (BooleanClause c : b.clauses()) {
+            Node n = simpleNode(c.query(), pruned);
+            if (pruned && n instanceof All && (c.occur() == BooleanClause.Occur.MUST || c.occur() == BooleanClause.Occur.FILTER)) {
+                // What is left of `-x` once x matches nothing: every row, which
+                // beside another required clause asks nothing more.
+                allRequired = true;
+                continue;
+            }
+            if (pruned && NOTHING.equals(n)) {
+                // A clause that matches nothing: required, the list matches nothing;
+                // prohibited, it excludes no row; optional, it adds no row and no
+                // score. Without minimum_should_match (pruning is off when it is
+                // set) leaving it out keeps the rest one ranked engine query.
+                switch (c.occur()) {
+                    case MUST, FILTER -> {
+                        return NOTHING;
+                    }
+                    case SHOULD -> nothingOptional = true;
+                    case MUST_NOT -> {}
+                }
+                continue;
+            }
+            switch (c.occur()) {
+                case MUST, FILTER -> {
+                    if (n instanceof Bool not && not.must().isEmpty() && not.should().isEmpty()) {
+                        mustNot.addAll(not.mustNot());
+                    } else {
+                        must.add(n);
+                    }
+                }
+                case SHOULD -> should.add(n);
+                case MUST_NOT -> mustNot.add(n);
+            }
+        }
+        if (allRequired && must.isEmpty()) {
+            must.add(new All());
+        }
+        if (must.isEmpty() && should.isEmpty() && nothingOptional) {
+            // Its optional clauses all match nothing, and with none required one must match.
+            return NOTHING;
+        }
+        if (pruned && must.isEmpty() && mustNot.isEmpty() && should.size() == 1 && should.get(0) instanceof All) {
+            // `-x` alone, x matching nothing: every row.
+            return new All();
+        }
+        if (must.isEmpty() && should.size() == 1 && should.get(0) instanceof All && !mustNot.isEmpty()) {
+            return new Bool(List.of(), List.of(), mustNot);
+        }
+        return new Bool(must, should, mustNot);
     }
 
     /**
@@ -396,6 +657,8 @@ final class InfinoLuceneQuery {
          * the whole query.
          */
         boolean requiredAlone;
+        /** Whether the query holds {@code ()}, which the classic parser refuses and the simple one drops. */
+        boolean emptyGroup;
 
         Parser(String query, Operator op, boolean runs) {
             this.query = query;
@@ -443,6 +706,10 @@ final class InfinoLuceneQuery {
                 boolean paren = tokens.get(at).kind() == Kind.LPAREN;
                 // A run starts at a plain word no operator or sigil comes before.
                 Node value = runs && conj == null && mod == null && plainWord(peek()) && inRun(tokens, pos + 1) ? run() : clauseValue();
+                if (value instanceof None) {
+                    // The simple parser drops an empty group: it is no clause, required or not.
+                    continue;
+                }
                 // The operator before this clause settles the clause before it.
                 if (!clauses.isEmpty() && conj == Kind.AND) {
                     Clause last = clauses.get(clauses.size() - 1);
@@ -468,7 +735,7 @@ final class InfinoLuceneQuery {
             }
             if (clauses.isEmpty()) {
                 requiredAlone = false;
-                return new All();
+                return new None();
             }
             if (clauses.size() == 1 && clauses.get(0).occur != Occur.MUST_NOT) {
                 Clause only = clauses.get(0);
@@ -517,6 +784,10 @@ final class InfinoLuceneQuery {
                         throw malformed("has an unclosed parenthesis");
                     }
                     take();
+                    if (inner instanceof None) {
+                        emptyGroup = true;
+                        return inner;
+                    }
                     return field == null ? inner : scoped(inner, field);
                 }
                 case LBRACKET -> {
@@ -582,7 +853,7 @@ final class InfinoLuceneQuery {
                 return new Term(field, t.text(), t.quoted(), t.slop(), t.fuzzy(), t.run());
             }
             if (n instanceof Wildcard w) {
-                return new Wildcard(field, w.pattern());
+                return new Wildcard(field, w.pattern(), w.escapes());
             }
             if (n instanceof Regex r) {
                 return new Regex(field, r.pattern());

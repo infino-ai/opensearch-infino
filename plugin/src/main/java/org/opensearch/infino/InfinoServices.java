@@ -156,6 +156,12 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         InfinoServices.threadPool = threadPool;
     }
 
+    /** {@link #bind(ClusterService, ThreadPool)}, and the resolver a bulk's index names go through (null for none). */
+    static void bind(ClusterService clusterService, ThreadPool threadPool, IndexNameExpressionResolver resolver) {
+        bind(clusterService, threadPool);
+        InfinoServices.indexNameExpressionResolver = resolver;
+    }
+
     /** The node's transport, or null before the services are injected. */
     static TransportService transportService() {
         return transportService;
