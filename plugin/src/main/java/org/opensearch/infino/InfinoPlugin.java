@@ -610,6 +610,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                 () -> defaultEnabled
             ),
             new InfinoAttachedMappingActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver),
+            new InfinoSnapshotActionFilter(),
             new InfinoAnalyzerActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, () -> defaultEnabled)
         );
     }
@@ -749,7 +750,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * after {@code millis}: a failure as a warning, a success at debug. The
      * pass runs every interval for every table, mostly finding nothing to
      * do, and the engine does not say whether it changed the table, so a
-     * line per pass at info would fill a node's log.
+     * line per pass at info would fill a node's log. A node another took
+     * the table's writes over from is refused the compaction
+     * ({@link InfinoNative#OPTIMIZE_FENCED}): that is no failure, the
+     * writer compacts the table, so it is logged at debug too.
      */
     static void logOptimized(String table, int rc, long millis) {
         if (rc == InfinoNative.OPTIMIZE_FENCED) {

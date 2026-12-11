@@ -1,0 +1,291 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: swa_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: swa_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: swa_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "message": {"type": "text"}, "level": {"type": "keyword"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: swa_luc
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "disk"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "user-agent string", "level": "info"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x#abc", "level": "warn"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "cache", "level": "info"}
+  - do:
+      bulk:
+        refresh: true
+        index: swa_def
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "disk"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "user-agent string", "level": "info"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x#abc", "level": "warn"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "cache", "level": "info"}
+  - do:
+      bulk:
+        refresh: true
+        index: swa_prx
+        body:
+          - index: { _id: "1" }
+          - {"n": 1, "message": "disk full", "level": "#"}
+          - index: { _id: "2" }
+          - {"n": 2, "message": "disk ok", "level": "disk"}
+          - index: { _id: "3" }
+          - {"n": 3, "message": "user-agent string", "level": "info"}
+          - index: { _id: "4" }
+          - {"n": 4, "message": "x#abc", "level": "warn"}
+          - index: { _id: "5" }
+          - {"n": 5, "message": "cache", "level": "info"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: swa_luc,swa_def,swa_prx
+        ignore_unavailable: true
+
+---
+"wildcards and wordless clauses as on a Lucene twin: under analyze_wildcard a query_string prefix on a text field is split into words, the last a prefix":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"query_string": {"query": "message:user-ag*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"query_string": {"query": "message:user-ag*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"query_string": {"query": "message:user-ag*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: under analyze_wildcard a query_string prefix starting with a character no word holds reads its words":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"query_string": {"query": "message:#ab*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"query_string": {"query": "message:#ab*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"query_string": {"query": "message:#ab*", "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: under analyze_wildcard a simple_query_string prefix on a text field is split into words, the last a prefix":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "user-ag*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "user-ag*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "user-ag*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: under analyze_wildcard a simple_query_string prefix starting with a character no word holds reads its words":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "#ab*", "fields": ["message"], "analyze_wildcard": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: without analyze_wildcard a prefix holding a character no word holds matches nothing on a text field":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"query_string": {"query": "message:user-ag*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"query_string": {"query": "message:user-ag*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"query_string": {"query": "message:user-ag*"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: a required clause with no word beside a lenient number field matches nothing":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: a required clause with no word beside a number the number field reads still matches nothing":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk + 5 + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk + 5 + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk + 5 + %", "fields": ["message", "n"], "default_operator": "and", "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: an optional clause with no word beside a lenient number field adds nothing":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "n"], "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "n"], "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk %", "fields": ["message", "n"], "lenient": true}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: a required clause with no word beside _index matches nothing":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "_index"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "_index"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "_index"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: a required clause with no word over a keyword field kept for its matches needs that value there":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk + %", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"wildcards and wordless clauses as on a Lucene twin: a required clause with no word over a keyword field kept for its matches matches its value there":
+  - do:
+      search:
+        index: swa_luc
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: swa_def
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search:
+        index: swa_prx
+        body: {"query": {"simple_query_string": {"query": "disk + #", "fields": ["message", "level"], "default_operator": "and"}}, "sort": [{"n": "asc"}], "size": 20, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }

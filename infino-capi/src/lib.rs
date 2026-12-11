@@ -74,7 +74,7 @@ use infino::serde_json::{self, json, Map, Value};
 use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IdempotencyToken, IndexSpec,
-    InfinoError, Metric, MutationStats, OptimizeError, OptimizeOptions, SchemaError, SchemaPatch,
+    InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch,
     Supertable, TableSchema, TokenStatus,
 };
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
@@ -4934,14 +4934,15 @@ struct Gate {
     writer: Mutex<Option<WriterSeq>>,
 }
 
-/// The sequence one writer commits a table's writes under: every write
-/// carries the token `Fence { scope, seq }`, `seq` rising with each. The
-/// table records the highest number committed under the scope and refuses
-/// a write below it as [`InfinoError::Fenced`]; one equal to it is taken for
-/// a retry of the write that recorded it and skipped. A writer's numbers
-/// are its epoch in the bits above [`COUNTER_BITS`] and a counter below, so
-/// a node that took the writes over later writes above every number of the
-/// nodes before it, and they are refused from then on.
+/// The sequence one writer commits a table's writes under: a number per
+/// write, rising with each. A writer's numbers are its epoch in the bits
+/// above [`COUNTER_BITS`] and a counter below, and every write carries them
+/// as the token `Fence { scope, epoch, seq }` ([`fence_token`]). The table
+/// records the highest pair committed under the scope and refuses a write
+/// of an earlier epoch as [`InfinoError::Fenced`], whatever its counter; a
+/// counter at or below the one held in the same epoch is taken for a retry
+/// and skipped. So a node that took the writes over, at a later epoch, has
+/// every write of the nodes before it refused from its first commit on.
 struct WriterSeq {
     scope: String,
     /// The number the next append carries; every number below it is this
@@ -4962,6 +4963,20 @@ fn taken_over(scope: &str, held: Option<u64>) -> InfinoError {
 /// The epoch of sequence number `seq` ([`WriterSeq`]).
 fn epoch_of(seq: u64) -> u64 {
     seq >> COUNTER_BITS
+}
+
+/// The fence token of sequence number `n` ([`WriterSeq`]): its epoch, and
+/// its counter as the token's `seq`. The engine holds the pair as this same
+/// number, and refuses a write of an earlier epoch whatever its counter.
+/// `None` for a number whose epoch or counter does not fit, which no
+/// writer of this bridge reaches: [`infino_take_over`] refuses such an
+/// epoch.
+fn fence_token(scope: &str, n: u64) -> Option<IdempotencyToken<'_>> {
+    Some(IdempotencyToken::Fence {
+        scope,
+        epoch: u32::try_from(epoch_of(n)).ok()?,
+        seq: u32::try_from(n & ((1u64 << COUNTER_BITS) - 1)).ok()?,
+    })
 }
 
 /// The first number a writer of `epoch` commits under, given the highest
@@ -5029,10 +5044,7 @@ impl Gate {
         };
         let n = seq.next;
         seq.next += 1;
-        write(Some(IdempotencyToken::Fence {
-            scope: &seq.scope,
-            seq: n,
-        }))
+        write(fence_token(&seq.scope, n))
     }
 
     /// Whether this node still writes `table`: no writer has committed under
@@ -5348,12 +5360,12 @@ fn update_typed(
     token: Option<IdempotencyToken<'_>>,
 ) -> Result<MutationStats, InfinoError> {
     match typed_by {
-        Some(doc) => table.update(
+        Some(doc) => table.update_with_token(
             predicate,
             &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
             token,
         ),
-        None => table.update_rows(predicate, values, token),
+        None => table.update_rows_with_token(predicate, values, token),
     }
 }
 
@@ -6025,7 +6037,7 @@ fn delete_then_append(
     let pred = col(OSID).in_list(run.iter().map(|id| lit(id.clone())).collect(), false);
     let deleted = {
         let _pass = gate.whole();
-        gate.tokened(|t| waiting(|| table.delete(pred.clone(), t)))
+        gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
     }
     .map_err(|e| gate.fenced_or(table, e));
     match deleted {
@@ -6213,7 +6225,9 @@ fn row_id_lit(row: i128) -> Expr {
 
 /// Delete the rows whose row ids are `rows`, in runs whose
 /// [`row_id_cost`] sums to at most `budget`, each under the table's whole
-/// [`Gate`]. Stops at the first delete that fails, with its error.
+/// [`Gate`], under this node's fence token. Stops at the first delete that
+/// fails, with its error: [`InfinoError::Fenced`] when another node has
+/// taken over the table's writes ([`Gate::fenced_or`]).
 fn delete_row_ids(table: &Supertable, gate: &Gate, rows: &[i128], budget: usize) -> Result<(), InfinoError> {
     let mut runs: Vec<&[i128]> = Vec::new();
     let (mut start, mut cost) = (0, 0usize);
@@ -6232,7 +6246,7 @@ fn delete_row_ids(table: &Supertable, gate: &Gate, rows: &[i128], budget: usize)
     for run in runs {
         let pred = col(ROW_ID).in_list(run.iter().map(|r| row_id_lit(*r)).collect(), false);
         let _pass = gate.whole();
-        gate.tokened(|t| waiting(|| table.delete(pred.clone(), t)))
+        gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
             .map_err(|e| gate.fenced_or(table, e))?;
     }
     Ok(())
@@ -7181,7 +7195,7 @@ fn append_prepared(
                             let _pass = gate.whole();
                             landed(
                                 noting_mismatch(
-                                    gate.tokened(|t| waiting(|| table.update(pred.clone(), &replacing, t))),
+                                    gate.tokened(|t| waiting(|| table.update_with_token(pred.clone(), &replacing, t))),
                                     &mut mismatch,
                                 ),
                                 &mut stop,
@@ -7701,7 +7715,7 @@ pub unsafe extern "C" fn infino_delete_osids(
             let pred = col(OSID).in_list(run.iter().map(|s| lit(s.to_string())).collect(), false);
             let deleted = {
                 let _pass = gate.whole();
-                gate.tokened(|t| waiting(|| table.delete(pred.clone(), t)))
+                gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
             };
             if let Err(e) = deleted {
                 note!("[capi] delete_osids: {}", short_reason(&e));
@@ -8383,7 +8397,14 @@ pub unsafe extern "C" fn infino_take_over(
         if let Err(refused) = conn.refuse_write(name) {
             return err_json(&refused);
         }
-        if epoch < 0 || epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
+        // The table keeps a writer's fence for good only once its epoch is
+        // above zero: an epoch-0 entry expires like any idempotency token, and
+        // the table would then take an old writer's commits again. Epoch 0 is
+        // also the plugin's "no writer" (`InfinoFence.NONE`).
+        if epoch <= 0 {
+            return err_json(&format!("epoch {epoch} cannot take the writes over: an epoch starts at 1"));
+        }
+        if epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
             return err_json(&format!("epoch {epoch} does not fit a sequence number"));
         }
         let table = match conn.table(name) {
@@ -8406,8 +8427,8 @@ pub unsafe extern "C" fn infino_take_over(
             *writer = None;
             return engine_err_json(&taken_over(scope, held));
         };
-        let barrier = IdempotencyToken::Fence { scope, seq: first };
-        if let Err(e) = waiting(|| table.commit_staged(&[], Some(barrier))) {
+        let barrier = fence_token(scope, first);
+        if let Err(e) = waiting(|| table.commit_staged(&[], barrier)) {
             *writer = None;
             return engine_err_json(&e);
         }
@@ -8465,12 +8486,14 @@ unsafe fn optimize_with(h: *mut Bridge, name: *const c_char, options: &OptimizeO
             Err(_) => return 0,
         };
         // No token: only the writer compacts, and a merge commits through the
-        // manifest's compare-and-swap like any write. A node another took the
-        // writes over from is still refused, since its table handle keeps the
-        // fence it passed and refuses every commit once a later one exists.
+        // manifest's compare-and-swap like any write, so a late merge loses
+        // nothing. The engine fences only writes that carry a token, so a
+        // node another took the writes over from stops here, before the work.
+        if matches!(conn.gate(name).check(&table), Err(InfinoError::Fenced(_))) {
+            return OPTIMIZE_FENCED;
+        }
         match table.optimize(options) {
             Ok(()) => 0,
-            Err(OptimizeError::Fenced(_)) => OPTIMIZE_FENCED,
             Err(e) => {
                 note!("[capi] optimize {name}: {e}");
                 -2
@@ -9942,6 +9965,30 @@ mod tests {
     fn take_over(h: *mut Bridge, scope: &str, epoch: u64) -> Value {
         let out = take(unsafe { infino_take_over(h, c("logs").as_ptr(), c(scope).as_ptr(), epoch as i64) });
         serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// Epoch 0 takes no writes over: the table keeps a fence for good only
+    /// above epoch 0, and 0 is the plugin's "no writer". The refusal commits
+    /// nothing, so epoch 1 still takes the table over at its first number.
+    #[test]
+    fn epoch_zero_cannot_take_the_writes_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-epoch-zero-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!h.is_null());
+        assert!(ensure(h, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+
+        let refused = take_over(h, scope, 0);
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("epoch 0")), "{refused}");
+        assert_eq!(refused.get("seq"), None, "{refused}");
+        assert_eq!(take_over(h, scope, 1)["seq"], json!(1u64 << COUNTER_BITS));
+        close(h);
     }
 
     /// Whether `h` still writes `logs`, as the bridge answers it.
@@ -13704,7 +13751,6 @@ mod tests {
                 .update_rows(
                     pred,
                     &[json!({"osid": "s1", "level": "info", "rec": {"n": 1}})],
-                    None,
                 )
                 .expect_err("a path beneath a live column")
         };

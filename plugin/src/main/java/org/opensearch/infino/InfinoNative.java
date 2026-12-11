@@ -539,8 +539,9 @@ public final class InfinoNative {
 
         /**
          * {@code message} with the status of the bridge's error object
-         * {@code error}, else {@code fallback}, and its {@code unavailable}
-         * and {@code fenced} marks. A fenced commit is answered 503.
+         * {@code error}, else {@code fallback}, and its {@code unavailable},
+         * {@code over_budget} and {@code fenced} marks. A fenced commit is
+         * answered 503.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
             boolean fenced = Boolean.TRUE.equals(error.get("fenced"));
@@ -559,6 +560,14 @@ public final class InfinoNative {
         }
 
         /**
+         * Whether the engine refused the call for the node's memory budget: a
+         * 429 that wrote nothing, and no sign of the hosted service's rate.
+         */
+        public boolean overBudget() {
+            return overBudget;
+        }
+
+        /**
          * Whether the table refused the call because another node has taken
          * over its writes ({@link InfinoFence}): this node no longer writes
          * the table, and nothing of the call was committed. Not retried
@@ -566,14 +575,6 @@ public final class InfinoNative {
          */
         public boolean fenced() {
             return fenced;
-        }
-
-        /**
-         * Whether the engine refused the call for the node's memory budget: a
-         * 429 that wrote nothing, and no sign of the hosted service's rate.
-         */
-        public boolean overBudget() {
-            return overBudget;
         }
 
         /**
@@ -2309,8 +2310,9 @@ public final class InfinoNative {
      * Why a delete of {@code ids} ids from {@code table} failed with the code
      * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
      * again when the hosted service turned it away or did not answer, a 429
-     * when the engine had no room for it in the node's memory budget, else
-     * an internal error.
+     * when the engine had no room for it in the node's memory budget, a 503
+     * when another node has taken over the table's writes, else an internal
+     * error.
      */
     public static RuntimeException deleteFailed(String table, int ids, int rc) {
         String what = "[infino] delete of " + ids + " ids from " + table;
