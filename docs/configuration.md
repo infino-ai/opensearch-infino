@@ -56,9 +56,9 @@ A table backs one live index. If two indices name the same table (explicitly, or
 | `infino.engine.batch.docs` | `50000` | Default mode: the most documents a shard's batch holds before it commits on its own, between refreshes. |
 | `infino.engine.batch.bytes` | 64 MiB | Default mode: the most source bytes a shard's batch holds before it commits on its own. |
 | `infino.engine.copies.wait.ms` | `60000` | Default mode: how long a refresh, flush or hand-off waits for the shard's copies to hold the operations it covers. |
-| `infino.batch.docs` | `50000` | Proxy mode: the most documents one write batch holds. |
-| `infino.batch.bytes` | 64 MiB | Proxy mode: the most bytes one write batch holds. |
-| `infino.batch.concurrency` | half the `write` pool | Proxy mode: the most appends to one table that run at once. Appends that name the same document id never run at once. |
+| `infino.batch.docs` | `1000000` | Proxy mode: the most documents a table's write batch holds while its appends run. Past it, bulks to the table get 429 until an append takes the batch. |
+| `infino.batch.bytes` | an eighth of the heap | Proxy mode: the most source bytes every table's write batch holds together while appends run. Past it, bulks to a table with an append running get 429. |
+| `infino.batch.concurrency` | half the `infino_append` pool, at most 2 on the node's own storage | Proxy mode: the most appends to one table that run at once. Unset, it follows the account: setting or forgetting one applies to the next append. Two let one batch build while the other publishes; more split the bulks into smaller commits, which load slower. Appends that name the same document id never run at once. |
 | `infino.nested.candidates.max` | `10000` | The most documents a `nested` query may leave to check entry by entry; past it the query is refused. |
 
 ## Engine settings (`/etc/infino/config.yaml`)
