@@ -1,0 +1,120 @@
+# A bulk that names a new proxy index by date math (<nb-probe-{now/d}>)
+# writes to the index the name resolves to, from its table, as a bulk that
+# names it plainly does. Before, the name was looked up as it came, no proxy
+# index had it, and the stock bulk wrote the index's shard, which proxy mode
+# never reads: the bulk was acknowledged and no document was ever found.
+# A stock index named the same way is the twin each count is checked against.
+# The pipeline case names its pipeline on the request: stock looks up an
+# index's default pipeline by the name as it came, before date math, so a
+# template's default pipeline does not run for such a name, in stock or here.
+setup:
+  - do:
+      indices.put_index_template:
+        name: nb-probe-template
+        body:
+          index_patterns: [ "nb-probe-*" ]
+          priority: 200
+          template:
+            settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      ingest.put_pipeline:
+        id: nb-pipe-tag
+        body:
+          processors:
+            - set: { field: tagged, value: by-pipeline }
+  - do:
+      indices.put_index_template:
+        name: nb-stock-template
+        body:
+          index_patterns: [ "nb-stock-*" ]
+          priority: 200
+          template:
+            settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: nb-probe-*,nb-stock-*
+        ignore_unavailable: true
+  - do:
+      indices.delete_index_template:
+        name: nb-probe-template
+        ignore: 404
+  - do:
+      indices.delete_index_template:
+        name: nb-stock-template
+        ignore: 404
+  - do:
+      ingest.delete_pipeline:
+        id: nb-pipe-tag
+        ignore: 404
+
+---
+"A first bulk to a new proxy index named by date math is found":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: "<nb-probe-{now/d}>", _id: "1" } }
+          - { msg: "first doc", n: 1 }
+          - { index: { _index: "<nb-probe-{now/d}>", _id: "2" } }
+          - { msg: "second doc", n: 2 }
+          - { index: { _index: "<nb-stock-{now/d}>", _id: "1" } }
+          - { msg: "first doc", n: 1 }
+          - { index: { _index: "<nb-stock-{now/d}>", _id: "2" } }
+          - { msg: "second doc", n: 2 }
+  - match: { errors: false }
+
+  - do:
+      count:
+        index: nb-stock-*
+  - match: { count: 2 }
+
+  - do:
+      count:
+        index: nb-probe-*
+  - match: { count: 2 }
+
+  - do:
+      indices.stats:
+        index: nb-probe-*
+        metric: indexing
+  - match: { _all.primaries.indexing.index_total: 0 }
+
+---
+"A first bulk by date math to a new proxy index runs the pipeline it names and is found":
+  - do:
+      bulk:
+        refresh: true
+        pipeline: nb-pipe-tag
+        body:
+          - { index: { _index: "<nb-probe-{now/d}>", _id: "1" } }
+          - { msg: "first doc", n: 1 }
+          - { index: { _index: "<nb-probe-{now/d}>", _id: "2" } }
+          - { msg: "second doc", n: 2 }
+          - { index: { _index: "<nb-stock-{now/d}>", _id: "1" } }
+          - { msg: "first doc", n: 1 }
+          - { index: { _index: "<nb-stock-{now/d}>", _id: "2" } }
+          - { msg: "second doc", n: 2 }
+  - match: { errors: false }
+
+  - do:
+      search:
+        index: nb-stock-*
+        body:
+          query: { match: { tagged: by-pipeline } }
+  - match: { hits.total.value: 2 }
+
+  - do:
+      search:
+        index: nb-probe-*
+        body:
+          query: { match: { tagged: by-pipeline } }
+  - match: { hits.total.value: 2 }
+
+  - do:
+      indices.stats:
+        index: nb-probe-*
+        metric: indexing
+  - match: { _all.primaries.indexing.index_total: 0 }
