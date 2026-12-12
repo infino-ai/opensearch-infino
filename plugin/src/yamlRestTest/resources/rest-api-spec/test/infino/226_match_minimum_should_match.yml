@@ -521,7 +521,7 @@
 ---
 "A minimum_should_match the plugin cannot count as stock does is refused, not read as OR":
   # café is one word to the standard analyzer, which the table may split otherwise. A count per field across
-  # several text fields, a pattern-analyzed field and an analyzer other than standard are refused too.
+  # several text fields, a field analyzed otherwise (pattern, english) and an analyzer other than standard are refused too.
   - do:
       indices.create:
         index: msm_defr
@@ -532,6 +532,7 @@
               body: { type: text }
               title: { type: text }
               p: { type: text, analyzer: pat }
+              en: { type: text, analyzer: english }
               k: { type: keyword }
   - do:
       index:
@@ -566,6 +567,13 @@
         index: msm_defr
         body:
           query: { match: { body: { query: "solar wind storage", analyzer: whitespace, minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_defr
+        body:
+          query: { match: { en: { query: "the solar wind", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
   - do:
       indices.create:
@@ -577,6 +585,7 @@
               body: { type: text }
               title: { type: text }
               p: { type: text, analyzer: pat }
+              en: { type: text, analyzer: english }
               k: { type: keyword }
   - do:
       index:
@@ -611,6 +620,13 @@
         index: msm_prxr
         body:
           query: { match: { body: { query: "solar wind storage", analyzer: whitespace, minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_prxr
+        body:
+          query: { match: { en: { query: "the solar wind", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
 ---
 "A keyword field beside the text fields matches the whole value, which minimum_should_match leaves alone, as a Lucene twin does":

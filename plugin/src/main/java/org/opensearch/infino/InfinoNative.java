@@ -1271,7 +1271,8 @@ public final class InfinoNative {
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
      * each typed field reads a value the fields option takes from the source
-     * ({@link InfinoSourceRule}), by its path.
+     * ({@link InfinoSourceRule}), by its path. {@code textFields} are each
+     * text field's mapping by its path, which names its analyzers.
      */
     record Mapping(
         Set<String> paths,
@@ -1290,6 +1291,7 @@ public final class InfinoNative {
         Map<String, String> types,
         Set<String> noValueGap,
         Map<String, InfinoSourceRule> sourceRules,
+        Map<String, Map<String, Object>> textFields,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1327,6 +1329,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new HashSet<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1363,6 +1366,9 @@ public final class InfinoNative {
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
                     sourceRules.put(path, InfinoSourceRule.of(field));
+                }
+                if (InfinoPatternAnalyzer.text(field.get(TYPE))) {
+                    textFields.put(path, (Map<String, Object>) field);
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
@@ -1649,6 +1655,18 @@ public final class InfinoNative {
     static boolean noValueGap(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping != null && mapping.noValueGap().contains(field);
+    }
+
+    /**
+     * The index, search and quoted-search analyzers of text field
+     * {@code field} of {@code table} under the index's {@code settings}
+     * ({@link InfinoPatternAnalyzer#analyzers}); empty when the mapping
+     * declares no such text field.
+     */
+    static String[] analyzers(String table, String field, Settings settings) {
+        Mapping mapping = MAPPINGS.get(table);
+        Map<String, Object> declared = mapping == null ? null : mapping.textFields().get(field);
+        return declared == null ? new String[0] : InfinoPatternAnalyzer.analyzers(declared, settings);
     }
 
     /**

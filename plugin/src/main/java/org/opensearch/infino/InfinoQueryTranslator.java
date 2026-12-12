@@ -2880,6 +2880,16 @@ final class InfinoQueryTranslator {
         if (required <= 1) {
             return null;
         }
+        for (String f : text) {
+            // The table indexes and searches the field with the standard analyzer; stock counts the words the
+            // field's index analyzer kept and its search analyzer reads, unless the query names its own.
+            String[] reads = InfinoNative.analyzers(table, fieldOf(column(f).name()), indexSettings());
+            for (int i = 0; i < Math.min(2, reads.length) && (i == 0 || analyzer == null); i++) {
+                if (!STANDARD_ANALYZER.equals(reads[i])) {
+                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's analyzer [" + reads[i] + "] may keep other words than the table counts");
+                }
+            }
+        }
         if (required == words.size()) {
             return EVERY_WORD;
         }

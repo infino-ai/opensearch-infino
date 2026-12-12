@@ -2048,6 +2048,42 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
     }
 
+    public void testMinimumShouldMatchIsRefusedOnAFieldAnalyzedOtherwise() {
+        // Stock counts the words a field's own analyzers keep, where the table counts the standard analyzer's.
+        String table = "os_msm_analyzed_0";
+        InfinoNative.keepMapping(
+            table,
+            "{\"properties\":{\"message\":{\"type\":\"text\"},\"en\":{\"type\":\"text\",\"analyzer\":\"english\"},"
+                + "\"s\":{\"type\":\"text\",\"search_analyzer\":\"stop\"}}}",
+            true
+        );
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("osid", new Column("osid", "str", false, false));
+        for (String f : List.of("message", "en", "s")) {
+            cols.put(f, new Column(f, "str", true, false));
+        }
+        java.util.function.Function<org.opensearch.index.query.QueryBuilder, String> where = qb -> InfinoQueryTranslator.translate(
+            qb,
+            cols,
+            table,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        ).where();
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2"),
+            QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2").analyzer("standard"),
+            QueryBuilders.matchQuery("s", "the solar wind").minimumShouldMatch("2"),
+            QueryBuilders.multiMatchQuery("the solar wind", "message", "en").minimumShouldMatch("2")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> where.apply(qb));
+            assertTrue(e.getMessage(), e.getMessage().contains("minimum_should_match [2]") && e.getMessage().contains("the field's analyzer"));
+        }
+        // A query naming the standard analyzer reads the words the field indexed; a count that asks for one word counts nothing.
+        where.apply(QueryBuilders.matchQuery("s", "the solar wind").minimumShouldMatch("2").analyzer("standard"));
+        where.apply(QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("1"));
+        where.apply(QueryBuilders.matchQuery("message", "the solar wind").minimumShouldMatch("2"));
+    }
+
     public void testBoolMinimumShouldMatchCountsTextFromTheTokenIndex() {
         BoolQueryBuilder b = QueryBuilders.boolQuery()
             .should(QueryBuilders.matchQuery("message", "alpha"))
