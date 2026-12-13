@@ -107,7 +107,7 @@ if ! docker image inspect "$built_image" >/dev/null 2>&1; then
     rm -rf /opt/arkime/lua && cp -r capture/plugins/lua/samples /opt/arkime/lua
     ldd capture/capture | grep 'not found' && exit 1 || true
   " > "$RESULTS/arkime-build.log" 2>&1 || { log "FAIL: Arkime build, see arkime-build.log"; tail -30 "$RESULTS/arkime-build.log"; exit 2; }
-  docker commit -q arkime-build "$built_image" >/dev/null
+  docker commit arkime-build "$built_image" >/dev/null
   docker rm arkime-build >/dev/null
 fi
 arkime_run=(docker run --rm --network host "${mounts[@]}" -v "$RESULTS/tmp:/tmp" "$built_image")
