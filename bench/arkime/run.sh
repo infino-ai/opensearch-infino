@@ -89,22 +89,28 @@ fi
 git -C "$WORK/arkime" fetch -q origin "$ARKIME_REF"
 git -C "$WORK/arkime" checkout -q --detach FETCH_HEAD
 
-arkime_run=(docker run --rm --network host
-  -v "$WORK/arkime:/arkime" -v "$WORK/opt-arkime:/opt/arkime" -v "$RESULTS/tmp:/tmp"
-  -w /arkime "$ARKIME_IMAGE")
+# The build installs packages into its container (pcre, a newer OpenSSL), and
+# the binaries need them, so the tests run in an image of that container, as
+# Arkime's CI runs both in one job.
+built_image=arkime-built:${ARKIME_REF:0:12}
+mounts=(-v "$WORK/arkime:/arkime" -v "$WORK/opt-arkime:/opt/arkime" -w /arkime)
 
-if [ "$(cat "$WORK/opt-arkime/.built-ref" 2>/dev/null)" != "$ARKIME_REF" ]; then
+if ! docker image inspect "$built_image" >/dev/null 2>&1; then
   log "building Arkime"
-  "${arkime_run[@]}" bash -c "
+  docker rm -f arkime-build >/dev/null 2>&1 || true
+  docker run --name arkime-build --network host "${mounts[@]}" "$ARKIME_IMAGE" bash -c "
     set -e
     git config --global --add safe.directory /arkime
     ./easybutton-build.sh $ARKIME_BUILDOPT
     export PATH=/opt/arkime/bin:\$PATH
     INSTALL_BUNDLE=bundle make install
     rm -rf /opt/arkime/lua && cp -r capture/plugins/lua/samples /opt/arkime/lua
+    ldd capture/capture | grep 'not found' && exit 1 || true
   " > "$RESULTS/arkime-build.log" 2>&1 || { log "FAIL: Arkime build, see arkime-build.log"; tail -30 "$RESULTS/arkime-build.log"; exit 2; }
-  echo "$ARKIME_REF" > "$WORK/opt-arkime/.built-ref"
+  docker commit -q arkime-build "$built_image" >/dev/null
+  docker rm arkime-build >/dev/null
 fi
+arkime_run=(docker run --rm --network host "${mounts[@]}" -v "$RESULTS/tmp:/tmp" "$built_image")
 
 # --- The suite ---------------------------------------------------------------
 log "running Arkime's viewer tests"
