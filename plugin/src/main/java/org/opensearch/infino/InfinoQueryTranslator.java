@@ -284,7 +284,9 @@ final class InfinoQueryTranslator {
      * by the query's tie_breaker: {@code best} (0) takes the greater,
      * otherwise (1) the sum, each value field that matches adding its own.
      * TODO(engine): one multi-column search with per-column scoring
-     * (infino-ai/infino#1540), see {@link #liveTargets}.
+     * (infino-ai/infino#1540), see {@link #liveTargets}. The reread when a
+     * value's band is empty beside a text ranking is tracked in
+     * https://github.com/infino-ai/opensearch-infino/issues/377.
      */
     record ValueRanking(TextClause text, List<String> values, List<Column> columns, String match, boolean best) {
         /**
@@ -2959,28 +2961,20 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * How many of {@code n} should clauses must match: the request's
-     * minimum_should_match read as OpenSearch reads it ({@code N}, {@code -N},
-     * {@code P%}, {@code -P%}; a combination such as {@code 3<90%} is taken
-     * as one), else one when nothing else filters, else none.
+     * How many of {@code n} should clauses must match, as stock resolves a
+     * bool's minimum_should_match ({@code N}, {@code -N}, {@code P%},
+     * {@code -P%}, or a combination such as {@code 3<90%}). With no must or
+     * filter clause at least one must match whatever it resolves to, since a
+     * Lucene boolean query with no required clause matches only where some
+     * should clause does; otherwise none is needed unless it asks for some.
+     * More than {@code n} matches nothing.
      */
     private static int minimumShouldMatch(String msm, int n, boolean nothingRequired) {
         if (msm == null || msm.isEmpty()) {
             return nothingRequired ? 1 : 0;
         }
-        String s = msm.trim();
-        try {
-            if (s.endsWith("%")) {
-                int percent = Integer.parseInt(s.substring(0, s.length() - 1));
-                int magnitude = percent < 0 ? -percent : percent;
-                int share = magnitude * n / 100;
-                return Math.max(0, percent < 0 ? n - share : share);
-            }
-            int count = Integer.parseInt(s);
-            return Math.max(0, count < 0 ? n + count : count);
-        } catch (NumberFormatException e) {
-            return 1;
-        }
+        int count = countedShouldMatch(n, msm);
+        return nothingRequired ? Math.max(1, count) : count;
     }
 
     // ---- nested ----
@@ -3259,7 +3253,7 @@ final class InfinoQueryTranslator {
                 prohibited.add(entryScore(c, path, scope));
             }
             boolean nothingRequired = scored.isEmpty() && filters.isEmpty();
-            int atLeast = optional.isEmpty() ? 0 : Math.min(minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired), optional.size());
+            int atLeast = optional.isEmpty() ? 0 : minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired);
             float boost = b.boost();
             return e -> {
                 double sum = 0;
@@ -3938,7 +3932,7 @@ final class InfinoQueryTranslator {
 
     /** The ids of the rows {@code predicate} keeps: from the token index for one text lookup, else from a scan it filters. */
     private String idsOf(String predicate) {
-        java.util.regex.Matcher m = TEXT_MATCH_CALL.matcher(predicate);
+        Matcher m = TEXT_MATCH_CALL.matcher(predicate);
         if (!m.matches()) {
             return "SELECT " + OSID + " FROM " + quoteIdent(table) + " WHERE " + predicate;
         }

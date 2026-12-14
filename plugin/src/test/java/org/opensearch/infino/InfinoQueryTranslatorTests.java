@@ -8,6 +8,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
 import org.opensearch.index.query.Operator;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
@@ -24,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /** The SQL a query-DSL tree translates to, over a log table's columns. */
@@ -48,7 +50,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(where, where.contains(" AND ") && !where.contains("count(*)") && !where.contains("CASE"));
     }
 
-    private static Translation translate(org.opensearch.index.query.QueryBuilder qb) {
+    private static Translation translate(QueryBuilder qb) {
         return InfinoQueryTranslator.translate(qb, columns(), TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
     }
 
@@ -162,19 +164,19 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     public void testAFieldPatternSearchesTheTextFieldsItMatches() {
         // A pattern names the text fields it matches, as the fields themselves would.
-        List<org.opensearch.index.query.QueryBuilder[]> same = List.of(
-            new org.opensearch.index.query.QueryBuilder[] { QueryBuilders.multiMatchQuery("disk", "ti*"), QueryBuilders.multiMatchQuery("disk", "title") },
-            new org.opensearch.index.query.QueryBuilder[] {
+        List<QueryBuilder[]> same = List.of(
+            new QueryBuilder[] { QueryBuilders.multiMatchQuery("disk", "ti*"), QueryBuilders.multiMatchQuery("disk", "title") },
+            new QueryBuilder[] {
                 QueryBuilders.multiMatchQuery("disk", "mess*", "title"),
                 QueryBuilders.multiMatchQuery("disk", "message", "title") },
-            new org.opensearch.index.query.QueryBuilder[] {
+            new QueryBuilder[] {
                 QueryBuilders.queryStringQuery("disk").field("ti*"),
                 QueryBuilders.queryStringQuery("disk").field("title") },
-            new org.opensearch.index.query.QueryBuilder[] {
+            new QueryBuilder[] {
                 QueryBuilders.simpleQueryStringQuery("disk").field("mess*"),
                 QueryBuilders.simpleQueryStringQuery("disk").field("message") }
         );
-        for (org.opensearch.index.query.QueryBuilder[] pair : same) {
+        for (QueryBuilder[] pair : same) {
             Translation pattern = translateWithTitle(pair[0]);
             Translation named = translateWithTitle(pair[1]);
             assertEquals(pair[0].toString(), named.where(), pattern.where());
@@ -1066,7 +1068,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /** The unsorted statement for {@code qb} over {@code cols}, sorted on a field no row holds. */
-    private static String unsortedHits(org.opensearch.index.query.QueryBuilder qb, Map<String, Column> cols) {
+    private static String unsortedHits(QueryBuilder qb, Map<String, Column> cols) {
         InfinoSearch.Plan plan = new InfinoSearch.Plan(
             TABLE,
             cols,
@@ -1140,7 +1142,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // negation, a pattern, a null check, a list, a disjunction, date math,
         // ids) is evaluated by the engine before it ranks, so each asks for the
         // page; InfinoRankedFilterIT checks the engine does so.
-        java.util.List<org.opensearch.index.query.QueryBuilder> filters = java.util.List.of(
+        java.util.List<QueryBuilder> filters = java.util.List.of(
             QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("level", "info")),
             QueryBuilders.regexpQuery("level", "err.*"),
             QueryBuilders.wildcardQuery("level", "e*r"),
@@ -1150,7 +1152,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.rangeQuery("@timestamp").gte("now-1d"),
             QueryBuilders.idsQuery().addIds("a", "b")
         );
-        for (org.opensearch.index.query.QueryBuilder filter : filters) {
+        for (QueryBuilder filter : filters) {
             Translation t = translate(QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).filter(filter));
             assertFalse(filter.toString(), InfinoQueryTranslator.joinsAfterRanking(t.where()));
             assertTrue(filter.toString(), hits(t, null, 10).contains("bm25_search('os_logs_0', 'message', 'disk', 10, 'or')"));
@@ -1504,7 +1506,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testQueriesWeighingZeroScoreZero() {
         Map<String, Column> cols = columns();
         cols.put("title", new Column("title", "str", true, false));
-        for (org.opensearch.index.query.QueryBuilder zero : List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder zero : List.<QueryBuilder>of(
             QueryBuilders.multiMatchQuery("disk error", "title", "message").boost(0f),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.MOST_FIELDS).boost(0f),
             QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("message", 0f),
@@ -1586,7 +1588,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testMultiMatchWhoseEveryColumnWeighsZeroScoresZero() {
         Map<String, Column> cols = columns();
         cols.put("title", new Column("title", "str", true, false));
-        for (org.opensearch.index.query.QueryBuilder zero : List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder zero : List.<QueryBuilder>of(
             QueryBuilders.multiMatchQuery("disk error").field("*", 0f).field("message"),
             QueryBuilders.multiMatchQuery("disk error").field("title", 0f).field("nosuch")
         )) {
@@ -1616,7 +1618,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(new InfinoQueryTranslator.TextClause("message", "disk", "or"), beside.ranked());
         assertTrue(beside.scoring().bonuses().isEmpty());
         assertFalse(beside.scoring().reorders());
-        for (org.opensearch.index.query.QueryBuilder alone : List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder alone : List.<QueryBuilder>of(
             QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("title", "error").boost(0f)),
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")).should(QueryBuilders.termsQuery("level", "error").boost(0f))
         )) {
@@ -1638,7 +1640,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         MultiMatchQueryBuilder cross = QueryBuilders.multiMatchQuery("red", "title", "message").type(MultiMatchQueryBuilder.Type.CROSS_FIELDS);
         String crossRefused = "[infino] multi_match of type [cross_fields] on [message, title] is not served: "
             + "the table matches and scores each text field apart, not as one field";
-        for (org.opensearch.index.query.QueryBuilder q : List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder q : List.<QueryBuilder>of(
             cross,
             QueryBuilders.boolQuery().must(cross),
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")).must(cross)
@@ -1661,7 +1663,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         assertEquals(crossRefused, andRefused.getMessage());
         // A pattern names every text column it matches: over title and message, cross_fields under operator and keeps other rows.
-        org.opensearch.index.query.QueryBuilder crossPattern = QueryBuilders.boolQuery()
+        QueryBuilder crossPattern = QueryBuilders.boolQuery()
             .filter(QueryBuilders.multiMatchQuery("red", "title", "mess*").type(MultiMatchQueryBuilder.Type.CROSS_FIELDS).operator(Operator.AND));
         IllegalArgumentException patternRefused = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.translate(crossPattern, cols, TABLE, NOW));
         assertTrue(patternRefused.getMessage(), patternRefused.getMessage().startsWith("[infino] multi_match of type [cross_fields] on [message, title] is not served"));
@@ -1680,7 +1682,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // Beside another clause that scores, in either order, it is not the one ranking the hits: they are unranked, as
         // beside any clause the table cannot score, and served. So in should, and beside a ranked text clause.
         MultiMatchQueryBuilder other = QueryBuilders.multiMatchQuery("blue", "title", "message");
-        for (org.opensearch.index.query.QueryBuilder q : List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder q : List.<QueryBuilder>of(
             QueryBuilders.boolQuery().should(cross),
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")).should(cross),
             QueryBuilders.boolQuery().must(cross).must(other),
@@ -1791,7 +1793,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
     }
 
-    private static Translation translateWithTitle(org.opensearch.index.query.QueryBuilder qb) {
+    private static Translation translateWithTitle(QueryBuilder qb) {
         Map<String, Column> cols = columns();
         cols.put("title", new Column("title", "str", true, false));
         return InfinoQueryTranslator.translate(qb, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
@@ -2021,6 +2023,49 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
+    public void testBoolMinimumShouldMatchAsStockResolvesIt() {
+        // No must or filter clause: one should clause must match even when
+        // minimum_should_match resolves to none, as a Lucene boolean query
+        // with no required clause matches only where a should clause does.
+        for (String none : new String[] { "0", "-0", "50%", "-100%" }) {
+            BoolQueryBuilder b = QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("level", "error"))
+                .mustNot(QueryBuilders.termQuery("status", 500))
+                .minimumShouldMatch(none);
+            assertEquals(none, "((\"level\" = 'error') AND NOT COALESCE((\"status\" = 500), FALSE))", translate(b).where());
+        }
+        // More should clauses asked for than there are: nothing matches, beside a must too.
+        BoolQueryBuilder over = QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch(2);
+        assertEquals("(1=0)", translate(over).where());
+        over.must(QueryBuilders.termQuery("status", 500));
+        assertEquals("(\"status\" = 500 AND 1=0)", translate(over).where());
+        // A combination is read as stock reads it: below three clauses all are needed, from three on 90%.
+        BoolQueryBuilder combo = QueryBuilders.boolQuery()
+            .should(QueryBuilders.termQuery("level", "error"))
+            .should(QueryBuilders.termQuery("status", 500))
+            .minimumShouldMatch("2<90%");
+        assertEquals("((\"level\" = 'error' AND \"status\" = 500))", translate(combo).where());
+        // A malformed form fails the query, as stock fails to build it.
+        expectThrows(
+            QueryShardException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch("two"))
+        );
+    }
+
+    public void testBoolMinimumShouldMatchCountsValueClausesFromTheTable() {
+        // A text clause's ids come from the token index, a keyword clause's from the table; one id counts once per clause.
+        BoolQueryBuilder mixed = QueryBuilders.boolQuery()
+            .should(QueryBuilders.matchQuery("message", "alpha"))
+            .should(QueryBuilders.termQuery("level", "error"))
+            .should(QueryBuilders.termQuery("status", 500))
+            .minimumShouldMatch(2);
+        String where = translate(mixed).where();
+        assertTrue(where, where.contains("SELECT osid FROM \"os_logs_0\" WHERE \"level\" = 'error'"));
+        assertTrue(where, where.contains("SELECT osid FROM \"os_logs_0\" WHERE \"status\" = 500"));
+        assertTrue(where, where.contains("UNION ALL"));
+        assertTrue(where, where.contains("HAVING count(*) >= 2)"));
+    }
+
     public void testMatchMinimumShouldMatchCountsFromTheTokenIndex() {
         // Each word's ids come from the token index and are counted per row: a text match inside a CASE would read
         // and split every row's text, which on a large table takes seconds and the node's memory.
@@ -2065,14 +2110,14 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         for (String f : List.of("message", "en", "stopf", "s")) {
             cols.put(f, new Column(f, "str", true, false));
         }
-        java.util.function.Function<org.opensearch.index.query.QueryBuilder, String> where = qb -> InfinoQueryTranslator.translate(
+        Function<QueryBuilder, String> where = qb -> InfinoQueryTranslator.translate(
             qb,
             cols,
             table,
             NOW,
             InfinoQueryTranslatorTests::aRowMatches
         ).where();
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2"),
             QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2").analyzer("standard"),
             QueryBuilders.matchQuery("stopf", "the solar wind").minimumShouldMatch("2"),
@@ -2570,7 +2615,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testKeywordFieldsNoRowMatchesLeaveTheTextToRank() {
         List<String> reads = new java.util.ArrayList<>();
-        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
+        Function<String, List<Map<String, Object>>> none = sql -> {
             reads.add(sql);
             return List.of();
         };
@@ -2646,7 +2691,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testAKeywordMatchRanksBesideTheText() {
         InfinoQueryTranslator.TextClause disk = new InfinoQueryTranslator.TextClause("message", "disk", "or");
         String bonus = "CASE WHEN (\"level\" = 'disk' OR \"host.name\" = 'disk') THEN 1.0 ELSE 0.0 END";
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.queryStringQuery("disk"),
             QueryBuilders.multiMatchQuery("disk"),
             QueryBuilders.multiMatchQuery("disk").type(MultiMatchQueryBuilder.Type.BEST_FIELDS).lenient(true),
@@ -2688,7 +2733,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String summed = InfinoSearch.scoredStatement(unsortedPlan(mostTranslation, columns()), "osid", mostTranslation.where(), 10, false);
         assertTrue(summed, summed.contains("infino_bm25 + infino_bonus AS score"));
         // No row has the value: a query string drops the keyword fields, ranked by the text alone.
-        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> List.of();
+        Function<String, List<Map<String, Object>>> none = sql -> List.of();
         Translation alone = InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("disk"), columns(), TABLE, NOW, none);
         assertEquals(disk, alone.ranked());
         assertEquals(InfinoQueryTranslator.Scoring.NONE, alone.scoring());
@@ -2715,7 +2760,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testTheKeywordReadIsMadeWhereItMatters() {
         List<String> reads = new java.util.ArrayList<>();
-        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
+        Function<String, List<Map<String, Object>>> none = sql -> {
             reads.add(sql);
             return List.of();
         };
@@ -2869,13 +2914,13 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         InfinoPlugin.tables().observe(org.opensearch.cluster.metadata.Metadata.builder().put(md, false).build());
         try {
             String levelOrMessage = "(\"level\" = 'disk' OR text_match(\"message\", 'disk', 'or'))";
-            for (org.opensearch.index.query.QueryBuilder qb : List.of(QueryBuilders.multiMatchQuery("disk"), QueryBuilders.queryStringQuery("disk"))) {
+            for (QueryBuilder qb : List.of(QueryBuilders.multiMatchQuery("disk"), QueryBuilders.queryStringQuery("disk"))) {
                 Translation t = InfinoQueryTranslator.translate(qb, columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches);
                 assertEquals(qb.toString(), levelOrMessage, t.where());
                 assertTrue(qb.toString(), t.scoring().unrankable());
             }
             // Over the text fields alone (no keyword value matches) the boost still leaves it unranked.
-            java.util.function.Function<String, List<Map<String, Object>>> none = sql -> List.of();
+            Function<String, List<Map<String, Object>>> none = sql -> List.of();
             Map<String, Column> cols = columns();
             cols.put("title", new Column("title", "str", true, false));
             assertTrue(
@@ -2900,7 +2945,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String utc = "(\"@timestamp\" >= '2026-10-25T00:00:00Z' AND \"@timestamp\" <= '2026-10-25T23:59:59.999Z')";
         assertEquals(utc, translate(QueryBuilders.queryStringQuery("2026-10-25").defaultField("@timestamp")).where());
         assertEquals(utc, translate(QueryBuilders.queryStringQuery("\"2026-10-25\"").defaultField("@timestamp").timeZone("+05:30")).where());
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.queryStringQuery("2026-10-25").timeZone("+05:30"),
             QueryBuilders.queryStringQuery("2026-10-25").field("@timestamp").field("level").timeZone("+05:30"),
             QueryBuilders.queryStringQuery("2026-10-25").defaultField("@time*").timeZone("+05:30")
@@ -2923,7 +2968,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         cols.put("message", new Column("message", "str", true, false));
         cols.put("addr", new Column("addr", "str", false, false).typed(new InfinoNative.FieldType("ip", 0)));
         List<String> reads = new java.util.ArrayList<>();
-        java.util.function.Function<String, List<Map<String, Object>>> recorded = sql -> {
+        Function<String, List<Map<String, Object>>> recorded = sql -> {
             reads.add(sql);
             return List.of();
         };
@@ -3164,7 +3209,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /** {@code qb} translated over a table where no row matches what a query string's keyword clauses ask for. */
-    private static Translation noRowMatches(org.opensearch.index.query.QueryBuilder qb) {
+    private static Translation noRowMatches(QueryBuilder qb) {
         return InfinoQueryTranslator.translate(qb, columns(), TABLE, NOW, sql -> List.of());
     }
 
@@ -3210,7 +3255,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String ab = "regexp_like(\"message\", '\\bab[^\\s]*', 'i')";
         assertEquals(ab, translate(QueryBuilders.queryStringQuery("message:#ab*").analyzeWildcard(true)).where());
         assertEquals(ab, translate(simple("#ab*").analyzeWildcard(true)).where());
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.queryStringQuery("message:user-ag*").analyzeWildcard(true),
             simple("user-ag*").analyzeWildcard(true)
         )) {
@@ -3258,7 +3303,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         return QueryBuilders.simpleQueryStringQuery(q).field("message");
     }
 
-    private static void assertSameTranslation(org.opensearch.index.query.QueryBuilder expected, org.opensearch.index.query.QueryBuilder actual) {
+    private static void assertSameTranslation(QueryBuilder expected, QueryBuilder actual) {
         assertEquals(actual.toString(), String.valueOf(translate(expected)), String.valueOf(translate(actual)));
     }
 
@@ -3308,7 +3353,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         return cols;
     }
 
-    private static String patternWhere(String table, org.opensearch.index.query.QueryBuilder qb) {
+    private static String patternWhere(String table, QueryBuilder qb) {
         return InfinoQueryTranslator.translate(qb, patternTable(table), table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
     }
 
@@ -3320,7 +3365,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testAPrefixOnAPatternFieldFoldsNoCaseOfItsOwn() {
         String table = "os_pattern_fold_0";
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.prefixQuery("p", "s"),
             QueryBuilders.prefixQuery("p", "S").caseInsensitive(true),
             QueryBuilders.wildcardQuery("p", "s*p"),
@@ -3339,7 +3384,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testAQueryStringWithAnAnalyzerOfItsOwnOnAPatternFieldIsRefused() {
         String table = "os_pattern_qs_0";
-        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+        for (QueryBuilder qb : List.of(
             QueryBuilders.queryStringQuery("p:www.google.com").analyzer("standard"),
             QueryBuilders.queryStringQuery("p:\"www.google.com\"").quoteAnalyzer("standard"),
             QueryBuilders.queryStringQuery("www.google.com").defaultField("p").analyzer("standard"),
@@ -3455,7 +3500,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * empty bool scores.
      */
     public void testABoolOfFilterAndMustNotClausesScoresZero() {
-        for (org.opensearch.index.query.QueryBuilder zero : java.util.List.of(
+        for (QueryBuilder zero : java.util.List.of(
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")),
             QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("level", "error")),
             QueryBuilders.boolQuery().filter(QueryBuilders.matchQuery("message", "disk")).mustNot(QueryBuilders.termQuery("level", "info")),
@@ -3471,7 +3516,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertSame(zero.toString(), InfinoQueryTranslator.Scoring.ZERO, t.unscored().scoring());
             assertTrue(zero.toString(), t.ascending().scoring().zero());
         }
-        for (org.opensearch.index.query.QueryBuilder scores : java.util.List.of(
+        for (QueryBuilder scores : java.util.List.of(
             QueryBuilders.boolQuery(),
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")).should(QueryBuilders.termQuery("level", "fatal")),
             QueryBuilders.boolQuery().must(QueryBuilders.matchAllQuery()).filter(QueryBuilders.termQuery("level", "error")),
@@ -3648,7 +3693,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /** Answers the count a BM25 term's score reads: {@code docs} holding the field, {@code hits} matching the term. */
-    private static java.util.function.Function<String, java.util.List<Map<String, Object>>> counts(
+    private static Function<String, java.util.List<Map<String, Object>>> counts(
         java.util.List<String> statements,
         long docs,
         long hits
@@ -3669,7 +3714,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * {@code idf / 2.2}, 0.245 for 3 of 5 documents, not its boost.
      */
     public void testATermLuceneScoresByBm25ScoresItsIdf() {
-        for (org.opensearch.index.query.QueryBuilder term : java.util.List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder term : java.util.List.<QueryBuilder>of(
             QueryBuilders.termQuery("flag", true),
             QueryBuilders.matchQuery("flag", "true"),
             QueryBuilders.termQuery("tag", "x")
@@ -3713,7 +3758,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         Map<String, Column> cols = columns();
         cols.put("flag", new Column("flag", "bool", false, false).scoredByOtherSimilarity());
         cols.put("tag", new Column("tag", "str", false, false).scoredBySimilarity().scoredByOtherSimilarity());
-        for (org.opensearch.index.query.QueryBuilder term : java.util.List.<org.opensearch.index.query.QueryBuilder>of(
+        for (QueryBuilder term : java.util.List.<QueryBuilder>of(
             QueryBuilders.termQuery("flag", true),
             QueryBuilders.termQuery("tag", "x").boost(2)
         )) {
@@ -3908,7 +3953,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * Reads the candidates a nested query asks for: every saved object with a reference, whatever
      * else the narrowing asks, so the entry check alone decides; {@code whole}, every one given.
      */
-    private static final class Rows implements java.util.function.Function<String, java.util.List<Map<String, Object>>> {
+    private static final class Rows implements Function<String, java.util.List<Map<String, Object>>> {
         final java.util.List<String> statements = new ArrayList<>();
         final Map<String, String> docs;
         final boolean whole;
@@ -3939,7 +3984,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
     }
 
-    private static Translation translateSaved(org.opensearch.index.query.QueryBuilder qb, Rows rows) {
+    private static Translation translateSaved(QueryBuilder qb, Rows rows) {
         return InfinoQueryTranslator.translate(qb, savedObjectColumns(), KIBANA, NOW, rows);
     }
 
@@ -4007,7 +4052,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     /** Negation, ranges, terms, exists and match within one entry, a long read as the field indexes it. */
     public void testEntryClauses() {
         // A visualization other than mig-header weighing at least 2: s1's "other" (5), s2's "x" (2), s7's two.
-        org.opensearch.index.query.QueryBuilder q = QueryBuilders.nestedQuery(
+        QueryBuilder q = QueryBuilders.nestedQuery(
             "references",
             QueryBuilders.boolQuery()
                 .filter(QueryBuilders.termQuery("references.type", "visualization"))
@@ -4125,7 +4170,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * on an item the outer clause does not hold on (o3).
      */
     public void testNestedUnderNestedMatchesOneEntryAtEachLevel() {
-        org.opensearch.index.query.QueryBuilder q = QueryBuilders.nestedQuery("items", redSizeTag(), org.apache.lucene.search.join.ScoreMode.None);
+        QueryBuilder q = QueryBuilders.nestedQuery("items", redSizeTag(), org.apache.lucene.search.join.ScoreMode.None);
         assertEquals("osid IN ('o1', 'o3')", InfinoQueryTranslator.translate(q, orderColumns(), "os_orders_0", NOW, new Rows(orders(), true)).where());
         q = QueryBuilders.nestedQuery(
             "items",
@@ -4158,7 +4203,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         docs.put("p1", "{\"site\":{\"meta\":{\"links\":[{\"rel\":\"next\",\"href\":\"a\"},{\"rel\":\"prev\",\"href\":\"b\"}]}}}");
         docs.put("p2", "{\"site\":{\"meta\":{\"links\":[{\"rel\":\"next\",\"href\":\"b\"},{\"rel\":\"prev\",\"href\":\"a\"}]}}}");
         docs.put("p3", "{\"site.meta\":{\"links\":[{\"rel\":\"next\",\"href\":\"a\"}]}}");
-        org.opensearch.index.query.QueryBuilder q = QueryBuilders.nestedQuery(
+        QueryBuilder q = QueryBuilders.nestedQuery(
             "site.meta.links",
             QueryBuilders.boolQuery()
                 .must(QueryBuilders.termQuery("site.meta.links.rel", "next"))
@@ -4201,6 +4246,28 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         t = translateSaved(QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("title", "panels")).must(visualizations), new Rows(SAVED_OBJECTS));
         assertSame(InfinoQueryTranslator.Scoring.NONE, t.scoring());
+    }
+
+    public void testANestedBoolMinimumShouldMatchAsStockResolvesIt() {
+        // More should clauses asked for than an entry holds matches no entry: the count is not cut to the clause count.
+        QueryBuilder over = QueryBuilders.nestedQuery(
+            "references",
+            QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("references.type", "visualization"))
+                .should(QueryBuilders.termQuery("references.name", "panel_0"))
+                .minimumShouldMatch("3"),
+            org.apache.lucene.search.join.ScoreMode.Total
+        );
+        assertEquals("1=0", translateSaved(over, new Rows(SAVED_OBJECTS)).where());
+        // With no must or filter clause, one should clause is still needed when the value resolves to none.
+        QueryBuilder zero = QueryBuilders.nestedQuery(
+            "references",
+            QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("references.id", "mig-header"))
+                .minimumShouldMatch("0"),
+            org.apache.lucene.search.join.ScoreMode.Total
+        );
+        assertEquals("osid IN ('s1', 's2', 's3', 's4')", translateSaved(zero, new Rows(SAVED_OBJECTS)).where());
     }
 
     /** Every document has an _id, _index, _seq_no and _version; _routing is the routed ones, kept by a default-mode table only. */
@@ -4648,7 +4715,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /** A plan over {@code query} sorted by {@code sorts}, with {@code postWhere} and continuing after {@code after}. */
     private static InfinoSearch.Plan sortedPlan(
-        org.opensearch.index.query.QueryBuilder query,
+        QueryBuilder query,
         java.util.List<InfinoSearch.SortSpec> sorts,
         String postWhere,
         Object[] after
@@ -4818,7 +4885,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         return cols;
     }
 
-    private static String typedWhere(org.opensearch.index.query.QueryBuilder qb) {
+    private static String typedWhere(QueryBuilder qb) {
         return InfinoQueryTranslator.translate(qb, typedColumns(), TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
     }
 
