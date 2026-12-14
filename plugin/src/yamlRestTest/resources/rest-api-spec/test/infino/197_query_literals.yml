@@ -2,8 +2,9 @@
 # precision, and a term, terms, match or range literal on it is rounded the
 # same way, as stock reads it: 0.3 on a float field is the float nearest 0.3.
 # A CIDR block in a term or terms on an ip field is the addresses it covers.
-# A search option the table cannot serve (fuzzy matching, min_score,
-# rescore) is refused, naming it, rather than ignored. terminate_after is
+# A fuzzy match finds the words within its edits, as stock does; a search
+# option the table cannot serve (a fuzzy prefix_length, min_score, rescore)
+# is refused, naming it, rather than ignored. terminate_after is
 # served while no more documents match than it names, as no stock shard stops
 # early then; past it, a request for no hits (a count, aggregations or both) is
 # served with the full answer, of which stock's is some subset, and a request
@@ -377,23 +378,59 @@ teardown:
   - match: { hits.total.value: 1 }
 
 ---
+"A fuzzy match finds the words within its edits":
+  # dsk is one edit from disk, fon one from fan: AUTO gives a word of three letters one edit.
+  - do:
+      search: { index: lit_luc, body: { query: { match: { m: { query: dsk, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_prx, body: { query: { match: { m: { query: dsk, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_def, body: { query: { match: { m: { query: dsk, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_luc, body: { query: { multi_match: { query: fon, fields: [ m ], fuzziness: 1 } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_prx, body: { query: { multi_match: { query: fon, fields: [ m ], fuzziness: 1 } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_def, body: { query: { multi_match: { query: fon, fields: [ m ], fuzziness: 1 } } } }
+  - match: { hits.total.value: 2 }
+  # Both words, each within its edits: the one document that holds disk and fan.
+  - do:
+      search: { index: lit_luc, body: { query: { match: { m: { query: dsk fon, operator: and, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search: { index: lit_prx, body: { query: { match: { m: { query: dsk fon, operator: and, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search: { index: lit_def, body: { query: { match: { m: { query: dsk fon, operator: and, fuzziness: AUTO } } } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - do:
+      search: { index: lit_luc, body: { query: { query_string: { query: "m:dsk~1" } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_prx, body: { query: { query_string: { query: "m:dsk~1" } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_def, body: { query: { query_string: { query: "m:dsk~1" } } } }
+  - match: { hits.total.value: 2 }
+
+---
 "A search option the table cannot serve is refused, naming it":
   - do:
       catch: bad_request
-      search: { index: lit_prx, body: { query: { match: { m: { query: dsk, fuzziness: AUTO } } } } }
-  - match: { error.root_cause.0.reason: "/.*match.on..m..asks.for.fuzziness..AUTO..*/" }
+      search: { index: lit_prx, body: { query: { match: { m: { query: dsk, fuzziness: AUTO, prefix_length: 1 } } } } }
+  - match: { error.root_cause.0.reason: "/.*match.on..m..sets.prefix_length..1...which.is.not.served.*/" }
   - do:
       catch: bad_request
-      search: { index: lit_def, body: { query: { match: { m: { query: dsk, fuzziness: AUTO } } } } }
-  - match: { error.root_cause.0.reason: "/.*match.on..m..asks.for.fuzziness..AUTO..*/" }
-  - do:
-      catch: bad_request
-      search: { index: lit_prx, body: { query: { multi_match: { query: dsk, fields: [ m ], fuzziness: 1 } } } }
-  - match: { error.root_cause.0.reason: "/.*multi_match.on..m..asks.for.fuzziness..1..*/" }
-  - do:
-      catch: bad_request
-      search: { index: lit_def, body: { query: { multi_match: { query: dsk, fields: [ m ], fuzziness: 1 } } } }
-  - match: { error.root_cause.0.reason: "/.*multi_match.on..m..asks.for.fuzziness..1..*/" }
+      search: { index: lit_def, body: { query: { match: { m: { query: dsk, fuzziness: AUTO, prefix_length: 1 } } } } }
+  - match: { error.root_cause.0.reason: "/.*match.on..m..sets.prefix_length..1...which.is.not.served.*/" }
   - do:
       catch: bad_request
       search: { index: lit_prx, body: { query: { match: { m: disk } }, min_score: 0.5 } }
