@@ -13,4 +13,4 @@ ssh azureuser@<host> 'PLUGIN_REF=<commit> INFINO_URI_BASE=az://arkime/runs INFIN
 RG=<resource group> bench/arkime/azure.sh down
 ```
 
-The plugin reads an Azure account from `INFINO_AZURE_ACCOUNT` from #452 on; any other storage `INFINO_URI_BASE` names works the same way.
+The Azure example needs #452 merged into the `PLUGIN_REF` it tests: until then `docker-compose.yml` does not pass `INFINO_AZURE_ACCOUNT` into the node container, so the node cannot read the account and the run fails. Any other storage `INFINO_URI_BASE` names works the same way.
