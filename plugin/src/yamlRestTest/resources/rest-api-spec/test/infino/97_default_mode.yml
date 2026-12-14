@@ -432,17 +432,28 @@
             properties:
               t: { type: long }
               tag: { type: keyword }
+  # r1 and r6 route to different shards of two.
+  - do:
+      search_shards:
+        index: emu2
+        routing: r1
+  - match: { shards.0.0.shard: 1 }
+  - do:
+      search_shards:
+        index: emu2
+        routing: r6
+  - match: { shards.0.0.shard: 0 }
   - do:
       bulk:
         refresh: true
         body:
           - index: { _index: emu2, _id: "a", routing: r1 }
           - { t: 1 }
-          - index: { _index: emu2, _id: "b", routing: r2 }
+          - index: { _index: emu2, _id: "b", routing: r6 }
           - { t: 2 }
-          - index: { _index: emu2, _id: "c", routing: r2 }
+          - index: { _index: emu2, _id: "c", routing: r6 }
           - { t: 3 }
-          - index: { _index: emu2, _id: "d", routing: r2 }
+          - index: { _index: emu2, _id: "d", routing: r6 }
           - { t: 4 }
           - index: { _index: emu2, _id: "e", routing: r1 }
           - { t: 5 }
@@ -475,7 +486,7 @@
       update:
         index: emu2
         id: b
-        routing: r2
+        routing: r6
         refresh: true
         body:
           doc: { tag: hunted }
@@ -488,7 +499,7 @@
       update:
         index: emu2
         id: c
-        routing: r2
+        routing: r6
         refresh: true
         body:
           doc: { tag: hunted }
@@ -501,7 +512,7 @@
       update:
         index: emu2
         id: d
-        routing: r2
+        routing: r6
         refresh: true
         body:
           doc: { tag: hunted }
