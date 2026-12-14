@@ -2016,6 +2016,35 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
+    public void testBoolMinimumShouldMatchAsStockResolvesIt() {
+        // No must or filter clause: one should clause must match even when
+        // minimum_should_match resolves to none, as a Lucene boolean query
+        // with no required clause matches only where a should clause does.
+        for (String none : new String[] { "0", "-0", "50%", "-100%" }) {
+            BoolQueryBuilder b = QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("level", "error"))
+                .mustNot(QueryBuilders.termQuery("status", 500))
+                .minimumShouldMatch(none);
+            assertEquals(none, "((\"level\" = 'error') AND NOT COALESCE((\"status\" = 500), FALSE))", translate(b).where());
+        }
+        // More should clauses asked for than there are: nothing matches, beside a must too.
+        BoolQueryBuilder over = QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch(2);
+        assertEquals("(1=0)", translate(over).where());
+        over.must(QueryBuilders.termQuery("status", 500));
+        assertEquals("(\"status\" = 500 AND 1=0)", translate(over).where());
+        // A combination is read as stock reads it: below three clauses all are needed, from three on 90%.
+        BoolQueryBuilder combo = QueryBuilders.boolQuery()
+            .should(QueryBuilders.termQuery("level", "error"))
+            .should(QueryBuilders.termQuery("status", 500))
+            .minimumShouldMatch("2<90%");
+        assertTrue(translate(combo).where(), translate(combo).where().contains(">= 2)"));
+        // A malformed form fails the query, as stock fails to build it.
+        expectThrows(
+            QueryShardException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch("two"))
+        );
+    }
+
     public void testQueryStringReadsMinimumShouldMatch() {
         // Two of three optional words: the engine query still ranks, and a count narrows it.
         Translation ranked = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("2"));

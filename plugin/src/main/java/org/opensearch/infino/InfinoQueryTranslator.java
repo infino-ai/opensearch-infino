@@ -2804,6 +2804,10 @@ final class InfinoQueryTranslator {
 
     /** At least {@code required} of the predicates true: a plain OR for one, a count of the true ones past that. */
     private static String atLeast(List<String> predicates, int required) {
+        if (required > predicates.size()) {
+            // Lucene matches nothing when more should clauses are required than there are.
+            return NONE;
+        }
         if (required <= 1) {
             return "(" + String.join(" OR ", predicates) + ")";
         }
@@ -2811,31 +2815,33 @@ final class InfinoQueryTranslator {
         for (String p : predicates) {
             counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
         }
-        return "((" + String.join(" + ", counted) + ") >= " + Math.min(required, predicates.size()) + ")";
+        return "((" + String.join(" + ", counted) + ") >= " + required + ")";
     }
 
     /**
-     * How many of {@code n} should clauses must match: the request's
-     * minimum_should_match read as OpenSearch reads it ({@code N}, {@code -N},
-     * {@code P%}, {@code -P%}; a combination such as {@code 3<90%} is taken
-     * as one), else one when nothing else filters, else none.
+     * How many of {@code n} should clauses must match, as stock resolves a
+     * bool's minimum_should_match ({@code N}, {@code -N}, {@code P%},
+     * {@code -P%}, or a combination such as {@code 3<90%}). With no must or
+     * filter clause at least one must match whatever it resolves to, since a
+     * Lucene boolean query with no required clause matches only where some
+     * should clause does; otherwise none is needed unless it asks for some.
+     * More than {@code n} matches nothing.
      */
     private static int minimumShouldMatch(String msm, int n, boolean nothingRequired) {
         if (msm == null || msm.isEmpty()) {
             return nothingRequired ? 1 : 0;
         }
-        String s = msm.trim();
+        int count = countedShouldMatch(n, msm);
+        return nothingRequired ? Math.max(1, count) : count;
+    }
+
+    /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
+    private static int countedShouldMatch(int optional, String spec) {
         try {
-            if (s.endsWith("%")) {
-                int percent = Integer.parseInt(s.substring(0, s.length() - 1));
-                int magnitude = percent < 0 ? -percent : percent;
-                int share = magnitude * n / 100;
-                return Math.max(0, percent < 0 ? n - share : share);
-            }
-            int count = Integer.parseInt(s);
-            return Math.max(0, count < 0 ? n + count : count);
-        } catch (NumberFormatException e) {
-            return 1;
+            return Queries.calculateMinShouldMatch(optional, spec);
+        } catch (RuntimeException e) {
+            // Stock fails on a malformed form such as "2<" or "two" when it builds the query.
+            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
         }
     }
 
@@ -3115,7 +3121,7 @@ final class InfinoQueryTranslator {
                 prohibited.add(entryScore(c, path, scope));
             }
             boolean nothingRequired = scored.isEmpty() && filters.isEmpty();
-            int atLeast = optional.isEmpty() ? 0 : Math.min(minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired), optional.size());
+            int atLeast = optional.isEmpty() ? 0 : minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired);
             float boost = b.boost();
             return e -> {
                 double sum = 0;
@@ -4574,14 +4580,7 @@ final class InfinoQueryTranslator {
         if (counted.size() < b.should().size()) {
             b = new Bool(b.must(), counted, b.mustNot());
         }
-        int required;
-        try {
-            required = Queries.calculateMinShouldMatch(b.should().size(), minimumShouldMatch);
-        } catch (RuntimeException e) {
-            // Stock's reader fails on a malformed form such as "2<" or "two", and
-            // stock reports that as it reports any query it cannot build.
-            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
-        }
+        int required = countedShouldMatch(b.should().size(), minimumShouldMatch);
         if (required > b.should().size()) {
             // More than there are, or any where none is optional (default_operator
             // AND, or only prohibited clauses): stock matches nothing. Stock builds
