@@ -18,7 +18,7 @@ import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
@@ -141,19 +141,22 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      *
      * <p>A document is kept as its number in the reader the scroll holds:
      * the scroll keeps that reader for its whole life, so a number names the
-     * same id in every round. One bit per document of the reader, so a
-     * shard of a million documents keeps 125 KB however much the scroll
-     * hands out. Which ones were handed out cannot be dropped as the cursor
+     * same id in every round. The set keeps a bit per document only in the
+     * blocks of 4,096 it has handed one out of: a scroll of a thousand
+     * documents of a ten-million-document shard keeps about 50 KB, one that
+     * hands out all ten million about 1.3 MB, where an id each took about
+     * 100 bytes. Which ones were handed out cannot be dropped as the cursor
      * passes their sort values: an update can move a document's sort value
      * past the cursor, the case this guards.
      */
     private static final class HandedOut {
-        private final FixedBitSet docs;
+        private final SparseFixedBitSet docs;
         /** The last round's documents from this shard, in order. */
         private List<ScoreDoc> roundDocs = List.of();
 
         HandedOut(int maxDoc) {
-            docs = new FixedBitSet(maxDoc);
+            // The set holds at least one document; an empty shard's reader has none.
+            docs = new SparseFixedBitSet(Math.max(1, maxDoc));
         }
 
         /**
