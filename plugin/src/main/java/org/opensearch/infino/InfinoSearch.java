@@ -3249,20 +3249,33 @@ public final class InfinoSearch {
      * form and each once, a number's or boolean's in order with repeats kept.
      * The source holds them as they were sent, so a session's protocols sent
      * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
-     * stock. A text or date column, an unknown field, and values the source
-     * holds as another type than the column's keep the source's order. So
-     * does a masked column: its values here are already the masks, and stock
-     * orders a masked field by the values it masks, which are not at hand.
+     * stock. An address the field ignored as malformed is left out, and two
+     * spellings of one address are one value, as the field indexed them. A
+     * text or date column, an unknown field, and values the source holds as
+     * another type than the column's keep the source's order. So does a
+     * masked column: its values here are already the masks, and stock orders
+     * a masked field by the values it masks, which are not at hand.
      */
-    private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-        if (c == null || c.fts() || c.masked() || values.size() < 2) {
-            return values;
-        }
-        Column e = c.element();
-        boolean text = values.stream().allMatch(v -> v instanceof String);
-        if ((isIp(e) || e.isString()) && text) {
-            return docValuesOrder(values, isIp(e));
-        }
+     private static List<Object> inDocValueOrder(List<Object> values, Column c) {
+         if (c == null || c.fts() || c.masked() || values.size() < 2) {
+             return values;
+         }
+         Column e = c.element();
+         boolean text = values.stream().allMatch(v -> v instanceof String);
+         if (isIp(e) && text) {
+             // The source keeps a malformed address as it was sent; the field indexed none of it.
+             List<Object> addresses = new ArrayList<>(values.size());
+             for (Object v : values) {
+                 String address = InfinoIp.canonical(v);
+                 if (address != null) {
+                     addresses.add(address);
+                 }
+             }
+             return docValuesOrder(addresses, true);
+         }
+         if (e.isString() && text) {
+             return docValuesOrder(values, false);
+         }
         if ((e.isNumeric() || e.isBoolean()) && values.stream().allMatch(v -> v instanceof Number || v instanceof Boolean)) {
             return docValuesOrder(values, false);
         }
