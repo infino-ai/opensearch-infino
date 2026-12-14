@@ -154,27 +154,42 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
 
     /**
      * docvalue_fields hands a field's values out as its doc values hold
-     * them: a keyword's sorted and each once, a number's sorted with repeats;
-     * the fields option keeps the source's order.
+     * them: a keyword's sorted and each once, a number's sorted with repeats,
+     * an ip field's addresses canonical and each once; values of another type
+     * than their column keep the source's order, as does the fields option.
      */
     public void testDocValueFieldsAreInDocValueOrder() {
-        String doc = "{\"protocol\":[\"tcp\",\"http\",\"tcp\"],\"port\":[443,80,443]}";
+        String doc = "{\"protocol\":[\"tcp\",\"http\",\"tcp\"],\"port\":[443,80,443],"
+            + "\"addr\":[\"10.0.0.2\",\"::ffff:10.0.0.2\",\"10.0.0.10\"],\"code\":[443,80,\"n/a\",443]}";
         Map<String, InfinoNative.Column> cols = Map.of(
             "protocol",
             new InfinoNative.Column("protocol", "list", false, false, null, null, "str"),
             "port",
-            new InfinoNative.Column("port", "list", false, false, null, null, "i64")
+            new InfinoNative.Column("port", "list", false, false, null, null, "i64"),
+            "addr",
+            InfinoNative.Column.list("addr", "str").typed(new InfinoNative.FieldType(InfinoNative.FieldType.IP, 0)),
+            "code",
+            new InfinoNative.Column("code", "list", false, false, null, null, "i64")
         );
-        List<FieldAndFormat> both = List.of(new FieldAndFormat("protocol", null), new FieldAndFormat("port", null));
+        List<FieldAndFormat> all = List.of(
+            new FieldAndFormat("protocol", null),
+            new FieldAndFormat("port", null),
+            new FieldAndFormat("addr", null),
+            new FieldAndFormat("code", null)
+        );
 
         SearchHit docValues = new SearchHit(0, "d1", Map.of(), Map.of());
-        InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, both, List.of(), cols, List.of());
+        InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, all, List.of(), cols, List.of());
         assertEquals(List.of("http", "tcp"), docValues.field("protocol").getValues());
         assertEquals(List.of(80, 443, 443), docValues.field("port").getValues());
+        assertEquals(List.of("10.0.0.2", "10.0.0.10"), docValues.field("addr").getValues());
+        assertEquals(List.of(443, 80, "n/a", 443), docValues.field("code").getValues());
 
         SearchHit fields = new SearchHit(0, "d1", Map.of(), Map.of());
-        InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), both, cols, List.of());
+        InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), all, cols, List.of());
         assertEquals(List.of("tcp", "http", "tcp"), fields.field("protocol").getValues());
+        assertEquals(List.of("10.0.0.2", "::ffff:10.0.0.2", "10.0.0.10"), fields.field("addr").getValues());
+        assertEquals(List.of(443, 80, "n/a", 443), fields.field("code").getValues());
     }
 
     /**
