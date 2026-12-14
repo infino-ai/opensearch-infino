@@ -1879,6 +1879,37 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertEquals(List.of(), reads);
             assertTrue(not, not.contains("\"level\" = 'disk'"));
         }
+        // A query string's own NOT / - is a must_not of its parsed tree, not of the bool around it.
+        reads.clear();
+        for (org.opensearch.index.query.QueryBuilder q : List.of(
+            QueryBuilders.queryStringQuery("NOT disk"),
+            QueryBuilders.queryStringQuery("-disk"),
+            QueryBuilders.queryStringQuery("timeout OR NOT disk"),
+            QueryBuilders.simpleQueryStringQuery("-disk")
+        )) {
+            String where = InfinoQueryTranslator.translate(
+                QueryBuilders.boolQuery()
+                    .filter(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24T00:00:00Z").lt("2026-10-24T01:00:00Z"))
+                    .filter(q),
+                columns(),
+                TABLE,
+                NOW,
+                none
+            ).where();
+            assertEquals(q.toString(), List.of(), reads);
+            assertTrue(where, where.contains("\"level\" = 'disk'") && where.contains("\"host.name\" = 'disk'"));
+        }
+        // A must_not on a named field negates no default-field term, so the read still happens.
+        reads.clear();
+        String named = InfinoQueryTranslator.translate(
+            QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("timeout OR NOT level:disk")),
+            columns(),
+            TABLE,
+            NOW,
+            none
+        ).where();
+        assertEquals(1, reads.size());
+        assertTrue(named, named.contains("\"level\" = 'disk'"));
         // A number word asks the number column too.
         reads.clear();
         InfinoQueryTranslator.translate(QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("500").lenient(true)), columns(), TABLE, NOW, none);

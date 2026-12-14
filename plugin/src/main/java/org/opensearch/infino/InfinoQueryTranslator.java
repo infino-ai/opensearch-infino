@@ -3670,14 +3670,16 @@ final class InfinoQueryTranslator {
         // saves comparing every row with the value columns (see
         // liveTargets). Never under a must_not: a row written after the read
         // would be tested without its value columns, and returned.
-        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && negated == 0 && valueTargets(fields, q)
-            ? liveTargets(InfinoLuceneQuery.parseTop(q, op, runs).node(), fields, q, op)
+        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
+        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && negated == 0
+            && !defaultFieldUnderMustNot(top.node()) && valueTargets(fields, q)
+            ? liveTargets(top.node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {
             runs = !simple && joinsRuns(q, op, targets);
+            top = InfinoLuceneQuery.parseTop(q, op, runs);
         }
         searched = targets;
-        InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
         Node parsed = top.node();
         if (minimumShouldMatch == null) {
             return node(parsed, targets, positive, q, op);
@@ -3864,6 +3866,31 @@ final class InfinoQueryTranslator {
             }
             Column c = column(t.field());
             return c != null && !c.fts();
+        }
+        return false;
+    }
+
+    /**
+     * Whether a clause on the default fields sits under a must_not of the
+     * parsed query string. There, dropping the value columns no row matches
+     * would test a row written after the read on its text column alone and
+     * let it through the negation, so no such read is made
+     * ({@link #liveTargets}).
+     */
+    private static boolean defaultFieldUnderMustNot(Node n) {
+        if (n instanceof Bool b) {
+            for (Node c : b.mustNot()) {
+                if (!defaultFieldLeaves(c, new ArrayList<>()).isEmpty()) {
+                    return true;
+                }
+            }
+            for (List<Node> clauses : List.of(b.must(), b.should())) {
+                for (Node c : clauses) {
+                    if (defaultFieldUnderMustNot(c)) {
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }
