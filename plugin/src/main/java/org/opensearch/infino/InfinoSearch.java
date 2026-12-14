@@ -3801,6 +3801,32 @@ public final class InfinoSearch {
         return response;
     }
 
+    /** {@code response} handing out {@code hits} in place of its own, the rest of it as it is. */
+    static SearchResponse withHits(SearchResponse response, SearchHit[] hits) {
+        SearchHits was = response.getHits();
+        SearchHits now = new SearchHits(hits, was.getTotalHits(), was.getMaxScore(), was.getSortFields(), was.getCollapseField(), was.getCollapseValues());
+        InternalAggregations aggs = response.getAggregations() == null ? null : (InternalAggregations) response.getAggregations();
+        SearchResponseSections sections = new SearchResponseSections(
+            now,
+            aggs,
+            null,
+            response.isTimedOut(),
+            response.isTerminatedEarly(),
+            null,
+            response.getNumReducePhases()
+        );
+        return new SearchResponse(
+            sections,
+            response.getScrollId(),
+            response.getTotalShards(),
+            response.getSuccessfulShards(),
+            response.getSkippedShards(),
+            response.getTook().millis(),
+            response.getShardFailures(),
+            response.getClusters()
+        );
+    }
+
     /**
      * {@code hits} as {@code stored_fields: _none_} shows them: each without
      * its id or metadata fields, the rest of it as it is. Its sort values are
@@ -3833,28 +3859,6 @@ public final class InfinoSearch {
     /** The request with its page starting after {@code values}, the rest as it is. */
     private static SearchSourceBuilder withSearchAfter(SearchSourceBuilder source, Object[] values) {
         return source.shallowCopy().searchAfter(values);
-    }
-
-    /**
-     * {@code pages}, a proxy-mode scroll's page request, with the document id
-     * as its last sort, unless it sorts by the id already. A sorted request
-     * otherwise breaks ties by the engine's row id ({@link #plan}), and an
-     * update writes the document again as a new row with a greater row id:
-     * a document a page handed out and then updated before the next page
-     * sorted after that page's last hit again and came back, page after
-     * page, while a stock scroll reads a point in time and hands each
-     * document out once. The id stays the document's own through an
-     * update, so a document the scroll has passed stays passed. The client
-     * is handed only the sort values its request names
-     * ({@link #requestedSortValues}), so the id is not among them.
-     */
-    static SearchSourceBuilder idLast(SearchSourceBuilder pages) {
-        boolean byId = pages.sorts() != null
-            && pages.sorts().stream().anyMatch(s -> s instanceof FieldSortBuilder fs && ID_SORT_FIELD.equals(fs.getFieldName()));
-        if (!byId) {
-            pages.sort(ID_SORT_FIELD);
-        }
-        return pages;
     }
 
     /**
