@@ -4,8 +4,8 @@
 # container the identity may read and write. Everything lives in one resource
 # group of its own, so `down` deletes all of it.
 #
-#   RG=<new resource group> ACCOUNT=<new storage account> bench/arkime/azure.sh up
-#   RG=<same resource group> bench/arkime/azure.sh down
+#   RG=<new resource group> ACCOUNT=<new storage account> bench/app-suite/azure.sh up
+#   RG=<same resource group> bench/app-suite/azure.sh down
 #
 # `up` prints the VM's address and the INFINO_URI_BASE and INFINO_AZURE_ACCOUNT
 # for run.sh. SSH is open only to SSH_FROM (default: this machine's public IP).
@@ -14,10 +14,10 @@ set -euo pipefail
 cmd=${1:?usage: azure.sh up|down}
 RG=${RG:?set RG to a resource group used only for this test}
 LOCATION=${LOCATION:-eastus}
-VM=${VM:-arkime-test}
-# 16 vCPU, 64 GiB: a full Arkime run has peaked near 37 GB on one node.
+VM=${VM:-app-suite-test}
+# 16 vCPU, 64 GiB: a full application test run has peaked near 37 GB on one node.
 SIZE=${SIZE:-Standard_D16ads_v7}
-CONTAINER=${CONTAINER:-arkime}
+CONTAINER=${CONTAINER:-app-suite}
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/id_rsa}
 
 case "$cmd" in
@@ -32,9 +32,9 @@ case "$cmd" in
       --admin-username azureuser --ssh-key-values "$SSH_KEY.pub" --os-disk-size-gb 128 \
       --assign-identity '[system]' --public-ip-sku Standard --nsg-rule NONE -o none
     az network nsg rule create -g "$RG" --nsg-name "${VM}NSG" -n ssh-from-runner --priority 100 \
-      --source-address-prefixes "$SSH_FROM" --destination-port-ranges 22 --protocol Tcp --access Allow -o none
+      --source-address-prefixes "$SSH_FROM" --destination-port-ranges 22 --protocol Tcp -o none
     principal=$(az vm show -g "$RG" -n "$VM" --query identity.principalId -o tsv)
-    scope=$(az storage account show -n "$ACCOUNT" -g "$RG" --query id -o tsv)/blobServices/default/containers/$CONTAINER
+    scope=$(az storage account show -n "$ACCOUNT" --query id -o tsv)/blobServices/default/containers/$CONTAINER
     az role assignment create --assignee-object-id "$principal" --assignee-principal-type ServicePrincipal \
       --role "Storage Blob Data Contributor" --scope "$scope" -o none
     ip=$(az vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv)
