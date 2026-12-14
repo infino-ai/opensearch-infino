@@ -27,6 +27,7 @@ import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.infino.InfinoScrolls.Scroll;
 import org.opensearch.infino.InfinoSearch.Searched;
 import org.opensearch.script.ScriptService;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.PipelineAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -34,6 +35,7 @@ import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,7 +185,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
         // An index that failed the first page holds no place in the scroll, as a
         // shard that fails stock's query phase opens no scroll context: the later
         // pages, which carry no aggregations to fail, read only those that answered.
-        InfinoScrolls.register(
+        Scroll scroll = InfinoScrolls.register(
             id,
             principal(),
             out.answered(),
@@ -194,6 +196,8 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
             out.after(),
             keepAlive
         );
+        // The first page hands nothing out twice; this records what it hands out.
+        InfinoScrolls.once(scroll, out.response().getHits().getHits(), out.ids());
         return out.response();
     }
 
@@ -215,21 +219,42 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 tableOf.put(index, tables.ensure(md));
             }
             TotalHits total = scroll.total;
-            // A later page carries no aggregations, so no index fails it.
-            Searched out = InfinoSearch.search(
-                scroll.indices,
-                tableOf::get,
-                scroll.access::get,
-                scroll.source,
-                scroll.after,
-                total,
-                scroll.id,
-                true,
-                scripts.get(),
-                start
-            );
-            scroll.after = out.after();
-            listener.onResponse(InfinoSearch.handOut(out.response(), scroll.sortValues));
+            int size = scroll.source.size();
+            List<SearchHit> handed = new ArrayList<>(size);
+            SearchResponse page;
+            while (true) {
+                // A page that dropped documents handed out already reads on for
+                // as many as it lacks, so it is as full as stock's: a client may
+                // take a short page as the last, and an empty one is the end.
+                SearchSourceBuilder round = handed.isEmpty() ? scroll.source : scroll.source.shallowCopy().size(size - handed.size());
+                // A later page carries no aggregations, so no index fails it.
+                Searched out = InfinoSearch.search(
+                    scroll.indices,
+                    tableOf::get,
+                    scroll.access::get,
+                    round,
+                    scroll.after,
+                    total,
+                    scroll.id,
+                    true,
+                    scripts.get(),
+                    start
+                );
+                scroll.after = out.after();
+                SearchHit[] read = out.response().getHits().getHits();
+                SearchHit[] fresh = InfinoScrolls.once(scroll, read, out.ids());
+                if (handed.isEmpty() && fresh == read) {
+                    page = out.response();
+                } else {
+                    handed.addAll(Arrays.asList(fresh));
+                    page = InfinoSearch.withHits(out.response(), handed.toArray(new SearchHit[0]));
+                }
+                // A page that read less than it asked for is the end of the scroll.
+                if (fresh == read || handed.size() >= size || read.length == 0 || read.length < round.size()) {
+                    break;
+                }
+            }
+            listener.onResponse(InfinoSearch.handOut(page, scroll.sortValues));
         } catch (Exception e) {
             log.debug("[infino] scroll {} failed: {}", request.scrollId(), e.getMessage());
             listener.onFailure(e);
