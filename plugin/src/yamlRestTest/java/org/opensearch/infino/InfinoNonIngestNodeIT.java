@@ -162,9 +162,13 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
     @SuppressWarnings("unchecked")
     private void assertMarked(String index) throws IOException {
         Request search = new Request("GET", "/" + index + "/_search");
-        search.setJsonEntity("{\"size\":" + DOCS + ",\"track_total_hits\":true,\"query\":{\"term\":{\"" + MARK_FIELD + ".keyword\":\"" + MARK_VALUE + "\"}}}");
+        search.setJsonEntity("{\"size\":" + DOCS + ",\"track_total_hits\":true,\"query\":{\"match_all\":{}}}");
         Map<String, Object> found = entityAsMap(client().performRequest(search));
         Map<String, Object> hits = (Map<String, Object>) found.get("hits");
-        assertEquals("every document marked and found: " + found, DOCS, ((Map<String, Object>) hits.get("total")).get("value"));
+        String seen = found + " in " + entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_settings")));
+        assertEquals("every document found: " + seen, DOCS, ((Map<String, Object>) hits.get("total")).get("value"));
+        for (Object hit : (List<Object>) hits.get("hits")) {
+            assertEquals("marked by the pipeline: " + seen, MARK_VALUE, ((Map<String, Object>) ((Map<String, Object>) hit).get("_source")).get(MARK_FIELD));
+        }
     }
 }
