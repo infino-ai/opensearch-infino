@@ -257,3 +257,75 @@
   - match: { hits.hits.1._id: "d03" }
   - gt: { hits.hits.1._score: 0.4350 }
   - lt: { hits.hits.1._score: 0.4370 }
+  # Two should matches on one field that share a word: stock sums each clause, so
+  # "disk" counts twice (once alone, once beside "error"). Without the second count
+  # d02 (no disk) would rank fourth and d03 (one disk, no error) seventh.
+  - do:
+      search:
+        index: sr_luc
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "disk error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.9589 }
+  - lt: { hits.hits.0._score: 0.9609 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.9474 }
+  - lt: { hits.hits.1._score: 0.9494 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.8411 }
+  - lt: { hits.hits.2._score: 0.8431 }
+  - match: { hits.hits.3._id: "d03" }
+  - gt: { hits.hits.3._score: 0.5918 }
+  - lt: { hits.hits.3._score: 0.5938 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.5653 }
+  - lt: { hits.hits.4._score: 0.5673 }
+  - match: { hits.hits.5._id: "d02" }
+  - gt: { hits.hits.5._score: 0.3628 }
+  - lt: { hits.hits.5._score: 0.3648 }
+  - do:
+      search:
+        index: sr_proxy
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "disk error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.9589 }
+  - lt: { hits.hits.0._score: 0.9609 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.9474 }
+  - lt: { hits.hits.1._score: 0.9494 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.8411 }
+  - lt: { hits.hits.2._score: 0.8431 }
+  - match: { hits.hits.3._id: "d03" }
+  - gt: { hits.hits.3._score: 0.5918 }
+  - lt: { hits.hits.3._score: 0.5938 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.5653 }
+  - lt: { hits.hits.4._score: 0.5673 }
+  - match: { hits.hits.5._id: "d02" }
+  - gt: { hits.hits.5._score: 0.3628 }
+  - lt: { hits.hits.5._score: 0.3648 }
+  - do:
+      search:
+        index: sr_default
+        body: {"size": 10, "query": {"bool": {"should": [{"match": {"message": "disk"}}, {"match": {"message": "disk error"}}]}}}
+  - match: { hits.total.value: 8 }
+  - match: { hits.hits.0._id: "d01" }
+  - gt: { hits.hits.0._score: 0.9589 }
+  - lt: { hits.hits.0._score: 0.9609 }
+  - match: { hits.hits.1._id: "d05" }
+  - gt: { hits.hits.1._score: 0.9474 }
+  - lt: { hits.hits.1._score: 0.9494 }
+  - match: { hits.hits.2._id: "d09" }
+  - gt: { hits.hits.2._score: 0.8411 }
+  - lt: { hits.hits.2._score: 0.8431 }
+  - match: { hits.hits.3._id: "d03" }
+  - gt: { hits.hits.3._score: 0.5918 }
+  - lt: { hits.hits.3._score: 0.5938 }
+  - match: { hits.hits.4._id: "d07" }
+  - gt: { hits.hits.4._score: 0.5653 }
+  - lt: { hits.hits.4._score: 0.5673 }
+  - match: { hits.hits.5._id: "d02" }
+  - gt: { hits.hits.5._score: 0.3628 }
+  - lt: { hits.hits.5._score: 0.3648 }
