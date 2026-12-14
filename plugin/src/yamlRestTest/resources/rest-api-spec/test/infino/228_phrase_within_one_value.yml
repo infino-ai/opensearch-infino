@@ -3,34 +3,36 @@
 # (position_increment_gap, 100 by default): the words "brown fox" found in the
 # values "quick brown" and "fox jumps" are no match. Each test runs on a Lucene
 # index, in proxy mode and in default mode, and checks they agree.
+# Documents 1 and 2 also fill g0 (gap 0, so a phrase may span two values),
+# u (a word that is not plain ASCII) and o (an array of objects).
 setup:
   - do:
       indices.create:
         index: pv_luc
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
-          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 }, g0: { type: text, position_increment_gap: 0 }, u: { type: text }, o: { properties: { t: { type: text } } } } }
   - do:
       indices.create:
         index: pv_prx
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
-          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 }, g0: { type: text, position_increment_gap: 0 }, u: { type: text }, o: { properties: { t: { type: text } } } } }
   - do:
       indices.create:
         index: pv_def
         body:
           settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
-          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 } } }
+          mappings: { properties: { n: { type: integer }, t: { type: text }, p: { type: text, analyzer: pattern }, g5: { type: text, position_increment_gap: 5 }, g0: { type: text, position_increment_gap: 0 }, u: { type: text }, o: { properties: { t: { type: text } } } } }
   - do:
       bulk:
         refresh: true
         index: pv_luc
         body:
           - index: { _id: "1" }
-          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"], "g0": ["quick brown", "fox jumps"], "u": ["un café", "noir"], "o": [{"t": "quick brown"}, {"t": "fox jumps"}]}
           - index: { _id: "2" }
-          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps", "g0": "quick brown fox jumps", "u": "un café noir", "o": {"t": "quick brown fox jumps"}}
           - index: { _id: "3" }
           - {"n": 3, "t": ["one two", "three", "four five"]}
           - index: { _id: "4" }
@@ -43,9 +45,9 @@ setup:
         index: pv_prx
         body:
           - index: { _id: "1" }
-          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"], "g0": ["quick brown", "fox jumps"], "u": ["un café", "noir"], "o": [{"t": "quick brown"}, {"t": "fox jumps"}]}
           - index: { _id: "2" }
-          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps", "g0": "quick brown fox jumps", "u": "un café noir", "o": {"t": "quick brown fox jumps"}}
           - index: { _id: "3" }
           - {"n": 3, "t": ["one two", "three", "four five"]}
           - index: { _id: "4" }
@@ -58,9 +60,9 @@ setup:
         index: pv_def
         body:
           - index: { _id: "1" }
-          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"]}
+          - {"n": 1, "t": ["quick brown", "fox jumps"], "p": ["www.alpha.com", "beta.org"], "g5": ["quick brown", "fox jumps"], "g0": ["quick brown", "fox jumps"], "u": ["un café", "noir"], "o": [{"t": "quick brown"}, {"t": "fox jumps"}]}
           - index: { _id: "2" }
-          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps"}
+          - {"n": 2, "t": "quick brown fox jumps", "p": "www.alpha.com beta.org", "g5": "quick brown fox jumps", "g0": "quick brown fox jumps", "u": "un café noir", "o": {"t": "quick brown fox jumps"}}
           - index: { _id: "3" }
           - {"n": 3, "t": ["one two", "three", "four five"]}
           - index: { _id: "4" }
@@ -221,3 +223,42 @@ teardown:
   - match: { hits.hits.1._id: "2" }
   - match: { hits.hits.2._id: "4" }
   - match: { hits.hits.3._id: "5" }
+
+---
+"match_phrase never spans two objects of an array":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"o.t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"o.t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"o.t": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase with a word that is not plain ASCII never spans two values":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"u": "café noir"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"u": "café noir"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"u": "café noir"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"match_phrase spans two values when position_increment_gap is 0":
+  - do: { search: { index: pv_luc, body: {"query": {"match_phrase": {"g0": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pv_prx, body: {"query": {"match_phrase": {"g0": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do: { search: { index: pv_def, body: {"query": {"match_phrase": {"g0": "brown fox"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
