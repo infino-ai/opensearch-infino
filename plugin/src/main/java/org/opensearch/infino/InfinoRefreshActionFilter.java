@@ -8,10 +8,10 @@ import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.indices.refresh.RefreshAction;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
-import org.opensearch.action.admin.indices.refresh.RefreshResponse;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.ContextPreservingActionListener;
+import org.opensearch.action.support.broadcast.BroadcastResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
@@ -153,18 +153,20 @@ public class InfinoRefreshActionFilter implements ActionFilter {
     /**
      * Send {@code part} to {@code node}, which writes its indices' tables,
      * marked forwarded, so it waits for its own writes and sends it on no
-     * further. It goes as the caller: the node authorizes it again.
+     * further. It goes as the caller: the node authorizes it again. The
+     * answer is read as the broadcast response a refresh's is: only whether
+     * it succeeded matters here.
      */
-    private static void forward(DiscoveryNode node, RefreshRequest part, ThreadContext context, ActionListener<RefreshResponse> listener) {
+    private static void forward(DiscoveryNode node, RefreshRequest part, ThreadContext context, ActionListener<BroadcastResponse> listener) {
         TransportService transport = InfinoServices.transportService();
         if (transport == null || node == null) {
             listener.onFailure(new IllegalStateException("[infino] the node that writes the table cannot be reached to refresh it"));
             return;
         }
-        ActionListener<RefreshResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
+        ActionListener<BroadcastResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
         try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
             context.putHeader(InfinoBulkActionFilter.FORWARDED, "true");
-            transport.sendRequest(node, RefreshAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, RefreshResponse::new));
+            transport.sendRequest(node, RefreshAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, BroadcastResponse::new));
         }
     }
 }
