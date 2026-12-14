@@ -3045,7 +3045,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertWords(QueryBuilders.wildcardQuery("message", "*"), "a", true);
         // regexp: the whole word, case kept unless asked.
         assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), host, false);
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), "web.03", false);
         assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), "web_03", true);
+        assertWords(QueryBuilders.regexpQuery("message", "a.c"), "a,c", false);
+        assertWords(QueryBuilders.regexpQuery("message", "a.c"), "a.c", true);
+        assertWords(QueryBuilders.regexpQuery("message", "a,b"), "a,b", false);
+        assertWords(QueryBuilders.regexpQuery("message", "1,000"), "1,000", true);
         assertWords(QueryBuilders.regexpQuery("message", "google"), "www.google.com", false);
         assertWords(QueryBuilders.regexpQuery("message", "ex.*com"), url, true);
         assertWords(QueryBuilders.regexpQuery("message", "01"), url, true);

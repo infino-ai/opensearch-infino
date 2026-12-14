@@ -6208,9 +6208,11 @@ final class InfinoQueryTranslator {
 
     /** {@link #tokenRegex(String)} over the word characters of {@code words}. */
     private static String tokenRegex(String regex, WordChars words) {
+        boolean text = words == TEXT_CHARS;
         StringBuilder out = new StringBuilder();
         int n = regex.length();
         int i = 0;
+        int prev = 0;
         while (i < n) {
             int ch = regex.codePointAt(i);
             i += Character.charCount(ch);
@@ -6222,27 +6224,66 @@ final class InfinoQueryTranslator {
                     int esc = regex.codePointAt(i);
                     i += Character.charCount(esc);
                     checkEscape(esc);
-                    out.append(CLASS_ESCAPES.indexOf(esc) >= 0 ? "[\\" + (char) esc + "&&" + words.any() + "]" : tokenChar(esc, words));
+                    if (CLASS_ESCAPES.indexOf(esc) >= 0) {
+                        String allowed = words.any();
+                        if (text) {
+                            int after = oneCharRepeat(regex, i);
+                            if (after >= 0) {
+                                allowed = textAnyChar(prev, nextLiteral(regex, after));
+                            }
+                        }
+                        out.append("[\\").append((char) esc).append("&&").append(allowed).append(']');
+                        prev = -1;
+                    } else {
+                        out.append(text ? textTokenChar(esc, prev, nextLiteral(regex, i)) : tokenChar(esc, words));
+                        prev = esc;
+                    }
                 }
-                case '.' -> out.append(words.any());
-                case '[' -> i = tokenClass(regex, i, out, words);
+                case '.' -> {
+                    if (!text) {
+                        out.append(words.any());
+                    } else {
+                        int after = oneCharRepeat(regex, i);
+                        out.append(after < 0 ? words.any() : textAnyChar(prev, nextLiteral(regex, after)));
+                    }
+                    prev = -1;
+                }
+                case '[' -> {
+                    i = tokenClass(regex, i, out, words, prev);
+                    prev = -1;
+                }
                 case '(' -> {
                     if (i < n && regex.charAt(i) == '?') {
                         throw refusedRegexp(regex, words, "has a group starting with ?");
                     }
                     out.append('(');
+                    prev = -1;
                 }
-                case ')', '|', '*', '+', '?' -> out.appendCodePoint(ch);
+                case ')', '|' -> {
+                    out.appendCodePoint(ch);
+                    prev = -1;
+                }
+                case '*', '?' -> {
+                    out.appendCodePoint(ch);
+                    prev = -1;
+                }
+                case '+' -> out.appendCodePoint(ch);
                 case '{' -> {
                     int end = regex.indexOf('}', i);
                     if (end < 0 || !REPEAT.matcher(regex.substring(i, end)).matches()) {
                         throw refusedRegexp(regex, words, "has a repeat that is not {n}, {n,} or {n,m}");
                     }
                     out.append(regex, i - 1, end + 1);
+                    if (optionalRepeat(regex, i - 1)) {
+                        prev = -1;
+                    }
                     i = end + 1;
                 }
                 case '~', '&', '<', '>', '@', '#', '"' -> throw refusedRegexp(regex, words, "uses the operator [" + (char) ch + "], which " + words.field() + " does not serve");
-                default -> out.append(tokenChar(ch, words));
+                default -> {
+                    out.append(text ? textTokenChar(ch, prev, nextLiteral(regex, i)) : tokenChar(ch, words));
+                    prev = ch;
+                }
             }
         }
         return out.toString();
@@ -6279,11 +6320,113 @@ final class InfinoQueryTranslator {
     }
 
     /**
+     * A literal character of a text regexp: itself when a word may hold it,
+     * a joining character only when it joins {@code left} and {@code right}
+     * as {@link #joins} reads them, and a class holding none when no word
+     * may.
+     */
+    private static String textTokenChar(int ch, int left, int right) {
+        if (!textWordChar(ch) || (mid(ch) && !joins(left, ch, right))) {
+            return NO_CHAR;
+        }
+        return tokenChar(ch, TEXT_CHARS);
+    }
+
+    /**
+     * The class of a text regexp's {@code .} between {@code left} and
+     * {@code right}: the word's own characters and each joining character
+     * {@link #joins} keeps between those two.
+     */
+    private static String textAnyChar(int left, int right) {
+        StringBuilder chars = new StringBuilder(WORD_CHARS);
+        MIDS.codePoints().filter(m -> joins(left, m, right)).forEach(ch -> chars.append(classChar(ch)));
+        return "[" + chars + "]";
+    }
+
+    /**
+     * The literal character of the regexp atom at {@code i}, 0 at the end of
+     * the expression, and -1 when that atom is not one literal character: a
+     * class, a group, {@code .}, a repeat, or a class escape.
+     */
+    private static int nextLiteral(String regex, int i) {
+        if (i >= regex.length()) {
+            return 0;
+        }
+        int ch = regex.codePointAt(i);
+        if (ch == '\\') {
+            int at = i + Character.charCount(ch);
+            if (at >= regex.length()) {
+                return 0;
+            }
+            int esc = regex.codePointAt(at);
+            if (CLASS_ESCAPES.indexOf(esc) >= 0) {
+                return -1;
+            }
+            return optionalRepeat(regex, at + Character.charCount(esc)) ? -1 : esc;
+        }
+        if (".[](){}|*+?".indexOf(ch) >= 0) {
+            return -1;
+        }
+        return optionalRepeat(regex, i + Character.charCount(ch)) ? -1 : ch;
+    }
+
+    /**
+     * The index after the repeat at {@code i} when it holds the atom before
+     * it to at most one character, and -1 when that atom may match several,
+     * whose neighbors are then not the atoms around the repeat.
+     */
+    private static int oneCharRepeat(String regex, int i) {
+        if (i >= regex.length()) {
+            return i;
+        }
+        if (regex.charAt(i) == '?') {
+            return i + 1;
+        }
+        if (regex.charAt(i) != '{') {
+            return i;
+        }
+        int end = regex.indexOf('}', i);
+        if (end < 0) {
+            return -1;
+        }
+        String repeat = regex.substring(i + 1, end);
+        return repeat.equals("1") || repeat.equals("0,1") || repeat.equals("1,1") ? end + 1 : -1;
+    }
+
+    /**
+     * Whether the repeat at {@code i} may match no character, so the atom
+     * before it may be absent.
+     */
+    private static boolean optionalRepeat(String regex, int i) {
+        if (i >= regex.length()) {
+            return false;
+        }
+        char ch = regex.charAt(i);
+        if (ch == '*' || ch == '?') {
+            return true;
+        }
+        if (ch != '{') {
+            return false;
+        }
+        int end = regex.indexOf('}', i);
+        if (end < 0) {
+            return false;
+        }
+        String repeat = regex.substring(i + 1, end);
+        if (!REPEAT.matcher(repeat).matches()) {
+            return false;
+        }
+        String min = repeat.split(",")[0];
+        return min.chars().allMatch(c -> c == '0');
+    }
+
+    /**
      * The character class of a Lucene regexp that starts after {@code [} at
-     * {@code start}, appended to {@code out} narrowed to token characters;
+     * {@code start}, appended to {@code out} narrowed to the token characters
+     * that may stand between {@code left} and the character after the class;
      * the index after its {@code ]}.
      */
-    private static int tokenClass(String regex, int start, StringBuilder out, WordChars words) {
+    private static int tokenClass(String regex, int start, StringBuilder out, WordChars words, int left) {
         int n = regex.length();
         int i = start;
         boolean negated = i < n && regex.charAt(i) == '^';
@@ -6332,7 +6475,14 @@ final class InfinoQueryTranslator {
         if (items.isEmpty()) {
             throw refusedRegexp(regex, words, "has an empty character class");
         }
-        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(words.any()).append(']');
+        String allowed = words.any();
+        if (words == TEXT_CHARS) {
+            int after = oneCharRepeat(regex, i + 1);
+            if (after >= 0) {
+                allowed = textAnyChar(left, nextLiteral(regex, after));
+            }
+        }
+        out.append(negated ? "[[^" : "[[").append(items).append("]&&").append(allowed).append(']');
         return i + 1;
     }
 
