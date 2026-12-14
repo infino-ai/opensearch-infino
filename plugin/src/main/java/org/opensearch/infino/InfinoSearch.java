@@ -3375,7 +3375,7 @@ public final class InfinoSearch {
                 started.add(CompletableFuture.supplyAsync(() -> read.apply(index), pools.executor(InfinoPlugin.SEARCH_POOL)));
             }
             own = read.apply(indices.get(0));
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             first = e;
         }
         List<T> out = new ArrayList<>(indices.size());
