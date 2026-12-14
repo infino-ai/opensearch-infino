@@ -4,14 +4,12 @@
 
 package org.opensearch.infino;
 
-import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.admin.indices.refresh.RefreshAction;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
-import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.broadcast.BroadcastResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -145,7 +143,13 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         AtomicBoolean failed = new AtomicBoolean();
         Runnable oneDone = () -> {
             if (pending.decrementAndGet() == 0 && !failed.get()) {
-                proceed.run();
+                try {
+                    proceed.run();
+                } catch (Exception e) {
+                    if (failed.compareAndSet(false, true)) {
+                        listener.onFailure(e);
+                    }
+                }
             }
         };
         for (String table : tables) {
@@ -175,16 +179,16 @@ public class InfinoRefreshActionFilter implements ActionFilter {
             listener.onFailure(new IllegalStateException("[infino] the node that writes the table cannot be reached to refresh it"));
             return;
         }
-        ActionListener<BroadcastResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
-        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
-            // A header once set stays for the request's life: one sent on again carries a second.
-            context.putHeader(
-                context.getHeader(InfinoBulkActionFilter.FORWARDED) == null
-                    ? InfinoBulkActionFilter.FORWARDED
-                    : InfinoBulkActionFilter.FORWARDED_AGAIN,
-                "true"
-            );
-            transport.sendRequest(node, RefreshAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, BroadcastResponse::new));
-        }
+        InfinoForwarding.send(
+            transport,
+            context,
+            node,
+            RefreshAction.NAME,
+            part,
+            BroadcastResponse::new,
+            InfinoBulkActionFilter.FORWARDED,
+            InfinoBulkActionFilter.FORWARDED_AGAIN,
+            listener
+        );
     }
 }
