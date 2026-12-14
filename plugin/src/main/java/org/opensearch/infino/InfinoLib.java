@@ -194,6 +194,9 @@ public interface InfinoLib extends Library {
     /** For tests: open the connections from here on under a read staleness window of {@code ms} milliseconds (0 for the engine's default). */
     void infino_set_read_staleness_ms(long ms);
 
+    /** Name the Azure storage account an {@code az://} URI's container lives in, for the connections opened from here on. */
+    void infino_set_azure_account(String account);
+
     /** The indices a caller's read-only statement reads, as {@code {"indices": [..]}}, or an error with its status. */
     Pointer infino_sql_indices(String sql);
 
