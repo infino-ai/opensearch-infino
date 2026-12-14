@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -19,6 +21,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.MapperParsingException;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.TestThreadPool;
@@ -942,15 +945,27 @@ public class InfinoWriterTests extends OpenSearchTestCase {
      * there are delays; an interrupted wait fails it the same way and keeps
      * the interrupt.
      */
-    public void testADeclaredTableNeverFoundFailsWith503() {
+    public void testADeclaredTableNeverFoundFailsWith503() throws Exception {
         String table = "declared_never_found";
         InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
         AtomicInteger reads = new AtomicInteger();
         List<Long> pauses = new ArrayList<>();
-        InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
-            reads.incrementAndGet();
-            throw notFoundError(table);
-        }, new long[] { 10, 20 }, pauses::add));
+        InfinoNative.InfinoException e;
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(InfinoWriter.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "the last failed read warns",
+                    InfinoWriter.class.getName(),
+                    Level.WARN,
+                    "*table " + table + " this node declared is still not found after 3 reads; nothing was written*"
+                )
+            );
+            e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
+                reads.incrementAndGet();
+                throw notFoundError(table);
+            }, new long[] { 10, 20 }, pauses::add));
+            appender.assertAllExpectationsMatched();
+        }
         assertEquals(3, reads.get());
         assertEquals(List.of(10L, 20L), pauses);
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, e.retryStatus());

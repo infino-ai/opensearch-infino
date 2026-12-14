@@ -1809,7 +1809,7 @@ public final class InfinoNative {
      * only the drop lets it go.
      */
     static boolean declaredHere(String table) {
-        return MAPPINGS.containsKey(table);
+        return keepsMapping(table);
     }
 
     /** A planner's answer that it knows no table of the name it quotes, qualified by catalog and schema or not. */

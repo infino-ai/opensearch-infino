@@ -465,6 +465,7 @@ public final class InfinoWriter {
             throw failure;
         }
         if (tries > delaysMs.length) {
+            log.warn("[infino] table {} this node declared is still not found after {} reads; nothing was written", table, tries);
             throw unseen(table, tries, failure);
         }
         long delay = delaysMs[tries - 1];
