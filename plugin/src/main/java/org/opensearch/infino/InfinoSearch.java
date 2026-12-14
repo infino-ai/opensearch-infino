@@ -3878,6 +3878,32 @@ public final class InfinoSearch {
         return response;
     }
 
+    /** {@code response} handing out {@code hits} in place of its own, the rest of it as it is. */
+    static SearchResponse withHits(SearchResponse response, SearchHit[] hits) {
+        SearchHits was = response.getHits();
+        SearchHits now = new SearchHits(hits, was.getTotalHits(), was.getMaxScore(), was.getSortFields(), was.getCollapseField(), was.getCollapseValues());
+        InternalAggregations aggs = response.getAggregations() == null ? null : (InternalAggregations) response.getAggregations();
+        SearchResponseSections sections = new SearchResponseSections(
+            now,
+            aggs,
+            null,
+            response.isTimedOut(),
+            response.isTerminatedEarly(),
+            null,
+            response.getNumReducePhases()
+        );
+        return new SearchResponse(
+            sections,
+            response.getScrollId(),
+            response.getTotalShards(),
+            response.getSuccessfulShards(),
+            response.getSkippedShards(),
+            response.getTook().millis(),
+            response.getShardFailures(),
+            response.getClusters()
+        );
+    }
+
     /**
      * {@code hits} as {@code stored_fields: _none_} shows them: each without
      * its id or metadata fields, the rest of it as it is. Its sort values are

@@ -12,14 +12,19 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -67,6 +72,8 @@ final class InfinoScrolls {
         final TotalHits total;
         final int sortValues;
         volatile Map<Index, Object[]> after;
+        /** For each index, where its cursor stands and what was handed out there ({@link #once}). */
+        volatile Map<String, Tie> ties = Map.of();
         volatile long expiresAtMillis;
 
         Scroll(
@@ -90,6 +97,60 @@ final class InfinoScrolls {
             this.after = after;
             this.expiresAtMillis = expiresAtMillis;
         }
+    }
+
+    /**
+     * The sort values an index's cursor stands at, as the client is handed
+     * them, and the ids of the documents handed out from that index with
+     * those values.
+     */
+    record Tie(Object[] values, Set<String> ids) {}
+
+    /**
+     * The hits of a page of {@code scroll} that it has not handed out
+     * already, recording those it hands out now.
+     *
+     * <p>A scroll pages after its cursor in the order a search with its sorts
+     * reads (ties by the engine's row id, the order the rows were written in,
+     * as stock orders tied documents by their place in the index), so a page
+     * and a search order tied documents alike. An update writes a document
+     * again as a new row with a greater row id, so a document handed out and
+     * then updated sorts after the cursor again when it ties with the
+     * cursor's sort values: Arkime's hunts tag each session they match while
+     * scrolling over them, and a stock scroll, reading a point in time, hands
+     * each document out once. Such a document is dropped here. It can come
+     * back only while it ties with its index's cursor, since a document
+     * sorted strictly before the cursor stays before it, so what is kept is
+     * the ids handed out at each index's current sort values, not every id
+     * the scroll handed out.
+     *
+     * <p>A scroll paged by the document id alone hands out no sort values
+     * and no ties: every hit is kept.
+     */
+    static SearchHit[] once(Scroll scroll, SearchHit[] hits) {
+        int n = scroll.sortValues;
+        if (n == 0) {
+            return hits;
+        }
+        Map<String, Tie> ties = new HashMap<>(scroll.ties);
+        List<SearchHit> kept = new ArrayList<>(hits.length);
+        for (SearchHit h : hits) {
+            Object[] all = h.getSortValues();
+            Object[] values = Arrays.copyOf(all, Math.min(n, all.length));
+            Tie tie = ties.get(h.getIndex());
+            boolean tied = tie != null && Arrays.equals(tie.values(), values);
+            if (tied && tie.ids().contains(h.getId())) {
+                continue;
+            }
+            if (!tied) {
+                tie = new Tie(values, new HashSet<>());
+                ties.put(h.getIndex(), tie);
+            }
+            tie.ids().add(h.getId());
+            kept.add(h);
+        }
+        scroll.ties = ties;
+        return kept.size() == hits.length ? hits : kept.toArray(new SearchHit[0]);
     }
 
     /** How many sort values the hits of a scroll OpenSearch serves over default-mode indices hand the client, until it expires. */
@@ -131,7 +192,7 @@ final class InfinoScrolls {
     }
 
     /** Register a scroll under the id {@link #newId} gave, after its first page ran. */
-    static void register(
+    static Scroll register(
         String id,
         String principal,
         List<Index> indices,
@@ -142,7 +203,9 @@ final class InfinoScrolls {
         Map<Index, Object[]> after,
         TimeValue keepAlive
     ) {
-        OPEN.put(id, new Scroll(id, principal, indices, source, access, total, sortValues, after, expiry(keepAlive)));
+        Scroll scroll = new Scroll(id, principal, indices, source, access, total, sortValues, after, expiry(keepAlive));
+        OPEN.put(id, scroll);
+        return scroll;
     }
 
     /**
