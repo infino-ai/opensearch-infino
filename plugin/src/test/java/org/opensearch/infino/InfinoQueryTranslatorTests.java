@@ -4999,6 +4999,17 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .should(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "a")).minimumShouldMatch(2))
             .should(QueryBuilders.termQuery("level", "b"));
         assertFalse(translate(two).where(), translate(two).where().contains(" IN ("));
+        // Nor is a wrap with a clause beside its should: reading through would
+        // lose that clause, which a filter or must requires and must_not excludes.
+        String readThrough = translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1))).where();
+        for (BoolQueryBuilder wrap : List.of(
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).filter(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).must(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).mustNot(QueryBuilders.termQuery("level", "a")))) {
+            String withClause = translate(QueryBuilders.boolQuery().should(wrap)).where();
+            assertNotEquals(readThrough, withClause);
+            assertTrue(withClause, withClause.contains("\"level\" = 'a'"));
+        }
     }
 
     public void testShouldTermsOnOneFieldAreOneInList() {
