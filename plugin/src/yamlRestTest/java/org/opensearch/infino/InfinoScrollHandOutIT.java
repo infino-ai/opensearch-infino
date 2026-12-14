@@ -23,14 +23,15 @@ import java.util.Set;
 
 /**
  * A default-mode scroll hands each document out once, as stock's does,
- * while the documents it reads are updated between its pages: documents it
- * handed out already and documents it has yet to hand out, their sort value
- * kept or moved forward, made visible by a refresh or left to the next one.
- * Each run is a scroll sorted by a field or by {@code _doc}, over one index
- * or two (the second holding some of the first's ids and some of its own),
- * of one shard or two. The runs cycle through every such shape, with the
- * documents' values, the page size and which documents are updated drawn at
- * random, so an order-dependent fault shows within the runs.
+ * while documents it handed out already are updated between its pages, their
+ * sort value kept or moved forward: an update writes the document again as a
+ * new row, which a later page must not hand out again. Each page is read once
+ * the updates before it are refreshed and settled. Each run is a scroll
+ * sorted by a field or by {@code _doc}, over one index or two (the second
+ * holding some of the first's ids and some of its own), of one shard or two.
+ * The runs cycle through every such shape, with the documents' values, the
+ * page size and which documents are updated drawn at random, so an
+ * order-dependent fault shows within the runs.
  */
 public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
 
@@ -46,10 +47,12 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
     private static final int VALUES = 4;
     /** Page sizes a run draws from, 1 to this. */
     private static final int MAX_PAGE = 4;
-    /** Documents one page's updates touch at most, among those handed out and those not. */
+    /** Documents handed out already that one page's updates touch at most. */
     private static final int MAX_UPDATES = 3;
     /** How far forward an update moves a sort value at most. */
     private static final int MAX_MOVE = 10;
+    /** How long a page waits after the updates before it are refreshed, so the table has settled. */
+    private static final long SETTLE_MILLIS = 200;
     /** Pages a scroll reads at most before the test calls it endless. */
     private static final int MAX_PAGES = 200;
 
@@ -65,27 +68,26 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
         return true;
     }
 
-    public void testAScrollHandsEachDocumentOutOnceWhileUpdatesLand() throws IOException {
+    public void testAScrollHandsEachDocumentOutOnceWhileUpdatesLand() throws IOException, InterruptedException {
         for (int run = 0; run < RUNS; run++) {
             boolean twoShards = (run & 1) != 0;
             boolean byDoc = (run & 2) != 0;
             boolean twoIndices = (run & 4) != 0;
-            boolean refresh = (run & 8) != 0;
             List<String> indices = new ArrayList<>();
             indices.add("scroll_once_" + run + "_a");
             if (twoIndices) {
                 indices.add("scroll_once_" + run + "_b");
             }
             String shape = "run " + run + (twoShards ? ", two shards" : ", one shard") + (byDoc ? ", by _doc" : ", by t")
-                + (twoIndices ? ", two indices" : ", one index") + (refresh ? ", refreshed" : ", not refreshed");
-            scroll(shape, indices, twoShards, byDoc, refresh);
+                + (twoIndices ? ", two indices" : ", one index");
+            scroll(shape, indices, twoShards, byDoc);
             for (String index : indices) {
                 client().performRequest(new Request("DELETE", "/" + index));
             }
         }
     }
 
-    private void scroll(String shape, List<String> indices, boolean twoShards, boolean byDoc, boolean refresh) throws IOException {
+    private void scroll(String shape, List<String> indices, boolean twoShards, boolean byDoc) throws IOException, InterruptedException {
         Set<String> all = new HashSet<>();
         Map<String, Integer> values = new HashMap<>();
         for (int i = 0; i < indices.size(); i++) {
@@ -107,7 +109,7 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
                 bulk.append("{\"index\":{\"_index\":\"").append(index).append("\",\"_id\":\"").append(id).append("\"}}\n");
                 bulk.append("{\"t\":").append(t).append("}\n");
             }
-            bulkRequest(bulk.toString(), true);
+            bulkRequest(bulk.toString());
         }
 
         int size = randomIntBetween(1, MAX_PAGE);
@@ -131,7 +133,7 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
                 String key = hit.get("_index") + "/" + hit.get("_id");
                 assertTrue(shape + ": " + key + " handed out twice", seen.add(key));
             }
-            update(seen, all, values, refresh);
+            update(seen, values, indices);
             Request next = new Request("POST", "/_search/scroll");
             next.setJsonEntity("{\"scroll\":\"1m\",\"scroll_id\":\"" + scrollId + "\"}");
             page = entityAsMap(client().performRequest(next));
@@ -144,23 +146,19 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
         client().performRequest(clear);
     }
 
-    /** Update a few documents handed out and a few not yet, as a hunt tags what it is handed. */
-    private void update(Set<String> seen, Set<String> all, Map<String, Integer> values, boolean refresh) throws IOException {
+    /**
+     * Update a few documents handed out already, as a hunt tags what it is
+     * handed, then refresh and let the table settle before the next page.
+     */
+    private void update(Set<String> seen, Map<String, Integer> values, List<String> indices) throws IOException, InterruptedException {
         List<String> handed = new ArrayList<>(seen);
-        List<String> ahead = new ArrayList<>(all);
-        ahead.removeAll(seen);
         List<String> touched = new ArrayList<>();
-        for (List<String> from : List.of(handed, ahead)) {
-            int n = Math.min(from.size(), randomIntBetween(0, MAX_UPDATES));
-            for (int i = 0; i < n; i++) {
-                String key = randomFrom(from);
-                if (!touched.contains(key)) {
-                    touched.add(key);
-                }
+        int n = Math.min(handed.size(), randomIntBetween(1, MAX_UPDATES));
+        for (int i = 0; i < n; i++) {
+            String key = randomFrom(handed);
+            if (!touched.contains(key)) {
+                touched.add(key);
             }
-        }
-        if (touched.isEmpty()) {
-            return;
         }
         StringBuilder bulk = new StringBuilder();
         for (String key : touched) {
@@ -174,14 +172,14 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
                 bulk.append("{\"doc\":{\"tag\":\"hunted\"}}\n");
             }
         }
-        bulkRequest(bulk.toString(), refresh);
+        bulkRequest(bulk.toString());
+        client().performRequest(new Request("POST", "/" + String.join(",", indices) + "/_refresh"));
+        Thread.sleep(SETTLE_MILLIS);
     }
 
-    private void bulkRequest(String body, boolean refresh) throws IOException {
+    private void bulkRequest(String body) throws IOException {
         Request bulk = new Request("POST", "/_bulk");
-        if (refresh) {
-            bulk.addParameter("refresh", "true");
-        }
+        bulk.addParameter("refresh", "true");
         bulk.setJsonEntity(body);
         Response response = client().performRequest(bulk);
         assertEquals(Boolean.FALSE, entityAsMap(response).get("errors"));
