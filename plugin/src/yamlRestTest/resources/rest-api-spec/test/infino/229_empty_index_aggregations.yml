@@ -140,7 +140,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: eia_a_luc,eia_b_luc,eia_a_prx,eia_b_prx,eia_a_def,eia_b_def
+        index: eia_a_luc,eia_b_luc,eia_c_luc,eia_a_prx,eia_b_prx,eia_c_prx,eia_a_def,eia_b_def,eia_c_def
         ignore_unavailable: true
 
 ---
@@ -476,3 +476,360 @@ teardown:
           aggs:
             t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
   - match: { aggregations: $terms_stock }
+
+---
+"Hits and aggregations over three indices, two holding no kept row, answer as stock":
+  # The first and last index named hold no row the query keeps. The response
+  # keeps every requested aggregation and each hit's fields, as stock's does.
+  - do:
+      indices.create:
+        index: eia_c_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_c_luc
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: w, ts: 1704153600000, n: 1000 }
+          - index: { _id: "2" }
+          - { kind: other, tag: x, ts: 1704240000000, n: 2000 }
+  - do:
+      indices.create:
+        index: eia_c_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_c_prx
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: w, ts: 1704153600000, n: 1000 }
+          - index: { _id: "2" }
+          - { kind: other, tag: x, ts: 1704240000000, n: 2000 }
+  - do:
+      indices.create:
+        index: eia_c_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_c_def
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: w, ts: 1704153600000, n: 1000 }
+          - index: { _id: "2" }
+          - { kind: other, tag: x, ts: 1704240000000, n: 2000 }
+  - do:
+      search:
+        index: eia_b_luc,eia_a_luc,eia_c_luc
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.c.value: 2 }
+  - match: { aggregations.s.value: 60.0 }
+  - match: { aggregations.mn.value: 10.0 }
+  - set: { hits.hits.0._id: id0, hits.hits.0._source: src0, hits.hits.0.fields: fields0, hits.hits.0.sort: sort0 }
+  - set: { hits.hits.1._id: id1, hits.hits.1._source: src1, hits.hits.1.fields: fields1, hits.hits.1.sort: sort1 }
+  - set: { hits.hits.2._id: id2, hits.hits.2._source: src2, hits.hits.2.fields: fields2, hits.hits.2.sort: sort2 }
+  - set: { aggregations.t.buckets.0.key: t0_key, aggregations.t.buckets.0.doc_count: t0_count, aggregations.t.buckets.0.top.hits.total: t0_top_total }
+  - set: { aggregations.t.buckets.0.top.hits.hits.0._id: t0_top_id, aggregations.t.buckets.0.top.hits.hits.0._source: t0_top_src }
+  - set: { aggregations.h: h, aggregations.c: c, aggregations.s: s, aggregations.mn: mn, hits.total: total }
+  - do:
+      search:
+        index: eia_b_prx,eia_a_prx,eia_c_prx
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $total }
+  - length: { hits.hits: 3 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { hits.hits.0._id: $id0 }
+  - match: { hits.hits.0._source: $src0 }
+  - match: { hits.hits.0.fields: $fields0 }
+  - match: { hits.hits.0.sort: $sort0 }
+  - match: { hits.hits.1._id: $id1 }
+  - match: { hits.hits.1._source: $src1 }
+  - match: { hits.hits.1.fields: $fields1 }
+  - match: { hits.hits.1.sort: $sort1 }
+  - match: { hits.hits.2._id: $id2 }
+  - match: { hits.hits.2._source: $src2 }
+  - match: { hits.hits.2.fields: $fields2 }
+  - match: { hits.hits.2.sort: $sort2 }
+  - match: { aggregations.t.buckets.0.key: $t0_key }
+  - match: { aggregations.t.buckets.0.doc_count: $t0_count }
+  - match: { aggregations.t.buckets.0.top.hits.total: $t0_top_total }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._id: $t0_top_id }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._source: $t0_top_src }
+  - match: { aggregations.h: $h }
+  - match: { aggregations.c: $c }
+  - match: { aggregations.s: $s }
+  - match: { aggregations.mn: $mn }
+  - do:
+      search:
+        index: eia_b_def,eia_a_def,eia_c_def
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $total }
+  - length: { hits.hits: 3 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { hits.hits.0._id: $id0 }
+  - match: { hits.hits.0._source: $src0 }
+  - match: { hits.hits.0.fields: $fields0 }
+  - match: { hits.hits.0.sort: $sort0 }
+  - match: { hits.hits.1._id: $id1 }
+  - match: { hits.hits.1._source: $src1 }
+  - match: { hits.hits.1.fields: $fields1 }
+  - match: { hits.hits.1.sort: $sort1 }
+  - match: { hits.hits.2._id: $id2 }
+  - match: { hits.hits.2._source: $src2 }
+  - match: { hits.hits.2.fields: $fields2 }
+  - match: { hits.hits.2.sort: $sort2 }
+  - match: { aggregations.t.buckets.0.key: $t0_key }
+  - match: { aggregations.t.buckets.0.doc_count: $t0_count }
+  - match: { aggregations.t.buckets.0.top.hits.total: $t0_top_total }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._id: $t0_top_id }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._source: $t0_top_src }
+  - match: { aggregations.h: $h }
+  - match: { aggregations.c: $c }
+  - match: { aggregations.s: $s }
+  - match: { aggregations.mn: $mn }
+
+  # A post_filter cuts the hits, not the rows the aggregations count.
+  - do:
+      search:
+        index: eia_b_luc,eia_a_luc,eia_c_luc
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          post_filter: { term: { tag: x } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { aggregations.s.value: 60.0 }
+  - match: { aggregations.mn.value: 10.0 }
+  - set: { hits.hits.0._id: id0, hits.hits.0._source: src0, hits.hits.0.fields: fields0, hits.hits.0.sort: sort0 }
+  - set: { aggregations.t.buckets.0.key: t0_key, aggregations.t.buckets.0.doc_count: t0_count, aggregations.t.buckets.0.top.hits.total: t0_top_total }
+  - set: { aggregations.t.buckets.0.top.hits.hits.0._id: t0_top_id, aggregations.t.buckets.0.top.hits.hits.0._source: t0_top_src }
+  - set: { aggregations.h: h, aggregations.c: c, aggregations.s: s, aggregations.mn: mn, hits.total: total }
+  - do:
+      search:
+        index: eia_b_prx,eia_a_prx,eia_c_prx
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          post_filter: { term: { tag: x } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $total }
+  - length: { hits.hits: 1 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { hits.hits.0._id: $id0 }
+  - match: { hits.hits.0._source: $src0 }
+  - match: { hits.hits.0.fields: $fields0 }
+  - match: { hits.hits.0.sort: $sort0 }
+  - match: { aggregations.t.buckets.0.key: $t0_key }
+  - match: { aggregations.t.buckets.0.doc_count: $t0_count }
+  - match: { aggregations.t.buckets.0.top.hits.total: $t0_top_total }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._id: $t0_top_id }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._source: $t0_top_src }
+  - match: { aggregations.h: $h }
+  - match: { aggregations.c: $c }
+  - match: { aggregations.s: $s }
+  - match: { aggregations.mn: $mn }
+  - do:
+      search:
+        index: eia_b_def,eia_a_def,eia_c_def
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: keep } }
+          post_filter: { term: { tag: x } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $total }
+  - length: { hits.hits: 1 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { hits.hits.0._id: $id0 }
+  - match: { hits.hits.0._source: $src0 }
+  - match: { hits.hits.0.fields: $fields0 }
+  - match: { hits.hits.0.sort: $sort0 }
+  - match: { aggregations.t.buckets.0.key: $t0_key }
+  - match: { aggregations.t.buckets.0.doc_count: $t0_count }
+  - match: { aggregations.t.buckets.0.top.hits.total: $t0_top_total }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._id: $t0_top_id }
+  - match: { aggregations.t.buckets.0.top.hits.hits.0._source: $t0_top_src }
+  - match: { aggregations.h: $h }
+  - match: { aggregations.c: $c }
+  - match: { aggregations.s: $s }
+  - match: { aggregations.mn: $mn }
+
+  # No index holds a kept row: no hit, and every aggregation's empty answer.
+  - do:
+      search:
+        index: eia_b_luc,eia_a_luc,eia_c_luc
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: absent } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total.value: 0 }
+  - length: { hits.hits: 0 }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.h.buckets: 0 }
+  - match: { aggregations.c.value: 0 }
+  - match: { aggregations.s.value: 0.0 }
+  - match: { aggregations.mn.value: null }
+  - set: { aggregations: empty3, hits.total: empty3_total }
+  - do:
+      search:
+        index: eia_b_prx,eia_a_prx,eia_c_prx
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: absent } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $empty3_total }
+  - length: { hits.hits: 0 }
+  - match: { aggregations: $empty3 }
+  - do:
+      search:
+        index: eia_b_def,eia_a_def,eia_c_def
+        body:
+          size: 10
+          track_total_hits: true
+          query: { term: { kind: absent } }
+          sort: [ { ts: asc } ]
+          _source: [ kind, tag, n ]
+          docvalue_fields: [ n ]
+          aggs:
+            t:
+              terms: { field: tag, order: { _key: asc } }
+              aggs:
+                top: { top_hits: { size: 1, sort: [ { n: desc } ], _source: [ n ] } }
+            h: { date_histogram: { field: ts, calendar_interval: day } }
+            c: { cardinality: { field: tag } }
+            s: { sum: { field: n } }
+            mn: { min: { field: n } }
+  - match: { hits.total: $empty3_total }
+  - length: { hits.hits: 0 }
+  - match: { aggregations: $empty3 }
