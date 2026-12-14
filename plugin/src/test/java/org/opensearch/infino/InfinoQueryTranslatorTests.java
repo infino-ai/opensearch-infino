@@ -2056,12 +2056,13 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         InfinoNative.keepMapping(
             table,
             "{\"properties\":{\"message\":{\"type\":\"text\"},\"en\":{\"type\":\"text\",\"analyzer\":\"english\"},"
+                + "\"stopf\":{\"type\":\"text\",\"analyzer\":\"stop\"},"
                 + "\"s\":{\"type\":\"text\",\"search_analyzer\":\"stop\"}}}",
             true
         );
         Map<String, Column> cols = new LinkedHashMap<>();
         cols.put("osid", new Column("osid", "str", false, false));
-        for (String f : List.of("message", "en", "s")) {
+        for (String f : List.of("message", "en", "stopf", "s")) {
             cols.put(f, new Column(f, "str", true, false));
         }
         java.util.function.Function<org.opensearch.index.query.QueryBuilder, String> where = qb -> InfinoQueryTranslator.translate(
@@ -2074,6 +2075,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         for (org.opensearch.index.query.QueryBuilder qb : List.of(
             QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2"),
             QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("2").analyzer("standard"),
+            QueryBuilders.matchQuery("stopf", "the solar wind").minimumShouldMatch("2"),
+            QueryBuilders.matchQuery("stopf", "the solar wind").minimumShouldMatch("2").analyzer("standard"),
             QueryBuilders.matchQuery("s", "the solar wind").minimumShouldMatch("2"),
             QueryBuilders.multiMatchQuery("the solar wind", "message", "en").minimumShouldMatch("2")
         )) {

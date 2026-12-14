@@ -533,6 +533,7 @@
               title: { type: text }
               p: { type: text, analyzer: pat }
               en: { type: text, analyzer: english }
+              stopf: { type: text, analyzer: stop }
               k: { type: keyword }
   - do:
       index:
@@ -574,6 +575,13 @@
         index: msm_defr
         body:
           query: { match: { en: { query: "the solar wind", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_defr
+        body:
+          query: { match: { stopf: { query: "the solar wind", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
   - do:
       indices.create:
@@ -586,6 +594,7 @@
               title: { type: text }
               p: { type: text, analyzer: pat }
               en: { type: text, analyzer: english }
+              stopf: { type: text, analyzer: stop }
               k: { type: keyword }
   - do:
       index:
@@ -627,6 +636,13 @@
         index: msm_prxr
         body:
           query: { match: { en: { query: "the solar wind", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      catch: bad_request
+      search:
+        index: msm_prxr
+        body:
+          query: { match: { stopf: { query: "the solar wind", minimum_should_match: 2 } } }
   - match: { error.root_cause.0.reason: "/minimum_should_match/" }
 ---
 "A keyword field beside the text fields matches the whole value, which minimum_should_match leaves alone, as a Lucene twin does":

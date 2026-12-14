@@ -97,6 +97,12 @@ def validate():
         wt[name] = round(r["aggregations"]["s"]["value"], 1)
     print("  validate match(alpha): lucene(hits,sum)=%s infino=%s" % (out["bench_lucene"], out["bench_infino"]))
     print("  validate whole sum:    lucene=%s infino=%s" % (wt["bench_lucene"], wt["bench_infino"]))
+    # The allocator's purge delay is 1 ms: show whether the run's RSS is still held once it has had time to return it.
+    if memory():
+        time.sleep(10)
+        end = memory()
+        if end:
+            print(f"  after 10s idle: rss {end[0]} MiB, peak {end[1]} MiB")
 
 def latency(name, body, iters=20):
     xs = []
