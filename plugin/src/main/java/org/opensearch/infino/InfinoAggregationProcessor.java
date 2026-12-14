@@ -286,6 +286,9 @@ public class InfinoAggregationProcessor {
     private static final String FIGURES = "figures_";
     private static final String FIGURE_DOC = "figure_doc";
     private static final String FIGURE_VALUE = "figure_value";
+    /** The column of {@link #readValues} holding one value a document gives, and the rows of those values. */
+    private static final String VALUE = "value";
+    private static final String DOCUMENT_VALUES = "document_values";
 
     private final Index index;
     /**
@@ -1164,12 +1167,8 @@ public class InfinoAggregationProcessor {
      */
     static String perDocument(String from, Collection<Source> fields) {
         List<String> key = documentKey(from);
-        List<String> docs = new ArrayList<>(key.size());
-        List<String> docsAs = new ArrayList<>(key.size());
-        for (int j = 0; j < key.size(); j++) {
-            docs.add(FIGURE_DOC + j);
-            docsAs.add(key.get(j) + " AS " + FIGURE_DOC + j);
-        }
+        List<String> docs = documentNames(key, FIGURE_DOC);
+        List<String> docsAs = documentColumns(key, FIGURE_DOC);
         StringBuilder select = new StringBuilder("SELECT " + METRIC_DOCS + ".*");
         StringBuilder joins = new StringBuilder();
         List<String> done = new ArrayList<>();
@@ -1307,18 +1306,45 @@ public class InfinoAggregationProcessor {
         }
         // A document is its id, and over several tables read as one its table too.
         List<String> key = documentKey(from);
-        List<String> docs = new ArrayList<>(key.size());
-        List<String> docsAs = new ArrayList<>(key.size());
-        for (int j = 0; j < key.size(); j++) {
-            docs.add(BUCKET_DOC + j);
-            docsAs.add(key.get(j) + " AS " + BUCKET_DOC + j);
-        }
+        List<String> docs = documentNames(key, BUCKET_DOC);
         List<String> read = readColumns(from, keyCols, where, multi, columns);
-        String perDocument = "SELECT DISTINCT " + String.join(", ", docsAs) + ", " + String.join(", ", keyCols) + " FROM "
-            + valuesRelation(read == null ? from : narrowed(from, read), multi) + " " + VALUE_ROWS + " WHERE " + where;
+        String perDocument = bucketDocuments(key, keyCols, valuesRelation(read == null ? from : narrowed(from, read), multi) + " " + VALUE_ROWS, where);
         String documents = metrics.isEmpty() ? "" : " JOIN " + aliased(from, BUCKET_DOCS) + " ON " + sameDocument(BUCKET_DOCS, key, BUCKET_KEYS, docs);
         return "SELECT " + String.join(", ", keys) + ", COUNT(*) AS doc_count" + tail + " FROM (" + perDocument + ") " + BUCKET_KEYS + documents + " GROUP BY "
             + positions + having;
+    }
+
+    /**
+     * The names {@link #documentColumns} gives a document's key columns
+     * ({@link #documentKey}): {@code prefix} and each column's position.
+     */
+    private static List<String> documentNames(List<String> key, String prefix) {
+        List<String> names = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            names.add(prefix + j);
+        }
+        return names;
+    }
+
+    /** A document's key columns ({@link #documentKey}) as a select list names them, each {@code column AS prefixN}. */
+    private static List<String> documentColumns(List<String> key, String prefix) {
+        List<String> columns = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            columns.add(key.get(j) + " AS " + prefix + j);
+        }
+        return columns;
+    }
+
+    /**
+     * Each document of {@code relation} that {@code where} keeps once per
+     * bucket it falls in: its key ({@code key}, named by
+     * {@link #documentNames} under {@link #BUCKET_DOC}) beside the bucket's
+     * keys ({@code keyCols}, none for one bucket).
+     */
+    private static String bucketDocuments(List<String> key, List<String> keyCols, String relation, String where) {
+        List<String> select = new ArrayList<>(documentColumns(key, BUCKET_DOC));
+        select.addAll(keyCols);
+        return "SELECT DISTINCT " + String.join(", ", select) + " FROM " + relation + " WHERE " + where;
     }
 
     /** Words the translator writes metadata columns by, unquoted. */
@@ -2087,7 +2113,15 @@ public class InfinoAggregationProcessor {
                 || b instanceof AvgAggregationBuilder
                 || b instanceof MinAggregationBuilder
                 || b instanceof MaxAggregationBuilder;
-            if (c.multi() && !figured) {
+            // Percentiles and percentile ranks read the values themselves, each one
+            // (readValues): a field's own list, not a range's or a script's, and not
+            // under a filter, whose predicate the values' statement does not carry.
+            boolean perValue = (b instanceof PercentilesAggregationBuilder || b instanceof PercentileRanksAggregationBuilder)
+                && where == null
+                && c.multi()
+                && c.values().samples() == null
+                && !c.values().derived();
+            if (c.multi() && !figured && !perValue) {
                 throw new Unsupported("aggregation [" + b.getName() + "] of type [" + b.getType() + "] over " + c.label() + ", which documents give several values, is not served");
             }
             boolean numeric = c.isNumeric() || c.isTimestamp();
@@ -2146,7 +2180,22 @@ public class InfinoAggregationProcessor {
 
         /** The value an HDR metric records, as a double: a date as its epoch milliseconds, as stock reads a date's values. */
         String hdrValue() {
-            return "CAST(" + Grouped.histNumber(source, "(" + source.expr() + ")") + " AS DOUBLE)";
+            return hdrValue(source.expr());
+        }
+
+        /** {@link #hdrValue()} of the value {@code at}, one of the source's. */
+        String hdrValue(String at) {
+            return "CAST(" + Grouped.histNumber(source, "(" + at + ")") + " AS DOUBLE)";
+        }
+
+        /**
+         * Whether this metric reads every value of its bucket's documents
+         * itself ({@link #readValues}), rather than its bucket's statement
+         * reading them: percentiles or percentile ranks over a field some
+         * document gives several values, each of which stock records.
+         */
+        boolean perValue() {
+            return (kind == MetricKind.PERCENTILES || kind == MetricKind.PERCENTILE_RANKS) && source.multi();
         }
 
         /**
@@ -2164,7 +2213,12 @@ public class InfinoAggregationProcessor {
          * histogram refuses a negative value, as this one then does.
          */
         String hdrBucket() {
-            String v = hdrValue();
+            return hdrBucket(source.expr());
+        }
+
+        /** {@link #hdrBucket()} of the value {@code at}, one of the source's. */
+        String hdrBucket(String at) {
+            String v = hdrValue(at);
             String width = "power(CAST(2 AS DOUBLE), GREATEST(floor(log2(" + v + ")) - " + hdrBits() + ", " + MIN_DOUBLE_EXPONENT + "))";
             return "CASE WHEN " + v + " > 0 THEN floor(" + v + " / " + width + ") * " + width + " ELSE " + v + " END";
         }
@@ -2210,6 +2264,8 @@ public class InfinoAggregationProcessor {
                     case AVG -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     case MIN -> "MIN(" + figure(FIGURE_MIN) + ") AS " + alias + "_v";
                     case MAX -> "MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_v";
+                    // Read by readValues, which counts the values again with the rest.
+                    case PERCENTILES, PERCENTILE_RANKS -> "SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     default -> throw new IllegalStateException("a " + kind + " metric is not read from figures");
                 };
             }
@@ -4728,10 +4784,11 @@ public class InfinoAggregationProcessor {
         if (rows.isEmpty()) {
             return;
         }
+        readValues(metrics, rows, keyCols, from, where, multi);
         int n = keyCols.size();
         String bucket = "k" + n;
         for (Metric m : metrics) {
-            if (!m.hdr()) {
+            if (!m.hdr() || m.perValue()) {
                 continue;
             }
             List<String> cols = new ArrayList<>(keyCols);
@@ -4741,19 +4798,104 @@ public class InfinoAggregationProcessor {
             // skipped here. A condition on the value would run a metric script
             // on every row of the table, as the engine evaluates both sides of
             // an AND, and stock never runs it on a row in no bucket.
-            String sql = groupStatement(cols, "", from, where, multi, "");
-            Map<String, DoubleHistogram> byKeys = new HashMap<>();
+            attachHistograms(m, rows, groupStatement(cols, "", from, where, multi, ""), n);
+        }
+    }
+
+    /**
+     * Attach to each of {@code rows} the histogram of {@code m} that
+     * {@code sql} counts for the row's bucket: a row of {@code sql} per
+     * bucket ({@code k0} to {@code k(n-1)}) and histogram bucket
+     * ({@code kN}, a value in it; a row without one is skipped), with the
+     * count of values in it ({@code doc_count}).
+     */
+    private static void attachHistograms(Metric m, List<Map<String, Object>> rows, String sql, int n) {
+        String bucket = "k" + n;
+        Map<String, DoubleHistogram> byKeys = new HashMap<>();
+        for (Map<String, Object> r : sqlRows(sql)) {
+            if (r.get(bucket) == null) {
+                continue;
+            }
+            byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
+                .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
+        }
+        for (Map<String, Object> row : rows) {
+            DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
+            if (h != null) {
+                row.put(m.alias + HISTOGRAM, h);
+            }
+        }
+    }
+
+    /**
+     * Attach to each of {@code rows} what each {@link Metric#perValue} metric
+     * of {@code metrics} reads from every value of its bucket's documents, a
+     * value a document repeats as often as it repeats it, as stock records
+     * them: one statement per metric over the documents of {@code from} that
+     * {@code where} keeps, each once per bucket (keyed as {@code keyCols}
+     * name, and per value of the keys over fields of {@code multi}, as
+     * {@link #groupStatement} keys them), joined to a row per value of each
+     * document. A t-digest reads its percents, least, greatest and count; an
+     * HDR histogram the count of values in each of its buckets
+     * ({@link Metric#hdrBucket}).
+     */
+    private static void readValues(List<Metric> metrics, List<Map<String, Object>> rows, List<String> keyCols, String from, String where, List<Source> multi) {
+        int n = keyCols.size();
+        List<String> key = documentKey(from);
+        List<String> docs = documentNames(key, BUCKET_DOC);
+        List<String> valueDocs = documentNames(key, FIGURE_DOC);
+        List<String> valueDocsAs = documentColumns(key, FIGURE_DOC);
+        List<String> keys = new ArrayList<>(n);
+        StringBuilder positions = new StringBuilder();
+        for (int j = 0; j < n; j++) {
+            keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
+            positions.append(j == 0 ? "" : ", ").append(j + 1);
+        }
+        String documents = bucketDocuments(key, keyCols, multi.isEmpty() ? from : valuesRelation(from, multi) + " " + VALUE_ROWS, where);
+        for (Metric m : metrics) {
+            if (!m.perValue()) {
+                continue;
+            }
+            Values v = m.source.values();
+            String own = v.table() == null ? from : quoteIdent(v.table());
+            // A row per value, a value the document repeats on a row each time.
+            String each = "SELECT " + String.join(", ", valueDocsAs) + ", unnest(" + v.each(m.source.expr()) + ") AS " + VALUE + " FROM " + own;
+            String values = "SELECT * FROM (" + each + ") WHERE " + VALUE + " IS NOT NULL";
+            String joined = " FROM (" + documents + ") " + BUCKET_KEYS + " JOIN (" + values + ") " + DOCUMENT_VALUES + " ON "
+                + sameDocument(DOCUMENT_VALUES, valueDocs, BUCKET_KEYS, docs);
+            // The value as a double, a date's as its epoch milliseconds, as stock records it.
+            String raw = DOCUMENT_VALUES + "." + VALUE;
+            String at = m.hdrValue(raw);
+            List<String> cols = new ArrayList<>(keys);
+            if (m.hdr()) {
+                cols.add(m.hdrBucket(raw) + " AS k" + n);
+                cols.add("COUNT(*) AS doc_count");
+                attachHistograms(m, rows, "SELECT " + String.join(", ", cols) + joined + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1), n);
+                continue;
+            }
+            for (int i = 0; i < m.percents.length; i++) {
+                cols.add(
+                    m.kind == MetricKind.PERCENTILES
+                        ? "approx_percentile_cont(" + at + ", " + (m.percents[i] / 100.0) + ") AS " + m.alias + "_p" + i
+                        : "SUM(CASE WHEN " + at + " < " + m.percents[i] + " THEN 1 ELSE 0 END) AS " + m.alias + "_r" + i
+                );
+            }
+            cols.add("MIN(" + at + ") AS " + m.alias + "_mn");
+            cols.add("MAX(" + at + ") AS " + m.alias + "_mx");
+            cols.add("COUNT(*) AS " + m.alias + "_c");
+            String sql = "SELECT " + String.join(", ", cols) + joined + (n == 0 ? "" : " GROUP BY " + positions);
+            Map<String, Map<String, Object>> byKeys = new HashMap<>();
             for (Map<String, Object> r : sqlRows(sql)) {
-                if (r.get(bucket) == null) {
-                    continue;
-                }
-                byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
-                    .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
+                byKeys.put(keyString(keysOf(r, n)), r);
             }
             for (Map<String, Object> row : rows) {
-                DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
-                if (h != null) {
-                    row.put(m.alias + HISTOGRAM, h);
+                Map<String, Object> read = byKeys.get(keyString(keysOf(row, n)));
+                if (read != null) {
+                    for (Map.Entry<String, Object> e : read.entrySet()) {
+                        if (e.getKey().startsWith(m.alias + "_")) {
+                            row.put(e.getKey(), e.getValue());
+                        }
+                    }
                 }
             }
         }
@@ -6346,7 +6488,24 @@ public class InfinoAggregationProcessor {
      * ({@link #totalFromTopTerms}).
      */
     private static boolean picksTopTerms(Spec spec) {
-        return spec instanceof Grouped level && level.terms && level.minDocCount <= 1 && !level.source.multi() && termsOrder(level) != null;
+        return spec instanceof Grouped level
+            && level.terms
+            && level.minDocCount <= 1
+            && !level.source.multi()
+            && !readsFigures(level)
+            && termsOrder(level) != null;
+    }
+
+    /**
+     * Whether a metric of {@code level}, at any depth, reads a field some
+     * document gives several values, from the per-document figures
+     * {@link #perDocument} joins into the request's relation: a statement
+     * over the plain table, as {@link #picksTopTerms} reads, has none.
+     */
+    private static boolean readsFigures(Grouped level) {
+        List<Source> figured = new ArrayList<>();
+        multiMetricSources(List.of(level), figured);
+        return !figured.isEmpty();
     }
 
     /**
