@@ -1167,12 +1167,8 @@ public class InfinoAggregationProcessor {
      */
     static String perDocument(String from, Collection<Source> fields) {
         List<String> key = documentKey(from);
-        List<String> docs = new ArrayList<>(key.size());
-        List<String> docsAs = new ArrayList<>(key.size());
-        for (int j = 0; j < key.size(); j++) {
-            docs.add(FIGURE_DOC + j);
-            docsAs.add(key.get(j) + " AS " + FIGURE_DOC + j);
-        }
+        List<String> docs = documentNames(key, FIGURE_DOC);
+        List<String> docsAs = documentColumns(key, FIGURE_DOC);
         StringBuilder select = new StringBuilder("SELECT " + METRIC_DOCS + ".*");
         StringBuilder joins = new StringBuilder();
         List<String> done = new ArrayList<>();
@@ -1310,18 +1306,45 @@ public class InfinoAggregationProcessor {
         }
         // A document is its id, and over several tables read as one its table too.
         List<String> key = documentKey(from);
-        List<String> docs = new ArrayList<>(key.size());
-        List<String> docsAs = new ArrayList<>(key.size());
-        for (int j = 0; j < key.size(); j++) {
-            docs.add(BUCKET_DOC + j);
-            docsAs.add(key.get(j) + " AS " + BUCKET_DOC + j);
-        }
+        List<String> docs = documentNames(key, BUCKET_DOC);
         List<String> read = readColumns(from, keyCols, where, multi, columns);
-        String perDocument = "SELECT DISTINCT " + String.join(", ", docsAs) + ", " + String.join(", ", keyCols) + " FROM "
-            + valuesRelation(read == null ? from : narrowed(from, read), multi) + " " + VALUE_ROWS + " WHERE " + where;
+        String perDocument = bucketDocuments(key, keyCols, valuesRelation(read == null ? from : narrowed(from, read), multi) + " " + VALUE_ROWS, where);
         String documents = metrics.isEmpty() ? "" : " JOIN " + aliased(from, BUCKET_DOCS) + " ON " + sameDocument(BUCKET_DOCS, key, BUCKET_KEYS, docs);
         return "SELECT " + String.join(", ", keys) + ", COUNT(*) AS doc_count" + tail + " FROM (" + perDocument + ") " + BUCKET_KEYS + documents + " GROUP BY "
             + positions + having;
+    }
+
+    /**
+     * The names {@link #documentColumns} gives a document's key columns
+     * ({@link #documentKey}): {@code prefix} and each column's position.
+     */
+    private static List<String> documentNames(List<String> key, String prefix) {
+        List<String> names = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            names.add(prefix + j);
+        }
+        return names;
+    }
+
+    /** A document's key columns ({@link #documentKey}) as a select list names them, each {@code column AS prefixN}. */
+    private static List<String> documentColumns(List<String> key, String prefix) {
+        List<String> columns = new ArrayList<>(key.size());
+        for (int j = 0; j < key.size(); j++) {
+            columns.add(key.get(j) + " AS " + prefix + j);
+        }
+        return columns;
+    }
+
+    /**
+     * Each document of {@code relation} that {@code where} keeps once per
+     * bucket it falls in: its key ({@code key}, named by
+     * {@link #documentNames} under {@link #BUCKET_DOC}) beside the bucket's
+     * keys ({@code keyCols}, none for one bucket).
+     */
+    private static String bucketDocuments(List<String> key, List<String> keyCols, String relation, String where) {
+        List<String> select = new ArrayList<>(documentColumns(key, BUCKET_DOC));
+        select.addAll(keyCols);
+        return "SELECT DISTINCT " + String.join(", ", select) + " FROM " + relation + " WHERE " + where;
     }
 
     /** Words the translator writes metadata columns by, unquoted. */
@@ -4775,20 +4798,31 @@ public class InfinoAggregationProcessor {
             // skipped here. A condition on the value would run a metric script
             // on every row of the table, as the engine evaluates both sides of
             // an AND, and stock never runs it on a row in no bucket.
-            String sql = groupStatement(cols, "", from, where, multi, "");
-            Map<String, DoubleHistogram> byKeys = new HashMap<>();
-            for (Map<String, Object> r : sqlRows(sql)) {
-                if (r.get(bucket) == null) {
-                    continue;
-                }
-                byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
-                    .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
+            attachHistograms(m, rows, groupStatement(cols, "", from, where, multi, ""), n);
+        }
+    }
+
+    /**
+     * Attach to each of {@code rows} the histogram of {@code m} that
+     * {@code sql} counts for the row's bucket: a row of {@code sql} per
+     * bucket ({@code k0} to {@code k(n-1)}) and histogram bucket
+     * ({@code kN}, a value in it; a row without one is skipped), with the
+     * count of values in it ({@code doc_count}).
+     */
+    private static void attachHistograms(Metric m, List<Map<String, Object>> rows, String sql, int n) {
+        String bucket = "k" + n;
+        Map<String, DoubleHistogram> byKeys = new HashMap<>();
+        for (Map<String, Object> r : sqlRows(sql)) {
+            if (r.get(bucket) == null) {
+                continue;
             }
-            for (Map<String, Object> row : rows) {
-                DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
-                if (h != null) {
-                    row.put(m.alias + HISTOGRAM, h);
-                }
+            byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
+                .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
+        }
+        for (Map<String, Object> row : rows) {
+            DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
+            if (h != null) {
+                row.put(m.alias + HISTOGRAM, h);
             }
         }
     }
@@ -4808,24 +4842,16 @@ public class InfinoAggregationProcessor {
     private static void readValues(List<Metric> metrics, List<Map<String, Object>> rows, List<String> keyCols, String from, String where, List<Source> multi) {
         int n = keyCols.size();
         List<String> key = documentKey(from);
-        List<String> docs = new ArrayList<>(key.size());
-        List<String> docsAs = new ArrayList<>(key.size());
-        List<String> valueDocs = new ArrayList<>(key.size());
-        List<String> valueDocsAs = new ArrayList<>(key.size());
-        for (int j = 0; j < key.size(); j++) {
-            docs.add(BUCKET_DOC + j);
-            docsAs.add(key.get(j) + " AS " + BUCKET_DOC + j);
-            valueDocs.add(FIGURE_DOC + j);
-            valueDocsAs.add(key.get(j) + " AS " + FIGURE_DOC + j);
-        }
+        List<String> docs = documentNames(key, BUCKET_DOC);
+        List<String> valueDocs = documentNames(key, FIGURE_DOC);
+        List<String> valueDocsAs = documentColumns(key, FIGURE_DOC);
         List<String> keys = new ArrayList<>(n);
         StringBuilder positions = new StringBuilder();
         for (int j = 0; j < n; j++) {
             keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
             positions.append(j == 0 ? "" : ", ").append(j + 1);
         }
-        String documents = "SELECT DISTINCT " + String.join(", ", docsAs) + (keyCols.isEmpty() ? "" : ", " + String.join(", ", keyCols)) + " FROM "
-            + (multi.isEmpty() ? from : valuesRelation(from, multi) + " " + VALUE_ROWS) + " WHERE " + where;
+        String documents = bucketDocuments(key, keyCols, multi.isEmpty() ? from : valuesRelation(from, multi) + " " + VALUE_ROWS, where);
         for (Metric m : metrics) {
             if (!m.perValue()) {
                 continue;
@@ -4844,18 +4870,7 @@ public class InfinoAggregationProcessor {
             if (m.hdr()) {
                 cols.add(m.hdrBucket(raw) + " AS k" + n);
                 cols.add("COUNT(*) AS doc_count");
-                String sql = "SELECT " + String.join(", ", cols) + joined + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1);
-                Map<String, DoubleHistogram> byKeys = new HashMap<>();
-                for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
-                    byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
-                        .recordValueWithCount(asDouble(r.get("k" + n), Double.NaN), asLong(r.get("doc_count")));
-                }
-                for (Map<String, Object> row : rows) {
-                    DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
-                    if (h != null) {
-                        row.put(m.alias + HISTOGRAM, h);
-                    }
-                }
+                attachHistograms(m, rows, "SELECT " + String.join(", ", cols) + joined + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1), n);
                 continue;
             }
             for (int i = 0; i < m.percents.length; i++) {
@@ -4870,7 +4885,7 @@ public class InfinoAggregationProcessor {
             cols.add("COUNT(*) AS " + m.alias + "_c");
             String sql = "SELECT " + String.join(", ", cols) + joined + (n == 0 ? "" : " GROUP BY " + positions);
             Map<String, Map<String, Object>> byKeys = new HashMap<>();
-            for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
+            for (Map<String, Object> r : sqlRows(sql)) {
                 byKeys.put(keyString(keysOf(r, n)), r);
             }
             for (Map<String, Object> row : rows) {
