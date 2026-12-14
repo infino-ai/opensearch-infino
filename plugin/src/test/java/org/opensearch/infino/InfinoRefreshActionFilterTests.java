@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.Version;
+import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.admin.indices.refresh.RefreshAction;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -49,7 +50,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
-/** A proxy-mode refresh waits for the writes its indices' writer nodes accepted before it. */
+/** A proxy-mode refresh waits for the writes accepted before it, wherever their writer has moved. */
 public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
 
     private static final String INDEX = "logs";
@@ -127,24 +128,85 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         assertArrayEquals(new String[] { INDEX }, part.get().indices());
         assertEquals(0, proceeded.get());
         handler.get().handleResponse(null);
+        assertEquals("the writer's answer alone leaves this node's own write", 0, proceeded.get());
+        runAppends();
         assertEquals(1, proceeded.get());
         assertNull(failure.get());
     }
 
-    /** A refresh that already came from another node is not sent on again, so it cannot bounce between nodes. */
-    public void testAForwardedRefreshIsNotSentOnAgain() {
+    /**
+     * A refresh that already came from another node waits for the writes this
+     * node admitted before its writer moved, and goes on to the writer once
+     * more.
+     */
+    public void testAForwardedRefreshWaitsForItsOwnWritesAndGoesOnToTheWriter() {
         IndexMetadata md = proxyIndex(INDEX);
-        state(md, false, true);
+        DiscoveryNode remote = state(md, false, true);
         pendingWrite(md);
         TransportService transport = mock(TransportService.class);
+        AtomicReference<DiscoveryNode> sentTo = new AtomicReference<>();
+        AtomicReference<RefreshRequest> part = new AtomicReference<>();
+        AtomicReference<String> forwardedAgain = new AtomicReference<>();
+        AtomicReference<TransportResponseHandler<BroadcastResponse>> handler = new AtomicReference<>();
+        doAnswer(invocation -> {
+            sentTo.set(invocation.getArgument(0));
+            part.set(invocation.getArgument(2));
+            forwardedAgain.set(threadPool.getThreadContext().getHeader(InfinoBulkActionFilter.FORWARDED_AGAIN));
+            handler.set(invocation.getArgument(3));
+            return null;
+        }).when(transport).sendRequest(any(), any(), any(), any());
         threadPool.getThreadContext().putHeader(InfinoBulkActionFilter.FORWARDED, "true");
         AtomicInteger proceeded = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 
         apply(new RefreshRequest(INDEX), failure, proceeded, transport);
 
-        assertEquals(1, proceeded.get());
+        assertEquals(remote.getId(), sentTo.get().getId());
+        assertArrayEquals(new String[] { INDEX }, part.get().indices());
+        assertEquals("the second forward is marked forwarded again", "true", forwardedAgain.get());
+        assertEquals(0, proceeded.get());
         assertNull(failure.get());
+        handler.get().handleResponse(null);
+        assertEquals("the writer's answer alone leaves this node's own write", 0, proceeded.get());
+        runAppends();
+        assertEquals(1, proceeded.get());
+    }
+
+    /** A refresh forwarded again to the node that writes its index waits for its writes and goes no further. */
+    public void testAForwardedAgainRefreshWaitsAtTheWriter() {
+        IndexMetadata md = proxyIndex(INDEX);
+        state(md, true, false);
+        pendingWrite(md);
+        TransportService transport = mock(TransportService.class);
+        threadPool.getThreadContext().putHeader(InfinoBulkActionFilter.FORWARDED, "true");
+        threadPool.getThreadContext().putHeader(InfinoBulkActionFilter.FORWARDED_AGAIN, "true");
+        AtomicInteger proceeded = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        apply(new RefreshRequest(INDEX), failure, proceeded, transport);
+
+        assertEquals(0, proceeded.get());
+        assertNull(failure.get());
+        verifyNoInteractions(transport);
+        runAppends();
+        assertEquals(1, proceeded.get());
+    }
+
+    /** A refresh forwarded again that still finds another writer fails rather than return before that writer's writes. */
+    public void testAForwardedAgainRefreshFailsWhenTheWriterMovedAgain() {
+        IndexMetadata md = proxyIndex(INDEX);
+        state(md, false, true);
+        TransportService transport = mock(TransportService.class);
+        threadPool.getThreadContext().putHeader(InfinoBulkActionFilter.FORWARDED, "true");
+        threadPool.getThreadContext().putHeader(InfinoBulkActionFilter.FORWARDED_AGAIN, "true");
+        AtomicInteger proceeded = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        apply(new RefreshRequest(INDEX), failure, proceeded, transport);
+
+        assertEquals(0, proceeded.get());
+        assertNotNull(failure.get());
+        assertTrue(String.valueOf(failure.get()), failure.get() instanceof UnavailableShardsException);
         verifyNoInteractions(transport);
     }
 

@@ -654,7 +654,7 @@ public final class InfinoWriter {
             } finally {
                 batch.lock.unlock();
             }
-            settled.forEach(Runnable::run);
+            runSettled(table, settled);
             if (removed) {
                 releaseReads(batch);
             }
@@ -751,6 +751,22 @@ public final class InfinoWriter {
     }
 
     /**
+     * Run the callbacks of the settles whose bulks are all answered, under no
+     * lock. A callback that throws is logged and stops neither the other
+     * callbacks nor the appends counted in {@link Batch#running}, whose bulks
+     * still start and are answered.
+     */
+    private static void runSettled(String table, List<Runnable> settled) {
+        for (Runnable then : settled) {
+            try {
+                then.run();
+            } catch (Exception e) {
+                log.warn("[infino] a callback after the writes admitted to {} failed", table, e);
+            }
+        }
+    }
+
+    /**
      * Run {@code then} once every bulk this node admitted to {@code table}
      * before the call has been answered: written and acknowledged, or failed.
      * A bulk admitted after the call does not hold it back. Runs it on the
@@ -837,7 +853,7 @@ public final class InfinoWriter {
             } finally {
                 batch.lock.unlock();
             }
-            settled.forEach(Runnable::run);
+            runSettled(table, settled);
             if (removed) {
                 releaseReads(batch);
             }

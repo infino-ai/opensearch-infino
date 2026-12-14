@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
+import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.admin.indices.refresh.RefreshAction;
 import org.opensearch.action.admin.indices.refresh.RefreshRequest;
 import org.opensearch.action.support.ActionFilter;
@@ -20,6 +21,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
 
@@ -45,13 +47,15 @@ import java.util.function.Supplier;
  * and skipped it with a version conflict when the write landed first, so the
  * document outlived a delete of every document.
  *
- * <p>So before the refresh goes on, it waits until every write the node that
- * writes each named proxy-mode index had accepted for it is answered
- * ({@link InfinoWriter#afterAdmitted}). Indices written by this node are
- * waited for here; for the others the refresh is sent on to the node that
- * writes them, marked forwarded, which waits for its own and is never sent on
- * again. A refresh sent on that fails fails this one. The refresh itself then
- * goes on to the shards as it came.
+ * <p>So before the refresh goes on, every node waits until every write it
+ * accepted for each named proxy-mode index is answered
+ * ({@link InfinoWriter#afterAdmitted}), including one it accepted before the
+ * index's writer moved to another node. A refresh sent on to a writer that has
+ * moved on is sent once more, marked forwarded again, so the new writer waits
+ * for its writes too. A node that still is not the writer after two forwards
+ * fails the refresh rather than return before writes it cannot wait for. A
+ * refresh sent on that fails fails this one. The refresh itself then goes on to
+ * the shards as it came.
  */
 public class InfinoRefreshActionFilter implements ActionFilter {
 
@@ -98,7 +102,7 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         }
         ClusterState state = clusters.state();
         String local = state.nodes().getLocalNodeId();
-        boolean forwarded = context.getHeader(InfinoBulkActionFilter.FORWARDED) != null;
+        boolean forwardedAgain = context.getHeader(InfinoBulkActionFilter.FORWARDED_AGAIN) != null;
         List<String> tables = new ArrayList<>();
         Map<String, List<String>> elsewhere = new LinkedHashMap<>();
         String[] concrete;
@@ -114,15 +118,23 @@ public class InfinoRefreshActionFilter implements ActionFilter {
             if (md == null || !InfinoPlugin.inProxyMode(md.getSettings())) {
                 continue;
             }
+            // This node may still be answering writes it admitted before the
+            // writer moved, so every node waits for its own.
+            tables.addAll(InfinoTables.tablesOf(md));
             String node = InfinoBulkActionFilter.writerNode(state, md.getIndex());
-            if (node == null) {
-                continue; // no active primary: no node is writing the table
+            if (node == null || node.equals(local)) {
+                continue; // no active primary to send it to, or this node writes it
             }
-            if (node.equals(local)) {
-                tables.addAll(InfinoTables.tablesOf(md));
-            } else if (!forwarded) {
-                elsewhere.computeIfAbsent(node, n -> new ArrayList<>()).add(name);
+            if (forwardedAgain) {
+                listener.onFailure(
+                    new UnavailableShardsException(
+                        new ShardId(md.getIndex(), 0),
+                        "the primary moved to another node while the refresh was sent on to this one"
+                    )
+                );
+                return;
             }
+            elsewhere.computeIfAbsent(node, n -> new ArrayList<>()).add(name);
         }
         if (tables.isEmpty() && elsewhere.isEmpty()) {
             chain.proceed(task, action, request, listener);
@@ -152,10 +164,10 @@ public class InfinoRefreshActionFilter implements ActionFilter {
 
     /**
      * Send {@code part} to {@code node}, which writes its indices' tables,
-     * marked forwarded, so it waits for its own writes and sends it on no
-     * further. It goes as the caller: the node authorizes it again. The
-     * answer is read as the broadcast response a refresh's is: only whether
-     * it succeeded matters here.
+     * marked forwarded (forwarded again when it arrived here forwarded), so it
+     * waits for its own writes. It goes as the caller: the node authorizes it
+     * again. The answer is read as the broadcast response a refresh's is: only
+     * whether it succeeded matters here.
      */
     private static void forward(DiscoveryNode node, RefreshRequest part, ThreadContext context, ActionListener<BroadcastResponse> listener) {
         TransportService transport = InfinoServices.transportService();
@@ -165,7 +177,13 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         }
         ActionListener<BroadcastResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
         try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
-            context.putHeader(InfinoBulkActionFilter.FORWARDED, "true");
+            // A header once set stays for the request's life: one sent on again carries a second.
+            context.putHeader(
+                context.getHeader(InfinoBulkActionFilter.FORWARDED) == null
+                    ? InfinoBulkActionFilter.FORWARDED
+                    : InfinoBulkActionFilter.FORWARDED_AGAIN,
+                "true"
+            );
             transport.sendRequest(node, RefreshAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, BroadcastResponse::new));
         }
     }
