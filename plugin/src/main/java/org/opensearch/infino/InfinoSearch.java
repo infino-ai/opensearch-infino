@@ -22,6 +22,8 @@ import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.cache.Cache;
+import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.regex.Regex;
@@ -2086,6 +2088,15 @@ public final class InfinoSearch {
     }
 
     /**
+     * The columns, by table, that {@link #sortsNothing} found holding a
+     * value. Kept so a sorted search does not count them again on every
+     * request, per index: the answer only lets a search skip a sort, so a
+     * column kept here after its values are gone (deleted, or the table made
+     * again under its name) is sorted as any other, with the same hits.
+     */
+    private static final Cache<String, Boolean> HOLDS_VALUES = CacheBuilder.<String, Boolean>builder().setMaximumWeight(100_000).build();
+
+    /**
      * Whether the page's sort orders nothing: one field's own column, then
      * the row id, from the page's start, over a column no row of the table
      * holds a value in (where every value is missing, missing first or last
@@ -2106,7 +2117,14 @@ public final class InfinoSearch {
             || !first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()))) {
             return false;
         }
+        String key = plan.table() + '\u0000' + first.expr();
+        if (HOLDS_VALUES.get(key) != null) {
+            return false;
+        }
         long[] present = InfinoNative.countWhere(plan.table(), List.of(first.expr() + " IS NOT NULL"));
+        if (present.length == 1 && present[0] > 0) {
+            HOLDS_VALUES.put(key, Boolean.TRUE);
+        }
         return present.length == 1 && present[0] == 0;
     }
 
@@ -2973,10 +2991,18 @@ public final class InfinoSearch {
         if (copies.isEmpty() || requested.isEmpty()) {
             return Set.of();
         }
+        // Each field's aliases, read from the columns once: a table has hundreds
+        // of columns and few aliases, and every hit of every index asks.
+        Map<String, List<String>> aliases = new HashMap<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (InfinoNative.isAlias(e.getKey(), e.getValue())) {
+                aliases.computeIfAbsent(InfinoQueryTranslator.fieldOf(e.getValue().name()), k -> new ArrayList<>()).add(e.getKey());
+            }
+        }
         Set<String> out = new LinkedHashSet<>();
         for (List<String> targets : copies.values()) {
             for (String target : targets) {
-                if (cols.containsKey(target) && names(requested, target, cols)) {
+                if (cols.containsKey(target) && names(requested, target, aliases.getOrDefault(target, List.of()))) {
                     out.add(target);
                 }
             }
@@ -2984,16 +3010,14 @@ public final class InfinoSearch {
         return out;
     }
 
-    /** Whether a pattern of {@code requested} names {@code field}, or a field alias of it in {@code cols}. */
-    private static boolean names(List<FieldAndFormat> requested, String field, Map<String, Column> cols) {
+    /** Whether a pattern of {@code requested} names {@code field}, or one of its field {@code aliases}. */
+    private static boolean names(List<FieldAndFormat> requested, String field, List<String> aliases) {
         for (FieldAndFormat f : requested) {
             if (Regex.simpleMatch(f.field, field)) {
                 return true;
             }
-            for (Map.Entry<String, Column> e : cols.entrySet()) {
-                if (InfinoNative.isAlias(e.getKey(), e.getValue())
-                    && field.equals(InfinoQueryTranslator.fieldOf(e.getValue().name()))
-                    && Regex.simpleMatch(f.field, e.getKey())) {
+            for (String alias : aliases) {
+                if (Regex.simpleMatch(f.field, alias)) {
                     return true;
                 }
             }
