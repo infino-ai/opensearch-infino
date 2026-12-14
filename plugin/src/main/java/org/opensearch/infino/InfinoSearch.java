@@ -3682,6 +3682,13 @@ public final class InfinoSearch {
         // at once (eachIndex), and their answers are then taken in the order
         // the indices were named, so the response is the one reading them in
         // turn would give.
+        // An index none of whose rows the query keeps adds nothing to
+        // aggregations that answer nothing over such an index
+        // (emptyAddsNothing): they are not read there. A search over many
+        // indices, a few of which hold its rows, otherwise runs every
+        // aggregation's statement over every index: Arkime's session views
+        // read 97 indices, 1 to 3 of which hold the rows of a capture file.
+        boolean skipsEmpty = indices.size() > 1 && after == null && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -3702,13 +3709,18 @@ public final class InfinoSearch {
             Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
-                counted = new InfinoAggregationProcessor(index).evaluate(
-                    perIndexBuilders,
-                    plan,
-                    sharedTotal && !countWithAggs ? page.total() : null
-                );
-                if (countWithAggs) {
-                    page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
+                Long known = sharedTotal && !countWithAggs ? page.total() : null;
+                boolean empty = skipsEmpty && plan.vector() == null && (known != null ? known == 0 : count(plan.table(), plan.query(), 1) == 0);
+                if (empty) {
+                    if (countWithAggs) {
+                        page = new Page(page.hits(), 0, page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                    }
+                } else {
+                    counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
+                    if (countWithAggs) {
+                        page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                    }
                 }
             }
             // The index's table holds every shard's rows.
@@ -3718,6 +3730,14 @@ public final class InfinoSearch {
             }
             return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
         });
+        if (!builders.isEmpty() && answers.stream().allMatch(a -> a.counted() == null)) {
+            // No index holds a row the query keeps: the first answers the
+            // aggregations over none, so the response carries each one's empty answer.
+            IndexAnswer first = answers.get(0);
+            InfinoAggregationProcessor.Counted none = new InfinoAggregationProcessor(indices.get(0)).evaluate(perIndexBuilders, first.plan(), 0L);
+            answers = new ArrayList<>(answers);
+            answers.set(0, new IndexAnswer(first.plan(), first.page(), none, first.early()));
+        }
         for (int i = 0; i < indices.size(); i++) {
             Index index = indices.get(i);
             IndexAnswer answer = answers.get(i);
