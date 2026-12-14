@@ -1041,6 +1041,45 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * An append waits for a table this node has just declared without
+     * holding its batch's sequence lock: a shard close, which takes that
+     * lock, is not held up by the wait.
+     */
+    public void testTheWaitForAJustDeclaredTableIsNotUnderTheSequenceLock() {
+        String table = "declared_wait_outside_seq_lock";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        List<Boolean> heldDuringWait = new ArrayList<>();
+        AtomicReference<InfinoWriter> writer = new AtomicReference<>();
+        InfinoWriter w = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE, 1, millis -> {
+            assertTrue("the table's batch exists while it waits", writer.get().keeps(table));
+            heldDuringWait.add(writer.get().holdsSeqLock(table));
+        });
+        writer.set(w);
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            // The first read of the table's highest sequence number finds no table; the next finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() == 1 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> nativeString("{\"ok\":2,\"failed\":[]}");
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            w.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+            assertEquals("one wait, between the reads", 1, heldDuringWait.size());
+            assertFalse("the wait ran with the batch's sequence lock let go", heldDuringWait.get(0));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     private static Pointer nativeString(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         Memory m = new Memory(bytes.length + 1);
