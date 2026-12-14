@@ -1513,6 +1513,8 @@ public class InfinoEngine extends InternalEngine {
                     // a shard with no new writes would hide every stamped row.
                     if (didRefresh || openedNone()) {
                         opened(version(), covering);
+                    } else {
+                        stillCurrent(covering);
                     }
                 }
             };
@@ -1549,6 +1551,29 @@ public class InfinoEngine extends InternalEngine {
             latestCover = cover;
             if (publishing) {
                 record(version, cover);
+            }
+        }
+
+        /**
+         * A refresh found the latest reader still current: it holds every
+         * operation processed when the refresh began, so its cover rises to
+         * that. Without it, an operation a refresh read into Lucene while it
+         * was being applied, before it counted as processed, stays out of
+         * that reader's cover, and so out of every search over it, until a
+         * later write opens a newer reader: a refresh after it finds nothing
+         * new to open. A reader already recorded is recorded again.
+         */
+        private synchronized void stillCurrent(long cover) {
+            if (latestVersion < 0 || cover <= latestCover) {
+                return;
+            }
+            latestCover = cover;
+            boolean recorded;
+            synchronized (coveredByReader) {
+                recorded = coveredByReader.containsKey(latestVersion);
+            }
+            if (publishing || recorded) {
+                record(latestVersion, cover);
             }
         }
 
