@@ -414,7 +414,11 @@
 ---
 "Default mode: a scroll over two shards still hands out what a shard read but was not handed out":
   # Each shard reads a page per round; the coordinating node hands out only
-  # the best of them, and a shard's other hits come in a later round.
+  # the best of them, and a shard's other hits come in a later round. The
+  # shard of r1 hands out nothing for three rounds in a row, so it still
+  # holds the last document it handed out three rounds before. Each
+  # document is updated after it is handed out, as a hunt tags what it is
+  # handed.
   - do:
       indices.create:
         index: emu2
@@ -436,10 +440,14 @@
           - { t: 1 }
           - index: { _index: emu2, _id: "b", routing: r2 }
           - { t: 2 }
-          - index: { _index: emu2, _id: "c", routing: r1 }
+          - index: { _index: emu2, _id: "c", routing: r2 }
           - { t: 3 }
           - index: { _index: emu2, _id: "d", routing: r2 }
           - { t: 4 }
+          - index: { _index: emu2, _id: "e", routing: r1 }
+          - { t: 5 }
+          - index: { _index: emu2, _id: "f", routing: r1 }
+          - { t: 6 }
   - match: { errors: false }
   - do:
       search:
@@ -464,15 +472,65 @@
         scroll: 1m
   - match: { hits.hits.0._id: b }
   - do:
+      update:
+        index: emu2
+        id: b
+        routing: r2
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
       scroll:
         scroll_id: $scroll
         scroll: 1m
   - match: { hits.hits.0._id: c }
   - do:
+      update:
+        index: emu2
+        id: c
+        routing: r2
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
       scroll:
         scroll_id: $scroll
         scroll: 1m
   - match: { hits.hits.0._id: d }
+  - do:
+      update:
+        index: emu2
+        id: d
+        routing: r2
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: e }
+  - do:
+      update:
+        index: emu2
+        id: e
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: f }
+  - do:
+      update:
+        index: emu2
+        id: f
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
   - do:
       scroll:
         scroll_id: $scroll

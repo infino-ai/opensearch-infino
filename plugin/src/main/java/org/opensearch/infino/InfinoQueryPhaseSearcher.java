@@ -18,6 +18,7 @@ import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
@@ -55,11 +56,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
@@ -129,50 +128,66 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     private final QueryPhaseSearcher fallback = new QueryPhaseSearcherWrapper();
 
     /**
-     * The ids one shard of a scroll sorted by a field has handed out. An
+     * The documents one shard of a scroll sorted by a field has handed out. An
      * update writes a document again as a new row, after every row written
      * before it, and the reader the scroll holds still has its id, so a
      * later round reads the new row again when its sort values tie with the
      * cursor's or moved past it: a hunt that tags each document it is handed
      * would be handed the same one without end. Stock's scroll reads the
      * point in time it opened at and hands each document out once, so a
-     * later round skips the ids handed out already. A scroll ordered by the
-     * id resumes after an id and never meets one again, so it keeps none.
+     * later round skips the documents handed out already. A scroll ordered
+     * by the id resumes after an id and never meets one again, so it keeps
+     * none.
+     *
+     * <p>A document is kept as its number in the reader the scroll holds:
+     * the scroll keeps that reader for its whole life, so a number names the
+     * same id in every round. One bit per document of the reader, so a
+     * shard of a million documents keeps 125 KB however much the scroll
+     * hands out. Which ones were handed out cannot be dropped as the cursor
+     * passes their sort values: an update can move a document's sort value
+     * past the cursor, the case this guards.
      */
     private static final class HandedOut {
-        private final Set<String> ids = new HashSet<>();
-        /** The last round's documents from this shard and their ids, in order. */
+        private final FixedBitSet docs;
+        /** The last round's documents from this shard, in order. */
         private List<ScoreDoc> roundDocs = List.of();
-        private List<String> roundIds = List.of();
+
+        HandedOut(int maxDoc) {
+            docs = new FixedBitSet(maxDoc);
+        }
 
         /**
          * Count the last round's documents up to {@code lastEmitted}, the last
          * one handed out from this shard, as handed out; the rest come again.
-         * When it is none of them, none of this round's was handed out.
+         * When it is none of them, none of the last round's was handed out.
+         * Over several shards the coordinating node records the last document
+         * only for a shard it took one from, so a shard it took none from
+         * still holds an earlier round's: handed out already, and never one
+         * of the last round's, which skipped those.
          */
         synchronized void settle(ScoreDoc lastEmitted) {
             int upTo = -1;
-            for (int i = 0; lastEmitted != null && i < roundDocs.size(); i++) {
-                if (roundDocs.get(i).doc == lastEmitted.doc) {
-                    upTo = i;
-                    break;
+            if (lastEmitted != null && !docs.get(lastEmitted.doc)) {
+                for (int i = 0; i < roundDocs.size(); i++) {
+                    if (roundDocs.get(i).doc == lastEmitted.doc) {
+                        upTo = i;
+                        break;
+                    }
                 }
             }
             for (int i = 0; i <= upTo; i++) {
-                ids.add(roundIds.get(i));
+                docs.set(roundDocs.get(i).doc);
             }
             roundDocs = List.of();
-            roundIds = List.of();
         }
 
-        /** Record the documents this round reads from the shard, with their ids. */
-        synchronized void round(List<ScoreDoc> docs, List<String> docIds) {
-            roundDocs = docs;
-            roundIds = docIds;
+        /** Record the documents this round reads from the shard. */
+        synchronized void round(List<ScoreDoc> read) {
+            roundDocs = read;
         }
 
-        synchronized boolean handedOut(String id) {
-            return ids.contains(id);
+        synchronized boolean handedOut(int doc) {
+            return docs.get(doc);
         }
     }
 
@@ -347,7 +362,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         boolean laterRound = scroll != null && scroll.totalHits != null;
         HandedOut handed = scroll == null || InfinoSearch.scrollsById(carried.source())
             ? null
-            : HANDED_OUT.computeIfAbsent(scroll, s -> new HandedOut());
+            : HANDED_OUT.computeIfAbsent(scroll, s -> new HandedOut(searcher.getIndexReader().maxDoc()));
         if (handed != null && laterRound) {
             handed.settle(scroll.lastEmittedDoc);
         }
@@ -441,7 +456,6 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             : scoreAscending ? new SortField[] { SCORE_ASCENDING }
             : null;
         List<ScoreDoc> docs = new ArrayList<>(rows.size());
-        List<String> docIds = new ArrayList<>(rows.size());
         List<Object> collapseValues = new ArrayList<>();
         int unsourced = page.unsourced();
         for (int i = 0; i < rows.size(); i++) {
@@ -461,7 +475,6 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             } else {
                 docs.add(new ScoreDoc(doc, score));
             }
-            docIds.add(h.getId());
             if (collapsed) {
                 DocumentField value = h.field(plan.collapse().name());
                 collapseValues.add(value == null || value.getValue() == null ? null : collapseValue(value.getValue()));
@@ -495,7 +508,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         }
         context.queryResult().topDocs(new TopDocsAndMaxScore(topDocs, page.maxScore()), formats);
         if (handed != null) {
-            handed.round(List.copyOf(docs), docIds);
+            handed.round(List.copyOf(docs));
         }
         if (scroll != null && !laterRound) {
             scroll.totalHits = totalHits;
@@ -601,8 +614,11 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         int chosen = first.chosen();
         for (int pages = 1;; pages++) {
             for (SearchHit h : page) {
-                if (known.size() < size && docId(searcher, h.getId()) >= 0 && (handed == null || !handed.handedOut(h.getId()))) {
-                    known.add(h);
+                if (known.size() < size) {
+                    int doc = docId(searcher, h.getId());
+                    if (doc >= 0 && (handed == null || !handed.handedOut(doc))) {
+                        known.add(h);
+                    }
                 }
             }
             if (scrollRoundDone(known.size(), page.size(), chosen, size) || pages == MAX_SCROLL_PAGES) {
