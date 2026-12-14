@@ -256,6 +256,40 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     }
 
     /**
+     * A terms level at {@code min_doc_count} 0 over no matching row lists
+     * only terms of the documents the request's document rule keeps.
+     */
+    public void testZeroCountTermsKeepTheDocumentRule() {
+        Index a = new Index("over_several_a", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u1"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(0));
+        InfinoAccess access = new InfinoAccess(List.of(QueryBuilders.termQuery("tags", "blue")), null, null);
+        InfinoSearch.Searched searched = InfinoSearch.search(
+            List.of(a),
+            tables::get,
+            index -> access,
+            source,
+            null,
+            null,
+            null,
+            true,
+            null,
+            System.nanoTime()
+        );
+        assertEquals(0, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        List<String> keys = new ArrayList<>();
+        for (Terms.Bucket bucket : t.getBuckets()) {
+            keys.add(bucket.getKeyAsString());
+            assertEquals(0, bucket.getDocCount());
+        }
+        keys.sort(null);
+        assertEquals(List.of("u0", "u2", "u4", "u6", "u8"), keys);
+    }
+
+    /**
      * A size-0 aggregation over several indices counts each index once: the
      * count that decides whether the index holds a row is the total the
      * aggregations take, not a capped check before it. Removing that reuse

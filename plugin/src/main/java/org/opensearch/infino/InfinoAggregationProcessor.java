@@ -5549,15 +5549,15 @@ public class InfinoAggregationProcessor {
 
     /**
      * The buckets of a top-level terms level with {@code min_doc_count} 0
-     * over an index none of whose rows the query keeps: every term the index
-     * holds, each with a zero count. Stock reads them from the shard's term
+     * over an index none of whose rows the query keeps: every term the request
+     * may see, each with a zero count. Stock reads them from the shard's term
      * dictionary; the grouped statement over the query cannot see them.
      */
-    private static List<Map<String, Object>> zeroCountTerms(Grouped level, String from) {
+    private List<Map<String, Object>> zeroCountTerms(Grouped level, String from) {
         if (level.source.unmappedField()) {
             return List.of();
         }
-        String inner = levelInner(List.of(level), 0, from, InfinoQueryTranslator.ALL, "", true);
+        String inner = levelInner(List.of(level), 0, from, globalWhere, "", true);
         List<Map<String, Object>> groups = new ArrayList<>();
         for (Map<String, Object> row : InfinoNative.sqlRows("SELECT k0 FROM (" + inner + ") terms GROUP BY k0")) {
             Map<String, Object> zero = new HashMap<>();
