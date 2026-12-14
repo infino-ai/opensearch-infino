@@ -54,8 +54,13 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -115,7 +120,61 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         .setExpireAfterAccess(KEPT_HIT_TTL)
         .build();
 
+    /**
+     * What each shard of a scroll sorted by a field has handed out, by the
+     * shard's scroll context; dropped with the context (see {@link HandedOut}).
+     */
+    private static final Map<ScrollContext, HandedOut> HANDED_OUT = Collections.synchronizedMap(new WeakHashMap<>());
+
     private final QueryPhaseSearcher fallback = new QueryPhaseSearcherWrapper();
+
+    /**
+     * The ids one shard of a scroll sorted by a field has handed out. An
+     * update writes a document again as a new row, after every row written
+     * before it, and the reader the scroll holds still has its id, so a
+     * later round reads the new row again when its sort values tie with the
+     * cursor's or moved past it: a hunt that tags each document it is handed
+     * would be handed the same one without end. Stock's scroll reads the
+     * point in time it opened at and hands each document out once, so a
+     * later round skips the ids handed out already. A scroll ordered by the
+     * id resumes after an id and never meets one again, so it keeps none.
+     */
+    private static final class HandedOut {
+        private final Set<String> ids = new HashSet<>();
+        /** The last round's documents from this shard and their ids, in order. */
+        private List<ScoreDoc> roundDocs = List.of();
+        private List<String> roundIds = List.of();
+
+        /**
+         * Count the last round's documents up to {@code lastEmitted}, the last
+         * one handed out from this shard, as handed out; the rest come again.
+         * When it is none of them, none of this round's was handed out.
+         */
+        synchronized void settle(ScoreDoc lastEmitted) {
+            int upTo = -1;
+            for (int i = 0; lastEmitted != null && i < roundDocs.size(); i++) {
+                if (roundDocs.get(i).doc == lastEmitted.doc) {
+                    upTo = i;
+                    break;
+                }
+            }
+            for (int i = 0; i <= upTo; i++) {
+                ids.add(roundIds.get(i));
+            }
+            roundDocs = List.of();
+            roundIds = List.of();
+        }
+
+        /** Record the documents this round reads from the shard, with their ids. */
+        synchronized void round(List<ScoreDoc> docs, List<String> docIds) {
+            roundDocs = docs;
+            roundIds = docIds;
+        }
+
+        synchronized boolean handedOut(String id) {
+            return ids.contains(id);
+        }
+    }
 
     /** Whether a shard's index is served by its table in default mode. */
     static boolean isEngineShard(SearchContext context) {
@@ -286,6 +345,12 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             throw new IllegalArgumentException(InfinoSearch.TERMINATE_AFTER_SCROLL);
         }
         boolean laterRound = scroll != null && scroll.totalHits != null;
+        HandedOut handed = scroll == null || InfinoSearch.scrollsById(carried.source())
+            ? null
+            : HANDED_OUT.computeIfAbsent(scroll, s -> new HandedOut());
+        if (handed != null && laterRound) {
+            handed.settle(scroll.lastEmittedDoc);
+        }
         // The sorts a later round's last hit carries values of, read only when it resumes from them.
         Supplier<List<SortSpec>> roundSorts = () -> InfinoSearch.plan(table, InfinoSearch.scrollSource(carried.source()), clock(context, carried), access)
             .sorts();
@@ -364,7 +429,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
 
         List<SearchHit> rows = page.hits();
         if (laterRound) {
-            rows = scrollRows(searcher, carried.source(), source, plan, index, page, cut, generation);
+            rows = scrollRows(searcher, carried.source(), source, plan, index, page, cut, generation, handed);
         }
         boolean sorted = !plan.sorts().isEmpty();
         boolean collapsed = plan.collapse() != null;
@@ -376,6 +441,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             : scoreAscending ? new SortField[] { SCORE_ASCENDING }
             : null;
         List<ScoreDoc> docs = new ArrayList<>(rows.size());
+        List<String> docIds = new ArrayList<>(rows.size());
         List<Object> collapseValues = new ArrayList<>();
         int unsourced = page.unsourced();
         for (int i = 0; i < rows.size(); i++) {
@@ -395,6 +461,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             } else {
                 docs.add(new ScoreDoc(doc, score));
             }
+            docIds.add(h.getId());
             if (collapsed) {
                 DocumentField value = h.field(plan.collapse().name());
                 collapseValues.add(value == null || value.getValue() == null ? null : collapseValue(value.getValue()));
@@ -427,6 +494,9 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             }
         }
         context.queryResult().topDocs(new TopDocsAndMaxScore(topDocs, page.maxScore()), formats);
+        if (handed != null) {
+            handed.round(List.copyOf(docs), docIds);
+        }
         if (scroll != null && !laterRound) {
             scroll.totalHits = totalHits;
             scroll.maxScore = page.maxScore();
@@ -522,7 +592,8 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         Index index,
         InfinoSearch.Page first,
         Long cut,
-        long generation
+        long generation,
+        HandedOut handed
     ) throws IOException {
         int size = round.size() < 0 ? InfinoSearch.DEFAULT_SIZE : round.size();
         List<SearchHit> known = new ArrayList<>();
@@ -530,7 +601,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         int chosen = first.chosen();
         for (int pages = 1;; pages++) {
             for (SearchHit h : page) {
-                if (known.size() < size && docId(searcher, h.getId()) >= 0) {
+                if (known.size() < size && docId(searcher, h.getId()) >= 0 && (handed == null || !handed.handedOut(h.getId()))) {
                     known.add(h);
                 }
             }

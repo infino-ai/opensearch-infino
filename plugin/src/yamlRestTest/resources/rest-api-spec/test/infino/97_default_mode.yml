@@ -307,6 +307,182 @@
         scroll_id: $scroll
 
 ---
+"Default mode: a scroll hands a document out once when an update writes it again":
+  # An update writes the document again as a new row, after the others: a
+  # scroll sorted by a field reaches it again when its value ties with the
+  # cursor's or moved past it. Stock's scroll reads its point in time and
+  # hands it out once.
+  - do:
+      indices.create:
+        index: emu
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: default
+            number_of_shards: 1
+            number_of_replicas: 0
+          mappings:
+            properties:
+              t: { type: long }
+              tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: emu, _id: "a" }
+          - { t: 1 }
+          - index: { _index: emu, _id: "b" }
+          - { t: 1 }
+          - index: { _index: emu, _id: "c" }
+          - { t: 1 }
+  - match: { errors: false }
+
+  # Sort values tied: the first hit is tagged after its page.
+  - do:
+      search:
+        index: emu
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - length: { hits.hits: 1 }
+  - set: { _scroll_id: scroll }
+  - set: { hits.hits.0._id: first }
+  - do:
+      update:
+        index: emu
+        id: $first
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+  # The sort value moved past the cursor.
+  - do:
+      search:
+        index: emu
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - length: { hits.hits: 1 }
+  - set: { _scroll_id: scroll }
+  - set: { hits.hits.0._id: first }
+  - do:
+      update:
+        index: emu
+        id: $first
+        refresh: true
+        body:
+          doc: { t: 9 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+---
+"Default mode: a scroll over two shards still hands out what a shard read but was not handed out":
+  # Each shard reads a page per round; the coordinating node hands out only
+  # the best of them, and a shard's other hits come in a later round.
+  - do:
+      indices.create:
+        index: emu2
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: default
+            number_of_shards: 2
+            number_of_replicas: 0
+          mappings:
+            properties:
+              t: { type: long }
+              tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: emu2, _id: "a", routing: r1 }
+          - { t: 1 }
+          - index: { _index: emu2, _id: "b", routing: r2 }
+          - { t: 2 }
+          - index: { _index: emu2, _id: "c", routing: r1 }
+          - { t: 3 }
+          - index: { _index: emu2, _id: "d", routing: r2 }
+          - { t: 4 }
+  - match: { errors: false }
+  - do:
+      search:
+        index: emu2
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - match: { hits.hits.0._id: a }
+  - set: { _scroll_id: scroll }
+  - do:
+      update:
+        index: emu2
+        id: a
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: b }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: c }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: d }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+---
 "Default mode: terms over two shards ranks from more than each shard's top":
   # Routed so the overall top term is neither shard's top: shard 0 holds
   # a x3 and b x2, shard 1 holds c x3 and b x2, so b leads with 4. A shard
