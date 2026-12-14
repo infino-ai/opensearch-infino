@@ -77,6 +77,8 @@ import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.search.sort.SortMode;
 import org.opensearch.search.sort.SortOrder;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -3183,8 +3185,9 @@ public final class InfinoSearch {
     /**
      * {@code values} as doc values keep them: strings sorted, each once, or
      * with {@code ip} addresses sorted by their bytes, each once;
-     * numbers sorted, whole numbers as longs, since past 2^53 distinct longs
-     * read as the same double; booleans false first; instants in time order;
+     * numbers sorted, whole numbers as longs and a mix by exact value
+     * ({@link #compareExactly}), since past 2^53 distinct longs read as the
+     * same double; booleans false first; instants in time order;
      * anything else as it is. Only strings are kept once each, as a keyword's
      * or an address's doc values keep them; numbers, booleans and dates keep
      * every value.
@@ -3200,7 +3203,7 @@ public final class InfinoSearch {
             return values.stream().sorted(Comparator.comparingLong(v -> ((Number) v).longValue())).toList();
         }
         if (values.stream().allMatch(v -> v instanceof Number)) {
-            return values.stream().sorted(Comparator.comparingDouble(v -> ((Number) v).doubleValue())).toList();
+            return values.stream().sorted((a, b) -> compareExactly((Number) a, (Number) b)).toList();
         }
         if (values.stream().allMatch(v -> v instanceof Boolean)) {
             return values.stream().sorted(Comparator.comparing(v -> (Boolean) v)).toList();
@@ -3209,6 +3212,42 @@ public final class InfinoSearch {
             return values.stream().sorted(Comparator.comparing(v -> (Instant) v)).toList();
         }
         return values;
+    }
+
+    /**
+     * Two numbers by their exact values, so a list mixing whole and
+     * fractional numbers keeps longs past 2^53 apart, where as doubles they
+     * would compare equal. Infinities sort at the ends and NaN last, as
+     * {@link Double#compare} puts them.
+     */
+    private static int compareExactly(Number a, Number b) {
+        int rank = Integer.compare(nonFiniteRank(a), nonFiniteRank(b));
+        if (rank != 0 || nonFiniteRank(a) != 0) {
+            return rank;
+        }
+        return exactly(a).compareTo(exactly(b));
+    }
+
+    /** Where a non-finite number sorts: -1 for -Infinity, 1 for +Infinity, 2 for NaN, 0 for any finite number. */
+    private static int nonFiniteRank(Number n) {
+        if (!(n instanceof Double || n instanceof Float) || Double.isFinite(n.doubleValue())) {
+            return 0;
+        }
+        return Double.isNaN(n.doubleValue()) ? 2 : n.doubleValue() > 0 ? 1 : -1;
+    }
+
+    /** A finite number's exact value. */
+    private static BigDecimal exactly(Number n) {
+        if (n instanceof BigDecimal d) {
+            return d;
+        }
+        if (n instanceof BigInteger i) {
+            return new BigDecimal(i);
+        }
+        if (n instanceof Double || n instanceof Float) {
+            return new BigDecimal(n.doubleValue());
+        }
+        return BigDecimal.valueOf(n.longValue());
     }
 
     /** {@code flat} without the leaves at or under an ignored field's path. */
@@ -3263,6 +3302,10 @@ public final class InfinoSearch {
             }
             values.add(c != null && c.isTimestamp() ? formatDate(v, format, c.dateFormat()) : v);
         }
+        if (docValues && values.isEmpty()) {
+            // No doc value, such as an address field holding no address: stock leaves the field out.
+            return;
+        }
         h.setDocumentField(name, new DocumentField(name, values));
     }
 
@@ -3277,15 +3320,30 @@ public final class InfinoSearch {
      * holds as another type than the column's keep the source's order. So
      * does a masked column: its values here are already the masks, and stock
      * orders a masked field by the values it masks, which are not at hand.
+     * An address is read as stock indexed it ({@link InfinoIp#canonical}):
+     * two spellings of one address are one doc value, shown as stock prints
+     * it, and text that is no address has none.
      */
     private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-        if (c == null || c.fts() || c.masked() || values.size() < 2) {
+        if (c == null || c.fts() || c.masked()) {
             return values;
         }
         Column e = c.element();
-        boolean text = values.stream().allMatch(v -> v instanceof String);
-        if ((isIp(e) || e.isString()) && text) {
-            return docValuesOrder(values, isIp(e));
+        if (isIp(e)) {
+            List<Object> addresses = new ArrayList<>(values.size());
+            for (Object v : values) {
+                String address = InfinoIp.canonical(v);
+                if (address != null) {
+                    addresses.add(address);
+                }
+            }
+            return docValuesOrder(addresses, true);
+        }
+        if (values.size() < 2) {
+            return values;
+        }
+        if (e.isString() && values.stream().allMatch(v -> v instanceof String)) {
+            return docValuesOrder(values, false);
         }
         if ((e.isNumeric() || e.isBoolean()) && values.stream().allMatch(v -> v instanceof Number || v instanceof Boolean)) {
             return docValuesOrder(values, false);

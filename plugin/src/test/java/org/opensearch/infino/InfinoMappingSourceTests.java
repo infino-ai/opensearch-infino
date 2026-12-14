@@ -176,4 +176,40 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), both, cols, List.of());
         assertEquals(List.of("tcp", "http", "tcp"), fields.field("protocol").getValues());
     }
+
+    /**
+     * docvalue_fields reads an address list as stock indexed it: each address
+     * once, in the spelling stock prints, sorted by its 16-byte form, and text
+     * that is no address left out. A number list mixing whole and fractional
+     * numbers keeps longs past 2^53 apart, and a number column holding a
+     * string keeps the source's order.
+     */
+    public void testDocValueFieldsReadAddressesAndExactNumbers() {
+        String doc = "{\"addr\":[\"10.0.0.2\",\"::ffff:10.0.0.1\",\"10.0.0.1\",\"::1\",\"not-an-ip\"],\"bad\":\"not-an-ip\","
+            + "\"big\":[9007199254740993,9007199254740992,1.5],\"port\":[\"443\",80]}";
+        InfinoNative.FieldType ip = new InfinoNative.FieldType("ip", 0);
+        Map<String, InfinoNative.Column> cols = Map.of(
+            "addr",
+            InfinoNative.Column.list("addr", "str").typed(ip),
+            "bad",
+            new InfinoNative.Column("bad", "str", false, false).typed(ip),
+            "big",
+            InfinoNative.Column.list("big", "f64"),
+            "port",
+            InfinoNative.Column.list("port", "i64")
+        );
+        List<FieldAndFormat> all = List.of(
+            new FieldAndFormat("addr", null),
+            new FieldAndFormat("bad", null),
+            new FieldAndFormat("big", null),
+            new FieldAndFormat("port", null)
+        );
+
+        SearchHit h = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(h, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, all, List.of(), cols, List.of());
+        assertEquals(List.of("::1", "10.0.0.1", "10.0.0.2"), h.field("addr").getValues());
+        assertNull(h.field("bad"));
+        assertEquals(List.of(1.5, 9007199254740992L, 9007199254740993L), h.field("big").getValues());
+        assertEquals(List.of("443", 80), h.field("port").getValues());
+    }
 }
