@@ -5,12 +5,15 @@
 package org.opensearch.infino;
 
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchParseException;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
@@ -19,6 +22,8 @@ import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.cache.Cache;
+import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.regex.Regex;
@@ -630,7 +635,7 @@ public final class InfinoSearch {
             query = query.withWhere(where);
         }
         log.debug("[infino] query {} -> FROM {} WHERE {}", qb, query.from(), query.where());
-        List<SortSpec> sorts = sorts(source.sorts(), cols, InfinoNative.floatFields(table), InfinoNative.intFields(table), nowMillis, true);
+        List<SortSpec> sorts = sorts(source.sorts(), cols, InfinoNative.floatFields(table), InfinoNative.intFields(table), nowMillis, true, table);
         checkScoreRead(source, sorts, query);
         if (sorts.stream().anyMatch(SortSpec::isScore)) {
             checkScoreSort(source, sorts, query, vector != null);
@@ -899,6 +904,25 @@ public final class InfinoSearch {
         long nowMillis,
         boolean withScore
     ) {
+        return sorts(sorts, cols, floatFields, intFields, nowMillis, withScore, null);
+    }
+
+    /**
+     * {@link #sorts(List, Map, Set, Set, long, boolean)} over the table
+     * {@code table}: a sort with {@code unmapped_type} on a field it has no
+     * column for is read as unmapped only where the index does not map the
+     * field ({@link InfinoNative#maps}); null reads every such field as
+     * unmapped.
+     */
+    static List<SortSpec> sorts(
+        List<SortBuilder<?>> sorts,
+        Map<String, Column> cols,
+        Set<String> floatFields,
+        Set<String> intFields,
+        long nowMillis,
+        boolean withScore,
+        String table
+    ) {
         List<SortSpec> out = new ArrayList<>();
         if (sorts == null) {
             return out;
@@ -928,6 +952,12 @@ public final class InfinoSearch {
                 continue;
             }
             Column c = columnFor(cols, fs.getFieldName());
+            // A field the index maps but the table keeps no column of has values
+            // stock sorts by: it is not unmapped, and is refused below.
+            if (c == null && fs.unmappedType() != null && (table == null || !InfinoNative.maps(table, fs.getFieldName()))) {
+                out.add(unmappedSort(fs, "sort" + out.size(), nowMillis));
+                continue;
+            }
             if (c == null) {
                 throw new IllegalArgumentException("[infino] sort names field [" + fs.getFieldName() + "], which the table has no column for");
             }
@@ -953,6 +983,47 @@ public final class InfinoSearch {
             out.add(SortSpec.ofValues(c, values, greatest, desc).asInt(asInt).withMissing(fs.missing(), asFloat, nowMillis));
         }
         return out;
+    }
+
+    /**
+     * A sort on a field the index does not map, under the sort's
+     * {@code unmapped_type}, as stock reads it: a field of that type that no
+     * row has a value in. Every row sorts as missing ({@code _last},
+     * {@code _first} or the {@code missing} value) and carries the type's
+     * stand-in, as a row missing a mapped field's value does: a boolean,
+     * integer, short or byte field's as a 32-bit int, a long or date
+     * field's as a long, a floating-point field's as a double, a string,
+     * range or join field's as null. A text field, and a type stock cannot
+     * make a field of with no parameters (a scaled_float needs its
+     * scaling_factor, a constant_keyword its value), are refused with
+     * stock's reason. An unsigned_long, whose stand-in is past every long,
+     * and any other type are refused as not served. {@code name} is what
+     * the sort value is selected under.
+     */
+    static SortSpec unmappedSort(FieldSortBuilder fs, String name, long nowMillis) {
+        String type = fs.unmappedType();
+        boolean desc = fs.order() == SortOrder.DESC;
+        SortSpec spec = switch (type) {
+            case "boolean", "integer", "short", "byte" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc).asInt(true);
+            case "long" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc);
+            case "date", "date_nanos" -> new SortSpec("arrow_cast(NULL, 'Timestamp(Millisecond, Some(\"UTC\"))')", name, SqlType.DATE, desc);
+            case "double", "float", "half_float" -> new SortSpec("CAST(NULL AS DOUBLE)", name, SqlType.FLOAT, desc);
+            case "keyword", "wildcard", "ip", "version", "integer_range", "long_range", "float_range", "double_range", "date_range", "ip_range",
+                "join" -> new SortSpec("CAST(NULL AS VARCHAR)", name, SqlType.STRING, desc);
+            case "text", "match_only_text" -> throw new IllegalArgumentException(
+                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
+                    + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [__anonymous_"
+                    + type
+                    + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            );
+            case "scaled_float" -> throw new IllegalArgumentException("Field [scaling_factor] is required");
+            case "constant_keyword" -> throw new OpenSearchParseException("Field [__anonymous_constant_keyword] is missing required parameter [value]");
+            default -> throw new IllegalArgumentException(
+                "[infino] a sort on [" + fs.getFieldName() + "] with unmapped_type [" + type + "] is not served"
+            );
+        };
+        boolean asFloat = "float".equals(type) || "half_float".equals(type);
+        return spec.withMissing(fs.missing(), asFloat, nowMillis);
     }
 
     /** ORDER BY terms for the sorts: each expression in its direction, missing values where the sort puts them. */
@@ -2013,6 +2084,15 @@ public final class InfinoSearch {
     }
 
     /**
+     * The columns, by table, that {@link #sortsNothing} found holding a
+     * value. Kept so a sorted search does not count them again on every
+     * request, per index: the answer only lets a search skip a sort, so a
+     * column kept here after its values are gone (deleted, or the table made
+     * again under its name) is sorted as any other, with the same hits.
+     */
+    private static final Cache<String, Boolean> HOLDS_VALUES = CacheBuilder.<String, Boolean>builder().setMaximumWeight(100_000).build();
+
+    /**
      * Whether the page's sort orders nothing: one field's own column, then
      * the row id, from the page's start, over a column no row of the table
      * holds a value in (where every value is missing, missing first or last
@@ -2033,7 +2113,14 @@ public final class InfinoSearch {
             || !first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()))) {
             return false;
         }
+        String key = plan.table() + '\u0000' + first.expr();
+        if (HOLDS_VALUES.get(key) != null) {
+            return false;
+        }
         long[] present = InfinoNative.countWhere(plan.table(), List.of(first.expr() + " IS NOT NULL"));
+        if (present.length == 1 && present[0] > 0) {
+            HOLDS_VALUES.put(key, Boolean.TRUE);
+        }
         return present.length == 1 && present[0] == 0;
     }
 
@@ -2620,8 +2707,10 @@ public final class InfinoSearch {
      * and the columns of each {@code copy_to} target ({@code copies}) its
      * {@code docvalue_fields} name, see {@link #targetColumns}) and the
      * bucket's row count. The final reduction pages the rows past
-     * {@code from} itself, so all of them are handed over, in order: the
-     * reduction merges by score then position, and every hit scores alike.
+     * {@code from} itself, so all of them are handed over, in order. With a
+     * sort the reduction merges several indices' hits by their sort values,
+     * as stock's does; with none, by score then position, every hit scoring
+     * alike.
      */
     static InternalAggregation topHits(
         TopHitsAggregationBuilder b,
@@ -2694,13 +2783,25 @@ public final class InfinoSearch {
         if (tokenCounts != null) {
             tokenCounts.fill();
         }
-        ScoreDoc[] docs = new ScoreDoc[hits.size()];
-        for (int i = 0; i < docs.length; i++) {
-            docs[i] = new ScoreDoc(i, 1.0f);
-        }
         float maxScore = hits.isEmpty() || !sorts.isEmpty() ? Float.NaN : 1.0f;
         TotalHits total = new TotalHits(bucketCount, TotalHits.Relation.EQUAL_TO);
-        TopDocsAndMaxScore topDocs = new TopDocsAndMaxScore(new TopDocs(total, docs), maxScore);
+        TopDocs top;
+        if (sorts.isEmpty()) {
+            ScoreDoc[] docs = new ScoreDoc[hits.size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = new ScoreDoc(i, 1.0f);
+            }
+            top = new TopDocs(total, docs);
+        } else {
+            // Sorted, each hit carries its sort values as the shards' hits do, so the
+            // reduction merges several indices' hits by the sort, not by index.
+            FieldDoc[] docs = new FieldDoc[hits.size()];
+            for (int i = 0; i < docs.length; i++) {
+                docs[i] = new FieldDoc(i, Float.NaN, InfinoQueryPhaseSearcher.sortValues(hits.get(i).getSortValues(), sorts));
+            }
+            top = new TopFieldDocs(total, docs, InfinoQueryPhaseSearcher.sortFields(sorts));
+        }
+        TopDocsAndMaxScore topDocs = new TopDocsAndMaxScore(top, maxScore);
         SearchHits searchHits = new SearchHits(hits.toArray(new SearchHit[0]), total, maxScore);
         return new InternalTopHits(b.getName(), from, size, topDocs, searchHits, InfinoAggregationProcessor.metadataOf(b));
     }
@@ -2864,10 +2965,18 @@ public final class InfinoSearch {
         if (copies.isEmpty() || requested.isEmpty()) {
             return Set.of();
         }
+        // Each field's aliases, read from the columns once: a table has hundreds
+        // of columns and few aliases, and every hit of every index asks.
+        Map<String, List<String>> aliases = new HashMap<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (InfinoNative.isAlias(e.getKey(), e.getValue())) {
+                aliases.computeIfAbsent(InfinoQueryTranslator.fieldOf(e.getValue().name()), k -> new ArrayList<>()).add(e.getKey());
+            }
+        }
         Set<String> out = new LinkedHashSet<>();
         for (List<String> targets : copies.values()) {
             for (String target : targets) {
-                if (cols.containsKey(target) && names(requested, target, cols)) {
+                if (cols.containsKey(target) && names(requested, target, aliases.getOrDefault(target, List.of()))) {
                     out.add(target);
                 }
             }
@@ -2875,16 +2984,14 @@ public final class InfinoSearch {
         return out;
     }
 
-    /** Whether a pattern of {@code requested} names {@code field}, or a field alias of it in {@code cols}. */
-    private static boolean names(List<FieldAndFormat> requested, String field, Map<String, Column> cols) {
+    /** Whether a pattern of {@code requested} names {@code field}, or one of its field {@code aliases}. */
+    private static boolean names(List<FieldAndFormat> requested, String field, List<String> aliases) {
         for (FieldAndFormat f : requested) {
             if (Regex.simpleMatch(f.field, field)) {
                 return true;
             }
-            for (Map.Entry<String, Column> e : cols.entrySet()) {
-                if (InfinoNative.isAlias(e.getKey(), e.getValue())
-                    && field.equals(InfinoQueryTranslator.fieldOf(e.getValue().name()))
-                    && Regex.simpleMatch(f.field, e.getKey())) {
+            for (String alias : aliases) {
+                if (Regex.simpleMatch(f.field, alias)) {
                     return true;
                 }
             }

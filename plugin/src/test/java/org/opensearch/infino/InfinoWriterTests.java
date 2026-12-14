@@ -230,6 +230,96 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /** With nothing admitted to a table, what waits for its admitted writes runs at once. */
+    public void testAfterAdmittedRunsAtOnceWhenNothingIsPending() {
+        InfinoWriter writer = new InfinoWriter(() -> task -> fail("nothing should append"), 10, Long.MAX_VALUE);
+        AtomicInteger ran = new AtomicInteger();
+        writer.afterAdmitted("t", ran::incrementAndGet);
+        assertEquals(1, ran.get());
+    }
+
+    /**
+     * What waits for a table's admitted writes runs only once each bulk
+     * admitted before it is answered, and a bulk admitted after it does not
+     * hold it back. A refresh waits on this, so a search after it sees every
+     * write accepted before the refresh.
+     */
+    public void testAfterAdmittedWaitsForTheBulksAdmittedBeforeIt() {
+        // A bridge that opens and answers nothing else: the appends have no rows to write.
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> "infino_open_with".equals(method.getName()) ? new Memory(1) : null
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 2);
+            AtomicInteger firstAnswered = new AtomicInteger();
+            AtomicInteger secondAnswered = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> firstAnswered.incrementAndGet(), e -> firstAnswered.incrementAndGet())));
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> secondAnswered.incrementAndGet(), e -> secondAnswered.incrementAndGet())));
+            assertEquals("two appends started", 2, appends.size());
+
+            AtomicInteger ran = new AtomicInteger();
+            writer.afterAdmitted("t", () -> {
+                assertEquals("it ran before the first bulk was answered", 1, firstAnswered.get());
+                assertEquals("it ran before the second bulk was answered", 1, secondAnswered.get());
+                ran.incrementAndGet();
+            });
+            // Admitted after the wait began: it must not hold the wait back.
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+
+            appends.get(1).run();
+            assertEquals("one of two bulks answered: it still waits", 0, ran.get());
+            appends.get(0).run();
+            assertEquals("both answered: it ran", 1, ran.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A callback run once its bulks are answered may throw (a refresh whose
+     * index was deleted). It must not strand the appends already counted in
+     * the batch: the next bulk still starts and is answered, and the
+     * callbacks behind it still run.
+     */
+    public void testAThrowingSettleDoesNotStopTheAppendsBehindIt() {
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+                    case "infino_sql", "infino_sql_latest" -> nativeString("[]"); // the table is empty
+                    default -> null;
+                }
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 1);
+            AtomicInteger answered = new AtomicInteger();
+            AtomicInteger ran = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            writer.afterAdmitted("t", () -> {
+                throw new IllegalStateException("the index was deleted");
+            });
+            writer.afterAdmitted("t", ran::incrementAndGet);
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            assertEquals("the second bulk waits for the running append", 1, appends.size());
+
+            appends.remove(0).run();
+
+            assertEquals("the callback behind the throwing one ran", 1, ran.get());
+            assertEquals("both bulks were answered", 2, answered.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     /** Under its bound, a bulk joins the batch behind a running append, and starts no second one. */
     public void testABulkUnderTheBoundJoinsTheRunningAppendsBatch() {
         AtomicInteger appendsStarted = new AtomicInteger();
@@ -703,7 +793,9 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             "column `@timestamp` was added since the batch was typed",
             false,
             RestStatus.SERVICE_UNAVAILABLE,
-            true
+            true,
+            false,
+            false
         );
         InfinoNative.PreparedFailure limited = new InfinoNative.PreparedFailure(
             0,
@@ -711,6 +803,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             RATE_LIMITED,
             false,
             RestStatus.TOO_MANY_REQUESTS,
+            false,
+            false,
             false
         );
         assertNull(InfinoWriter.endedBy(Map.of("a", stale)));
@@ -718,6 +812,79 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         both.put("a", stale);
         both.put("b", limited);
         assertEquals(RestStatus.TOO_MANY_REQUESTS, InfinoWriter.endedBy(both));
+    }
+
+    /**
+     * A document whose row landed but whose id's old rows the bridge could
+     * not delete is a 503 the client sends again, and it ends nothing: the
+     * bulk's deletes are still sent, and no hosted service is blamed. A 503
+     * for a call the hosted service did not answer still ends the append.
+     */
+    public void testADocumentWhoseOldRowsWereNotDeletedDoesNotEndTheAppend() {
+        InfinoNative.PreparedFailure landed = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "replace: appended, but the old rows were not deleted: conflict",
+            false,
+            RestStatus.SERVICE_UNAVAILABLE,
+            false,
+            false,
+            false,
+            true
+        );
+        assertNull(InfinoWriter.endedBy(Map.of("a", landed)));
+        BulkItemResponse.Failure answered = InfinoWriter.notTaken("i", "a", landed);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, answered.getStatus());
+        InfinoNative.PreparedFailure unanswered = new InfinoNative.PreparedFailure(
+            0,
+            1,
+            "append: server returned 503",
+            false,
+            RestStatus.SERVICE_UNAVAILABLE,
+            false,
+            false,
+            false
+        );
+        Map<String, InfinoNative.PreparedFailure> both = new LinkedHashMap<>();
+        both.put("a", landed);
+        both.put("b", unanswered);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, InfinoWriter.endedBy(both));
+    }
+
+    /**
+     * A document the engine had no room for in the node's memory budget is
+     * a 429 the client sends again, named for the budget's setting and not
+     * for the hosted service's rate limit, and it ends nothing: the rest of
+     * the append went on, so the bulk's deletes are still sent.
+     */
+    public void testAMemoryBudgetRefusalIs429AndDoesNotEndTheAppend() {
+        InfinoNative.PreparedFailure overBudget = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "during ingest, over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            false
+        );
+        assertNull(InfinoWriter.endedBy(Map.of("a", overBudget)));
+        BulkItemResponse.Failure answered = InfinoWriter.notTaken("i", "a", overBudget);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, answered.getStatus());
+        assertTrue(answered.getMessage(), answered.getMessage().contains("infino.connection.memory_budget"));
+        assertFalse(answered.getMessage(), answered.getMessage().contains("request rate"));
+        // One that asks more than the budget's whole limit never passes: a 400, which the client does not send again.
+        InfinoNative.PreparedFailure tooBig = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            "this document alone needs more memory than infino.connection.memory_budget allows; raise the setting to index it",
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            true,
+            true
+        );
+        assertEquals(RestStatus.BAD_REQUEST, InfinoWriter.notTaken("i", "a", tooBig).getStatus());
     }
 
     /**
@@ -822,6 +989,9 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(unavailable));
         assertTrue(((InfinoNative.InfinoException) unavailable).unavailable());
         assertEquals(RestStatus.INTERNAL_SERVER_ERROR, ExceptionsHelper.status(InfinoNative.deleteFailed("t", 2, -2)));
+        RuntimeException overBudget = InfinoNative.deleteFailed("t", 2, InfinoNative.DELETE_OVER_BUDGET);
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(overBudget));
+        assertTrue(overBudget.getMessage(), overBudget.getMessage().contains("infino.connection.memory_budget"));
     }
 
     /** The bridge's reason for a document with a field its table's mapping does not hold yet. */

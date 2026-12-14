@@ -1,0 +1,325 @@
+---
+"An empty query string matches no document, as a Lucene twin does":
+  # Stock builds no clause from an empty or blank string, and a query of no clauses matches nothing.
+  - do:
+      indices.create:
+        index: eq_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+  - do:
+      bulk:
+        refresh: true
+        index: eq_luc
+        body:
+          - index: { _id: "1" }
+          - { body: "solar wind" }
+          - index: { _id: "2" }
+          - { body: "storage unit" }
+  - do:
+      indices.create:
+        index: eq_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+  - do:
+      bulk:
+        refresh: true
+        index: eq_def
+        body:
+          - index: { _id: "1" }
+          - { body: "solar wind" }
+          - index: { _id: "2" }
+          - { body: "storage unit" }
+  - do:
+      indices.create:
+        index: eq_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+  - do:
+      bulk:
+        refresh: true
+        index: eq_prx
+        body:
+          - index: { _id: "1" }
+          - { body: "solar wind" }
+          - index: { _id: "2" }
+          - { body: "storage unit" }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "   " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "   " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "   " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { simple_query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { simple_query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { simple_query_string: { query: "" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { simple_query_string: { query: "  " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { simple_query_string: { query: "  " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { simple_query_string: { query: "  " } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { simple_query_string: { query: "+" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { simple_query_string: { query: "+" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { simple_query_string: { query: "+" } }
+  - match: { count: 0 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "*:*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "*:*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "*:*" } }
+  - match: { count: 2 }
+  - do:
+      count:
+        index: eq_luc
+        q: ""
+  - match: { count: 0 }
+  - do:
+      search:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "" } }
+  - match: { hits.total.value: 0 }
+  - do:
+      count:
+        index: eq_def
+        q: ""
+  - match: { count: 0 }
+  - do:
+      search:
+        index: eq_def
+        body:
+          query: { query_string: { query: "" } }
+  - match: { hits.total.value: 0 }
+  - do:
+      count:
+        index: eq_prx
+        q: ""
+  - match: { count: 0 }
+  - do:
+      search:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "" } }
+  - match: { hits.total.value: 0 }
+
+  # An empty group makes no clause, so the clauses beside it still match.
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { simple_query_string: { query: "solar ()", default_operator: and } }
+  - match: { count: 1 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { simple_query_string: { query: "solar ()", default_operator: and } }
+  - match: { count: 1 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { simple_query_string: { query: "solar ()", default_operator: and } }
+  - match: { count: 1 }
+  - do:
+      count:
+        index: eq_luc
+        body:
+          query: { simple_query_string: { query: "solar +()" } }
+  - match: { count: 1 }
+  - do:
+      count:
+        index: eq_def
+        body:
+          query: { simple_query_string: { query: "solar +()" } }
+  - match: { count: 1 }
+  - do:
+      count:
+        index: eq_prx
+        body:
+          query: { simple_query_string: { query: "solar +()" } }
+  - match: { count: 1 }
+
+  # query_string fails to parse an empty group, as Lucene's classic parser does.
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "solar ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "solar AND () wind" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_luc
+        body:
+          query: { query_string: { query: "NOT ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_def
+        body:
+          query: { query_string: { query: "NOT ()" } }
+  - do:
+      catch: bad_request
+      count:
+        index: eq_prx
+        body:
+          query: { query_string: { query: "NOT ()" } }
