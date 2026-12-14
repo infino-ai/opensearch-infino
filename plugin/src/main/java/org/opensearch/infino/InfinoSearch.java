@@ -3734,7 +3734,13 @@ public final class InfinoSearch {
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
                 Long known = sharedTotal && !countWithAggs ? page.total() : null;
-                boolean empty = skipsEmpty && plan.vector() == null && (known != null ? known == 0 : count(plan.table(), plan.query(), 1) == 0);
+                if (known == null && skipsEmpty && plan.vector() == null) {
+                    // The aggregations take the same rows as their total: count them once here,
+                    // not a capped check and then again when evaluate needs the total (a text
+                    // count ignores the cap).
+                    known = count(plan.table(), plan.query());
+                }
+                boolean empty = skipsEmpty && plan.vector() == null && known != null && known == 0;
                 if (empty) {
                     if (countWithAggs) {
                         page = new Page(page.hits(), 0, page.exact(), page.maxScore(), page.unsourced(), page.chosen());

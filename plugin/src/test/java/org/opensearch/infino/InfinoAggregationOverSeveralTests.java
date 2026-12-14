@@ -4,9 +4,16 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
@@ -89,6 +96,24 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         LIST_LONG,
         LIST_FLOAT
     );
+
+    /** The statements {@link InfinoNative#sql} logs while it is attached. */
+    private static final class Statements extends AbstractAppender {
+        final List<String> sql = new ArrayList<>();
+
+        Statements() {
+            super("infino-statements", null, null, false, null);
+            start();
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            String message = event.getMessage().getFormattedMessage();
+            if (message.startsWith("[infino] sql: ")) {
+                sql.add(message);
+            }
+        }
+    }
     /** Rows of {@link #WITH}: user u(i mod USERS), latency i. */
     private static final int ROWS = 100;
     private static final int USERS = 10;
@@ -244,6 +269,50 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
         InternalCardinality c = searched.response().getAggregations().get("c");
         assertEquals(USERS, c.getValue());
+    }
+
+    /**
+     * A size-0 aggregation over several indices counts each index once: the
+     * count that decides whether the index holds a row is the total the
+     * aggregations take, not a capped check before it. Removing that reuse
+     * leaves a "LIMIT 1) capped" statement for every index with rows.
+     */
+    public void testASizeZeroAggregationCountsEachIndexOnce() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u5"))
+            .aggregation(AggregationBuilders.terms("t").field("uid"));
+        Statements statements = new Statements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals("u5", t.getBuckets().get(0).getKeyAsString());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("LIMIT 1) capped")));
     }
 
     public void testIntegersOfAnyWidthAreOneKind() {
