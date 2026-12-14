@@ -1350,6 +1350,64 @@ public class InfinoAggregationProcessor {
 
     // ---- servability (shared with the hit path's plan) ----
 
+    /**
+     * The aggregation types whose answer over an index none of whose rows a
+     * search's query keeps adds nothing to the answer reduced over several
+     * indices: each builds its buckets and values from the rows the query
+     * keeps alone, so an index holding none of them gives no bucket, and its
+     * empty values merge into the others' as nothing. Not among them:
+     * {@code global} (it reads every row, whatever the query), a
+     * {@code significant_terms} or {@code significant_text} (their
+     * background is every row of the index), a {@code scripted_metric}
+     * (its reduce script sees one state per index), and any type not named
+     * here. A {@code terms} with {@code min_doc_count} 0 is not among them
+     * either: it lists the index's terms no matching row holds.
+     */
+    private static final Set<String> EMPTY_ADDS_NOTHING = Set.of(
+        "terms",
+        "date_histogram",
+        "histogram",
+        "range",
+        "date_range",
+        "ip_range",
+        "filter",
+        "filters",
+        "missing",
+        "composite",
+        "cardinality",
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "value_count",
+        "stats",
+        "extended_stats",
+        "percentiles",
+        "percentile_ranks",
+        "top_hits"
+    );
+
+    /**
+     * Whether {@code builders}, and every aggregation under them, answer
+     * nothing over an index none of whose rows the query keeps
+     * ({@link #EMPTY_ADDS_NOTHING}), so such an index need not be read for
+     * them: the answer reduced over the others is the same.
+     */
+    static boolean emptyAddsNothing(Collection<AggregationBuilder> builders) {
+        for (AggregationBuilder b : builders) {
+            if (!EMPTY_ADDS_NOTHING.contains(b.getType())) {
+                return false;
+            }
+            if (b instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+                return false;
+            }
+            if (!emptyAddsNothing(b.getSubAggregations())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Plans every requested aggregation; throws {@link Unsupported} naming the first that cannot be served. */
     static void check(Collection<AggregationBuilder> builders, Plan plan) {
         int position = 0;
