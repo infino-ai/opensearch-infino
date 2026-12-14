@@ -74,7 +74,8 @@ use infino::serde_json::{self, json, Map, Value};
 use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IdempotencyToken, IndexSpec,
-    InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
+    InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable,
+    TableSchema,
 };
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
@@ -16656,9 +16657,15 @@ mod tests {
         index(writer, &[("b", r#"{"level":"warn"}"#)]);
         let stale = sql(reader, count)[0]["n"].clone();
         if read_at.elapsed() < Duration::from_millis(900) {
-            assert_eq!(stale, 1, "the default read answers from the commit it last read");
+            assert_eq!(
+                stale, 1,
+                "the default read answers from the commit it last read"
+            );
         }
-        assert_eq!(unsafe { infino_refresh_view(reader, c("logs").as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
+            0
+        );
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
