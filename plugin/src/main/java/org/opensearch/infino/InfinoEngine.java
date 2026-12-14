@@ -15,6 +15,7 @@ import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.ThreadInterruptedException;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Randomness;
@@ -64,6 +65,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
@@ -908,6 +910,10 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean closeStarted = false;
     /** Waits for hosted reads after a refresh, outside Lucene's lock, and then releases its wait_for requests. */
     private final RefreshRelease refreshRelease;
+    /** How many of this engine's commits have written or deleted rows of the table. */
+    private final AtomicLong commitsMade = new AtomicLong();
+    /** {@link #commitsMade} as the other copies' nodes were last asked to read the table's latest commit ({@link #tellCopies}). */
+    private final AtomicLong commitsTold = new AtomicLong();
     /**
      * Held shared from a write's apply to its record in the batch, and
      * exclusively while a commit takes its writes: a commit through a
@@ -1422,6 +1428,8 @@ public class InfinoEngine extends InternalEngine {
         }, () -> {
             if (InfinoNative.hosted()) {
                 commitBeforeLucene("refresh", appliedSoFar());
+            } else {
+                tellCopies();
             }
         });
         readers.addListener(refreshRelease);
@@ -3203,6 +3211,9 @@ public class InfinoEngine extends InternalEngine {
             keepForReadWindow(b, InfinoReadWindow.window());
         }
         InfinoNative.forgetSources(table, w.touched());
+        if (!w.touched().isEmpty()) {
+            commitsMade.incrementAndGet();
+        }
         if (!w.touched().isEmpty() && readsLatest) {
             // This node's connection has read the table at its own commit, the latest.
             readsLatest = false;
@@ -3624,6 +3635,41 @@ public class InfinoEngine extends InternalEngine {
         super.refresh(source);
         rememberCovered(covered);
         refreshRelease.release();
+    }
+
+    /**
+     * On the primary, after a refresh and before it is acknowledged: have the
+     * nodes holding the shard's other copies read the table's latest commit,
+     * so a search on a replica after {@code refresh=true}, {@code wait_for}
+     * or {@code _refresh} finds the writes ({@link InfinoViewRefresh}). Each
+     * node reads another node's commit up to the engine's staleness window
+     * after it lands, and only the primary's own view moves with its commits.
+     *
+     * <p>It runs here, on the primary, rather than in each replica's own
+     * refresh: a replica refreshes for {@code refresh=true} before it answers
+     * the write, and the primary commits a write only once every copy has
+     * answered for it, so a replica that read the pointer in its own refresh
+     * would read it before the commit. The writes applied so far are
+     * committed first, so the copies read a commit that holds every write
+     * this refresh covers. Nothing is sent when no commit has changed the
+     * table since the copies were last asked, as on a refresh with no new
+     * writes, or when no other node holds a copy.
+     */
+    private void tellCopies() {
+        if (!primaryCopy()) {
+            return;
+        }
+        List<DiscoveryNode> copies = InfinoViewRefresh.copyNodes(shardId);
+        if (copies.isEmpty()) {
+            return;
+        }
+        commitBeforeLucene("refresh", appliedSoFar());
+        long made = commitsMade.get();
+        if (made == commitsTold.get()) {
+            return;
+        }
+        InfinoViewRefresh.await(copies, List.of(table));
+        commitsTold.accumulateAndGet(made, Math::max);
     }
 
     /**

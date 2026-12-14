@@ -20,8 +20,11 @@ import java.util.function.Supplier;
  *
  * <p>In place of the shard's {@link RefreshListeners} on the external reader,
  * it notes, under the lock, where the translog ends as a refresh begins.
- * {@link #release} runs once the refresh has returned: it commits, waits on
- * the read window ({@link InfinoNative#awaitVisible}), and only then hands
+ * {@link #release} runs once the refresh has returned: it makes the writes
+ * readable on every node that answers searches of the table (on the hosted
+ * service it commits; over the node's own storage the primary has the other
+ * copies' nodes read the latest commit, see {@link InfinoViewRefresh}), waits
+ * on the read window ({@link InfinoNative#awaitVisible}), and only then hands
  * {@link RefreshListeners} the location the latest refreshed reader holds,
  * which releases the {@code wait_for} requests it covers and lets later ones
  * through at once.
@@ -43,7 +46,7 @@ final class RefreshRelease implements ReferenceManager.RefreshListener {
     /**
      * @param waiting the shard's listeners, or null when it has none
      * @param lastWrite where the shard's translog ends
-     * @param commit commits the writes applied so far, ahead of the wait
+     * @param commit makes the writes applied so far readable on every node, ahead of the wait
      */
     RefreshRelease(String table, RefreshListeners waiting, Supplier<Translog.Location> lastWrite, Runnable commit) {
         this.table = table;

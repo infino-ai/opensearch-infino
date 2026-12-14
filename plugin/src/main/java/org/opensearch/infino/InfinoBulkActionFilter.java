@@ -1921,7 +1921,9 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
      * for a refresh, the bulk is answered once every read of its tables sees
      * the writes, and with {@code refresh=true} each item it wrote says it
      * forced a refresh, as a stock shard's does. {@code answered} holds the
-     * items answered before any write.
+     * items answered before any write. Over the node's own storage this node
+     * writes the tables and reads its own commits at once; every other node
+     * is asked to read their latest commit first ({@link InfinoViewRefresh}).
      */
     static ActionListener<BulkResponse> refreshing(
         WriteRequest.RefreshPolicy policy,
@@ -1944,7 +1946,11 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 }
             }
             if (!InfinoNative.hosted()) {
-                listener.onResponse(response);
+                List<String> touched = new ArrayList<>();
+                for (IndexMetadata md : written) {
+                    touched.addAll(InfinoTables.tablesOf(md));
+                }
+                InfinoViewRefresh.everywhere(touched, false, () -> listener.onResponse(response));
                 return;
             }
             // The wait for hosted reads may last the read window: not on the writer's thread.

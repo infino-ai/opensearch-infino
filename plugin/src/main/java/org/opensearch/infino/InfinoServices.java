@@ -113,6 +113,8 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         // cluster manager, and checked before shards are allocated here (see
         // InfinoStorageIdentity).
         InfinoStorageIdentity.register(InfinoServices.transportService);
+        // How a refresh has the other nodes read a table's latest commit (see InfinoViewRefresh).
+        InfinoViewRefresh.register(InfinoServices.transportService);
         clusterService.addListener(InfinoStorageIdentity::onClusterChanged);
     }
 

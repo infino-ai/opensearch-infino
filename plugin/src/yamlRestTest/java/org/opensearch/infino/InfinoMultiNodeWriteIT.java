@@ -98,6 +98,12 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final int CREATED = 201;
     /** The statuses of a bulk refused whole while its index is not ready (503), or under load (429): any other fails the test. */
     private static final Set<Integer> BULK_REFUSED_WHOLE = Set.of(503, 429);
+    /** Tries of a write and a search of it at once, for each way of refreshing, in the refresh tests. */
+    private static final int REFRESH_TRIES = 200;
+    /** The ways a write is refreshed in the refresh tests: the {@code refresh} parameter's values, and a {@code _refresh} after it. */
+    private static final List<String> REFRESH_KINDS = List.of("true", "wait_for", "_refresh");
+    /** The default-mode refresh test's refresh interval: {@code wait_for} waits for the next scheduled refresh, so a short one keeps the test quick. */
+    private static final String QUICK_REFRESH = "100ms";
 
     /** A client per node, each reaching that node alone. */
     private final List<RestClient> nodeClients = new ArrayList<>();
@@ -906,6 +912,86 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
             }
             throw e;
         }
+    }
+
+    /**
+     * A write refreshed with {@code refresh=true}, {@code refresh=wait_for}
+     * or a {@code _refresh} after it is found at once by a search on the node
+     * that does not write the proxy index's table, every time, as on a stock
+     * index. Before, that node read the table up to the engine's staleness
+     * window (a second) behind the writer's commit, and a third of such
+     * searches missed the write.
+     */
+    public void testAProxyWriteIsFoundOnTheOtherNodeAfterARefresh() throws IOException {
+        String index = "multi_refresh_proxy";
+        createIndex(index);
+        int writer = primaryNode(index);
+        assertRefreshedWritesFound(index, writer, (writer + 1) % NODES, null);
+    }
+
+    /**
+     * The same for a default-mode index searched on its replica, on the node
+     * that does not write the table: the primary has the replica's node read
+     * the table's latest commit before the refresh is acknowledged.
+     */
+    public void testADefaultModeWriteIsFoundOnTheReplicaAfterARefresh() throws IOException {
+        String index = "multi_refresh_default";
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity(
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"number_of_shards\":1,"
+                + "\"number_of_replicas\":1,\"index.refresh_interval\":\""
+                + QUICK_REFRESH
+                + "\"}}"
+        );
+        client().performRequest(create);
+        Request health = new Request("GET", "/_cluster/health/" + index);
+        health.addParameter("wait_for_status", "green");
+        client().performRequest(health);
+        int writer = primaryNode(index);
+        assertRefreshedWritesFound(index, writer, (writer + 1) % NODES, "_replica");
+    }
+
+    /**
+     * Write {@link #REFRESH_TRIES} documents to {@code index} through node
+     * {@code writer} for each way of refreshing, and search for each at once
+     * through node {@code searcher} (with {@code preference}, when given):
+     * every search finds its document. A {@code _refresh} goes to each node
+     * in turn, so both the node that writes and the one that sends it on run
+     * it.
+     */
+    @SuppressWarnings("unchecked")
+    private void assertRefreshedWritesFound(String index, int writer, int searcher, String preference) throws IOException {
+        Map<String, Integer> missed = new TreeMap<>();
+        for (String kind : REFRESH_KINDS) {
+            int misses = 0;
+            for (int i = 0; i < REFRESH_TRIES; i++) {
+                String id = kind + "-" + i;
+                Request put = new Request("PUT", "/" + index + "/_doc/" + id);
+                put.setJsonEntity("{\"n\":" + i + "}");
+                if (kind.startsWith("_")) {
+                    performOn(writer, put);
+                    performOn(i % NODES, new Request("POST", "/" + index + "/_refresh"));
+                } else {
+                    put.addParameter("refresh", kind);
+                    performOn(writer, put);
+                }
+                Request search = new Request("POST", "/" + index + "/_search");
+                if (preference != null) {
+                    search.addParameter("preference", preference);
+                }
+                search.setJsonEntity("{\"query\":{\"ids\":{\"values\":[\"" + id + "\"]}}}");
+                Map<String, Object> hits = (Map<String, Object>) on(searcher, search).get("hits");
+                if (((Number) ((Map<String, Object>) hits.get("total")).get("value")).longValue() != 1) {
+                    misses++;
+                }
+            }
+            missed.put(kind, misses);
+        }
+        assertEquals(
+            "searches on node " + searcher + " that missed a refreshed write, of " + REFRESH_TRIES + " for each way of refreshing",
+            Map.of("true", 0, "wait_for", 0, "_refresh", 0),
+            missed
+        );
     }
 
     /** The node, by its number here, that holds {@code index}'s primary. */

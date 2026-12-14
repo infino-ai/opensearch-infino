@@ -73,8 +73,8 @@ use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use infino::serde_json::{self, json, Map, Value};
 use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
-    ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
-    MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
+    ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IdempotencyToken, IndexSpec,
+    InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
 };
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
@@ -82,6 +82,10 @@ use rayon::prelude::*;
 
 /// The OpenSearch `_id` of a row.
 const OSID: &str = "osid";
+/// The idempotency token [`Bridge::refresh_view`] asks a table about: no
+/// write is ever made under it, as the plugin's writes carry no token. Only
+/// the asking matters, which reads the table's latest commit.
+const VIEW_PROBE_TOKEN: &str = "_infino_view_probe";
 /// The raw `_source` JSON of a row, served back by the fetch phase.
 const SOURCE: &str = "source";
 /// The row id column the engine keeps beside every row.
@@ -1206,6 +1210,33 @@ impl Bridge {
     /// for `conn`'s handles, which this bridge holds itself).
     fn forget_latest(&self) {
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Move `conn`'s view of `name` to the table's latest commit, for a
+    /// refresh: `conn` reads under the engine's staleness bound, so for up
+    /// to its window after another node commits a search here can answer
+    /// from the commit before. The engine moves a handle forward on demand
+    /// only where an answer must be read from the latest commit; asking the
+    /// table what it records about a write's token is such a read, and it
+    /// moves the handle every read of `name` on `conn` goes through. It
+    /// costs one read of the table's pointer (a conditional one, answered
+    /// without a body when the pointer has not moved) and, when it moved,
+    /// the read of the new manifest the next search would make anyway. A
+    /// table this node has not opened is opened, as its first search would
+    /// open it. Nothing to do where `conn` reads every commit already
+    /// (hosted, `memory://`), or for a table that does not exist.
+    fn refresh_view(&self, name: &str) -> Result<(), InfinoError> {
+        if self.latest_from.is_none() {
+            return Ok(());
+        }
+        let table = match self.table(name) {
+            Ok(table) => table,
+            Err(InfinoError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        table
+            .idempotency_token_status(IdempotencyToken::Key(VIEW_PROBE_TOKEN), 0)
+            .map(|_| ())
     }
 
     /// How many bytes of ids one mutation may name ([`HOSTED_ID_LIST_BYTES`]
@@ -8375,6 +8406,29 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     if let Some(bridge) = bridge_ref(h) {
         bridge.forget_latest();
     }
+}
+
+/// Move this node's view of table `name` to its latest commit
+/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the table, so a search after it finds the writes it
+/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
+/// the table's pointer could not be read (the view stays where it was, and
+/// the next read past the staleness bound tries again).
+#[no_mangle]
+pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return -1;
+        };
+        match bridge.refresh_view(name) {
+            Ok(()) => 0,
+            Err(e) => {
+                note!("[capi] refresh view of {name}: {e}");
+                -2
+            }
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 /// The indices a caller's read-only statement reads, as
@@ -16562,6 +16616,59 @@ mod tests {
                 "the latest read went through the node's cache directory"
             );
         }
+
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refresh moves a node's own view of a table to another node's latest
+    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// finds the rows that commit wrote, where before it may answer from the
+    /// commit it last read for up to the engine's staleness window. A table
+    /// that does not exist has no view to move.
+    #[test]
+    fn a_refreshed_view_reads_another_nodes_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-refresh-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let uri = c(&format!("file://{}", data.display()));
+        let cache_dir = c(&root.join("cache").display().to_string());
+
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!writer.is_null());
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        index(writer, &[("a", r#"{"level":"info"}"#)]);
+
+        let reader = unsafe { infino_open_with(uri.as_ptr(), ptr::null(), cache_dir.as_ptr()) };
+        assert!(!reader.is_null());
+        let count = "SELECT count(*) AS n FROM logs";
+        let read_at = Instant::now();
+        assert_eq!(sql(reader, count)[0]["n"], 1);
+
+        index(writer, &[("b", r#"{"level":"warn"}"#)]);
+        let stale = sql(reader, count)[0]["n"].clone();
+        if read_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(stale, 1, "the default read answers from the commit it last read");
+        }
+        assert_eq!(unsafe { infino_refresh_view(reader, c("logs").as_ptr()) }, 0);
+        assert_eq!(
+            sql(reader, count)[0]["n"],
+            2,
+            "a read after the refresh finds the other node's commit"
+        );
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            0,
+            "a table that does not exist has nothing to refresh"
+        );
 
         close(reader);
         close(writer);
