@@ -265,4 +265,30 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         InfinoSearch.fillRequested(one, lone, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, addr, List.of(), cols, List.of());
         assertEquals(List.of("10.0.0.2"), one.field("addr").getValues());
     }
+
+    /**
+     * A keyword list sorts by its UTF-8 bytes, as stock's doc values do: a
+     * supplementary character (two UTF-16 surrogates) sorts after U+E000,
+     * where UTF-16 order would put it before.
+     */
+    public void testDocValueFieldsSortKeywordsByTheirUtf8Bytes() {
+        String emoji = new String(Character.toChars(0x1F600));
+        String doc = "{\"tag\":[\"" + emoji + "\",\"\uE000\",\"b\",\"a\",\"b\"]}";
+        Map<String, InfinoNative.Column> cols = Map.of("tag", InfinoNative.Column.list("tag", "str"));
+        SearchHit h = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            doc,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            List.of(new FieldAndFormat("tag", null)),
+            List.of(),
+            cols,
+            List.of()
+        );
+        assertEquals(List.of("a", "b", "\uE000", emoji), h.field("tag").getValues());
+        assertTrue(InfinoSearch.compareUtf8("\uE000", emoji) < 0);
+        assertTrue(InfinoSearch.compareUtf8("ab", "abc") < 0);
+        assertEquals(0, InfinoSearch.compareUtf8("abc", "abc"));
+    }
 }

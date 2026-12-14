@@ -3193,25 +3193,86 @@ public final class InfinoSearch {
      * every value.
      */
     private static List<Object> docValuesOrder(List<Object> values, boolean ip) {
-        if (ip) {
-            return values.stream().map(String.class::cast).sorted(Comparator.comparing(InfinoIp::encoded)).distinct().map(Object.class::cast).toList();
+        // Runs for every hit's field, so it sorts a plain copy and skips work a short list does not need.
+        if (values.size() < 2) {
+            return values;
         }
-        if (values.stream().allMatch(v -> v instanceof String)) {
-            return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
+        Comparator<Object> order = ip ? Comparator.comparing(InfinoIp::encoded) : docValueComparator(values);
+        if (order == null) {
+            return values;
         }
-        if (values.stream().allMatch(v -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte)) {
-            return values.stream().sorted(Comparator.comparingLong(v -> ((Number) v).longValue())).toList();
+        List<Object> sorted = new ArrayList<>(values);
+        sorted.sort(order);
+        if (ip || sorted.get(0) instanceof String) {
+            // Equal values sit together once sorted: keep the first of each run.
+            int kept = 1;
+            for (int i = 1; i < sorted.size(); i++) {
+                if (!sorted.get(i).equals(sorted.get(kept - 1))) {
+                    sorted.set(kept++, sorted.get(i));
+                }
+            }
+            return sorted.subList(0, kept);
         }
-        if (values.stream().allMatch(v -> v instanceof Number)) {
-            return values.stream().sorted((a, b) -> compareExactly((Number) a, (Number) b)).toList();
+        return sorted;
+    }
+
+    /**
+     * The order doc values keep {@code values} in, for a list of one kind:
+     * strings by their UTF-8 bytes ({@link #compareUtf8}), whole numbers as
+     * longs, other numbers by exact value, booleans false first, instants in
+     * time order. Null for a mix of kinds, which keeps the source's order.
+     */
+    private static Comparator<Object> docValueComparator(List<Object> values) {
+        boolean strings = true;
+        boolean wholes = true;
+        boolean numbers = true;
+        boolean booleans = true;
+        boolean instants = true;
+        for (Object v : values) {
+            strings &= v instanceof String;
+            wholes &= v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte;
+            numbers &= v instanceof Number;
+            booleans &= v instanceof Boolean;
+            instants &= v instanceof Instant;
         }
-        if (values.stream().allMatch(v -> v instanceof Boolean)) {
-            return values.stream().sorted(Comparator.comparing(v -> (Boolean) v)).toList();
+        if (strings) {
+            return (a, b) -> compareUtf8((String) a, (String) b);
         }
-        if (values.stream().allMatch(v -> v instanceof Instant)) {
-            return values.stream().sorted(Comparator.comparing(v -> (Instant) v)).toList();
+        if (wholes) {
+            return (a, b) -> Long.compare(((Number) a).longValue(), ((Number) b).longValue());
         }
-        return values;
+        if (numbers) {
+            return (a, b) -> compareExactly((Number) a, (Number) b);
+        }
+        if (booleans) {
+            return (a, b) -> Boolean.compare((Boolean) a, (Boolean) b);
+        }
+        if (instants) {
+            return (a, b) -> ((Instant) a).compareTo((Instant) b);
+        }
+        return null;
+    }
+
+    /**
+     * Two strings in the order of their UTF-8 bytes, as a keyword's doc
+     * values sort, without encoding them: for characters outside the
+     * surrogate range that is their UTF-16 order. Where the first difference
+     * involves a surrogate, the encoded bytes are compared, since a
+     * supplementary character sorts after every other in UTF-8 but before
+     * U+E000 in UTF-16.
+     */
+    static int compareUtf8(String a, String b) {
+        int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char x = a.charAt(i);
+            char y = b.charAt(i);
+            if (x != y) {
+                return Character.isSurrogate(x) || Character.isSurrogate(y)
+                    ? new BytesRef(a).compareTo(new BytesRef(b))
+                    : Character.compare(x, y);
+            }
+        }
+        return Integer.compare(a.length(), b.length());
     }
 
     /**
@@ -3338,10 +3399,13 @@ public final class InfinoSearch {
         if (values.size() < 2) {
             return values;
         }
-        if (e.isString() && values.stream().allMatch(v -> v instanceof String)) {
-            return docValuesOrder(values, false);
+        boolean strings = true;
+        boolean numbersOrBooleans = true;
+        for (Object v : values) {
+            strings &= v instanceof String;
+            numbersOrBooleans &= v instanceof Number || v instanceof Boolean;
         }
-        if ((e.isNumeric() || e.isBoolean()) && values.stream().allMatch(v -> v instanceof Number || v instanceof Boolean)) {
+        if (e.isString() && strings || (e.isNumeric() || e.isBoolean()) && numbersOrBooleans) {
             return docValuesOrder(values, false);
         }
         return values;
