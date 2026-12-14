@@ -2830,7 +2830,7 @@ final class InfinoQueryTranslator {
      * that clause requires, as it matches the rows its clause matches, any
      * other clause itself. Null when it has no predicate.
      *
-     * <p>Arkime's multi-cluster viewer wraps each file of a file expression
+     * <p>A multi-cluster viewer wraps each file of a file expression
      * in a bool of one should ({@code {"bool": {"should": [{"bool": {"filter":
      * [node, fileId]}}]}}}); read through, the files still form one IN list
      * of tuples, where read as written each wrap stayed an OR of ANDs and a
