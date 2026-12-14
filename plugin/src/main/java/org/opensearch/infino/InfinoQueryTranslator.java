@@ -2746,10 +2746,28 @@ final class InfinoQueryTranslator {
     /**
      * {@code qb}'s predicate as {@link #predicate} reads it under a should,
      * with the clauses it requires added to {@code out}: a bool of must and
-     * filter clauses alone requires each of theirs, any other clause itself.
-     * Null when it has no predicate.
+     * filter clauses alone requires each of theirs, a bool of one should
+     * clause alone (no other clause, no minimum_should_match past one) what
+     * that clause requires, as it matches the rows its clause matches, any
+     * other clause itself. Null when it has no predicate.
+     *
+     * <p>Arkime's multi-cluster viewer wraps each file of a file expression
+     * in a bool of one should ({@code {"bool": {"should": [{"bool": {"filter":
+     * [node, fileId]}}]}}}); read through, the files still form one IN list
+     * of tuples, where read as written each wrap stayed an OR of ANDs and a
+     * search over a hundred indices that counts distinct values across them
+     * (one statement over all their tables) passed the engine's connective
+     * limit.
      */
     private String requires(QueryBuilder qb, List<Required> out) {
+        if (qb instanceof BoolQueryBuilder b
+            && b.should().size() == 1
+            && b.must().isEmpty()
+            && b.filter().isEmpty()
+            && b.mustNot().isEmpty()
+            && (b.minimumShouldMatch() == null || "1".equals(b.minimumShouldMatch()))) {
+            return requires(b.should().get(0), out);
+        }
         if (qb instanceof BoolQueryBuilder b && b.hasClauses() && b.should().isEmpty() && b.mustNot().isEmpty()) {
             // The must and filter part of bool(), keeping each clause it
             // requires: a change there belongs here too.
