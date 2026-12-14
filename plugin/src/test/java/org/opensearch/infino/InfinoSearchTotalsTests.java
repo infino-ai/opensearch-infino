@@ -167,6 +167,46 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
     }
 
     /**
+     * A page of several indices with rows counts its total before it reads
+     * them: removing {@code || skipsEmpty} from {@code page} reads the hits
+     * first, since a short unranked page is its own total.
+     */
+    public void testAPageOfSeveralIndicesCountsBeforeReadingItsHits() {
+        String table = "totals_several_page_hits";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        try {
+            String[] ids = { "1" };
+            String[] docs = { "{\"kind\":\"keep\"}" };
+            assertEquals(1, InfinoNative.indexBatch(table, ids, docs, 1).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                .query(QueryBuilders.termQuery("kind", "keep"))
+                .fetchSource(false);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            assertFalse(InfinoSearch.scoredPage(plan));
+            Statements statements = new Statements();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Level was = logger.getLevel();
+            Loggers.addAppender(logger, statements);
+            Loggers.setLevel(logger, Level.DEBUG);
+            InfinoSearch.Page page;
+            try {
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0, true);
+            } finally {
+                Loggers.removeAppender(logger, statements);
+                Loggers.setLevel(logger, was);
+            }
+            assertEquals(1, page.total());
+            assertEquals(1, page.hits().size());
+            assertEquals(statements.sql.toString(), 2, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT COUNT(*) AS c"));
+            assertTrue(statements.sql.get(1), statements.sql.get(1).contains("SELECT osid"));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /**
      * A page that counts no exact total (track_total_hits: false, a request
      * that counts none, or an unscored page) reads its hits alone, first.
      */
