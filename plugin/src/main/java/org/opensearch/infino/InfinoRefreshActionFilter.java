@@ -145,7 +145,13 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         AtomicBoolean failed = new AtomicBoolean();
         Runnable oneDone = () -> {
             if (pending.decrementAndGet() == 0 && !failed.get()) {
-                proceed.run();
+                try {
+                    proceed.run();
+                } catch (Exception e) {
+                    if (failed.compareAndSet(false, true)) {
+                        listener.onFailure(e);
+                    }
+                }
             }
         };
         for (String table : tables) {

@@ -210,6 +210,24 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         verifyNoInteractions(transport);
     }
 
+    /** A refresh whose index went away while it waited fails rather than leave its caller waiting. */
+    public void testAProceedFailureFailsTheRefresh() {
+        IndexMetadata md = proxyIndex(INDEX);
+        state(md, true, false);
+        pendingWrite(md);
+        AtomicInteger proceeded = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        IllegalStateException gone = new IllegalStateException("the index was deleted");
+
+        apply(new RefreshRequest(INDEX), failure, proceeded, null, gone);
+
+        assertEquals(0, proceeded.get());
+        assertNull(failure.get());
+        runAppends();
+        assertEquals(1, proceeded.get());
+        assertSame(gone, failure.get());
+    }
+
     /** A refresh sent on to the node writing its index fails when that node cannot be reached. */
     public void testAFailedForwardFailsTheRefresh() {
         IndexMetadata md = proxyIndex(INDEX);
@@ -237,11 +255,24 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         AtomicInteger proceeded,
         TransportService transport
     ) {
+        apply(request, failure, proceeded, transport, null);
+    }
+
+    private void apply(
+        RefreshRequest request,
+        AtomicReference<Exception> failure,
+        AtomicInteger proceeded,
+        TransportService transport,
+        RuntimeException proceedFailure
+    ) {
         transport(transport);
         InfinoRefreshActionFilter filter = new InfinoRefreshActionFilter(() -> clusters, () -> resolver, () -> writer);
         ActionListener<BroadcastResponse> listener = ActionListener.wrap(response -> {}, failure::set);
         ActionFilterChain<RefreshRequest, BroadcastResponse> chain = (task, action, req, chainListener) -> {
             proceeded.incrementAndGet();
+            if (proceedFailure != null) {
+                throw proceedFailure;
+            }
             chainListener.onResponse(null);
         };
         filter.apply(null, RefreshAction.NAME, request, listener, chain);
