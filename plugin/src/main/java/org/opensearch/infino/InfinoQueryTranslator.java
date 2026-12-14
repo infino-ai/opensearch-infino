@@ -2786,6 +2786,10 @@ final class InfinoQueryTranslator {
 
     /** At least {@code required} of the predicates true: a plain OR for one, a count of the true ones past that. */
     private static String atLeast(List<String> predicates, int required) {
+        if (required > predicates.size()) {
+            // Lucene matches nothing when more should clauses are required than there are.
+            return NONE;
+        }
         if (required <= 1) {
             return "(" + String.join(" OR ", predicates) + ")";
         }
@@ -2793,32 +2797,30 @@ final class InfinoQueryTranslator {
         for (String p : predicates) {
             counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
         }
-        return "((" + String.join(" + ", counted) + ") >= " + Math.min(required, predicates.size()) + ")";
+        return "((" + String.join(" + ", counted) + ") >= " + required + ")";
     }
 
     /**
-     * How many of {@code n} should clauses must match: the request's
-     * minimum_should_match read as OpenSearch reads it ({@code N}, {@code -N},
-     * {@code P%}, {@code -P%}; a combination such as {@code 3<90%} is taken
-     * as one), else one when nothing else filters, else none.
+     * How many of {@code n} should clauses must match, as stock resolves a
+     * bool's minimum_should_match ({@code N}, {@code -N}, {@code P%},
+     * {@code -P%}, or a combination such as {@code 3<90%}). With no must or
+     * filter clause at least one must match whatever it resolves to, since a
+     * Lucene boolean query with no required clause matches only where some
+     * should clause does; otherwise none is needed unless it asks for some.
+     * More than {@code n} matches nothing.
      */
     private static int minimumShouldMatch(String msm, int n, boolean nothingRequired) {
         if (msm == null || msm.isEmpty()) {
             return nothingRequired ? 1 : 0;
         }
-        String s = msm.trim();
+        int count;
         try {
-            if (s.endsWith("%")) {
-                int percent = Integer.parseInt(s.substring(0, s.length() - 1));
-                int magnitude = percent < 0 ? -percent : percent;
-                int share = magnitude * n / 100;
-                return Math.max(0, percent < 0 ? n - share : share);
-            }
-            int count = Integer.parseInt(s);
-            return Math.max(0, count < 0 ? n + count : count);
-        } catch (NumberFormatException e) {
-            return 1;
+            count = Queries.calculateMinShouldMatch(n, msm);
+        } catch (RuntimeException e) {
+            // Stock fails on a malformed form such as "2<" or "two" when it builds the query.
+            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
         }
+        return nothingRequired ? Math.max(1, count) : count;
     }
 
     // ---- nested ----
@@ -3097,7 +3099,7 @@ final class InfinoQueryTranslator {
                 prohibited.add(entryScore(c, path, scope));
             }
             boolean nothingRequired = scored.isEmpty() && filters.isEmpty();
-            int atLeast = optional.isEmpty() ? 0 : Math.min(minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired), optional.size());
+            int atLeast = optional.isEmpty() ? 0 : minimumShouldMatch(b.minimumShouldMatch(), optional.size(), nothingRequired);
             float boost = b.boost();
             return e -> {
                 double sum = 0;
