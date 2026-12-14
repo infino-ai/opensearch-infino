@@ -25,6 +25,7 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
     private static Map<String, Column> cols() {
         Map<String, Column> cols = new LinkedHashMap<>();
         cols.put("osid", new Column("osid", "str", false, false));
+        cols.put("osseq", new Column("osseq", "i64", false, false));
         cols.put("source", new Column("source", "str", false, false));
         cols.put("node", new Column("node", "str", false, false));
         cols.put("tags", new Column("tags", "str", false, false));
@@ -54,11 +55,15 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         assertFalse(sql, sql.contains(FROM + " value_layer_0"));
     }
 
-    /** A bare metadata column the condition names is read too: the translator writes them unquoted. */
+    /**
+     * A bare metadata column the condition names is read too: the translator
+     * writes them unquoted. {@code osseq} is read only because the condition
+     * names it ({@code osid} is always read).
+     */
     public void testABareMetadataColumnIsRead() {
         Grouped g = tags();
-        List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), "osid IN ('a')", List.of(g.source), names());
-        assertEquals(Set.of("osid", "tags", "tags[]"), Set.copyOf(read));
+        List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), "osseq > 3", List.of(g.source), names());
+        assertEquals(Set.of("osid", "osseq", "tags", "tags[]"), Set.copyOf(read));
     }
 
     /** Anything the layer cannot be sure of reads every column, as before. */

@@ -232,3 +232,60 @@
   - length: { aggregations.t.buckets: 2 }
   - match: { aggregations.t.buckets.0.key: a }
   - match: { aggregations.t.buckets.1.key: b }
+
+"Terms over a multi-valued field under a match query and a range filter, as on stock":
+  - do:
+      indices.create:
+        index: mv3_inf
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword }, msg: { type: text }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: mv3_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword }, msg: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mv3_inf, _id: "1" }
+          - { tag: ["a", "b"], msg: "error disk full", n: [1, 5] }
+          - index: { _index: mv3_inf, _id: "2" }
+          - { tag: "b", msg: "error net down", n: 3 }
+          - index: { _index: mv3_inf, _id: "3" }
+          - { tag: ["c", "a"], msg: "all ok", n: 4 }
+          - index: { _index: mv3_inf, _id: "4" }
+          - { tag: ["a", "c"], msg: "error again", n: 9 }
+          - index: { _index: mv3_luc, _id: "1" }
+          - { tag: ["a", "b"], msg: "error disk full", n: [1, 5] }
+          - index: { _index: mv3_luc, _id: "2" }
+          - { tag: "b", msg: "error net down", n: 3 }
+          - index: { _index: mv3_luc, _id: "3" }
+          - { tag: ["c", "a"], msg: "all ok", n: 4 }
+          - index: { _index: mv3_luc, _id: "4" }
+          - { tag: ["a", "c"], msg: "error again", n: 9 }
+  - match: { errors: false }
+
+  # Documents 1 and 2 say "error" and have a value of n in [2, 6]; each counts once in every bucket of its tags.
+  - do:
+      search:
+        index: mv3_luc
+        body: { size: 0, query: { bool: { must: [ { match: { msg: error } } ], filter: [ { range: { n: { gte: 2, lte: 6 } } } ] } }, aggs: { t: { terms: { field: tag } } } }
+  - match: { hits.total.value: 2 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: mv3_inf
+        body: { size: 0, query: { bool: { must: [ { match: { msg: error } } ], filter: [ { range: { n: { gte: 2, lte: 6 } } } ] } }, aggs: { t: { terms: { field: tag } } } }
+  - match: { hits.total.value: 2 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
