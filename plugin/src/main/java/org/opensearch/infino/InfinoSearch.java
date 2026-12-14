@@ -3250,10 +3250,12 @@ public final class InfinoSearch {
      * The source holds them as they were sent, so a session's protocols sent
      * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
      * stock. A text or date column, an unknown field, and values the source
-     * holds as another type than the column's keep the source's order.
+     * holds as another type than the column's keep the source's order. So
+     * does a masked column: its values here are already the masks, and stock
+     * orders a masked field by the values it masks, which are not at hand.
      */
     private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-        if (c == null || c.fts() || values.size() < 2) {
+        if (c == null || c.fts() || c.masked() || values.size() < 2) {
             return values;
         }
         Column e = c.element();
