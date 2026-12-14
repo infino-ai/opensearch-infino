@@ -1376,6 +1376,28 @@ public final class InfinoSearch {
      * read by id those hits come without one ({@link Page#unsourced}).
      */
     static Page page(Index index, Plan plan, SearchSourceBuilder source, boolean count, boolean capTotal, boolean resumed, int sourceFrom) {
+        return page(index, plan, source, count, capTotal, resumed, sourceFrom, false);
+    }
+
+    /**
+     * As {@link #page(Index, Plan, SearchSourceBuilder, boolean, boolean, boolean, int)},
+     * for one of {@code several} indices a search reads: the page then counts
+     * its total before its rows, as a scored page does ({@link #countsFirst}),
+     * so an index holding no row the query keeps plans no hit statement. A
+     * search over many indices, few of which hold its rows, otherwise reads a
+     * page of hits from each: Arkime's session views read 97 indices, 1 to 3
+     * of which hold the rows of a capture file.
+     */
+    static Page page(
+        Index index,
+        Plan plan,
+        SearchSourceBuilder source,
+        boolean count,
+        boolean capTotal,
+        boolean resumed,
+        int sourceFrom,
+        boolean several
+    ) {
         final int from = Math.max(0, source.from());
         final int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
         final int fetch = from + size;
@@ -1404,7 +1426,7 @@ public final class InfinoSearch {
         boolean firstCount = plan.vector() == null
             && size > 0
             && !(bareRanked(plan) && !numbered)
-            && countsFirst(source, count, scoredPage(plan));
+            && countsFirst(source, count, scoredPage(plan) || several);
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
         // the total is counted on another thread while the page is read.
@@ -3707,7 +3729,7 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
-            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
+            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom, indices.size() > 1);
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
