@@ -2908,8 +2908,8 @@ public class InfinoAggregationProcessor {
                 Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
-            if (dh.order() != null && !byCountOrKey(dh.order())) {
-                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count or key");
+            if (dh.order() != null && !reduceSorts(dh.order(), dh)) {
+                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
             return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
@@ -2939,8 +2939,8 @@ public class InfinoAggregationProcessor {
                 throw masked(h, c);
             }
             String keyExpr = histExpr(h.getName(), c, h.interval(), h.offset());
-            if (h.order() != null && !byCountOrKey(h.order())) {
-                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count or key");
+            if (h.order() != null && !reduceSorts(h.order(), h)) {
+                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
             String within = null;
             if (hardBounds != null) {
@@ -2960,6 +2960,33 @@ public class InfinoAggregationProcessor {
         static boolean byCountOrKey(BucketOrder order) {
             // With no metrics to sort by, the terms order accepts exactly the count and key orders.
             return orderClause(order, List.of()) != null;
+        }
+
+        /**
+         * Whether the reduce can sort the buckets of {@code histogram} by
+         * {@code order}, as stock's does: each element by count, by key, or by
+         * a path that starts at one of the histogram's own sub-aggregations,
+         * which every bucket carries. A histogram keeps every bucket, so
+         * nothing is cut by the order: a shard sends its buckets by key, and
+         * the reduce sorts them once merged, reading the path in each bucket's
+         * sub-aggregations. A path past that first name is checked there, as
+         * stock checks it.
+         */
+        static boolean reduceSorts(BucketOrder order, AggregationBuilder histogram) {
+            List<BucketOrder> elements = order instanceof InternalOrder.CompoundOrder compound ? compound.orderElements() : List.of(order);
+            for (BucketOrder element : elements) {
+                if (byCountOrKey(element)) {
+                    continue;
+                }
+                if (!(element instanceof InternalOrder.Aggregation by)) {
+                    return false;
+                }
+                String first = by.path().getPathElements().get(0).name;
+                if (histogram.getSubAggregations().stream().noneMatch(sub -> sub.getName().equals(first))) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /**
