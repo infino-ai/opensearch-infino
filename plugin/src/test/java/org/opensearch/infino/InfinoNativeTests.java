@@ -373,6 +373,15 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertEquals(List.of("infino_set_azure_account=acct"), sent);
     }
 
+    /** A set Azure account on a bridge without the call fails naming what it cannot do, not with the link error. */
+    public void testAnAzureAccountOnAnOlderBridgeSaysItCannotOpenAzure() {
+        InfinoLib older = (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            throw new UnsatisfiedLinkError(m.getName());
+        });
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> InfinoNative.nameAzureAccount(older, "acct"));
+        assertTrue(e.getMessage(), e.getMessage().contains("cannot open az://"));
+    }
+
     /**
      * Run {@code test} with a stand-in bridge configured for {@code target}:
      * each named call answers from {@code answers}, the open succeeds unless

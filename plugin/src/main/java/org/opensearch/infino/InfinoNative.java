@@ -586,10 +586,18 @@ public final class InfinoNative {
 
     private InfinoNative() {}
 
-    /** Pass a set Azure account to the bridge; an unset one is not sent, so a bridge without the call still loads. */
+    /**
+     * Pass a set Azure account to the bridge; an unset one is not sent, so a bridge without the call still loads.
+     * A set account on a bridge without the call fails with a message that says so.
+     */
     static void nameAzureAccount(InfinoLib loaded, String account) {
-        if (account != null && !account.isBlank()) {
+        if (account == null || account.isBlank()) {
+            return;
+        }
+        try {
             loaded.infino_set_azure_account(account.strip());
+        } catch (UnsatisfiedLinkError e) {
+            throw new IllegalStateException("[infino] -Dinfino.azure.account is set, but this bridge cannot open az:// containers", e);
         }
     }
 
