@@ -13,6 +13,7 @@ import org.opensearch.client.Response;
 import org.opensearch.client.RestClient;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.test.rest.OpenSearchRestTestCase;
 
 import java.io.IOException;
@@ -25,11 +26,13 @@ import java.util.Set;
 
 /**
  * A bulk whose documents go through an ingest pipeline, sent to a node
- * without the ingest role, on a two-node cluster whose nodes create
- * shard-mode indices. As on stock, the node sends the bulk on to the node
- * that has the role, which runs the pipeline and writes the documents: to an
- * index the bulk creates, as a daily index is created by its first bulk, and
- * to an existing proxy-mode index.
+ * without the ingest role, on a three-node cluster whose dedicated cluster
+ * manager creates proxy-mode indices and whose data nodes create shard-mode
+ * ones. As on stock, the node sends the bulk on to a node that has the role,
+ * which runs the pipeline and writes the documents: to an index the bulk
+ * creates, as a daily index is created by its first bulk, and to an existing
+ * proxy-mode index. The created index takes the cluster manager's mode, not
+ * the receiving node's guess.
  */
 public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
 
@@ -62,7 +65,7 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
         return true;
     }
 
-    /** The client of the one node without the ingest role, and the pipeline the tests use. */
+    /** The client of the data node without the ingest role, and the pipeline the tests use. */
     @SuppressWarnings("unchecked")
     @Before
     public void openNonIngestClient() throws IOException {
@@ -70,12 +73,15 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
         Set<Integer> ports = new HashSet<>();
         for (Object node : ((Map<String, Object>) info.get("nodes")).values()) {
             Map<String, Object> described = (Map<String, Object>) node;
-            if (!((List<String>) described.get("roles")).contains("ingest")) {
+            List<String> roles = (List<String>) described.get("roles");
+            // The dedicated cluster manager has no ingest role either: the
+            // node a bulk must be sent to is the data node without it.
+            if (roles.contains("data") && !roles.contains("ingest")) {
                 String address = String.valueOf(((Map<String, Object>) described.get("http")).get("publish_address"));
                 ports.add(Integer.parseInt(address.substring(address.lastIndexOf(':') + 1)));
             }
         }
-        assertEquals("one node without the ingest role", 1, ports.size());
+        assertEquals("one data node without the ingest role", 1, ports.size());
         for (Node n : client().getNodes()) {
             if (ports.contains(n.getHost().getPort())) {
                 nonIngest = RestClient.builder(n).build();
@@ -98,13 +104,15 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
 
     /**
      * A bulk naming a pipeline, to an index that does not exist yet: the
-     * node without the ingest role sends it on, and the index is created
-     * with the documents the pipeline marked. Before, the node refused the
-     * bulk itself, and every retry through it failed the same way.
+     * node without the ingest role sends it on, and the index is created in
+     * the cluster manager's mode, with the documents the pipeline marked.
+     * Before, the node refused the bulk itself, and every retry through it
+     * failed the same way.
      */
     public void testABulkWithAPipelineCreatesAMissingIndexThroughANodeWithoutIngest() throws IOException {
         String index = "noningest_new";
         bulkThroughNonIngest(index, "?pipeline=" + PIPELINE);
+        assertEquals("the cluster manager's mode, not the receiving node's", "proxy", modeOf(index));
         assertMarked(index);
     }
 
@@ -121,6 +129,7 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
         client().performRequest(template);
         String index = "noningest_daily-2026.12.15";
         bulkThroughNonIngest(index, "");
+        assertEquals("the cluster manager's mode, not the receiving node's", "proxy", modeOf(index));
         assertMarked(index);
     }
 
@@ -156,6 +165,15 @@ public class InfinoNonIngestNodeIT extends OpenSearchRestTestCase {
         Map<String, Object> answered = entityAsMap(response);
         assertEquals("no item failed: " + answered, false, answered.get("errors"));
         assertEquals(DOCS, ((List<Object>) answered.get("items")).size());
+    }
+
+    /** The mode {@code index}'s settings name, as the cluster manager stamped it. */
+    @SuppressWarnings("unchecked")
+    private String modeOf(String index) throws IOException {
+        Map<String, Object> described = entityAsMap(client().performRequest(new Request("GET", "/" + index + "/_settings")));
+        Object mode = XContentMapValues.extractValue("settings.index.infino.mode", (Map<String, Object>) described.get(index));
+        assertNotNull("the mode of " + index + ": " + described, mode);
+        return String.valueOf(mode);
     }
 
     /** Every document of {@code index} found by a search, each marked by the pipeline. */

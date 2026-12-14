@@ -190,8 +190,8 @@ def storageTests = 'org.opensearch.infino.InfinoUnsharedStorageIT'
 def unsharedData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-unshared"
 // A bulk with an ingest pipeline sent to a node without the ingest role goes
 // on to a node with it, as on stock. That test runs in a task of its own, on
-// a two-node cluster whose second node leaves out the ingest role, over one
-// catalog both nodes share.
+// a three-node cluster: a dedicated cluster manager, a data node with the
+// ingest role, and one without it, over one catalog all three share.
 def nonIngestTask = 'nonIngestNodeTest'
 def nonIngestTests = 'org.opensearch.infino.InfinoNonIngestNodeIT'
 def nonIngestData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-non-ingest"
@@ -387,12 +387,26 @@ testClusters.matching { it.name == multiNodeTask }.all {
 
 testClusters.maybeCreate(nonIngestTask)
 testClusters.matching { it.name == nonIngestTask }.all {
-    numberOfNodes = 2
+    numberOfNodes = 3
     plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
     systemProperty 'infino.uri', System.getProperty('infino.uri', "file://${nonIngestData}")
     systemProperty 'infino.data', System.getProperty('infino.data', nonIngestData)
-    // Both nodes stay eligible as cluster manager, so the two-node cluster forms.
-    nodes.last().setting 'node.roles', '[cluster_manager, data]'
+    // A dedicated cluster manager creates proxy-mode indices, as the documented
+    // setup does, and the data nodes create shard-mode ones. A bulk sent to the
+    // data node without the ingest role therefore meets both mode guesses: the
+    // receiving node would guess shard, the cluster manager creates proxy.
+    // Only the first node is cluster-manager eligible, so it bootstraps the
+    // cluster; the two data nodes join it.
+    nodes.eachWithIndex { node, n ->
+        node.setting 'cluster.initial_cluster_manager_nodes', 'nonIngestNodeTest-0'
+        if (n == 0) {
+            node.setting 'node.roles', '[cluster_manager]'
+            node.setting 'infino.index.mode', 'proxy'
+        } else {
+            node.setting 'node.roles', n == 1 ? '[data, ingest]' : '[data]'
+            node.setting 'infino.index.mode', 'shard'
+        }
+    }
 }
 
 testClusters.maybeCreate(nodeModeTask)
@@ -556,7 +570,7 @@ def multiNodeTest = tasks.register(multiNodeTask, RestIntegTestTask) {
 }
 
 def nonIngestNodeTest = tasks.register(nonIngestTask, RestIntegTestTask) {
-    description = 'Runs the bulk test on a two-node cluster whose second node has no ingest role.'
+    description = 'Runs the bulk test on a three-node cluster whose dedicated cluster manager creates proxy-mode indices and whose data nodes create shard-mode ones.'
     group = 'verification'
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
