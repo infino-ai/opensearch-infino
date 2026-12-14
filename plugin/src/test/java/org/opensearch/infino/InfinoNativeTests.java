@@ -186,6 +186,30 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
+     * A table's columns carry the aliases its mapping declares, and the
+     * cached lookup keeps returning the {@link InfinoNative.ColumnView} that
+     * holds them, rather than a plain map whose aliases are found again for
+     * every field of every hit.
+     */
+    public void testColumnsKeepsTheAliasEntriesItDeclares() {
+        String table = "columns-view-aliases";
+        String mapping = "{\"properties\":{\"message\":{\"type\":\"text\"},\"msg\":{\"type\":\"alias\",\"path\":\"message\"}}}";
+        Map<String, Supplier<Object>> bridge = Map.of(
+            "infino_ensure_table",
+            () -> cString("{\"created\":true}"),
+            "infino_columns",
+            () -> cString("[{\"name\":\"message\",\"type\":\"str\",\"fts\":true}]")
+        );
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            InfinoNative.ensureTable(table, mapping);
+            Map<String, InfinoNative.Column> columns = InfinoNative.columns(table);
+            assertTrue(columns instanceof InfinoNative.ColumnView);
+            assertSame(columns, InfinoNative.columns(table));
+            assertEquals(List.of(Map.entry("msg", columns.get("message"))), InfinoNative.aliases(columns));
+        });
+    }
+
+    /**
      * The id probe looks each id up as one whole value, an {@code IN} list
      * of quoted ids: no id is split into its terms, so a uuid does not match
      * every row sharing one of its groups, and a leading + or - or a quote is
