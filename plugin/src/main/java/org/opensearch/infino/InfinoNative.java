@@ -174,7 +174,12 @@ public final class InfinoNative {
      * and drops tables all day keeps one count, not one per table.
      */
     private static final AtomicLong DROPPED_FORGOTTEN = new AtomicLong();
-    /** Run once a lookup has kept its columns, or not; for tests, which pause a lookup there. */
+    /**
+     * Run inside a lookup's keep of its columns, once it has decided whether
+     * to keep them and before the decision is seen; for tests, which pause a
+     * lookup there. It runs holding the table's slot in {@link #COLUMNS}, so
+     * it must not change {@link #COLUMNS} or wait for anything that does.
+     */
     private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
@@ -1799,8 +1804,11 @@ public final class InfinoNative {
         // Forgotten while this read the table: the view may be from before the change, so it is
         // not kept. The check and the keep are one step, as a forget's removal waits for it, so
         // no lookup ever finds a view a forget that is done has outdated.
-        COLUMNS.compute(name, (key, kept) -> lastForgotten(name) > seen ? kept : view);
-        columnsKept.run();
+        COLUMNS.compute(name, (key, kept) -> {
+            Map<String, Column> keep = lastForgotten(name) > seen ? kept : view;
+            columnsKept.run();
+            return keep;
+        });
         return view;
     }
 
@@ -1844,9 +1852,18 @@ public final class InfinoNative {
         return at != null ? at : DROPPED_FORGOTTEN.get();
     }
 
-    /** Run {@code hook} once each lookup has kept its columns, or not; for tests. */
+    /** Run {@code hook} inside each lookup's keep of its columns ({@link #columnsKept}); for tests. */
     static void onColumnsKept(Runnable hook) {
         columnsKept = hook;
+    }
+
+    /**
+     * The columns {@link #columns} keeps of table {@code name}, or null; for
+     * tests. It only reads what is kept, so it never waits on a lookup that
+     * is keeping its columns, as a lookup that finds none kept would.
+     */
+    static Map<String, Column> keptColumns(String name) {
+        return COLUMNS.get(name);
     }
 
     /** Forget what {@link #keepMapping} kept of table {@code name}. */

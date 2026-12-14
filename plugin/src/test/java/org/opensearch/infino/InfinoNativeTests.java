@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoNative.Mapping;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -446,7 +447,8 @@ public class InfinoNativeTests extends OpenSearchTestCase {
             InfinoNative.forgetColumns(COLUMNS_TABLE);
             pauseNext.set(true);
             Thread lookup = new Thread(() -> InfinoNative.columns(COLUMNS_TABLE));
-            // The lookup stops once it has kept its columns, or not, before it returns.
+            // The lookup stops inside its keep, once it has decided whether to keep its columns:
+            // where a lookup that kept them first and checked after would have them on show.
             InfinoNative.onColumnsKept(() -> {
                 if (Thread.currentThread() == lookup) {
                     kept.countDown();
@@ -459,7 +461,10 @@ public class InfinoNativeTests extends OpenSearchTestCase {
                 InfinoNative.indexBatch(COLUMNS_TABLE, new String[] { "1" }, new String[] { "{}" }, 1);
                 resume.countDown();
                 awaitLatch(kept);
-                assertTrue("a search after the write found the columns from before it", InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+                // A search finds kept columns without waiting on the paused lookup, so it reads
+                // what is kept now. (One that finds none would wait on the lookup to keep its own.)
+                Map<String, Column> found = InfinoNative.keptColumns(COLUMNS_TABLE);
+                assertTrue("a search after the write found the columns from before it", found == null || found.containsKey(ADDED));
             } finally {
                 release.countDown();
                 joinThread(lookup);
