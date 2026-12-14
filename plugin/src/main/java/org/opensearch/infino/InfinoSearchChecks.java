@@ -500,9 +500,10 @@ final class InfinoSearchChecks {
      * about 4.4 MiB of heap, so this bounds the cache near 140 MiB however
      * many indices a node serves. Weighed by fields rather than counted by
      * mapping, the indices one search reads stay parsed when there are many
-     * of them with smaller mappings: a search over Arkime's 99 session
-     * indices, 57 distinct mappings of 1,590 fields each, read every mapping
-     * again on every request when at most 32 mappings were kept.
+     * of them with smaller mappings: a search over 99 indices in an
+     * application's test suite, 57 distinct mappings of 1,590 fields each,
+     * read every mapping again on every request when at most 32 mappings
+     * were kept.
      */
     static final long MAX_KEPT_FIELDS = 320_000;
 
@@ -513,7 +514,8 @@ final class InfinoSearchChecks {
      * as the engine call that answers it. Keyed by the mapping, so a changed
      * mapping is read afresh; the ones kept hold at most
      * {@link #MAX_KEPT_FIELDS} fields ({@link #fieldsIn}), so a mapping the
-     * cluster state no longer holds falls out in time.
+     * cluster state no longer holds falls out in time. One exception: the
+     * mapping read last is kept even when it alone holds more.
      */
     private static final InfinoPerMapping<Map<String, Object>> PROPERTIES = new InfinoPerMapping<>(
         mapping -> readOnly(mapping.sourceAsMap().get("properties")),

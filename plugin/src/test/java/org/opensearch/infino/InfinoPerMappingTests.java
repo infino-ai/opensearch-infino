@@ -86,7 +86,7 @@ public class InfinoPerMappingTests extends OpenSearchTestCase {
         assertEquals(6, InfinoSearchChecks.fieldsIn(properties));
     }
 
-    /** As many mappings as one search over Arkime's session indices reads stay parsed together. */
+    /** As many mappings as one search over an application's 99 indices reads stay parsed together. */
     public void testTheSearchChecksKeepManyIndicesParsed() {
         List<MappingMetadata> mappings = new ArrayList<>();
         List<Map<String, Object>> read = new ArrayList<>();
