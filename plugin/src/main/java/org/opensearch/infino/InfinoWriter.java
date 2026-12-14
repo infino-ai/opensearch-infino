@@ -434,11 +434,6 @@ public final class InfinoWriter {
         }
     }
 
-    /** {@link #onceSeen(String, Supplier, long[], Pause)} over {@link #UNSEEN_TABLE_DELAYS_MS}, sleeping between reads. */
-    static <T> T onceSeen(String table, Supplier<T> read) {
-        return onceSeen(table, read, UNSEEN_TABLE_DELAYS_MS, Thread::sleep);
-    }
-
     /**
      * {@code read} of {@code table}, the read an append makes before it
      * writes, read again after each of {@code delaysMs} while the backend
