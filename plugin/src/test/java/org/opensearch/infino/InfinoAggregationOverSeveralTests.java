@@ -315,6 +315,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(1, t.getBuckets().size());
         assertEquals("u5", t.getBuckets().get(0).getKeyAsString());
         assertEquals(2, t.getBuckets().get(0).getDocCount());
+        assertFalse(statements.sql.isEmpty());
         assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("LIMIT 1) capped")));
     }
 
