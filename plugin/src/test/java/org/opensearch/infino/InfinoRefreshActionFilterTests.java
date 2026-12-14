@@ -301,7 +301,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
                 handler.handleResponse(TransportResponse.Empty.INSTANCE);
             }
             return null;
-        }).when(transport).sendRequest(any(), any(), any(), any(), any());
+        }).when(transport).sendRequest(any(DiscoveryNode.class), any(), any(), any(), any());
         return asked;
     }
 
