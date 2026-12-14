@@ -89,6 +89,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -3230,7 +3231,8 @@ public final class InfinoSearch {
             ? new DocValueFormat.Decimal(format)
             : null;
         List<Object> values = new ArrayList<>();
-        for (Object v : leaves(value, new ArrayList<>())) {
+        List<Object> read = leaves(value, new ArrayList<>());
+        for (Object v : docValues ? inDocValueOrder(read, c) : read) {
             if (decimal != null && v instanceof Number n) {
                 // A long field's doc values are longs, a double field's doubles.
                 values.add("i64".equals(c.element().type()) ? decimal.format(n.longValue()) : decimal.format(n.doubleValue()));
@@ -3239,6 +3241,53 @@ public final class InfinoSearch {
             values.add(c != null && c.isTimestamp() ? formatDate(v, format, c.dateFormat()) : v);
         }
         h.setDocumentField(name, new DocumentField(name, values));
+    }
+
+    /**
+     * A field's values as its doc values hold them, which is how stock hands
+     * out {@code docvalue_fields}: a keyword's sorted by their UTF-8 bytes,
+     * each once (a sorted set); an ip's by their 16-byte form, each once;
+     * a number's or boolean's in numeric order, repeats kept (sorted
+     * numbers). The source holds them as they were sent, so a session's
+     * protocols sent as {@code ["tcp", "http"]} are {@code ["http", "tcp"]}
+     * here, as on stock. Any other column (a date among them), an unknown
+     * field, or a value of a number column the source holds as something
+     * other than a number keeps the source's order.
+     */
+    private static List<Object> inDocValueOrder(List<Object> values, Column c) {
+        if (c == null || values.size() < 2) {
+            return values;
+        }
+        Column e = c.element();
+        if (isIp(c)) {
+            TreeMap<BytesRef, Object> byBytes = new TreeMap<>();
+            try {
+                for (Object v : values) {
+                    byBytes.putIfAbsent(InfinoIp.encoded(v), v);
+                }
+            } catch (RuntimeException notAnAddress) {
+                return values;
+            }
+            return new ArrayList<>(byBytes.values());
+        }
+        if (e.isString() && !c.fts()) {
+            TreeMap<BytesRef, Object> byBytes = new TreeMap<>();
+            for (Object v : values) {
+                byBytes.putIfAbsent(new BytesRef(String.valueOf(v)), v);
+            }
+            return new ArrayList<>(byBytes.values());
+        }
+        if (e.isNumeric() || e.isBoolean()) {
+            for (Object v : values) {
+                if (!(v instanceof Number) && !(v instanceof Boolean)) {
+                    return values;
+                }
+            }
+            List<Object> sorted = new ArrayList<>(values);
+            sorted.sort(Comparator.comparingDouble(v -> v instanceof Boolean b ? (b ? 1 : 0) : ((Number) v).doubleValue()));
+            return sorted;
+        }
+        return values;
     }
 
     /** A source value's values, in order: an array inside an array is read through, as OpenSearch flattens arrays of arrays. */
