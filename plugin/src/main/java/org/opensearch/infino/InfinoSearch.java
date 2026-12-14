@@ -74,6 +74,7 @@ import org.opensearch.search.sort.ScriptSortBuilder;
 import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.search.sort.SortMode;
 import org.opensearch.search.sort.SortOrder;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -3337,6 +3338,66 @@ public final class InfinoSearch {
     record Terminated(long total, boolean early) {}
 
     /**
+     * What one index of a search answers: its plan, its page of hits, its
+     * aggregations with the rows they counted (null without aggregations),
+     * and whether it stopped early at terminate_after.
+     */
+    record IndexAnswer(Plan plan, Page page, InfinoAggregationProcessor.Counted counted, boolean early) {}
+
+    /**
+     * {@code read} applied to each of {@code indices}, all at once: the first
+     * on the calling thread and the others on the node's
+     * {@link InfinoPlugin#SEARCH_POOL}, under the request's thread context.
+     * A search over the many indices a time-rotated layout names (one per
+     * hour or day) then takes about as long as its slowest index, not their
+     * sum. The answers come back in the order of {@code indices}. When any
+     * fails, every one still running is waited for, so none outlives the
+     * request, and the failure of the first index that failed, in that
+     * order, is thrown as it was raised, the others suppressed into it. A
+     * pool that turns one away (its queue full) fails the search with that
+     * rejection, which answers 429. In turn on the calling thread with one
+     * index, or with no thread pool bound (a unit test).
+     */
+    static <T> List<T> eachIndex(List<Index> indices, Function<Index, T> read) {
+        ThreadPool pools = InfinoServices.threadPool();
+        if (indices.size() <= 1 || pools == null) {
+            List<T> out = new ArrayList<>(indices.size());
+            for (Index index : indices) {
+                out.add(read.apply(index));
+            }
+            return out;
+        }
+        List<CompletableFuture<T>> started = new ArrayList<>(indices.size());
+        RuntimeException first = null;
+        T own = null;
+        try {
+            for (Index index : indices.subList(1, indices.size())) {
+                started.add(CompletableFuture.supplyAsync(() -> read.apply(index), pools.executor(InfinoPlugin.SEARCH_POOL)));
+            }
+            own = read.apply(indices.get(0));
+        } catch (RuntimeException e) {
+            first = e;
+        }
+        List<T> out = new ArrayList<>(indices.size());
+        out.add(own);
+        for (CompletableFuture<T> future : started) {
+            if (first != null) {
+                InfinoServices.drain(future, first);
+                continue;
+            }
+            try {
+                out.add(InfinoServices.await(future));
+            } catch (RuntimeException e) {
+                first = e;
+            }
+        }
+        if (first != null) {
+            throw first;
+        }
+        return out;
+    }
+
+    /**
      * What a search of an index held by {@code shards} stock shards
      * reports for its {@code terminate_after}, from the page's {@code total}
      * (exact up to {@link #countCap} when the request tracks it); null when
@@ -3613,16 +3674,16 @@ public final class InfinoSearch {
         long readTotal = 0;
         List<SortSpec> sorts = List.of();
         boolean terminatedEarly = false;
-        for (Index index : indices) {
+        // Each index is read on its own (its plan, page and aggregations), all
+        // at once (eachIndex), and their answers are then taken in the order
+        // the indices were named, so the response is the one reading them in
+        // turn would give.
+        List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
-            if (reads.contains(index)) {
-                readPlans.add(plan);
-            }
             if (after != null && plan.ranksByScore()) {
                 throw new IllegalArgumentException(SCORE_SORT_SCROLL);
             }
-            sorts = plan.sorts();
             // Aggregations see the query, not the post_filter, so they share the
             // total only when there is none. A request with no hits to fetch then
             // reads its total beside the aggregations rather than in a count of its own.
@@ -3635,16 +3696,13 @@ public final class InfinoSearch {
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
             Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
+            InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
-                InfinoAggregationProcessor.Counted counted = new InfinoAggregationProcessor(index).evaluate(
+                counted = new InfinoAggregationProcessor(index).evaluate(
                     perIndexBuilders,
                     plan,
                     sharedTotal && !countWithAggs ? page.total() : null
                 );
-                aggs.add(counted.aggregations());
-                if (reads.contains(index)) {
-                    readTotal += counted.total();
-                }
                 if (countWithAggs) {
                     page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
                 }
@@ -3652,10 +3710,25 @@ public final class InfinoSearch {
             // The index's table holds every shard's rows.
             Terminated terminated = terminated(plan, perIndex, page.total(), shards(index));
             if (terminated != null) {
-                terminatedEarly |= terminated.early();
                 page = new Page(page.hits(), terminated.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
             }
-            pages.add(page);
+            return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
+        });
+        for (int i = 0; i < indices.size(); i++) {
+            Index index = indices.get(i);
+            IndexAnswer answer = answers.get(i);
+            if (reads.contains(index)) {
+                readPlans.add(answer.plan());
+            }
+            sorts = answer.plan().sorts();
+            if (answer.counted() != null) {
+                aggs.add(answer.counted().aggregations());
+                if (reads.contains(index)) {
+                    readTotal += answer.counted().total();
+                }
+            }
+            terminatedEarly |= answer.early();
+            pages.add(answer.page());
         }
         SearchHits hits = merge(pages, source, sorts, total);
         refuse(indices, hits, source);
