@@ -26,7 +26,6 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
-import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -50,6 +49,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 /** A proxy-mode refresh waits for the writes accepted before it, wherever their writer has moved. */
 public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
@@ -124,7 +124,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
             handler.set(invocation.getArgument(3));
             return null;
         }).when(transport).sendRequest(any(), any(), any(), any());
-        List<String> asked = answerViewRefreshes(transport);
+        List<String> asked = viewRefreshesFindNodesGone(transport);
         AtomicInteger proceeded = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 
@@ -139,7 +139,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         assertTrue("no view moves before the writes are in", asked.isEmpty());
         runAppends();
         assertBusy(() -> assertEquals(1, proceeded.get()));
-        assertEquals("every other node moves its view of the table", List.of(remote.getId()), asked);
+        assertEquals("every other node is asked to move its view of the table", List.of(remote.getId()), asked);
         assertNull(failure.get());
     }
 
@@ -288,20 +288,19 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
     }
 
     /**
-     * Have {@code transport} answer each request to move a node's view of a
-     * table ({@link InfinoViewRefresh#ACTION}) at once: the ids of the nodes
-     * asked, in order.
+     * Have {@code transport} find every node it is asked to move its view of a
+     * table on ({@link InfinoViewRefresh#ACTION}) gone: the ids of the nodes
+     * asked, in order. A node that is gone does not hold the refresh back.
+     * (The request's send is final, so the test sees it through the
+     * connection it asks for.)
      */
-    private static List<String> answerViewRefreshes(TransportService transport) {
+    private static List<String> viewRefreshesFindNodesGone(TransportService transport) {
         List<String> asked = Collections.synchronizedList(new ArrayList<>());
-        doAnswer(invocation -> {
-            if (InfinoViewRefresh.ACTION.equals(invocation.getArgument(1))) {
-                asked.add(((DiscoveryNode) invocation.getArgument(0)).getId());
-                TransportResponseHandler<TransportResponse.Empty> handler = invocation.getArgument(4);
-                handler.handleResponse(TransportResponse.Empty.INSTANCE);
-            }
-            return null;
-        }).when(transport).sendRequest(any(DiscoveryNode.class), any(), any(), any(), any());
+        when(transport.getConnection(any())).thenAnswer(invocation -> {
+            DiscoveryNode node = invocation.getArgument(0);
+            asked.add(node.getId());
+            throw new NodeNotConnectedException(node, "the node is gone");
+        });
         return asked;
     }
 
