@@ -598,6 +598,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         return List.of(
             new InfinoBulkActionFilter(InfinoServices::clusterService, TABLES, InfinoServices::writer),
             new InfinoUpdateActionFilter(InfinoServices::clusterService, TABLES, InfinoServices::writer),
+            new InfinoRefreshActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, InfinoServices::writer),
             new InfinoSearchActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, InfinoServices::scriptService),
             new InfinoScrollActionFilter(InfinoServices::clusterService, InfinoServices::scriptService),
             new InfinoGetActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, TABLES),
@@ -846,9 +847,12 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
 
     /**
      * Where a search over several Infino-backed indices reads each index
-     * beside the others ({@link InfinoSearch#eachIndex}). Its threads only
-     * read: none waits on another task, so a search thread waiting on them
-     * holds nothing they need.
+     * beside the others ({@link InfinoSearch#eachIndex}). A read here waits on
+     * one other task at most: an exact total it counts on the {@code generic}
+     * pool ({@link InfinoServices#beside}). That pool grows with demand and no
+     * thread of it waits on this pool, so the wait always ends. Keep that total
+     * off this pool: a read waiting on a task queued behind other reads here
+     * could wait forever.
      */
     public static final String SEARCH_POOL = "infino_search";
     /** Index reads that may wait for a thread of {@link #SEARCH_POOL}; past this, the search is refused with 429. */

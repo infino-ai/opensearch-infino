@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.index.Index;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -120,6 +121,21 @@ public class InfinoEachIndexTests extends OpenSearchTestCase {
             assertEquals("every index was done before the failure was thrown", 2, done.get());
             return null;
         });
+    }
+
+    /**
+     * Every read sees the request's thread context, the one the security
+     * plugin keeps the user in: the pool's executor carries it to its threads.
+     */
+    public void testEveryReadSeesTheCallersThreadContext() {
+        List<String> seen = withPool(pool -> {
+            ThreadContext context = pool.getThreadContext();
+            try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                context.putHeader("caller", "the-request");
+                return InfinoSearch.eachIndex(INDICES, index -> context.getHeader("caller"));
+            }
+        });
+        assertEquals(List.of("the-request", "the-request", "the-request"), seen);
     }
 
     /** With no thread pool bound, the indices are read in turn on the calling thread. */
