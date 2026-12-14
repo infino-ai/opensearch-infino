@@ -47,7 +47,7 @@ cat > "$WORK/plugin/.env" <<EOF
 OPENSEARCH_VERSION=$OPENSEARCH_VERSION
 GRADLE_IMAGE=gradle:9-jdk21
 # Unused with the security plugin off, but docker-compose.yml requires it.
-OPENSEARCH_ADMIN_PASSWORD=Arkime-test-0
+OPENSEARCH_ADMIN_PASSWORD=$(openssl rand -hex 16)
 INFINO_STORAGE=local
 INFINO_URI=$uri
 INFINO_AZURE_ACCOUNT=$INFINO_AZURE_ACCOUNT
