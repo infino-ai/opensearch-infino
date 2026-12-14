@@ -12,6 +12,7 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
+import org.opensearch.index.query.RegexpFlag;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.query.SimpleQueryStringFlag;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
@@ -3002,8 +3003,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * term, prefix, wildcard and regexp on a text column match one word of
      * the text, as stock matches them against its indexed terms (#320):
      * {@code web-03} is the words web and 03, {@code example.com} one word,
-     * {@code baz:qux} one word, {@code 1,000.5} one word. A pattern never runs
-     * over the characters between two words, nor matches inside a word.
+     * {@code baz:qux} one word, {@code 1,000.5} one word. A pattern whose
+     * first and last characters are plain letters or digits starts and ends
+     * where a word does.
      */
     public void testTermLevelQueriesOnTextMatchOneWord() {
         String host = "web-03 served /api/orders";
@@ -3058,6 +3060,71 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // query_string reads its patterns the same way.
         assertWords(QueryBuilders.queryStringQuery("message:goo*"), "www.google.com", false);
         assertWords(QueryBuilders.queryStringQuery("message:/web.0[1-3]/"), host, false);
+    }
+
+    /**
+     * A pattern on a text column whose first or last character is not known
+     * (an alternation, a class, a group, or a wildcard) reads each of
+     * {@code . ' : , ;} at that end as a split. Whether one joins two words
+     * depends on the characters on both sides, and the bound cannot see the
+     * pattern's own, so it may find a word stock does not, but never misses
+     * one stock finds. Each of these is a hit on stock.
+     */
+    public void testATextPatternWithAnUnknownEdgeSplitsAtJoiningCharacters() {
+        String kv = "user=bob,role=admin";
+        assertWords(QueryBuilders.regexpQuery("message", "(bob|alice)"), kv, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "bo?"), kv, true);
+        assertWords(QueryBuilders.queryStringQuery("message:/(bob|alice)/"), kv, true);
+        assertWords(QueryBuilders.regexpQuery("message", "[0-9]+"), "status:ok,code:200", true);
+        assertWords(QueryBuilders.regexpQuery("message", "err(or)?"), "error,timeout", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "?imeout"), "error,timeout", true);
+        assertWords(QueryBuilders.regexpQuery("message", "b|c"), "a:b;c", true);
+        assertWords(QueryBuilders.regexpQuery("message", "[a-z]+"), "step1.done", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "?eta"), "v2.beta", true);
+        // A known edge still keeps a joined word whole.
+        assertWords(QueryBuilders.regexpQuery("message", "com"), "web-01.example.com", false);
+    }
+
+    /**
+     * A regexp's optional operators are operators only when its flags turn
+     * them on, as Lucene reads them: with {@code flags: NONE} each is a
+     * literal character, which no word of a text column holds, so the query
+     * matches nothing rather than failing. {@code ~} is an operator only
+     * under {@code COMPLEMENT}, which the default flags leave off.
+     */
+    public void testARegexpOnTextReadsAnOperatorItsFlagsTurnOffAsALiteral() {
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "we@")));
+        assertWords(QueryBuilders.regexpQuery("message", "we@").flags(RegexpFlag.NONE), "we@ home", false);
+        assertWords(QueryBuilders.regexpQuery("message", "0<0-5>").flags(RegexpFlag.NONE), "0<0-5> 03", false);
+        assertWords(QueryBuilders.regexpQuery("message", "we|#").flags(RegexpFlag.NONE), "we", true);
+        assertWords(QueryBuilders.regexpQuery("message", "foo~bar"), "foo~bar", false);
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "foo~bar").flags(RegexpFlag.COMPLEMENT)));
+        // A quote is always an operator.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "\"we\"").flags(RegexpFlag.NONE)));
+    }
+
+    /**
+     * On a text field whose analyzer is not {@code standard} the term-level
+     * queries read the raw text, as they did before they read the standard
+     * analyzer's words: {@code web-03} is one word to {@code whitespace}.
+     */
+    public void testTermLevelQueriesOnANonStandardTextFieldReadTheRawText() {
+        String table = "os_whitespace_text_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"message\":{\"type\":\"text\",\"analyzer\":\"whitespace\"}}}", true);
+        try {
+            String term = InfinoQueryTranslator.translate(QueryBuilders.termQuery("message", "web-03"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
+            assertNotEquals("1=0", term);
+            String regexp = InfinoQueryTranslator.translate(QueryBuilders.regexpQuery("message", "web-03"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches)
+                .where();
+            assertTrue(regexp, textMatches(regexp, "web-03 served"));
+            String wildcard = InfinoQueryTranslator.translate(QueryBuilders.wildcardQuery("message", "web*3"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches)
+                .where();
+            assertTrue(wildcard, textMatches(wildcard, "web-03 served"));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+        // The standard field reads words: web-03 is two of them.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
     }
 
     /**
@@ -3299,10 +3366,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\Wbar")).matcher("foo.bar").matches());
         assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("bass").matches());
         assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("443").matches());
-        for (String operator : List.of("foo~bar", "foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
+        for (String operator : List.of("foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(operator));
             assertTrue(e.getMessage(), e.getMessage().contains("on a pattern field is not served"));
         }
+        // ~ is an operator only under the COMPLEMENT flag, which the default flags leave off: a literal no token holds.
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo~bar")).matcher("foo~bar").matches());
     }
 
     /**
