@@ -7,7 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
-import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionType;
 import org.opensearch.action.UnavailableShardsException;
@@ -16,7 +15,6 @@ import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.get.GetResponse;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
-import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -312,11 +310,17 @@ public class InfinoGetActionFilter implements ActionFilter {
             return;
         }
         ActionListener<R> answer = ActionListener.wrap(listener::onResponse, e -> listener.onFailure(unreachable(e)));
-        ActionListener<R> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), answer);
-        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
-            context.putHeader(FORWARDED, "true");
-            transport.sendRequest(node, action.name(), request, new ActionListenerResponseHandler<>(inCallerContext, action.getResponseReader()));
-        }
+        InfinoForwarding.send(
+            transport,
+            context,
+            node,
+            action.name(),
+            request,
+            action.getResponseReader(),
+            FORWARDED,
+            null,
+            answer
+        );
     }
 
     /** What a read sent on to the primary's node and not answered starts with. */
