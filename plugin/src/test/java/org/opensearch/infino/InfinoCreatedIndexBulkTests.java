@@ -59,7 +59,7 @@ public class InfinoCreatedIndexBulkTests extends OpenSearchTestCase {
     @Override
     public void setUp() throws Exception {
         super.setUp();
-        threadPool = new TestThreadPool(getTestName());
+        threadPool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         clusters = ClusterServiceUtils.createClusterService(threadPool);
         resolver = new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY));
         InfinoServices.bind(clusters, threadPool, resolver);
