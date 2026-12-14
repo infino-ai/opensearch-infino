@@ -307,6 +307,7 @@ An index created before this release with a text field that uses the default pat
 - **Replace, delete, update.** Indexing an existing id replaces it, and a delete removes it. An update merges into the document (partial `doc`, `doc_as_upsert`, `upsert`); update scripts are refused. Updates apply in order, including two updates of one document in the same bulk.
 - **No lookup for new ids.** Which ids exist is answered by the id column's term index, so a stream of new documents pays no lookup.
 - **Several indices.** A bulk over several indices is applied index by index, and its items are answered in order.
+- **A new writer cuts off the old one.** When another copy of the index becomes the one that writes its table, its node first commits a marker to the table. From then on the table refuses every commit of the node that wrote it before, even one that was paused or cut off from the cluster and does not know it lost the role, and that node answers its writes 503 for the client to send again. On a hosted account the service keeps no such marker yet, so this cut-off does not apply there.
 
 In proxy mode, a batch's writes and deletes are two mutations, with the deletes after the append. If a node stops between them, the batch is not acknowledged; the client's retry applies both again, and both are idempotent. If a delete fails after its append committed, only the delete items fail (500).
 

@@ -1087,6 +1087,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         if (blocked != null) {
             if (blocked.retryable() && bulk.timeout().nanos() > 0) {
                 awaitUnblocked(
+                    state,
                     blocked,
                     bulk.timeout(),
                     clusters,
@@ -1353,42 +1354,36 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Wait up to {@code timeout} for {@code shard} to have an active primary,
-     * then {@code retry}; past it, answer that it has none, as the stock bulk
-     * does.
-     */
-    /**
      * Wait up to {@code timeout} for the cluster to take writes again (a
      * cluster manager elected), then {@code retry}; past it, answer with
-     * the block, as the stock bulk does.
+     * the block, as the stock bulk does. The wait starts from {@code seen},
+     * the state the block was read from: a block that lifted since is
+     * retried at once, not after the next change or the timeout.
      */
-    private static void awaitUnblocked(
+    static void awaitUnblocked(
+        ClusterState seen,
         ClusterBlockException blocked,
         TimeValue timeout,
         ClusterService clusters,
         ActionListener<BulkResponse> listener,
         Runnable retry
     ) {
-        ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
-        observer.waitForNextChange(new ClusterStateObserver.Listener() {
-            @Override
-            public void onNewClusterState(ClusterState state) {
-                retry.run();
-            }
-
-            @Override
-            public void onClusterServiceClose() {
-                listener.onFailure(new NodeClosedException(clusters.localNode()));
-            }
-
-            @Override
-            public void onTimeout(TimeValue timeout) {
-                listener.onFailure(blocked);
-            }
-        }, state -> state.blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null);
+        awaitState(
+            seen,
+            clusters,
+            timeout,
+            state -> state.blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null,
+            retry,
+            () -> listener.onFailure(blocked),
+            listener::onFailure
+        );
     }
 
+    /**
+     * Wait up to {@code timeout} for {@code shard} to have an active primary,
+     * then {@code retry}; past it, answer that it has none, as the stock bulk
+     * does.
+     */
     private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
         awaitState(
             clusters.state(),

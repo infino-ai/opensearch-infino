@@ -1170,6 +1170,54 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         });
     }
 
+    /**
+     * A node whose takeover the table refuses (another node took the writes
+     * over at a later epoch) answers the bulk 503 and appends nothing. Its
+     * next bulks are answered the same with no call to the table while its
+     * cluster state names the same writer copy. Once the copy changes (a
+     * new allocation of the primary on this node), the node takes the
+     * writes over again, at the new state's version, and writes.
+     */
+    public void testARefusedTakeoverStopsWritesUntilTheWriterCopyChanges() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        Map<String, Object> answers = takesEverything(Map.of("infino_take_over", FENCED));
+        asTheWriter(md, answers, calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            for (int bulk = 0; bulk < 2; bulk++) {
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                String id = "g" + bulk;
+                writer.submit("t", oneWrite(md, new IndexRequest("taken").id(id), new InfinoWriter.Write(id, "{\"n\":1}", false, false), answered));
+                assertNotNull("the bulk was not answered", answered.get());
+                BulkItemResponse item = answered.get().getItems()[0];
+                assertTrue("a write of a node whose takeover was refused was acknowledged", item.isFailed());
+                assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            }
+            assertEquals("the second bulk asked the table again: " + calls, 1, calls.stream().filter(c -> c.startsWith("infino_take_over")).count());
+            assertFalse("appended: " + calls, calls.contains("infino_append_prepared"));
+
+            // The primary is allocated again on this node: a new writer copy, in a later cluster state.
+            answers.put("infino_take_over", "{\"seq\":180388626432}");
+            ClusterService clusters = InfinoServices.clusterService();
+            ShardId shard = new ShardId(md.getIndex(), 0);
+            ClusterState moved = ClusterState.builder(clusters.state())
+                .incrementVersion()
+                .routingTable(
+                    RoutingTable.builder()
+                        .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, "node", true, ShardRoutingState.STARTED)))
+                        .build()
+                )
+                .build();
+            ClusterServiceUtils.setState(clusters, moved);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g2"), new InfinoWriter.Write("g2", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("took over at the new copy's epoch: " + calls, calls.contains("infino_take_over " + TAKEN_UUID + " " + clusters.state().version()));
+            assertTrue("appended: " + calls, calls.contains("infino_append_prepared"));
+        });
+    }
+
     /** The table's answer to a lookup of the ids a bulk names: it holds {@code x}, written under sequence number 5. */
     private static final String HOLDS_X = "[{\"osid\":\"x\",\"osseq\":5}]";
     /** What the bridge returns for a delete that failed for a reason it has no code of its own for. */
