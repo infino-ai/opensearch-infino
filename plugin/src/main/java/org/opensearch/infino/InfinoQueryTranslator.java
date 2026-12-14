@@ -2813,14 +2813,18 @@ final class InfinoQueryTranslator {
         if (msm == null || msm.isEmpty()) {
             return nothingRequired ? 1 : 0;
         }
-        int count;
+        int count = countedShouldMatch(n, msm);
+        return nothingRequired ? Math.max(1, count) : count;
+    }
+
+    /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
+    private static int countedShouldMatch(int optional, String spec) {
         try {
-            count = Queries.calculateMinShouldMatch(n, msm);
+            return Queries.calculateMinShouldMatch(optional, spec);
         } catch (RuntimeException e) {
             // Stock fails on a malformed form such as "2<" or "two" when it builds the query.
             throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
         }
-        return nothingRequired ? Math.max(1, count) : count;
     }
 
     // ---- nested ----
@@ -4558,14 +4562,7 @@ final class InfinoQueryTranslator {
         if (counted.size() < b.should().size()) {
             b = new Bool(b.must(), counted, b.mustNot());
         }
-        int required;
-        try {
-            required = Queries.calculateMinShouldMatch(b.should().size(), minimumShouldMatch);
-        } catch (RuntimeException e) {
-            // Stock's reader fails on a malformed form such as "2<" or "two", and
-            // stock reports that as it reports any query it cannot build.
-            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
-        }
+        int required = countedShouldMatch(b.should().size(), minimumShouldMatch);
         if (required > b.should().size()) {
             // More than there are, or any where none is optional (default_operator
             // AND, or only prohibited clauses): stock matches nothing. Stock builds
