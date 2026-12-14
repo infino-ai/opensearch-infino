@@ -1205,7 +1205,7 @@ public class InfinoAggregationProcessor {
      * id, each once per bucket, as stock counts a multi-valued field.
      */
     static String groupStatement(List<String> keyCols, String metrics, String from, String where, List<Source> multi, String having) {
-        return groupStatement(keyCols, metrics, from, where, multi, having, tableColumns(from));
+        return groupStatement(keyCols, metrics, from, where, multi, having, tableColumns(from, InfinoNative::cachedColumns));
     }
 
     /**
@@ -1264,12 +1264,16 @@ public class InfinoAggregationProcessor {
     /** A quoted identifier: its name, with a doubled quote standing for one. */
     private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"]|\"\")*)\"");
 
-    /** The columns of the table {@code from} names, as the node last read them; null for anything else, or a table not read yet. */
-    private static Set<String> tableColumns(String from) {
+    /**
+     * The columns of the table {@code from} names, as {@code cached} holds
+     * them ({@link InfinoNative#cachedColumns}: as the node last read them);
+     * null for anything else, or a table not read yet.
+     */
+    static Set<String> tableColumns(String from, Function<String, Map<String, Column>> cached) {
         if (!from.startsWith("\"") || !from.endsWith("\"") || isUnion(from)) {
             return null;
         }
-        Map<String, Column> cols = InfinoNative.cachedColumns(from.substring(1, from.length() - 1).replace("\"\"", "\""));
+        Map<String, Column> cols = cached.apply(from.substring(1, from.length() - 1).replace("\"\"", "\""));
         if (cols == null || cols.isEmpty()) {
             return null;
         }

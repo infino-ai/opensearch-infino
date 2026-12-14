@@ -66,6 +66,17 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         assertEquals(Set.of("osid", "osseq", "tags", "tags[]"), Set.copyOf(read));
     }
 
+    /** The columns of a table the statement reads come from the node's cache, by the table's unquoted name. */
+    public void testTheTableColumnsAreReadFromTheCacheByName() {
+        Map<String, Map<String, Column>> cache = Map.of(TABLE, cols(), "a\"b", cols());
+        assertEquals(names(), InfinoAggregationProcessor.tableColumns(FROM, cache::get));
+        // A doubled quote in the quoted name stands for one.
+        assertEquals(names(), InfinoAggregationProcessor.tableColumns("\"a\"\"b\"", cache::get));
+        // A table not read yet, or a relation that is no single table.
+        assertNull(InfinoAggregationProcessor.tableColumns("\"other\"", cache::get));
+        assertNull(InfinoAggregationProcessor.tableColumns("(SELECT 1)", cache::get));
+    }
+
     /** Anything the layer cannot be sure of reads every column, as before. */
     public void testAnUncertainStatementReadsEveryColumn() {
         Grouped g = tags();
