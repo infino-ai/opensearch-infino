@@ -37,7 +37,6 @@ import org.opensearch.transport.TransportService;
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -71,14 +70,14 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         InfinoServices.bind(clusters, threadPool, resolver);
         appends = new ArrayList<>();
         writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE);
-        transportBefore = transport();
+        transportBefore = InfinoServices.transportService();
         InfinoNative.useLib(noRowsBridge());
     }
 
     @Override
     public void tearDown() throws Exception {
         InfinoNative.useLib(null);
-        transport(transportBefore);
+        InfinoServices.bindTransport(transportBefore);
         InfinoServices.bind(null, null, null);
         clusters.close();
         terminate(threadPool);
@@ -265,7 +264,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         TransportService transport,
         RuntimeException proceedFailure
     ) {
-        transport(transport);
+        InfinoServices.bindTransport(transport);
         InfinoRefreshActionFilter filter = new InfinoRefreshActionFilter(() -> clusters, () -> resolver, () -> writer);
         ActionListener<BroadcastResponse> listener = ActionListener.wrap(response -> {}, failure::set);
         ActionFilterChain<RefreshRequest, BroadcastResponse> chain = (task, action, req, chainListener) -> {
@@ -344,22 +343,6 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
             .numberOfShards(1)
             .numberOfReplicas(0)
             .build();
-    }
-
-    private static TransportService transport() throws Exception {
-        Field field = InfinoServices.class.getDeclaredField("transportService");
-        field.setAccessible(true);
-        return (TransportService) field.get(null);
-    }
-
-    private static void transport(TransportService transport) {
-        try {
-            Field field = InfinoServices.class.getDeclaredField("transportService");
-            field.setAccessible(true);
-            field.set(null, transport);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(e);
-        }
     }
 
     /** A bridge that opens, reads no rows and answers nothing else, for appends with no rows to write. */
