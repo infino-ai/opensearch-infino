@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -493,26 +494,64 @@ final class InfinoSearchChecks {
     }
 
     /**
-     * How many mappings' parsed {@code properties} are kept, the least
-     * recently read let go first. A parsed mapping of 5,000 fields as dynamic
-     * mapping writes strings holds about 4.4 MiB of heap, so this bounds the
-     * cache near 140 MiB however many indices a node serves, while the
-     * indices being searched stay parsed.
+     * How many fields ({@link #fieldsIn}) the kept parsed {@code properties}
+     * hold together, the least recently read mappings let go first. A parsed
+     * mapping of 5,000 strings as dynamic mapping writes them, each a text
+     * field with a keyword multi-field, 10,000 fields by that count, holds
+     * about 4.4 MiB of heap, so this bounds the cache near 140 MiB however
+     * many indices a node serves. Weighed by fields rather than counted by
+     * mapping, the indices one search reads stay parsed when there are many
+     * of them with smaller mappings: a search over 99 indices in an
+     * application's test suite, 57 distinct mappings of 1,590 fields each,
+     * read every mapping again on every request when at most 32 mappings
+     * were kept.
      */
-    static final int MAX_KEPT_PROPERTIES = 32;
+    static final long MAX_KEPT_FIELDS = 320_000;
 
     /**
      * Each mapping's {@code properties}, parsed once: a search reads them for
      * its checks, its token counts and its aggregations, and parsing a large
      * mapping's source again for each costs a selective search about as much
      * as the engine call that answers it. Keyed by the mapping, so a changed
-     * mapping is read afresh; at most {@link #MAX_KEPT_PROPERTIES} are kept,
-     * so a mapping the cluster state no longer holds falls out in time.
+     * mapping is read afresh; the ones kept hold at most
+     * {@link #MAX_KEPT_FIELDS} fields ({@link #fieldsIn}), so a mapping the
+     * cluster state no longer holds falls out in time. One exception: the
+     * mapping read last is kept even when it alone holds more.
      */
     private static final InfinoPerMapping<Map<String, Object>> PROPERTIES = new InfinoPerMapping<>(
         mapping -> readOnly(mapping.sourceAsMap().get("properties")),
-        MAX_KEPT_PROPERTIES
+        InfinoSearchChecks::fieldsIn,
+        MAX_KEPT_FIELDS
     );
+
+    /** The fields {@code properties} describes, at any depth, a multi-field among them; at least 1. */
+    static long fieldsIn(Map<String, Object> properties) {
+        long n = 1;
+        for (Object v : properties.values()) {
+            n += fieldsUnder(v);
+        }
+        return n;
+    }
+
+    private static long fieldsUnder(Object value) {
+        if (!(value instanceof Map<?, ?> m)) {
+            return 0;
+        }
+        long n = 1;
+        for (Object v : m.values()) {
+            n += v instanceof Map<?, ?> inner ? descendants(inner) : 0;
+        }
+        return n;
+    }
+
+    /** The fields under one of a field's own objects ({@code properties} or {@code fields}): each of its map values. */
+    private static long descendants(Map<?, ?> m) {
+        long n = 0;
+        for (Object v : m.values()) {
+            n += fieldsUnder(v);
+        }
+        return n;
+    }
 
     /**
      * The {@code properties} of {@code mapping}, read only: every caller
@@ -521,6 +560,41 @@ final class InfinoSearchChecks {
      */
     static Map<String, Object> properties(MappingMetadata mapping) {
         return mapping == null ? Map.of() : PROPERTIES.get(mapping);
+    }
+
+    /**
+     * The paths of the mapping's {@code nested} objects, at any depth: stock
+     * indexes each of their objects as a document of its own, so a top-level
+     * hit has no doc value under one.
+     */
+    static Set<String> nestedPaths(MappingMetadata mapping) {
+        return mapping == null ? Set.of() : NESTED_PATHS.get(mapping);
+    }
+
+    /**
+     * Each mapping's nested paths, found once: a search over many indices
+     * otherwise walks every field of each one's mapping on every request.
+     */
+    private static final InfinoPerMapping<Set<String>> NESTED_PATHS = new InfinoPerMapping<>(mapping -> {
+        Set<String> out = new LinkedHashSet<>();
+        collectNested("", properties(mapping), out);
+        return Collections.unmodifiableSet(out);
+    });
+
+    @SuppressWarnings("unchecked")
+    private static void collectNested(String prefix, Map<String, Object> properties, Set<String> out) {
+        for (Map.Entry<String, Object> e : properties.entrySet()) {
+            if (!(e.getValue() instanceof Map<?, ?> field)) {
+                continue;
+            }
+            String path = prefix.isEmpty() ? e.getKey() : prefix + "." + e.getKey();
+            if ("nested".equals(field.get("type"))) {
+                out.add(path);
+            }
+            if (field.get("properties") instanceof Map<?, ?> children) {
+                collectNested(path, (Map<String, Object>) children, out);
+            }
+        }
     }
 
     /** {@code node}, a mapping's parsed {@code properties}, as a map no caller can change, at any depth. */

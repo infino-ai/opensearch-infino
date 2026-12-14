@@ -170,7 +170,7 @@ public class InfinoReadWindowTests extends OpenSearchTestCase {
      * behind it.
      */
     public void testAWaitHoldsNoGetThread() throws InterruptedException {
-        ThreadPool pool = new TestThreadPool(getTestName());
+        ThreadPool pool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         try {
             InfinoServices.bind(null, pool);
             CountDownLatch ran = new CountDownLatch(1);
