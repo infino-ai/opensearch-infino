@@ -1842,12 +1842,6 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
     }
 
-    /**
-     * The read that asks whether a keyword field matches is made only where
-     * it could change the answer, and among the rows the query may return:
-     * patterns alone score every match the same either way, so are not read;
-     * a filter or must clause around the query narrows the read.
-     */
     public void testAMultiMatchThatDoesNotScoreLeavesOutFieldsNoRowMatches() {
         List<String> reads = new java.util.ArrayList<>();
         java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
@@ -1932,6 +1926,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * The read that asks whether a keyword field matches is made only where
+     * it could change the answer, and among the rows the query may return:
+     * patterns alone score every match the same either way, so are not read;
+     * a filter or must clause around the query narrows the read.
+     */
     public void testTheKeywordReadIsMadeWhereItMatters() {
         List<String> reads = new java.util.ArrayList<>();
         java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
