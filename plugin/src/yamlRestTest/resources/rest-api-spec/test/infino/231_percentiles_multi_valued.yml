@@ -1,0 +1,186 @@
+# Percentiles and percentile ranks over a float field some documents give
+# several values (one document repeats a value), at the top and under
+# terms: on a stock index, in proxy mode and in default mode over two
+# indices read as one, the same answer. Stock records every value of every
+# document. HDR answers match exactly; a t-digest's median is an estimate,
+# so for it only the least and greatest values are compared.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: pv_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: float } } }
+  - do:
+      indices.create:
+        index: pv_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: float } } }
+  - do:
+      indices.create:
+        index: pv_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: float } } }
+  - do:
+      indices.create:
+        index: pv_def2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: float } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: pv_luc, _id: "0" }
+          - { k: a, v: [ 1.5, 2.25 ] }
+          - index: { _index: pv_luc, _id: "1" }
+          - { k: a, v: [ 3.0, 3.0, 0.5 ] }
+          - index: { _index: pv_luc, _id: "2" }
+          - { k: a, v: 4.75 }
+          - index: { _index: pv_luc, _id: "3" }
+          - { k: b, v: [ 10.0, 12.5 ] }
+          - index: { _index: pv_luc, _id: "4" }
+          - { k: b, v: 11.0 }
+          - index: { _index: pv_luc, _id: "5" }
+          - { k: b }
+          - index: { _index: pv_luc, _id: "6" }
+          - { k: c, v: [ 7.0, 7.0 ] }
+          - index: { _index: pv_px, _id: "0" }
+          - { k: a, v: [ 1.5, 2.25 ] }
+          - index: { _index: pv_px, _id: "1" }
+          - { k: a, v: [ 3.0, 3.0, 0.5 ] }
+          - index: { _index: pv_px, _id: "2" }
+          - { k: a, v: 4.75 }
+          - index: { _index: pv_px, _id: "3" }
+          - { k: b, v: [ 10.0, 12.5 ] }
+          - index: { _index: pv_px, _id: "4" }
+          - { k: b, v: 11.0 }
+          - index: { _index: pv_px, _id: "5" }
+          - { k: b }
+          - index: { _index: pv_px, _id: "6" }
+          - { k: c, v: [ 7.0, 7.0 ] }
+          - index: { _index: pv_def, _id: "0" }
+          - { k: a, v: [ 1.5, 2.25 ] }
+          - index: { _index: pv_def, _id: "1" }
+          - { k: a, v: [ 3.0, 3.0, 0.5 ] }
+          - index: { _index: pv_def, _id: "2" }
+          - { k: a, v: 4.75 }
+          - index: { _index: pv_def, _id: "3" }
+          - { k: b, v: [ 10.0, 12.5 ] }
+          - index: { _index: pv_def2, _id: "0" }
+          - { k: b, v: 11.0 }
+          - index: { _index: pv_def2, _id: "1" }
+          - { k: b }
+          - index: { _index: pv_def2, _id: "2" }
+          - { k: c, v: [ 7.0, 7.0 ] }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: pv_luc,pv_px,pv_def,pv_def2
+        ignore_unavailable: true
+
+---
+"HDR percentiles over a multi-valued field, as stock answers them":
+  - do:
+      search:
+        index: pv_luc
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75, 95 ], hdr: { number_of_significant_value_digits: 3 } } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75 ], hdr: { number_of_significant_value_digits: 3 } } } } } } }
+  - match: { aggregations.p.values: { "25.0": 2.25146484375, "50.0": 4.75341796875, "75.0": 10.00732421875, "95.0": 12.50732421875 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values: { "25.0": 1.50048828125, "50.0": 2.25146484375, "75.0": 3.00146484375 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values: { "25.0": 10.0, "50.0": 11.0, "75.0": 12.5 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values: { "25.0": 7.0, "50.0": 7.0, "75.0": 7.0 } }
+  - do:
+      search:
+        index: pv_px
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75, 95 ], hdr: { number_of_significant_value_digits: 3 } } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75 ], hdr: { number_of_significant_value_digits: 3 } } } } } } }
+  - match: { aggregations.p.values: { "25.0": 2.25146484375, "50.0": 4.75341796875, "75.0": 10.00732421875, "95.0": 12.50732421875 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values: { "25.0": 1.50048828125, "50.0": 2.25146484375, "75.0": 3.00146484375 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values: { "25.0": 10.0, "50.0": 11.0, "75.0": 12.5 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values: { "25.0": 7.0, "50.0": 7.0, "75.0": 7.0 } }
+  - do:
+      search:
+        index: pv_def,pv_def2
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75, 95 ], hdr: { number_of_significant_value_digits: 3 } } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 25, 50, 75 ], hdr: { number_of_significant_value_digits: 3 } } } } } } }
+  - match: { aggregations.p.values: { "25.0": 2.25146484375, "50.0": 4.75341796875, "75.0": 10.00732421875, "95.0": 12.50732421875 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values: { "25.0": 1.50048828125, "50.0": 2.25146484375, "75.0": 3.00146484375 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values: { "25.0": 10.0, "50.0": 11.0, "75.0": 12.5 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values: { "25.0": 7.0, "50.0": 7.0, "75.0": 7.0 } }
+---
+"HDR percentile ranks over a multi-valued field, as stock answers them":
+  - do:
+      search:
+        index: pv_luc
+        body: { size: 0, aggs: { r: { percentile_ranks: { field: v, values: [ 3.0, 11.0 ], hdr: { number_of_significant_value_digits: 3 } } } } }
+  - match: { aggregations.r.values: { "3.0": 45.45454545454545, "11.0": 90.9090909090909 } }
+  - do:
+      search:
+        index: pv_px
+        body: { size: 0, aggs: { r: { percentile_ranks: { field: v, values: [ 3.0, 11.0 ], hdr: { number_of_significant_value_digits: 3 } } } } }
+  - match: { aggregations.r.values: { "3.0": 45.45454545454545, "11.0": 90.9090909090909 } }
+  - do:
+      search:
+        index: pv_def,pv_def2
+        body: { size: 0, aggs: { r: { percentile_ranks: { field: v, values: [ 3.0, 11.0 ], hdr: { number_of_significant_value_digits: 3 } } } } }
+  - match: { aggregations.r.values: { "3.0": 45.45454545454545, "11.0": 90.9090909090909 } }
+---
+"t-digest percentiles over a multi-valued field keep stock's least and greatest values":
+  - do:
+      search:
+        index: pv_luc
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 0, 50, 100 ] } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 0, 100 ] } } } } } }
+  - match: { aggregations.p.values.0\.0: 0.5 }
+  - match: { aggregations.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values.0\.0: 0.5 }
+  - match: { aggregations.t.buckets.0.p.values.100\.0: 4.75 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values.0\.0: 10.0 }
+  - match: { aggregations.t.buckets.1.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values.0\.0: 7.0 }
+  - match: { aggregations.t.buckets.2.p.values.100\.0: 7.0 }
+  - do:
+      search:
+        index: pv_px
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 0, 50, 100 ] } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 0, 100 ] } } } } } }
+  - match: { aggregations.p.values.0\.0: 0.5 }
+  - match: { aggregations.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values.0\.0: 0.5 }
+  - match: { aggregations.t.buckets.0.p.values.100\.0: 4.75 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values.0\.0: 10.0 }
+  - match: { aggregations.t.buckets.1.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values.0\.0: 7.0 }
+  - match: { aggregations.t.buckets.2.p.values.100\.0: 7.0 }
+  - do:
+      search:
+        index: pv_def,pv_def2
+        body: { size: 0, aggs: { p: { percentiles: { field: v, percents: [ 0, 50, 100 ] } }, t: { terms: { field: k }, aggs: { p: { percentiles: { field: v, percents: [ 0, 100 ] } } } } } }
+  - match: { aggregations.p.values.0\.0: 0.5 }
+  - match: { aggregations.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.p.values.0\.0: 0.5 }
+  - match: { aggregations.t.buckets.0.p.values.100\.0: 4.75 }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.p.values.0\.0: 10.0 }
+  - match: { aggregations.t.buckets.1.p.values.100\.0: 12.5 }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.p.values.0\.0: 7.0 }
+  - match: { aggregations.t.buckets.2.p.values.100\.0: 7.0 }
