@@ -242,6 +242,96 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /** With nothing admitted to a table, what waits for its admitted writes runs at once. */
+    public void testAfterAdmittedRunsAtOnceWhenNothingIsPending() {
+        InfinoWriter writer = new InfinoWriter(() -> task -> fail("nothing should append"), 10, Long.MAX_VALUE);
+        AtomicInteger ran = new AtomicInteger();
+        writer.afterAdmitted("t", ran::incrementAndGet);
+        assertEquals(1, ran.get());
+    }
+
+    /**
+     * What waits for a table's admitted writes runs only once each bulk
+     * admitted before it is answered, and a bulk admitted after it does not
+     * hold it back. A refresh waits on this, so a search after it sees every
+     * write accepted before the refresh.
+     */
+    public void testAfterAdmittedWaitsForTheBulksAdmittedBeforeIt() {
+        // A bridge that opens and answers nothing else: the appends have no rows to write.
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> "infino_open_with".equals(method.getName()) ? new Memory(1) : null
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 2);
+            AtomicInteger firstAnswered = new AtomicInteger();
+            AtomicInteger secondAnswered = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> firstAnswered.incrementAndGet(), e -> firstAnswered.incrementAndGet())));
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> secondAnswered.incrementAndGet(), e -> secondAnswered.incrementAndGet())));
+            assertEquals("two appends started", 2, appends.size());
+
+            AtomicInteger ran = new AtomicInteger();
+            writer.afterAdmitted("t", () -> {
+                assertEquals("it ran before the first bulk was answered", 1, firstAnswered.get());
+                assertEquals("it ran before the second bulk was answered", 1, secondAnswered.get());
+                ran.incrementAndGet();
+            });
+            // Admitted after the wait began: it must not hold the wait back.
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+
+            appends.get(1).run();
+            assertEquals("one of two bulks answered: it still waits", 0, ran.get());
+            appends.get(0).run();
+            assertEquals("both answered: it ran", 1, ran.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A callback run once its bulks are answered may throw (a refresh whose
+     * index was deleted). It must not strand the appends already counted in
+     * the batch: the next bulk still starts and is answered, and the
+     * callbacks behind it still run.
+     */
+    public void testAThrowingSettleDoesNotStopTheAppendsBehindIt() {
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+                    case "infino_sql", "infino_sql_latest" -> nativeString("[]"); // the table is empty
+                    default -> null;
+                }
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 1);
+            AtomicInteger answered = new AtomicInteger();
+            AtomicInteger ran = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            writer.afterAdmitted("t", () -> {
+                throw new IllegalStateException("the index was deleted");
+            });
+            writer.afterAdmitted("t", ran::incrementAndGet);
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            assertEquals("the second bulk waits for the running append", 1, appends.size());
+
+            appends.remove(0).run();
+
+            assertEquals("the callback behind the throwing one ran", 1, ran.get());
+            assertEquals("both bulks were answered", 2, answered.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     /** Under its bound, a bulk joins the batch behind a running append, and starts no second one. */
     public void testABulkUnderTheBoundJoinsTheRunningAppendsBatch() {
         AtomicInteger appendsStarted = new AtomicInteger();

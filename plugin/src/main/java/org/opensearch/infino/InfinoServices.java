@@ -167,6 +167,11 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         return transportService;
     }
 
+    /** For tests that send a filter's forwarded request: the transport it uses (null for none). */
+    static void bindTransport(TransportService transport) {
+        InfinoServices.transportService = transport;
+    }
+
     static ThreadPool threadPool() {
         return threadPool;
     }
