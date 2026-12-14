@@ -5321,7 +5321,9 @@ fn replace_rows_checked(
     failed: &mut Vec<Value>,
     id_bytes: usize,
 ) -> Result<(), InfinoError> {
-    replace_halving(table, typed_by, gate, old_rows, rows, failed, id_bytes, false)
+    replace_halving(
+        table, typed_by, gate, old_rows, rows, failed, id_bytes, false,
+    )
 }
 
 /// [`replace_rows_checked`], where `halved_for_room` says `rows` are half of
@@ -5348,7 +5350,9 @@ fn replace_halving(
     ids.dedup();
     let replace_each = |runs: &[&[(usize, Value)]], failed: &mut Vec<Value>, for_room: bool| {
         each_run(runs, failed, |run, failed| {
-            replace_halving(table, typed_by, gate, old_rows, run, failed, id_bytes, for_room)
+            replace_halving(
+                table, typed_by, gate, old_rows, run, failed, id_bytes, for_room,
+            )
         })
     };
     // More ids than one call may name: each run of them replaces on its own.
@@ -5399,9 +5403,15 @@ fn replace_halving(
                             .is_some_and(|id| single.contains(id))
                     });
                 if !miscounted.is_empty() {
-                    if let Err(stop) =
-                        rewrite_rows(table, typed_by, gate, old_rows, &miscounted, failed, id_bytes)
-                    {
+                    if let Err(stop) = rewrite_rows(
+                        table,
+                        typed_by,
+                        gate,
+                        old_rows,
+                        &miscounted,
+                        failed,
+                        id_bytes,
+                    ) {
                         untried(&once, &stop, failed);
                         return Err(stop);
                     }
@@ -5916,7 +5926,9 @@ fn rewrite_rows(
                 Err(e)
             }
             Err(e) => {
-                let why = short_reason(format_args!("replace: appended, but the old rows were not deleted: {e}"));
+                let why = short_reason(format_args!(
+                    "replace: appended, but the old rows were not deleted: {e}"
+                ));
                 not_deleted(&landed, &why, &e, failed);
                 Ok(())
             }
@@ -5952,7 +5964,12 @@ fn delete_then_append(
             Err(e)
         }
         Err(e) => {
-            not_taken(group, &short_reason(format_args!("replace: {e}")), &e, failed);
+            not_taken(
+                group,
+                &short_reason(format_args!("replace: {e}")),
+                &e,
+                failed,
+            );
             Ok(())
         }
     }
@@ -6040,7 +6057,12 @@ fn written_of(doc: &Value) -> Option<Written> {
 /// of the table. A statement is held to the limits every SQL statement is,
 /// the process's share of a cgroup limit among them. A row id is the
 /// engine's own, and stays with its row when the table's files are merged.
-fn rows_under_ids(sql: &Connection, name: &str, held: &[&str], ids: &[String]) -> Result<Vec<OldRow>, InfinoError> {
+fn rows_under_ids(
+    sql: &Connection,
+    name: &str,
+    held: &[&str],
+    ids: &[String],
+) -> Result<Vec<OldRow>, InfinoError> {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let sourced = held.contains(&SOURCE);
     let mut columns = vec![OSID, ROW_ID];
@@ -6068,7 +6090,8 @@ fn rows_under_ids(sql: &Connection, name: &str, held: &[&str], ids: &[String]) -
             let read = |name: &str| columns.contains(&name).then(|| column(name)).transpose();
             // A column of another type (a proxy-mode field of that name) reads as none.
             let int = |name: &str| -> Result<Option<Arc<dyn Array>>, InfinoError> {
-                Ok(read(name)?.and_then(|c| datafusion::arrow::compute::cast(&c, &DataType::Int64).ok()))
+                Ok(read(name)?
+                    .and_then(|c| datafusion::arrow::compute::cast(&c, &DataType::Int64).ok()))
             };
             let (source, routing, ignored) = (read(SOURCE)?, read(ROUTING)?, read(IGNORED)?);
             let (seq, gen, ver, op) = (int(SEQ)?, int(GEN)?, int(VER)?, int(OP)?);
@@ -6125,13 +6148,21 @@ fn row_id_cost(digits: &str) -> usize {
 /// column's type, which reads back exactly where the predicate travels as
 /// SQL; a bare number past what 64 bits hold would read back as a float.
 fn row_id_lit(row: i128) -> Expr {
-    cast(lit(row.to_string()), DataType::Decimal128(ID_PRECISION, ID_SCALE))
+    cast(
+        lit(row.to_string()),
+        DataType::Decimal128(ID_PRECISION, ID_SCALE),
+    )
 }
 
 /// Delete the rows whose row ids are `rows`, in runs whose
 /// [`row_id_cost`] sums to at most `budget`, each under the table's whole
 /// [`Gate`]. Stops at the first delete that fails, with its error.
-fn delete_row_ids(table: &Supertable, gate: &Gate, rows: &[i128], budget: usize) -> Result<(), InfinoError> {
+fn delete_row_ids(
+    table: &Supertable,
+    gate: &Gate,
+    rows: &[i128],
+    budget: usize,
+) -> Result<(), InfinoError> {
     let mut runs: Vec<&[i128]> = Vec::new();
     let (mut start, mut cost) = (0, 0usize);
     for (i, row) in rows.iter().enumerate() {
@@ -9574,7 +9605,10 @@ mod tests {
         let unset = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 0));
         assert!(unset.contains("cache_budget_bytes: None"), "{unset}");
         let set = format!("{:?}", with_cache(ConnectOptions::new(), "/c", 1 << 30));
-        assert!(set.contains("cache_budget_bytes: Some(1073741824)"), "{set}");
+        assert!(
+            set.contains("cache_budget_bytes: Some(1073741824)"),
+            "{set}"
+        );
     }
 
     #[test]
@@ -9589,7 +9623,9 @@ mod tests {
             Metric::Cosine
         );
         assert_eq!(
-            metric(json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})),
+            metric(
+                json!({"type": "knn_vector", "dimension": 4, "method": {"space_type": "innerproduct"}})
+            ),
             Metric::NegDot
         );
     }
@@ -10686,11 +10722,17 @@ mod tests {
         };
         // One interval of a range-indexed column, every row, or none.
         assert_eq!(counted(r#""status" >= 400"#), Some(3));
-        assert_eq!(counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#), Some(3));
+        assert_eq!(
+            counted(r#""@timestamp" >= '2026-10-24T10:01:00Z'"#),
+            Some(3)
+        );
         assert_eq!(counted(r#"400 <= "status" AND "status" < 503"#), Some(2));
         assert_eq!(counted(r#""status" BETWEEN 404 AND 500"#), Some(2));
         assert_eq!(counted(r#""status" = 404"#), Some(1));
-        assert_eq!(counted(r#""status" IS NOT NULL AND "status" > 500"#), Some(1));
+        assert_eq!(
+            counted(r#""status" IS NOT NULL AND "status" > 500"#),
+            Some(1)
+        );
         assert_eq!(counted(r#""status" IS NOT NULL"#), Some(4));
         assert_eq!(counted("1=1"), Some(5));
         // One column without a range index: a keyword's value, a wildcard,
@@ -10708,7 +10750,9 @@ mod tests {
         // Several columns, and a subquery.
         assert_eq!(counted(r#""status" >= 400 AND "level" = 'warn'"#), None);
         assert_eq!(
-            counted(r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#),
+            counted(
+                r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
+            ),
             None
         );
         close(h);
@@ -10764,7 +10808,10 @@ mod tests {
         index(writer, &[("b", r#"{"message":"two"}"#)]);
         std::thread::sleep(Duration::from_millis(1100));
         let second = bytes(reader);
-        assert!(second > first, "{second} after the writer's second commit, {first} before");
+        assert!(
+            second > first,
+            "{second} after the writer's second commit, {first} before"
+        );
         assert_eq!(second, bytes(writer));
         close(reader);
         close(writer);
@@ -11739,7 +11786,10 @@ mod tests {
         assert!(hits.contains("\"p1\""), "{hits}");
         let out = ensure(h, r#"{"properties":{"url":{"type":"text"}}}"#);
         assert!(out.contains("\"added\":1"), "{out}");
-        let out = ensure(h, r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#);
+        let out = ensure(
+            h,
+            r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#,
+        );
         assert!(
             out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
             "{out}"
@@ -11776,7 +11826,10 @@ mod tests {
     #[test]
     fn a_pattern_field_refuses_its_first_immense_run() {
         let h = open_logs();
-        let out = ensure(h, r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#);
+        let out = ensure(
+            h,
+            r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#,
+        );
         assert!(out.contains("\"added\":1"), "{out}");
         let fits = format!("x.{}.y", "A".repeat(MAX_TERM_BYTES));
         let out = index(h, &[("fits", &format!(r#"{{"host":"{fits}"}}"#))]);
@@ -11786,7 +11839,11 @@ mod tests {
         let past = format!(r#"{{"host":"x.{}.y"}}"#, "A".repeat(MAX_TERM_BYTES + 1));
         let why = check(h, &past);
         let lower_a = vec!["97"; IMMENSE_TERM_PREFIX_BYTES].join(", ");
-        assert_eq!(why, immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)), "{why}");
+        assert_eq!(
+            why,
+            immense_term("host", &"a".repeat(MAX_TERM_BYTES + 1)),
+            "{why}"
+        );
         assert!(why.contains(&format!("'[{lower_a}]...'")), "{why}");
         assert!(why.ends_with("got 32767"), "{why}");
         let out = index(h, &[("past", &past)]);
@@ -14280,7 +14337,10 @@ mod tests {
             .collect();
         let mut failed = Vec::new();
         let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids);
-        assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
+        assert!(
+            replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget)
+                .is_ok()
+        );
         assert!(failed.is_empty(), "{failed:?}");
         let rows_now = sql(h, "SELECT COUNT(*) AS c FROM logs");
         assert_eq!(rows_now[0]["c"], 40, "{rows_now}");
@@ -14306,7 +14366,10 @@ mod tests {
             .collect();
         let mut failed = Vec::new();
         let old = |ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids);
-        assert!(replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget).is_ok());
+        assert!(
+            replace_rows_checked(&table, None, &gate, Some(&old), &rows, &mut failed, budget)
+                .is_ok()
+        );
         assert!(failed.is_empty(), "{failed:?}");
         let ones = sql(h, "SELECT COUNT(*) AS c FROM logs WHERE osid LIKE 't%'");
         assert_eq!(ones[0]["c"], 12, "{ones}");
@@ -14398,8 +14461,15 @@ mod tests {
         for answer in [Answer::Status(STATUS_UNAVAILABLE), Answer::Hangup] {
             let (table, calls) = fake_hosted(answer, usize::MAX);
             let mut failed = Vec::new();
-            let out =
-                replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
+            let out = replace_rows_checked(
+                &table,
+                None,
+                &Gate::default(),
+                None,
+                &rows,
+                &mut failed,
+                budget,
+            );
             assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
             assert_eq!(ops(&calls), vec!["update"]);
             assert_unanswered(&failed, 0..FAKE_ROWS as u64);
@@ -14408,8 +14478,16 @@ mod tests {
         let (table, calls) = fake_hosted(Answer::Status(STATUS_SERVER_ERROR), usize::MAX);
         let mut failed = Vec::new();
         assert!(
-            replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget)
-                .is_ok(),
+            replace_rows_checked(
+                &table,
+                None,
+                &Gate::default(),
+                None,
+                &rows,
+                &mut failed,
+                budget
+            )
+            .is_ok(),
             "{failed:?}"
         );
         let updates = ops(&calls).iter().filter(|op| **op == "update").count();
@@ -14426,7 +14504,15 @@ mod tests {
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_UNAVAILABLE), usize::MAX);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
+        let out = rewrite_rows(
+            &table,
+            None,
+            &Gate::default(),
+            None,
+            &rows,
+            &mut failed,
+            budget,
+        );
         assert!(matches!(out, Err(InfinoError::Unavailable(_))), "{out:?}");
         assert_eq!(ops(&calls), vec!["delete"]);
         assert_unanswered(&failed, 0..FAKE_ROWS as u64);
@@ -14502,18 +14588,28 @@ mod tests {
             let level = "x".repeat(kib * 1024);
             let source = json!({ "level": level }).to_string();
             let doc = json!({ OSID: format!("d{kib}"), SOURCE: source, "level": level });
-            let Value::Object(row) = doc.clone() else { unreachable!() };
-            let check = past_budget(row, source.len(), TIGHT_BUDGET_BYTES, || conn.schema("logs"));
+            let Value::Object(row) = doc.clone() else {
+                unreachable!()
+            };
+            let check = past_budget(row, source.len(), TIGHT_BUDGET_BYTES, || {
+                conn.schema("logs")
+            });
             match table.append_rows(&[doc], None) {
                 Err(e) if never_fits(&e) => {
                     engine_refused += 1;
-                    assert!(check.is_some(), "{kib} KiB: the engine can never write it, the check took it: {e}");
+                    assert!(
+                        check.is_some(),
+                        "{kib} KiB: the engine can never write it, the check took it: {e}"
+                    );
                 }
                 Err(e) => panic!("{kib} KiB: {e}"),
                 Ok(()) => engine_took += 1,
             }
         }
-        assert!(engine_refused > 0 && engine_took > 0, "{engine_took} taken, {engine_refused} refused");
+        assert!(
+            engine_refused > 0 && engine_took > 0,
+            "{engine_took} taken, {engine_refused} refused"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14544,7 +14640,16 @@ mod tests {
         append_checked(&table, None, &gate, &rows, &mut appended).unwrap();
         // The ids hold no row, so the replace appends them ([`rewrite_rows`]), and has no old row to delete.
         let mut replaced = Vec::new();
-        replace_rows_checked(&table, None, &gate, Some(&no_old_rows), &rows, &mut replaced, usize::MAX).unwrap();
+        replace_rows_checked(
+            &table,
+            None,
+            &gate,
+            Some(&no_old_rows),
+            &rows,
+            &mut replaced,
+            usize::MAX,
+        )
+        .unwrap();
         for failed in [&appended, &replaced] {
             assert_eq!(failed.len(), rows.len(), "{failed:?}");
             for f in failed {
@@ -14634,18 +14739,44 @@ mod tests {
     fn a_rewrite_whose_delete_fails_is_sent_again() {
         let (table, root) = over_budget_table();
         for _ in 0..2 {
-            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+            table
+                .append_rows(&[json!({ OSID: "x", "level": "old" })], None)
+                .unwrap();
         }
-        let old = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> { Ok(vec![OldRow { id: "x".to_string(), row: i128::MAX, written: None }]) };
+        let old = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> {
+            Ok(vec![OldRow {
+                id: "x".to_string(),
+                row: i128::MAX,
+                written: None,
+            }])
+        };
         let mut failed = Vec::new();
         let doc = json!({ OSID: "x", "level": "new" });
-        rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(
+            &table,
+            None,
+            &Gate::default(),
+            Some(&old),
+            &[(0, doc)],
+            &mut failed,
+            usize::MAX,
+        )
+        .unwrap();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0]["status"], STATUS_UNAVAILABLE, "{failed:?}");
         assert_eq!(failed[0]["over_budget"], false, "{failed:?}");
         assert_eq!(failed[0]["landed"], true, "{failed:?}");
-        assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("old rows were not deleted")), "{failed:?}");
-        assert_eq!(rows_under(&table, &["x"]).unwrap(), vec![3], "the append landed beside the old rows");
+        assert!(
+            failed[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("old rows were not deleted")),
+            "{failed:?}"
+        );
+        assert_eq!(
+            rows_under(&table, &["x"]).unwrap(),
+            vec![3],
+            "the append landed beside the old rows"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14898,7 +15029,11 @@ mod tests {
         let failed = rewrite_once(&conn, &table, &[default_doc("x", "new", 5, None)], false);
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(levels_under(&conn, "x"), vec!["new"]);
-        assert_eq!(highest_op(&conn), None, "the row recording operation 5 is gone");
+        assert_eq!(
+            highest_op(&conn),
+            None,
+            "the row recording operation 5 is gone"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -14913,8 +15048,14 @@ mod tests {
             doc
         };
         for (row, doc) in [
-            (ignored(default_doc("x", "new", 5, None)), default_doc("x", "new", 5, None)),
-            (default_doc("x", "new", 5, None), ignored(default_doc("x", "new", 5, None))),
+            (
+                ignored(default_doc("x", "new", 5, None)),
+                default_doc("x", "new", 5, None),
+            ),
+            (
+                default_doc("x", "new", 5, None),
+                ignored(default_doc("x", "new", 5, None)),
+            ),
         ] {
             let (conn, table, root) = rewrite_table();
             table.append_rows(&[row], None).unwrap();
@@ -14964,16 +15105,18 @@ mod tests {
                 .into_iter()
                 .map(|f| {
                     if f.name() == GEN {
-                        Field::new(GEN, DataType::List(Arc::new(Field::new("item", DataType::Int64, true))), true)
+                        Field::new(
+                            GEN,
+                            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+                            true,
+                        )
                     } else {
                         f
                     }
                 })
                 .collect()
         });
-        let doc = |level: &str, seq: i64, ver: i64| {
-            json!({ OSID: "x", SOURCE: format!("{{\"level\":\"{level}\"}}"), "level": level, SEQ: seq, VER: ver })
-        };
+        let doc = |level: &str, seq: i64, ver: i64| json!({ OSID: "x", SOURCE: format!("{{\"level\":\"{level}\"}}"), "level": level, SEQ: seq, VER: ver });
         table.append_rows(&[doc("old", 1, 1)], None).unwrap();
         for _ in 0..2 {
             let failed = rewrite_once(&conn, &table, &[doc("new", 5, 2)], true);
@@ -15066,7 +15209,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let conn = connect_with(format!("file://{}", root.display()), ConnectOptions::new()).unwrap();
+        let conn =
+            connect_with(format!("file://{}", root.display()), ConnectOptions::new()).unwrap();
         let fields = vec![
             Field::new(OSID, DataType::LargeUtf8, false),
             Field::new("level", DataType::LargeUtf8, true),
@@ -15074,16 +15218,32 @@ mod tests {
         conn.create_table("old", Arc::new(Schema::new(fields)), IndexSpec::new())
             .unwrap();
         let table = conn.open_table("old").unwrap();
-        assert!(table.exact_match(OSID, "x", None).is_err(), "the id column has no index");
+        assert!(
+            table.exact_match(OSID, "x", None).is_err(),
+            "the id column has no index"
+        );
         for _ in 0..2 {
-            table.append_rows(&[json!({ OSID: "x", "level": "old" })], None).unwrap();
+            table
+                .append_rows(&[json!({ OSID: "x", "level": "old" })], None)
+                .unwrap();
         }
         let old = |ids: &[String]| rows_under_ids(&conn, "old", &[], ids);
         let mut failed = Vec::new();
         let doc = json!({ OSID: "x", "level": "new" });
-        rewrite_rows(&table, None, &Gate::default(), Some(&old), &[(0, doc)], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(
+            &table,
+            None,
+            &Gate::default(),
+            Some(&old),
+            &[(0, doc)],
+            &mut failed,
+            usize::MAX,
+        )
+        .unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        let levels = conn.query_sql("SELECT level FROM old WHERE osid = 'x'").unwrap();
+        let levels = conn
+            .query_sql("SELECT level FROM old WHERE osid = 'x'")
+            .unwrap();
         let levels: Vec<String> = levels
             .iter()
             .flat_map(|b| (0..b.num_rows()).filter_map(move |r| string_at(b.column(0).as_ref(), r)))
@@ -15117,7 +15277,11 @@ mod tests {
         let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(ids)]).unwrap();
         let ctx = SessionContext::new();
         let matched = |pred: Expr| -> Vec<i128> {
-            let sql = Unparser::default().with_pretty(true).expr_to_sql(&pred).unwrap().to_string();
+            let sql = Unparser::default()
+                .with_pretty(true)
+                .expr_to_sql(&pred)
+                .unwrap()
+                .to_string();
             let Ok(parsed) = ctx.parse_sql_expr(&sql, &df_schema) else {
                 return Vec::new();
             };
@@ -15140,7 +15304,11 @@ mod tests {
             assert_eq!(matched(pred), vec![target], "{target}");
         }
         let bare = col(ROW_ID).in_list(
-            vec![lit(ScalarValue::Decimal128(Some(widest), ID_PRECISION, ID_SCALE))],
+            vec![lit(ScalarValue::Decimal128(
+                Some(widest),
+                ID_PRECISION,
+                ID_SCALE,
+            ))],
             false,
         );
         assert_ne!(matched(bare), vec![widest]);
@@ -15165,14 +15333,37 @@ mod tests {
 
         let big = json!({ OSID: "x", SOURCE: "{}", "level": "x".repeat(BIG_TEXT_BYTES) });
         let mut failed = Vec::new();
-        rewrite_rows(&table, None, &gate, Some(&old), &[(0, big)], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(
+            &table,
+            None,
+            &gate,
+            Some(&old),
+            &[(0, big)],
+            &mut failed,
+            usize::MAX,
+        )
+        .unwrap();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0]["over_budget"], true, "{failed:?}");
-        assert!(failed[0]["reason"].as_str().is_some_and(|r| r.contains("append")), "the read was refused, not the append: {failed:?}");
+        assert!(
+            failed[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("append")),
+            "the read was refused, not the append: {failed:?}"
+        );
         assert_eq!(held(&table), 2, "the refused rewrite deleted rows");
 
         let mut failed = Vec::new();
-        rewrite_rows(&table, None, &gate, Some(&old), &[(0, doc("new"))], &mut failed, usize::MAX).unwrap();
+        rewrite_rows(
+            &table,
+            None,
+            &gate,
+            Some(&old),
+            &[(0, doc("new"))],
+            &mut failed,
+            usize::MAX,
+        )
+        .unwrap();
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(held(&table), 1);
         let rows = table.exact_match(OSID, "x", Some(&["level"])).unwrap();
@@ -15285,16 +15476,28 @@ mod tests {
         let run = &rows[..rows.len() / runs];
         let (table, calls) = fake_hosted(Answer::Lands, usize::MAX);
         let mut failed = Vec::new();
-        assert!(
-            replace_rows_checked(&table, None, &Gate::default(), None, run, &mut failed, usize::MAX)
-                .is_ok()
-        );
+        assert!(replace_rows_checked(
+            &table,
+            None,
+            &Gate::default(),
+            None,
+            run,
+            &mut failed,
+            usize::MAX
+        )
+        .is_ok());
         let whole = calls.lock().unwrap()[0].1;
         let (table, calls) = fake_hosted(Answer::Lands, whole - 1);
-        assert!(
-            replace_rows_checked(&table, None, &Gate::default(), None, run, &mut failed, usize::MAX)
-                .is_ok()
-        );
+        assert!(replace_rows_checked(
+            &table,
+            None,
+            &Gate::default(),
+            None,
+            run,
+            &mut failed,
+            usize::MAX
+        )
+        .is_ok());
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(ops(&calls), vec!["update"; 3]);
     }
@@ -17575,14 +17778,30 @@ mod tests {
         let budget = FAKE_IDS_PER_RUN * id_cost(&fake_id(0));
         let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
         let mut failed = Vec::new();
-        let out = replace_rows_checked(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
+        let out = replace_rows_checked(
+            &table,
+            None,
+            &Gate::default(),
+            None,
+            &rows,
+            &mut failed,
+            budget,
+        );
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
         assert_eq!(ops(&calls), vec!["update"]);
         assert_rate_limited(&failed, all.clone());
 
         let (table, calls) = fake_hosted(Answer::Status(STATUS_TOO_MANY_REQUESTS), usize::MAX);
         let mut failed = Vec::new();
-        let out = rewrite_rows(&table, None, &Gate::default(), None, &rows, &mut failed, budget);
+        let out = rewrite_rows(
+            &table,
+            None,
+            &Gate::default(),
+            None,
+            &rows,
+            &mut failed,
+            budget,
+        );
         assert!(matches!(&out, Err(e) if rate_limited(e)), "{out:?}");
         assert_eq!(ops(&calls), vec!["delete"]);
         assert_rate_limited(&failed, all);
@@ -17732,7 +17951,12 @@ mod tests {
         // first half lands and the second is answered with `last`.
         let schema_reads_during = |last: u16| -> (Value, usize) {
             let answers: &'static [u16] = if last == SERVICE_UNAVAILABLE {
-                &[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, SERVICE_UNAVAILABLE]
+                &[
+                    STATUS_BAD_REQUEST,
+                    STATUS_BAD_REQUEST,
+                    200,
+                    SERVICE_UNAVAILABLE,
+                ]
             } else {
                 &[STATUS_BAD_REQUEST, STATUS_BAD_REQUEST, 200, 200]
             };
