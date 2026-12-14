@@ -23,6 +23,7 @@ public class InfinoEmptyIndexAggregationTests extends OpenSearchTestCase {
                         .fixedInterval(DateHistogramInterval.minutes(1))
                         .subAggregation(AggregationBuilders.sum("bytes").field("totDataBytes")),
                     AggregationBuilders.cardinality("c").field("ip"),
+                    AggregationBuilders.missing("m").field("f"),
                     AggregationBuilders.topHits("top")
                 )
             )

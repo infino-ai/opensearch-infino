@@ -4,7 +4,15 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.common.logging.Loggers;
+import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoSearch.CountedRows;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.SearchContext;
@@ -20,6 +28,24 @@ import java.util.function.Function;
 public class InfinoSearchTotalsTests extends OpenSearchTestCase {
 
     private static final int CAP = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO;
+
+    /** The statements {@link InfinoNative#sql} logs while it is attached. */
+    private static final class Statements extends AbstractAppender {
+        final List<String> sql = new ArrayList<>();
+
+        Statements() {
+            super("infino-statements", null, null, false, null);
+            start();
+        }
+
+        @Override
+        public void append(LogEvent event) {
+            String message = event.getMessage().getFormattedMessage();
+            if (message.startsWith("[infino] sql: ")) {
+                sql.add(message);
+            }
+        }
+    }
 
     public void testASearchThatNamesNoLimitCountsUpToTheDefaultCap() {
         SearchSourceBuilder source = new SearchSourceBuilder();
@@ -99,6 +125,45 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
         assertEquals(List.of("count", "hits"), calls);
         assertEquals(ONE_ROW, read.rows());
         assertEquals(Long.valueOf(3), read.total());
+    }
+
+    /**
+     * One of several indices that holds no row the query keeps counts its
+     * total before its hits: a count of 0 plans no hit statement at all.
+     * Removing {@code || skipsEmpty} from {@code page} reads the hits too.
+     */
+    public void testAPageOfSeveralIndicesCountsZeroBeforePlanningHits() {
+        String table = "totals_several_page";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        try {
+            String[] ids = { "1" };
+            String[] docs = { "{\"kind\":\"keep\"}" };
+            assertEquals(1, InfinoNative.indexBatch(table, ids, docs, 1).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                .query(QueryBuilders.termQuery("kind", "absent"))
+                .fetchSource(false);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            assertFalse(InfinoSearch.scoredPage(plan));
+            Statements statements = new Statements();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Level was = logger.getLevel();
+            Loggers.addAppender(logger, statements);
+            Loggers.setLevel(logger, Level.DEBUG);
+            InfinoSearch.Page page;
+            try {
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0, true);
+            } finally {
+                Loggers.removeAppender(logger, statements);
+                Loggers.setLevel(logger, was);
+            }
+            assertEquals(0, page.total());
+            assertTrue(page.hits().isEmpty());
+            assertEquals(statements.sql.toString(), 1, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT COUNT(*) AS c"));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
     }
 
     /**

@@ -20,6 +20,9 @@ import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
@@ -313,6 +316,98 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals("u5", t.getBuckets().get(0).getKeyAsString());
         assertEquals(2, t.getBuckets().get(0).getDocCount());
         assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("LIMIT 1) capped")));
+    }
+
+    /**
+     * A size-0 aggregation over one index with a kept row and one with none
+     * reads only the first index's buckets: setting {@code skipsEmpty} to
+     * false adds an aggregation statement over the empty index.
+     */
+    public void testAnIndexWithNoKeptRowRunsNoAggregationStatement() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u0"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").subAggregation(AggregationBuilders.avg("a").field("n")));
+        Statements statements = new Statements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(1, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals("u0", t.getBuckets().get(0).getKeyAsString());
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().anyMatch(s -> s.contains(MULTI_A) && s.contains("doc_count")));
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains(MULTI_B) && s.contains("doc_count")));
+    }
+
+    /**
+     * The all-empty answer takes its key formats from the first index the
+     * search reads, not an earlier index it reads no row of: here an unmapped
+     * {@code ts} there must not replace the read index's date format.
+     */
+    public void testAnAllEmptyAnswerUsesTheFirstIndexRead() {
+        String unreadTable = "over_several_unread_ts";
+        String readTable = "over_several_read_ts";
+        InfinoNative.dropTable(unreadTable);
+        InfinoNative.dropTable(readTable);
+        InfinoNative.ensureTable(unreadTable, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        InfinoNative.ensureTable(
+            readTable,
+            "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"ts\":{\"type\":\"date\",\"format\":\"yyyy-MM-dd\"}}}"
+        );
+        try {
+            Index unread = new Index("over_several_unread", "_na_");
+            Index read = new Index("over_several_read", "_na_");
+            Map<Index, String> tables = Map.of(unread, unreadTable, read, readTable);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .query(QueryBuilders.termQuery("kind", "absent"))
+                .aggregation(
+                    AggregationBuilders.dateHistogram("h")
+                        .field("ts")
+                        .calendarInterval(DateHistogramInterval.DAY)
+                        .minDocCount(0)
+                        .extendedBounds(new LongBounds(0L, 86_400_000L))
+                );
+            InfinoSearch.Searched searched = InfinoSearch.search(
+                List.of(unread, read),
+                tables::get,
+                index -> index.equals(unread) ? InfinoAccess.NO_ROWS : InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+            Histogram h = searched.response().getAggregations().get("h");
+            assertEquals("1970-01-01", h.getBuckets().get(0).getKeyAsString());
+        } finally {
+            InfinoNative.dropTable(unreadTable);
+            InfinoNative.dropTable(readTable);
+        }
     }
 
     public void testIntegersOfAnyWidthAreOneKind() {
