@@ -35,6 +35,7 @@ import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -219,14 +220,19 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
             }
             TotalHits total = scroll.total;
             int size = scroll.source.size();
+            List<SearchHit> handed = new ArrayList<>(size);
             SearchResponse page;
             while (true) {
+                // A page that dropped documents handed out already reads on for
+                // as many as it lacks, so it is as full as stock's: a client may
+                // take a short page as the last, and an empty one is the end.
+                SearchSourceBuilder round = handed.isEmpty() ? scroll.source : scroll.source.shallowCopy().size(size - handed.size());
                 // A later page carries no aggregations, so no index fails it.
                 Searched out = InfinoSearch.search(
                     scroll.indices,
                     tableOf::get,
                     scroll.access::get,
-                    scroll.source,
+                    round,
                     scroll.after,
                     total,
                     scroll.id,
@@ -237,11 +243,14 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 scroll.after = out.after();
                 SearchHit[] read = out.response().getHits().getHits();
                 SearchHit[] fresh = InfinoScrolls.once(scroll, read, out.ids());
-                page = fresh == read ? out.response() : InfinoSearch.withHits(out.response(), fresh);
-                // A full page of documents handed out already is not the end:
-                // an empty page tells the client there is no more, so read on.
-                // A page that read nothing, or less than a page, is the end.
-                if (fresh.length > 0 || read.length == 0 || read.length < size) {
+                if (handed.isEmpty() && fresh == read) {
+                    page = out.response();
+                } else {
+                    handed.addAll(Arrays.asList(fresh));
+                    page = InfinoSearch.withHits(out.response(), handed.toArray(new SearchHit[0]));
+                }
+                // A page that read less than it asked for is the end of the scroll.
+                if (fresh == read || handed.size() >= size || read.length == 0 || read.length < round.size()) {
                     break;
                 }
             }

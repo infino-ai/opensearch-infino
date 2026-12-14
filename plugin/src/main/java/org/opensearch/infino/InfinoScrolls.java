@@ -81,6 +81,8 @@ final class InfinoScrolls {
         private final Map<String, Set<String>> handedOut = new HashMap<>();
         /** How many ids {@link #handedOut} holds over every index. */
         private int handedOutIds;
+        /** Whether the scroll has handed out a document past its cap and said so. */
+        private boolean pastCap;
         volatile long expiresAtMillis;
 
         Scroll(
@@ -152,7 +154,6 @@ final class InfinoScrolls {
         }
         List<SearchHit> kept = new ArrayList<>(hits.length);
         synchronized (scroll) {
-            boolean wasFull = scroll.handedOutIds >= maxIds;
             for (int i = 0; i < hits.length; i++) {
                 SearchHit h = hits[i];
                 String id = ids.get(i);
@@ -163,15 +164,15 @@ final class InfinoScrolls {
                 if (scroll.handedOutIds < maxIds) {
                     handed.add(id);
                     scroll.handedOutIds++;
+                } else if (!scroll.pastCap) {
+                    scroll.pastCap = true;
+                    log.warn(
+                        "[infino] scroll {} handed out more than {} documents and keeps no more of their ids: a document updated past its cursor may be handed out again",
+                        scroll.id,
+                        maxIds
+                    );
                 }
                 kept.add(h);
-            }
-            if (!wasFull && scroll.handedOutIds >= maxIds) {
-                log.warn(
-                    "[infino] scroll {} handed out {} documents and keeps no more of their ids: a document updated past its cursor may be handed out again",
-                    scroll.id,
-                    maxIds
-                );
             }
         }
         return kept.size() == hits.length ? hits : kept.toArray(new SearchHit[0]);

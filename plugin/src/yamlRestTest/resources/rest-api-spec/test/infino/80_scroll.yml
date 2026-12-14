@@ -358,8 +358,9 @@
       clear_scroll:
         body: { scroll_id: $sid }
 
-  # The last page reads only documents handed out already (t1, t2 written again past the
-  # cursor): it is read past to the end, and the scroll ends with an empty page.
+  # After t4 the scroll reads t1 and t2 again (written again past the cursor),
+  # a full page of documents handed out already: it reads on to t5 rather than
+  # ending the scroll there.
   - do:
       bulk:
         refresh: true
@@ -372,6 +373,8 @@
           - { ts: 3 }
           - index: { _index: onceone, _id: "t4" }
           - { ts: 4 }
+          - index: { _index: onceone, _id: "t5" }
+          - { ts: 7 }
   - do:
       search:
         index: onceone
@@ -394,6 +397,11 @@
   - length: { hits.hits: 2 }
   - match: { hits.hits.0._id: "t3" }
   - match: { hits.hits.1._id: "t4" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: "t5" }
   - do:
       scroll:
         body: { scroll_id: $sid, scroll: 1m }
@@ -472,3 +480,59 @@
         index: oncesize0
         scroll: 1m
         body: { size: 0, sort: [ { ts: asc } ] }
+
+---
+"Scroll: a page that drops a document handed out already is still full":
+  # Tagging the last document handed out writes it again just past the
+  # cursor; the next page skips it and still hands out a full page, as stock.
+  - do:
+      indices.create:
+        index: oncefull
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              ts: { type: long }
+              tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: oncefull, _id: "t1" }
+          - { ts: 1 }
+          - index: { _index: oncefull, _id: "t2" }
+          - { ts: 2 }
+          - index: { _index: oncefull, _id: "t3" }
+          - { ts: 3 }
+          - index: { _index: oncefull, _id: "t4" }
+          - { ts: 4 }
+          - index: { _index: oncefull, _id: "t5" }
+          - { ts: 5 }
+  - match: { errors: false }
+  - do:
+      search:
+        index: oncefull
+        scroll: 1m
+        body: { size: 2, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.1._id: "t2" }
+  - do:
+      update: { index: oncefull, id: "t2", refresh: true, body: { doc: { tag: seen } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: "t3" }
+  - match: { hits.hits.1._id: "t4" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: "t5" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
