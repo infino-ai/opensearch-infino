@@ -77,6 +77,8 @@ import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.search.sort.SortMode;
 import org.opensearch.search.sort.SortOrder;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -3208,32 +3210,130 @@ public final class InfinoSearch {
     /**
      * {@code values} as doc values keep them: strings sorted, each once, or
      * with {@code ip} addresses sorted by their bytes, each once;
-     * numbers sorted, whole numbers as longs, since past 2^53 distinct longs
-     * read as the same double; booleans false first; instants in time order;
+     * numbers sorted, whole numbers as longs and a mix by exact value
+     * ({@link #compareExactly}), since past 2^53 distinct longs read as the
+     * same double; booleans false first; instants in time order;
      * anything else as it is. Only strings are kept once each, as a keyword's
      * or an address's doc values keep them; numbers, booleans and dates keep
      * every value.
      */
     private static List<Object> docValuesOrder(List<Object> values, boolean ip) {
-        if (ip) {
-            return values.stream().map(String.class::cast).sorted(Comparator.comparing(InfinoIp::encoded)).distinct().map(Object.class::cast).toList();
+        // Runs for every hit's field, so it sorts a plain copy and skips work a short list does not need.
+        if (values.size() < 2) {
+            return values;
         }
-        if (values.stream().allMatch(v -> v instanceof String)) {
-            return values.stream().map(String.class::cast).sorted(Comparator.comparing(v -> new BytesRef(v))).distinct().map(Object.class::cast).toList();
+        Comparator<Object> order = ip ? Comparator.comparing(InfinoIp::encoded) : docValueComparator(values);
+        if (order == null) {
+            return values;
         }
-        if (values.stream().allMatch(v -> v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte)) {
-            return values.stream().sorted(Comparator.comparingLong(v -> ((Number) v).longValue())).toList();
+        List<Object> sorted = new ArrayList<>(values);
+        sorted.sort(order);
+        if (ip || sorted.get(0) instanceof String) {
+            // Equal values sit together once sorted: keep the first of each run.
+            int kept = 1;
+            for (int i = 1; i < sorted.size(); i++) {
+                if (!sorted.get(i).equals(sorted.get(kept - 1))) {
+                    sorted.set(kept++, sorted.get(i));
+                }
+            }
+            return sorted.subList(0, kept);
         }
-        if (values.stream().allMatch(v -> v instanceof Number)) {
-            return values.stream().sorted(Comparator.comparingDouble(v -> ((Number) v).doubleValue())).toList();
+        return sorted;
+    }
+
+    /**
+     * The order doc values keep {@code values} in, for a list of one kind:
+     * strings by their UTF-8 bytes ({@link #compareUtf8}), whole numbers as
+     * longs, other numbers by exact value, booleans false first, instants in
+     * time order. Null for a mix of kinds, which keeps the source's order.
+     */
+    private static Comparator<Object> docValueComparator(List<Object> values) {
+        boolean strings = true;
+        boolean wholes = true;
+        boolean numbers = true;
+        boolean booleans = true;
+        boolean instants = true;
+        for (Object v : values) {
+            strings &= v instanceof String;
+            wholes &= v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte;
+            numbers &= v instanceof Number;
+            booleans &= v instanceof Boolean;
+            instants &= v instanceof Instant;
         }
-        if (values.stream().allMatch(v -> v instanceof Boolean)) {
-            return values.stream().sorted(Comparator.comparing(v -> (Boolean) v)).toList();
+        if (strings) {
+            return (a, b) -> compareUtf8((String) a, (String) b);
         }
-        if (values.stream().allMatch(v -> v instanceof Instant)) {
-            return values.stream().sorted(Comparator.comparing(v -> (Instant) v)).toList();
+        if (wholes) {
+            return (a, b) -> Long.compare(((Number) a).longValue(), ((Number) b).longValue());
         }
-        return values;
+        if (numbers) {
+            return (a, b) -> compareExactly((Number) a, (Number) b);
+        }
+        if (booleans) {
+            return (a, b) -> Boolean.compare((Boolean) a, (Boolean) b);
+        }
+        if (instants) {
+            return (a, b) -> ((Instant) a).compareTo((Instant) b);
+        }
+        return null;
+    }
+
+    /**
+     * Two strings in the order of their UTF-8 bytes, as a keyword's doc
+     * values sort, without encoding them: for characters outside the
+     * surrogate range that is their UTF-16 order. Where the first difference
+     * involves a surrogate, the encoded bytes are compared, since a
+     * supplementary character sorts after every other in UTF-8 but before
+     * U+E000 in UTF-16.
+     */
+    static int compareUtf8(String a, String b) {
+        int n = Math.min(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char x = a.charAt(i);
+            char y = b.charAt(i);
+            if (x != y) {
+                return Character.isSurrogate(x) || Character.isSurrogate(y)
+                    ? new BytesRef(a).compareTo(new BytesRef(b))
+                    : Character.compare(x, y);
+            }
+        }
+        return Integer.compare(a.length(), b.length());
+    }
+
+    /**
+     * Two numbers by their exact values, so a list mixing whole and
+     * fractional numbers keeps longs past 2^53 apart, where as doubles they
+     * would compare equal. Infinities sort at the ends and NaN last, as
+     * {@link Double#compare} puts them.
+     */
+    private static int compareExactly(Number a, Number b) {
+        int rank = Integer.compare(nonFiniteRank(a), nonFiniteRank(b));
+        if (rank != 0 || nonFiniteRank(a) != 0) {
+            return rank;
+        }
+        return exactly(a).compareTo(exactly(b));
+    }
+
+    /** Where a non-finite number sorts: -1 for -Infinity, 1 for +Infinity, 2 for NaN, 0 for any finite number. */
+    private static int nonFiniteRank(Number n) {
+        if (!(n instanceof Double || n instanceof Float) || Double.isFinite(n.doubleValue())) {
+            return 0;
+        }
+        return Double.isNaN(n.doubleValue()) ? 2 : n.doubleValue() > 0 ? 1 : -1;
+    }
+
+    /** A finite number's exact value. */
+    private static BigDecimal exactly(Number n) {
+        if (n instanceof BigDecimal d) {
+            return d;
+        }
+        if (n instanceof BigInteger i) {
+            return new BigDecimal(i);
+        }
+        if (n instanceof Double || n instanceof Float) {
+            return new BigDecimal(n.doubleValue());
+        }
+        return BigDecimal.valueOf(n.longValue());
     }
 
     /** {@code flat} without the leaves at or under an ignored field's path. */
@@ -3325,7 +3425,8 @@ public final class InfinoSearch {
             ? new DocValueFormat.Decimal(format)
             : null;
         List<Object> values = new ArrayList<>();
-        for (Object v : leaves(value, new ArrayList<>())) {
+        List<Object> read = leaves(value, new ArrayList<>());
+        for (Object v : docValues ? inDocValueOrder(read, c) : read) {
             if (decimal != null && v instanceof Number n) {
                 // A long field's doc values are longs, a double field's doubles.
                 values.add("i64".equals(c.element().type()) ? decimal.format(n.longValue()) : decimal.format(n.doubleValue()));
@@ -3334,6 +3435,51 @@ public final class InfinoSearch {
             values.add(c != null && c.isTimestamp() ? formatDate(v, format, c.dateFormat()) : v);
         }
         h.setDocumentField(name, new DocumentField(name, values));
+    }
+
+    /**
+     * A field's values as its doc values hold them, which is how stock hands
+     * out {@code docvalue_fields} ({@link #docValuesOrder}): a keyword's
+     * sorted by their UTF-8 bytes and each once, an address's by its 16-byte
+     * form and each once, a number's or boolean's in order with repeats kept.
+     * The source holds them as they were sent, so a session's protocols sent
+     * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
+     * stock. A text or date column, an unknown field, and values the source
+     * holds as another type than the column's keep the source's order. So
+     * does a masked column: its values here are already the masks, and stock
+     * orders a masked field by the values it masks, which are not at hand.
+     * An address is read as stock indexed it ({@link InfinoIp#canonical}):
+     * two spellings of one address are one doc value, shown as stock prints
+     * it, and text that is no address has none.
+     */
+    private static List<Object> inDocValueOrder(List<Object> values, Column c) {
+        if (c == null || c.fts() || c.masked()) {
+            return values;
+        }
+        Column e = c.element();
+        if (isIp(e)) {
+            List<Object> addresses = new ArrayList<>(values.size());
+            for (Object v : values) {
+                String address = InfinoIp.canonical(v);
+                if (address != null) {
+                    addresses.add(address);
+                }
+            }
+            return docValuesOrder(addresses, true);
+        }
+        if (values.size() < 2) {
+            return values;
+        }
+        boolean strings = true;
+        boolean numbersOrBooleans = true;
+        for (Object v : values) {
+            strings &= v instanceof String;
+            numbersOrBooleans &= v instanceof Number || v instanceof Boolean;
+        }
+        if (e.isString() && strings || (e.isNumeric() || e.isBoolean()) && numbersOrBooleans) {
+            return docValuesOrder(values, false);
+        }
+        return values;
     }
 
     /** A source value's values, in order: an array inside an array is read through, as OpenSearch flattens arrays of arrays. */
