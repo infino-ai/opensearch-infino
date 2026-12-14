@@ -1701,6 +1701,11 @@ public final class InfinoNative {
         return mapping == null ? Set.of() : mapping.intFields();
     }
 
+    /** The columns {@link #columns} last read for {@code name}, without reading them; null when it has not. */
+    static Map<String, Column> cachedColumns(String name) {
+        return COLUMNS.get(name);
+    }
+
     /**
      * Column name → description; empty if the table does not exist yet. A
      * field alias is a name of its target's column, as a keyword multi-field
