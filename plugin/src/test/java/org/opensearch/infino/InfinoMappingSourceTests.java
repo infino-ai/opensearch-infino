@@ -213,6 +213,7 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         assertEquals(List.of("443", 80), h.field("port").getValues());
     }
 
+    /**
      * docvalue_fields hands an ip field's addresses out as its doc values
      * hold them: in the one spelling stock prints, sorted by their bytes and
      * each once, with a value the field ignored as malformed left out. The
