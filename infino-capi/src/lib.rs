@@ -5068,10 +5068,20 @@ struct Pass<'a> {
     whole: bool,
 }
 
-/// The highest number `table` records under `scope` as of its latest commit;
-/// None when it records none.
-fn latest_of(table: &Supertable, scope: &str) -> Result<Option<u64>, InfinoError> {
-    match table.idempotency_token_status(IdempotencyToken::Sequence { scope, seq: 0 }, 0)? {
+/// The highest number `table` records under `scope` within `epoch`, as of
+/// its latest commit; None when it records none of `epoch` (none at all, or
+/// only of earlier epochs). [`InfinoError::Fenced`] when it records a later
+/// epoch: a writer took the table over after this one. The table keeps
+/// fences apart from plain sequences, so it is asked with a fence token of
+/// `epoch`, which it answers with the number it holds when that is of the
+/// same epoch, and refuses when the epoch is behind.
+fn latest_of(table: &Supertable, scope: &str, epoch: u64) -> Result<Option<u64>, InfinoError> {
+    let Some(token) = fence_token(scope, epoch << COUNTER_BITS) else {
+        return Err(InfinoError::Config(format!(
+            "epoch {epoch} does not fit a fence token"
+        )));
+    };
+    match table.idempotency_token_status(token, 0)? {
         TokenStatus::Committed { seq, .. } => Ok(seq),
         _ => Ok(None),
     }
@@ -5079,7 +5089,7 @@ fn latest_of(table: &Supertable, scope: &str) -> Result<Option<u64>, InfinoError
 
 /// [`Gate::check`] for the writer `seq`.
 fn check_seq(table: &Supertable, seq: &WriterSeq) -> Result<(), InfinoError> {
-    match latest_of(table, &seq.scope)? {
+    match latest_of(table, &seq.scope, epoch_of(seq.next))? {
         Some(held) if held >= seq.next => Err(taken_over(&seq.scope, Some(held))),
         _ => Ok(()),
     }
@@ -8574,8 +8584,13 @@ pub unsafe extern "C" fn infino_take_over(
                 )));
             }
         }
-        let held = match latest_of(&table, scope) {
+        let held = match latest_of(&table, scope, epoch) {
             Ok(held) => held,
+            // A later epoch holds the table: every number of `epoch` is refused.
+            Err(e @ InfinoError::Fenced(_)) => {
+                fail_closed(&mut writer, scope, epoch << COUNTER_BITS);
+                return engine_err_json(&e);
+            }
             // The table keeps no tokens: its writes carry none, and the
             // sequence (none, for such a table) is left as it is.
             Err(InfinoError::Unsupported(_)) => return out_json(json!({ "unsupported": true })),
