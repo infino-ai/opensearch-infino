@@ -13679,6 +13679,34 @@ mod tests {
         assert_eq!(elem("kw[]"), Some(json!("str")), "{cols}");
         assert_eq!(elem("ok[]"), Some(json!("bool")), "{cols}");
         assert_eq!(elem("items.price[]"), Some(json!("f64")), "{cols}");
+        // A keyword field's list takes its keyword index; a list of any
+        // other type takes none. `kw[]` is made on the direct append and
+        // `ok[]` on the prepared one.
+        let index_of = |name: &str| {
+            let bridge = unsafe { &*h };
+            let schema = bridge.conn.schema("logs").unwrap();
+            schema
+                .fields()
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.index.clone())
+                .unwrap()
+        };
+        assert!(
+            matches!(
+                index_of("kw[]"),
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    positions: false,
+                    ..
+                })
+            ),
+            "kw[]: {:?}",
+            index_of("kw[]")
+        );
+        for name in ["n[]", "d[]", "ok[]", "items.price[]"] {
+            assert!(index_of(name).is_none(), "{name}: {:?}", index_of(name));
+        }
         // The answer's JSON carries no lists; their values are read as text.
         let rows = sql(
             h,
