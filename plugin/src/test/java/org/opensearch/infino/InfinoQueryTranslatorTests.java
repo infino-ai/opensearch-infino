@@ -3897,12 +3897,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(
             "SELECT osid, source FROM \"os_kibana_0\" WHERE ((\"references.name\" IS NOT NULL OR \"references.type\" IS NOT NULL OR \"references.id\" IS NOT NULL"
                 + " OR \"references.weight\" IS NOT NULL OR \"references.note\" IS NOT NULL OR \"references.name[]\" IS NOT NULL OR \"references.type[]\" IS NOT NULL"
-                + " OR \"references.id[]\" IS NOT NULL OR \"references.weight[]\" IS NOT NULL) AND (((\"references.id[]\" IS NULL AND \"references.id\" = 'mig-header')"
-                + " OR osid IN (SELECT list_rows.list_id FROM (SELECT list_source.osid AS list_id, unnest(list_source.\"references.id[]\") AS list_value"
-                + " FROM \"os_kibana_0\" list_source WHERE list_source.\"references.id[]\" IS NOT NULL) list_rows WHERE list_rows.list_value = 'mig-header'))"
-                + " AND ((\"references.type[]\" IS NULL AND \"references.type\" = 'visualization') OR osid IN (SELECT list_rows.list_id FROM (SELECT list_source.osid"
-                + " AS list_id, unnest(list_source.\"references.type[]\") AS list_value FROM \"os_kibana_0\" list_source WHERE list_source.\"references.type[]\""
-                + " IS NOT NULL) list_rows WHERE list_rows.list_value = 'visualization')))) LIMIT "
+                + " OR \"references.id[]\" IS NOT NULL OR \"references.weight[]\" IS NOT NULL) AND ((\"references.id\" = 'mig-header'"
+                + " OR array_has(\"references.id[]\", 'mig-header'))"
+                + " AND (\"references.type\" = 'visualization' OR array_has(\"references.type[]\", 'visualization')))) LIMIT "
                 + (InfinoQueryTranslator.NESTED_CANDIDATES_MAX + 1),
             rows.statements.get(0)
         );

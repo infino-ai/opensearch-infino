@@ -4908,6 +4908,11 @@ fn ensure_list_columns(
 ) -> Result<bool, InfinoError> {
     let mut wanted: Vec<String> = Vec::new();
     let mut patches: Vec<FieldPatch> = Vec::new();
+    // A field whose own column takes the `keyword` analyzer gives its list
+    // the same, each value one term of its row: a membership test is then
+    // answered from the index, and a superfile holding none of its values
+    // is skipped, as `=` on the field's own column is.
+    let mut keyword: Option<Vec<String>> = None;
     for row in rows {
         for key in row.keys() {
             let Some(path) = key.strip_suffix(LIST_SUFFIX) else {
@@ -4923,12 +4928,19 @@ fn ensure_list_columns(
             else {
                 continue;
             };
+            let keyword = match &keyword {
+                Some(keyword) => keyword,
+                None => keyword.insert(keyword_columns(bridge, name)?),
+            };
+            let patch = FieldPatch::named(key.clone())
+                .with_type(dt)
+                .with_nullable(true);
             wanted.push(key.clone());
-            patches.push(
-                FieldPatch::named(key.clone())
-                    .with_type(dt)
-                    .with_nullable(true),
-            );
+            patches.push(if keyword.iter().any(|k| k == path) {
+                patch.with_index(ColumnIndex::fts(Analyzer::Keyword))
+            } else {
+                patch
+            });
         }
     }
     if patches.is_empty() {
@@ -4950,6 +4962,26 @@ fn ensure_list_columns(
         }
     }
     Ok(true)
+}
+
+/// The columns of `name` indexed with the `keyword` analyzer.
+fn keyword_columns(bridge: &Bridge, name: &str) -> Result<Vec<String>, InfinoError> {
+    Ok(bridge
+        .conn
+        .schema(name)?
+        .fields()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    ..
+                })
+            )
+        })
+        .map(|c| c.name.clone())
+        .collect())
 }
 
 /// Run `write` until the table's writer is free for it, for up to ten
