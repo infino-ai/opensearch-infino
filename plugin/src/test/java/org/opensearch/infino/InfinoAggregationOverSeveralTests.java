@@ -301,6 +301,45 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     }
 
     /**
+     * A multi-index page with no aggregation that an empty index could be
+     * skipped for keeps the short-page total it reads: a count before the hits
+     * on every multi-index page adds one statement per index here.
+     */
+    public void testAMultiIndexHitPageIsNotCountedFirst() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(10).query(QueryBuilders.termQuery("uid", "u5"));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        assertEquals(2, searched.response().getHits().getHits().length);
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("SELECT COUNT(*) AS c")));
+    }
+
+    /**
      * A size-0 aggregation over one index with a kept row and one with none
      * reads only the first index's buckets: setting {@code skipsEmpty} to
      * false adds an aggregation statement over the empty index.
