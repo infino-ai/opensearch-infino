@@ -506,6 +506,12 @@ final class InfinoQueryTranslator {
      * a text clause's subquery over the token index cannot go.
      */
     private final boolean columnValuesOnly;
+    /**
+     * Whether this translator may read the table to leave out value columns
+     * no row matches: a query translated for a search, not a predicate built
+     * on its own for a filter, a security rule or an aggregation.
+     */
+    private final boolean reads;
     /** How the translator reads rows of the table: a nested query's candidates, with their sources. */
     private final Function<String, List<Map<String, Object>>> rows;
     private TextClause principal;
@@ -574,11 +580,11 @@ final class InfinoQueryTranslator {
     private final Map<String, Boolean> indexMatched = new java.util.HashMap<>();
 
     private InfinoQueryTranslator(Map<String, Column> cols, String table, long nowMillis, boolean trusted) {
-        this(cols, table, nowMillis, trusted, false);
+        this(cols, table, nowMillis, trusted, false, false, InfinoNative::sqlRows);
     }
 
     private InfinoQueryTranslator(Map<String, Column> cols, String table, long nowMillis, boolean trusted, boolean columnValuesOnly) {
-        this(cols, table, nowMillis, trusted, columnValuesOnly, InfinoNative::sqlRows);
+        this(cols, table, nowMillis, trusted, columnValuesOnly, false, InfinoNative::sqlRows);
     }
 
     private InfinoQueryTranslator(
@@ -589,11 +595,24 @@ final class InfinoQueryTranslator {
         boolean columnValuesOnly,
         Function<String, List<Map<String, Object>>> rows
     ) {
+        this(cols, table, nowMillis, trusted, columnValuesOnly, true, rows);
+    }
+
+    private InfinoQueryTranslator(
+        Map<String, Column> cols,
+        String table,
+        long nowMillis,
+        boolean trusted,
+        boolean columnValuesOnly,
+        boolean reads,
+        Function<String, List<Map<String, Object>>> rows
+    ) {
         this.cols = cols;
         this.table = table;
         this.nowMillis = nowMillis;
         this.trusted = trusted;
         this.columnValuesOnly = columnValuesOnly;
+        this.reads = reads;
         this.rows = rows;
     }
 
@@ -653,7 +672,7 @@ final class InfinoQueryTranslator {
 
     /** A translator of a clause of this query on its own, within the same enclosing bools ({@link #enclosing}). */
     private InfinoQueryTranslator alone() {
-        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, rows);
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, trusted, columnValuesOnly, reads, rows);
         t.enclosing.addAll(enclosing);
         t.negated = negated;
         return t;
@@ -685,7 +704,7 @@ final class InfinoQueryTranslator {
                 if (c == e.child() || c instanceof NestedQueryBuilder) {
                     continue;
                 }
-                InfinoQueryTranslator values = new InfinoQueryTranslator(cols, table, nowMillis, trusted, true, rows);
+                InfinoQueryTranslator values = new InfinoQueryTranslator(cols, table, nowMillis, trusted, true, reads, rows);
                 String p;
                 try {
                     p = values.predicate(c, false);
@@ -1371,7 +1390,18 @@ final class InfinoQueryTranslator {
      * table's token index. Null when not answerable.
      */
     static String predicate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis) {
-        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, false);
+        return predicate(qb, cols, table, nowMillis, InfinoNative::sqlRows);
+    }
+
+    /** {@link #predicate(QueryBuilder, Map, String, long)}, reading the table's rows through {@code rows}. */
+    static String predicate(
+        QueryBuilder qb,
+        Map<String, Column> cols,
+        String table,
+        long nowMillis,
+        Function<String, List<Map<String, Object>>> rows
+    ) {
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, false, false, false, rows);
         return t.predicate(qb, false);
     }
 
@@ -1390,7 +1420,18 @@ final class InfinoQueryTranslator {
 
     /** A security plugin rule as a predicate: as {@link #predicate}, with a terms lookup read from its table. */
     static String rulePredicate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis) {
-        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, true);
+        return rulePredicate(qb, cols, table, nowMillis, InfinoNative::sqlRows);
+    }
+
+    /** {@link #rulePredicate(QueryBuilder, Map, String, long)}, reading the table's rows through {@code rows}. */
+    static String rulePredicate(
+        QueryBuilder qb,
+        Map<String, Column> cols,
+        String table,
+        long nowMillis,
+        Function<String, List<Map<String, Object>>> rows
+    ) {
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, true, false, false, rows);
         return t.predicate(qb, false);
     }
 
@@ -1810,7 +1851,7 @@ final class InfinoQueryTranslator {
             try {
                 List<String> fields = searchedFields(named, mm.fields().isEmpty());
                 String value = String.valueOf(mm.value());
-                if (!ranks(positive) && negated == 0) {
+                if (reads && filtering > 0 && negated == 0) {
                     fields = fieldsAValueIsOn(fields, value, mm.operator(), asPhrase);
                 }
                 return textOnFields(fields, value, mm.operator(), positive, asPhrase, true);
@@ -2267,7 +2308,7 @@ final class InfinoQueryTranslator {
             return matched;
         }
         // The narrowing reads every column's values, as a predicate the engine runs here, not in a vector search.
-        InfinoQueryTranslator wide = columnValuesOnly ? new InfinoQueryTranslator(cols, table, nowMillis, trusted, false, rows) : this;
+        InfinoQueryTranslator wide = columnValuesOnly ? new InfinoQueryTranslator(cols, table, nowMillis, trusted, false, reads, rows) : this;
         String narrowed = emptyEntryMatches ? ALL : and(List.of(present, wide.mayMatch(n.query())));
         List<Map<String, Object>> candidates = rows.apply(
             "SELECT " + OSID + ", " + SOURCE + " FROM " + quoteIdent(table) + " WHERE " + narrowed + " LIMIT " + (NESTED_CANDIDATES_MAX + 1)
@@ -3671,8 +3712,8 @@ final class InfinoQueryTranslator {
         // liveTargets). Never under a must_not: a row written after the read
         // would be tested without its value columns, and returned.
         InfinoLuceneQuery.Parsed top = InfinoLuceneQuery.parseTop(q, op, runs);
-        List<String> targets = minimumShouldMatch == null && !columnValuesOnly && negated == 0
-            && !defaultFieldUnderMustNot(top.node()) && valueTargets(fields, q)
+        List<String> targets = reads && minimumShouldMatch == null && !columnValuesOnly && negated == 0
+            && (ranks(positive) || filtering > 0) && !defaultFieldUnderMustNot(top.node()) && valueTargets(fields, q)
             ? liveTargets(top.node(), fields, q, op)
             : fields;
         if (targets.size() < fields.size()) {

@@ -1977,6 +1977,32 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(reads.get(0), reads.get(0).contains("text_match"));
     }
 
+    public void testAStaticPredicateReadsNoRows() {
+        List<String> reads = new java.util.ArrayList<>();
+        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
+            reads.add(sql);
+            return List.of();
+        };
+        for (org.opensearch.index.query.QueryBuilder q : List.of(
+            QueryBuilders.multiMatchQuery("disk").lenient(true),
+            QueryBuilders.queryStringQuery("disk"),
+            QueryBuilders.simpleQueryStringQuery("disk"),
+            QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true)),
+            QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("disk"))
+        )) {
+            reads.clear();
+            String predicate = InfinoQueryTranslator.predicate(q, columns(), TABLE, NOW, none);
+            assertNotNull(q.toString(), predicate);
+            assertEquals(q.toString(), List.of(), reads);
+            assertTrue(predicate, predicate.contains("\"level\" = 'disk'"));
+            reads.clear();
+            String rule = InfinoQueryTranslator.rulePredicate(q, columns(), TABLE, NOW, none);
+            assertNotNull(q.toString(), rule);
+            assertEquals(q.toString(), List.of(), reads);
+            assertTrue(rule, rule.contains("\"level\" = 'disk'"));
+        }
+    }
+
     public void testARunIsOneTermWhenAsked() {
         assertEquals(
             new InfinoLuceneQuery.Bool(
