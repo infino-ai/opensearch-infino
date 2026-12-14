@@ -391,10 +391,12 @@ testClusters.matching { it.name == nonIngestTask }.all {
     plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
     systemProperty 'infino.uri', System.getProperty('infino.uri', "file://${nonIngestData}")
     systemProperty 'infino.data', System.getProperty('infino.data', nonIngestData)
-    // A dedicated cluster manager creates proxy-mode indices, as the documented
-    // setup does, and the data nodes create shard-mode ones. A bulk sent to the
-    // data node without the ingest role therefore meets both mode guesses: the
-    // receiving node would guess shard, the cluster manager creates proxy.
+    // A dedicated cluster manager creates proxy-mode indices and the data
+    // nodes create shard-mode ones: the mix README.md and docs/configuration.md
+    // tell users not to run ("set it the same on every node"), here on purpose.
+    // A bulk sent to the data node without the ingest role therefore meets both
+    // mode guesses: the receiving node would guess shard, the cluster manager
+    // creates proxy.
     // Only the first node is cluster-manager eligible, so it bootstraps the
     // cluster; the two data nodes join it.
     nodes.eachWithIndex { node, n ->
