@@ -205,7 +205,9 @@ public class InfinoNativeTests extends OpenSearchTestCase {
             Map<String, InfinoNative.Column> columns = InfinoNative.columns(table);
             assertTrue(columns instanceof InfinoNative.ColumnView);
             assertSame(columns, InfinoNative.columns(table));
-            assertEquals(List.of(Map.entry("msg", columns.get("message"))), InfinoNative.aliases(columns));
+            List<Map.Entry<String, InfinoNative.Column>> aliases = InfinoNative.aliases(columns);
+            assertEquals(List.of(Map.entry("msg", columns.get("message"))), aliases);
+            assertSame(aliases, InfinoNative.aliases(columns));
         });
     }
 
