@@ -3201,13 +3201,25 @@ public final class InfinoSearch {
      * table holds what was sent, so a field's value is the source's value at
      * that path): a date column in the requested format, else its mapping's,
      * everything else as it is. A field alias carries the values of the field
-     * it names, as stock reads it. A missing path is left out, as stock does.
+     * it names, as stock reads it. A field under an array of objects
+     * ({@code cert.notAfter} of {@code "cert": [{...}, {...}]}), which the
+     * leaves keep whole at the array's path, carries the values every object
+     * holds there ({@link #valuesAt}), as stock's mapper indexed each object
+     * of the array under the field. A missing path is left out, as stock does.
      */
     private static void fillFields(SearchHit h, Map<String, Object> flat, List<FieldAndFormat> fields, Map<String, Column> cols, boolean docValues) {
         for (FieldAndFormat f : fields) {
+            boolean found = false;
             for (Map.Entry<String, Object> e : flat.entrySet()) {
                 if (Regex.simpleMatch(f.field, e.getKey())) {
                     fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+                    found = true;
+                }
+            }
+            if (!found && !Regex.isSimpleMatchPattern(f.field)) {
+                List<Object> inObjects = valuesAt(flat, f.field);
+                if (!inObjects.isEmpty()) {
+                    fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
                 }
             }
             for (Map.Entry<String, Column> e : cols.entrySet()) {

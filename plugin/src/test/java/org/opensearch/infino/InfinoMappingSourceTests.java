@@ -151,4 +151,31 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         InfinoSearch.fillRequested(offDocValues, DOC, off, InfinoRangeFetch.Requested.NONE, note, List.of(), Map.of(), List.of());
         assertEquals(List.of("a"), offDocValues.field("note").getValues());
     }
+
+    /**
+     * A field under an array of objects carries the values each object holds
+     * there, asked for as a doc value or in fields, as stock indexed each
+     * object of the array under the field; a field none of them holds is left out.
+     */
+    public void testAFieldUnderAnArrayOfObjectsCarriesEveryObjectsValues() {
+        String doc = "{\"cert\":[{\"notAfter\":1418212800000,\"alt\":\"a\"},{\"notAfter\":1648944000000}]}";
+        List<FieldAndFormat> notAfter = List.of(new FieldAndFormat("cert.notAfter", null));
+
+        SearchHit docValues = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, notAfter, List.of(), Map.of(), List.of());
+        assertEquals(List.of(1418212800000L, 1648944000000L), docValues.field("cert.notAfter").getValues());
+
+        SearchHit fields = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), notAfter, Map.of(), List.of());
+        assertEquals(List.of(1418212800000L, 1648944000000L), fields.field("cert.notAfter").getValues());
+
+        // Held by one object only.
+        SearchHit alt = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(alt, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(new FieldAndFormat("cert.alt", null)), List.of(), Map.of(), List.of());
+        assertEquals(List.of("a"), alt.field("cert.alt").getValues());
+
+        SearchHit none = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(none, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(new FieldAndFormat("cert.issuer", null)), List.of(), Map.of(), List.of());
+        assertNull(none.field("cert.issuer"));
+    }
 }
