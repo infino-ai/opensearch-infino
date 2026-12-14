@@ -57,6 +57,7 @@ import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.filter.InternalFilters;
+import org.opensearch.search.aggregations.bucket.global.GlobalAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DateIntervalWrapper;
@@ -66,6 +67,7 @@ import org.opensearch.search.aggregations.bucket.histogram.HistogramAggregationB
 import org.opensearch.search.aggregations.bucket.histogram.InternalDateHistogram;
 import org.opensearch.search.aggregations.bucket.histogram.InternalHistogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
+import org.opensearch.search.aggregations.bucket.missing.MissingAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.missing.MissingOrder;
 import org.opensearch.search.aggregations.bucket.range.DateRangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.range.InternalDateRange;
@@ -292,6 +294,8 @@ public class InfinoAggregationProcessor {
     private Plan plan;
     /** The tables the aggregations read: the plan's, or each reached shard's (see {@link #evaluateOver}); set by {@link #evaluate}. */
     private List<String> tables = List.of();
+    /** What a global bucket reads: the index's rows the request may see, without its query. */
+    private String globalWhere = InfinoQueryTranslator.ALL;
     /**
      * Groups of a top terms level read ahead to count the request, by the
      * statement the level would run for them; a null value marks a level
@@ -525,6 +529,16 @@ public class InfinoAggregationProcessor {
      * count is needed.
      */
     Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
+        // A global bucket reads every row of each index, not the query's; the
+        // exact aggregation's union holds only the query's rows, so the two
+        // cannot share it.
+        for (AggregationBuilder b : builders) {
+            if (b instanceof GlobalAggregationBuilder) {
+                throw new Unsupported(
+                    "aggregation [" + b.getName() + "] of type [global] with an exact aggregation over several indices is not served"
+                );
+            }
+        }
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
@@ -798,6 +812,20 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * The rows a global aggregation reads of {@code plan}'s index: the document
+     * rule and filtering alias without the request's query, which a global
+     * bucket ignores.
+     */
+    private static String visibleRows(Plan plan) {
+        InfinoAccess access = plan.access();
+        if (access == null || !access.restrictsDocuments()) {
+            return InfinoQueryTranslator.ALL;
+        }
+        String rule = access.documentsWhere(InfinoNative.columns(plan.table()), plan.table(), plan.nowMillis());
+        return rule == null ? InfinoQueryTranslator.ALL : rule;
+    }
+
+    /**
      * The aggregations over {@code from WHERE where}. When the count is
      * needed it comes from a top terms level's own groups if the relation is
      * the plan's own query ({@code own}, null when it is not; see
@@ -820,6 +848,7 @@ public class InfinoAggregationProcessor {
         this.plan = plan;
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
+        this.globalWhere = visibleRows(plan);
         List<Spec> specs = new ArrayList<>();
         int position = 0;
         for (AggregationBuilder b : builders) {
@@ -1425,6 +1454,12 @@ public class InfinoAggregationProcessor {
             }
             if (b instanceof CompositeAggregationBuilder c) {
                 return Composite.of(c, cols, table, leaves, child, now);
+            }
+            if (b instanceof MissingAggregationBuilder m) {
+                return Explicit.missing(m, sourceOf(m, cols, table, now).noValue(), leaves, child);
+            }
+            if (b instanceof GlobalAggregationBuilder g) {
+                return Explicit.global(g, leaves, child);
             }
             throw new Unsupported("aggregation [" + b.getName() + "] of type [" + b.getType() + "] is not served");
         }
@@ -3783,10 +3818,14 @@ public class InfinoAggregationProcessor {
         FILTER,
         FILTERS,
         RANGE,
-        DATE_RANGE
+        DATE_RANGE,
+        /** The documents with no value of its field. */
+        MISSING,
+        /** Every document of the index, whatever the query. */
+        GLOBAL
     }
 
-    /** An explicit bucket level: filter, filters, range or date_range, each bucket its own predicate. */
+    /** An explicit bucket level: filter, filters, range, date_range, missing or global, each bucket its own predicate. */
     static final class Explicit extends BucketSpec {
         final ExplicitKind kind;
         final List<ExplicitBucket> buckets;
@@ -3806,6 +3845,18 @@ public class InfinoAggregationProcessor {
             String p = filterPredicate(f, predicates);
             List<ExplicitBucket> buckets = List.of(new ExplicitBucket(f.getName(), p, Double.NaN, Double.NaN));
             return new Explicit(f, leaves, child, ExplicitKind.FILTER, buckets, false, DocValueFormat.RAW);
+        }
+
+        /** A {@code missing} aggregation: the one bucket of the documents with no value of its field. */
+        static Explicit missing(MissingAggregationBuilder m, String noValue, Leaves leaves, BucketSpec child) {
+            List<ExplicitBucket> buckets = List.of(new ExplicitBucket(m.getName(), noValue, Double.NaN, Double.NaN));
+            return new Explicit(m, leaves, child, ExplicitKind.MISSING, buckets, false, DocValueFormat.RAW);
+        }
+
+        /** A {@code global} aggregation: the one bucket of every document, whatever the query keeps. */
+        static Explicit global(GlobalAggregationBuilder g, Leaves leaves, BucketSpec child) {
+            List<ExplicitBucket> buckets = List.of(new ExplicitBucket(g.getName(), InfinoQueryTranslator.ALL, Double.NaN, Double.NaN));
+            return new Explicit(g, leaves, child, ExplicitKind.GLOBAL, buckets, false, DocValueFormat.RAW);
         }
 
         static Explicit filters(FiltersAggregationBuilder f, Function<QueryBuilder, String> predicates, Leaves leaves, BucketSpec child) {
@@ -3935,6 +3986,12 @@ public class InfinoAggregationProcessor {
             switch (kind) {
                 case FILTER -> {
                     return InfinoAggregationWire.filter(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
+                }
+                case MISSING -> {
+                    return InfinoAggregationWire.missing(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
+                }
+                case GLOBAL -> {
+                    return InfinoAggregationWire.global(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
                 }
                 case FILTERS -> {
                     List<InternalFilters.InternalBucket> out = new ArrayList<>();
@@ -4638,11 +4695,12 @@ public class InfinoAggregationProcessor {
         if (countsOnly(e)) {
             return buildExplicitCounts(e, explicitCounts(e, from, where, false));
         }
+        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
         List<Map<String, Object>> rows = new ArrayList<>();
         List<List<InternalAggregation>> topHits = new ArrayList<>();
         List<List<InternalAggregation>> nested = new ArrayList<>();
         for (ExplicitBucket b : e.buckets) {
-            String w = "(" + where + ") AND (" + b.predicate() + ")";
+            String w = "(" + base + ") AND (" + b.predicate() + ")";
             String select = "COUNT(*) AS doc_count" + (e.metrics.isEmpty() ? "" : ", " + metricColumns(e.metrics));
             Map<String, Object> row = oneRow("SELECT " + select + " FROM " + from + " WHERE " + w);
             readHistograms(e.metrics, List.of(row), List.of(), from, w, List.of());
@@ -4673,11 +4731,12 @@ public class InfinoAggregationProcessor {
     private Map<String, Object> explicitCounts(Explicit e, String from, String where, boolean withTotal) {
         if (table != null && from.equals(InfinoQueryTranslator.quoteIdent(table))) {
             List<String> predicates = new ArrayList<>();
+            String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
             if (withTotal) {
                 predicates.add(where);
             }
             for (ExplicitBucket b : e.buckets) {
-                predicates.add("(" + where + ") AND (" + b.predicate() + ")");
+                predicates.add("(" + base + ") AND (" + b.predicate() + ")");
             }
             long[] counted = InfinoNative.countWhere(table, predicates);
             Map<String, Object> row = new HashMap<>();
@@ -4692,12 +4751,13 @@ public class InfinoAggregationProcessor {
         }
         List<String> counts = new ArrayList<>();
         if (withTotal) {
-            counts.add("COUNT(*) AS " + TOTAL_ALIAS);
+            counts.add(e.kind == ExplicitKind.GLOBAL ? "COUNT(*) FILTER (WHERE " + where + ") AS " + TOTAL_ALIAS : "COUNT(*) AS " + TOTAL_ALIAS);
         }
         for (int i = 0; i < e.buckets.size(); i++) {
             counts.add("COUNT(*) FILTER (WHERE " + e.buckets.get(i).predicate() + ") AS " + bucketCount(i));
         }
-        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + where);
+        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
+        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + base);
     }
 
     /** The response of {@link #countsOnly} buckets from their {@link #explicitCounts} row. */
