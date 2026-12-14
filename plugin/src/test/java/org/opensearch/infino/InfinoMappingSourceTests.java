@@ -212,4 +212,29 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         assertEquals(List.of(1.5, 9007199254740992L, 9007199254740993L), h.field("big").getValues());
         assertEquals(List.of("443", 80), h.field("port").getValues());
     }
+
+     * docvalue_fields hands an ip field's addresses out as its doc values
+     * hold them: in the one spelling stock prints, sorted by their bytes and
+     * each once, with a value the field ignored as malformed left out. The
+     * fields option keeps the source's spellings and order.
+     */
+    public void testDocValueFieldsReadIpAddressesAsTheyWereIndexed() {
+        String doc = "{\"addr\":[\"10.0.0.10\",\"::ffff:10.0.0.2\",\"not-an-ip\",\"10.0.0.2\",\"2001:DB8::1\"]}";
+        Map<String, InfinoNative.Column> cols = Map.of(
+            "addr",
+            InfinoNative.Column.list("addr", "str").typed(new InfinoNative.FieldType(InfinoNative.FieldType.IP, 0))
+        );
+        List<FieldAndFormat> addr = List.of(new FieldAndFormat("addr", null));
+
+        SearchHit docValues = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, addr, List.of(), cols, List.of());
+        assertEquals(List.of("10.0.0.2", "10.0.0.10", "2001:db8::1"), docValues.field("addr").getValues());
+
+        SearchHit fields = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), addr, cols, List.of());
+        assertEquals(
+            List.of("10.0.0.10", "::ffff:10.0.0.2", "not-an-ip", "10.0.0.2", "2001:DB8::1"),
+            fields.field("addr").getValues()
+        );
+    }
 }
