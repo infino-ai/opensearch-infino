@@ -10628,9 +10628,13 @@ mod tests {
     /// once; only their commits take the writer, one at a time. While the
     /// writer is held, two appends both stage their superfiles; once it is
     /// free, both commit, under rising numbers (out of order, the later
-    /// number would land first and the earlier be skipped as its retry). A
-    /// node another took the table over from has its staged append refused
-    /// as fenced, and none of its rows land.
+    /// number would land first and the earlier be skipped as its retry).
+    /// While they wait, the table holds neither number: a number is taken
+    /// only as its commit begins. A retry of each under its number, as the
+    /// commit's own retry sends it after an answer it lost, is skipped:
+    /// neither written again nor refused. A node another took the table
+    /// over from has its staged append refused as fenced, and none of its
+    /// rows land.
     #[test]
     fn appends_stage_together_and_commit_in_turn() {
         /// The epochs of the first writer and of the node that takes over from it.
@@ -10691,6 +10695,12 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            let table = conn.table("logs").expect("the table opens");
+            assert_eq!(
+                latest_of(&table, scope, EPOCH).unwrap(),
+                Some(first),
+                "only the barrier while the staged appends wait for the writer"
+            );
             drop(held);
             assert_eq!(one.join().unwrap()["ok"], 1);
             assert_eq!(two.join().unwrap()["ok"], 1);
@@ -10701,11 +10711,17 @@ mod tests {
             Some(first + 2),
             "the two appends committed the two numbers after the barrier"
         );
+        for n in [first + 1, first + 2] {
+            let row = json!({ "osid": "x", "level": "again" });
+            table
+                .append_rows(slice::from_ref(&row), fence_token(scope, n))
+                .unwrap_or_else(|e| panic!("the retry under {n} is skipped: {e}"));
+        }
         assert_eq!(
-            sql(a, r#"SELECT osid FROM "logs" ORDER BY osid"#),
-            json!([{"osid": "x"}, {"osid": "y"}])
+            sql(a, r#"SELECT osid, level FROM "logs" ORDER BY osid"#),
+            json!([{"osid": "x", "level": "one"}, {"osid": "y", "level": "two"}]),
+            "the retries wrote nothing"
         );
-
         assert!(take_over(b, scope, NEXT_EPOCH)["seq"].is_u64());
         let late = append_through(a, &[("z", r#"{"level":"late"}"#)], &[]);
         assert_eq!(late[FENCED], true, "{late}");
