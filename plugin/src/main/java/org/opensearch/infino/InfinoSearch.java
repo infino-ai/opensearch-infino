@@ -3688,7 +3688,8 @@ public final class InfinoSearch {
         // indices, a few of which hold its rows, otherwise runs every
         // aggregation's statement over every index: Arkime's session views
         // read 97 indices, 1 to 3 of which hold the rows of a capture file.
-        boolean skipsEmpty = indices.size() > 1 && after == null && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
+        // A scroll's first page skips them too: each index still reads its own page of hits.
+        boolean skipsEmpty = indices.size() > 1 && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
