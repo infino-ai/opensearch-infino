@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.IndexShardRoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.service.ClusterService;
@@ -148,7 +149,8 @@ final class InfinoViewRefresh {
             return List.of();
         }
         ClusterState state = clusters.state();
-        IndexShardRoutingTable copies = state.routingTable().shardRoutingTableOrNull(shard);
+        IndexRoutingTable index = state.routingTable().index(shard.getIndex());
+        IndexShardRoutingTable copies = index == null ? null : index.shard(shard.id());
         if (copies == null) {
             return List.of();
         }
