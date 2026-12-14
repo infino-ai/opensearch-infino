@@ -3757,8 +3757,10 @@ public final class InfinoSearch {
         // stands for one shard here, as the response counts them.
         List<Index> indices = new ArrayList<>(named.size());
         List<ShardSearchFailure> failures = new ArrayList<>();
+        boolean aggregates = source.aggregations() != null && source.aggregations().count() > 0;
         for (Index index : named) {
-            String why = InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index)));
+            // Only an aggregation reads the mapping here: a search with none parses no mapping for it.
+            String why = aggregates ? InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index))) : null;
             if (why == null) {
                 indices.add(index);
             } else {
