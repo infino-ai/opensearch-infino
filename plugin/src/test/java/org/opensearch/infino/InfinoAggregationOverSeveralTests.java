@@ -7,8 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -100,23 +98,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         LIST_FLOAT
     );
 
-    /** The statements {@link InfinoNative#sql} logs while it is attached. */
-    private static final class Statements extends AbstractAppender {
-        final List<String> sql = new ArrayList<>();
-
-        Statements() {
-            super("infino-statements", null, null, false, null);
-            start();
-        }
-
-        @Override
-        public void append(LogEvent event) {
-            String message = event.getMessage().getFormattedMessage();
-            if (message.startsWith("[infino] sql: ")) {
-                sql.add(message);
-            }
-        }
-    }
     /** Rows of {@link #WITH}: user u(i mod USERS), latency i. */
     private static final int ROWS = 100;
     private static final int USERS = 10;
@@ -287,7 +268,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         SearchSourceBuilder source = new SearchSourceBuilder().size(0)
             .query(QueryBuilders.termQuery("uid", "u5"))
             .aggregation(AggregationBuilders.terms("t").field("uid"));
-        Statements statements = new Statements();
+        InfinoSqlStatements statements = new InfinoSqlStatements();
         Logger logger = LogManager.getLogger(InfinoNative.class);
         Level was = logger.getLevel();
         Loggers.addAppender(logger, statements);
@@ -331,7 +312,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         SearchSourceBuilder source = new SearchSourceBuilder().size(0)
             .query(QueryBuilders.termQuery("uid", "u0"))
             .aggregation(AggregationBuilders.terms("t").field("uid").subAggregation(AggregationBuilders.avg("a").field("n")));
-        Statements statements = new Statements();
+        InfinoSqlStatements statements = new InfinoSqlStatements();
         Logger logger = LogManager.getLogger(InfinoNative.class);
         Level was = logger.getLevel();
         Loggers.addAppender(logger, statements);

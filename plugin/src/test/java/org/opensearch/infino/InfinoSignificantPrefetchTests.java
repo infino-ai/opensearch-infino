@@ -7,8 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -51,24 +49,6 @@ import java.util.function.ToDoubleFunction;
  * logs tell the two apart.
  */
 public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
-
-    /** The statements {@link InfinoNative#sql} logs while it is attached. */
-    private static final class Statements extends AbstractAppender {
-        final List<String> sql = new ArrayList<>();
-
-        Statements() {
-            super("infino-statements", null, null, false, null);
-            start();
-        }
-
-        @Override
-        public void append(LogEvent event) {
-            String message = event.getMessage().getFormattedMessage();
-            if (message.startsWith("[infino] sql: ")) {
-                sql.add(message);
-            }
-        }
-    }
 
     private static final String TABLE = "significant_prefetch";
     /** The tags under each first-level bucket in the wide nesting test: 600 pairs over two buckets. */
@@ -129,7 +109,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
 
     private static Run run(AggregationBuilder agg, SearchSourceBuilder source) {
         source.size(0).aggregation(agg);
-        Statements statements = new Statements();
+        InfinoSqlStatements statements = new InfinoSqlStatements();
         Logger logger = LogManager.getLogger(InfinoNative.class);
         Level was = logger.getLevel();
         Loggers.addAppender(logger, statements);

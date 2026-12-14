@@ -7,8 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.logging.log4j.core.LogEvent;
-import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.core.index.Index;
@@ -28,24 +26,6 @@ import java.util.function.Function;
 public class InfinoSearchTotalsTests extends OpenSearchTestCase {
 
     private static final int CAP = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO;
-
-    /** The statements {@link InfinoNative#sql} logs while it is attached. */
-    private static final class Statements extends AbstractAppender {
-        final List<String> sql = new ArrayList<>();
-
-        Statements() {
-            super("infino-statements", null, null, false, null);
-            start();
-        }
-
-        @Override
-        public void append(LogEvent event) {
-            String message = event.getMessage().getFormattedMessage();
-            if (message.startsWith("[infino] sql: ")) {
-                sql.add(message);
-            }
-        }
-    }
 
     public void testASearchThatNamesNoLimitCountsUpToTheDefaultCap() {
         SearchSourceBuilder source = new SearchSourceBuilder();
@@ -145,7 +125,7 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
                 .fetchSource(false);
             InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
             assertFalse(InfinoSearch.scoredPage(plan));
-            Statements statements = new Statements();
+            InfinoSqlStatements statements = new InfinoSqlStatements();
             Logger logger = LogManager.getLogger(InfinoNative.class);
             Level was = logger.getLevel();
             Loggers.addAppender(logger, statements);
@@ -184,7 +164,7 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
                 .fetchSource(false);
             InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
             assertFalse(InfinoSearch.scoredPage(plan));
-            Statements statements = new Statements();
+            InfinoSqlStatements statements = new InfinoSqlStatements();
             Logger logger = LogManager.getLogger(InfinoNative.class);
             Level was = logger.getLevel();
             Loggers.addAppender(logger, statements);
