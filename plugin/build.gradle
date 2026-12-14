@@ -188,6 +188,13 @@ def multiNodeData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-c
 def unsharedTask = 'unsharedStorageTest'
 def storageTests = 'org.opensearch.infino.InfinoUnsharedStorageIT'
 def unsharedData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-unshared"
+// A bulk with an ingest pipeline sent to a node without the ingest role goes
+// on to a node with it, as on stock. That test runs in a task of its own, on
+// a two-node cluster whose second node leaves out the ingest role, over one
+// catalog both nodes share.
+def nonIngestTask = 'nonIngestNodeTest'
+def nonIngestTests = 'org.opensearch.infino.InfinoNonIngestNodeIT'
+def nonIngestData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-non-ingest"
 // The plugin's suites run on clusters whose nodes create shard-mode indices
 // (see testClusters.all below). One suite checks what a new index gets on a
 // node that leaves infino.index.mode unset; it runs in a task of its own, on
@@ -378,6 +385,16 @@ testClusters.matching { it.name == multiNodeTask }.all {
     systemProperty 'infino.data', System.getProperty('infino.data', multiNodeData)
 }
 
+testClusters.maybeCreate(nonIngestTask)
+testClusters.matching { it.name == nonIngestTask }.all {
+    numberOfNodes = 2
+    plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
+    systemProperty 'infino.uri', System.getProperty('infino.uri', "file://${nonIngestData}")
+    systemProperty 'infino.data', System.getProperty('infino.data', nonIngestData)
+    // Both nodes stay eligible as cluster manager, so the two-node cluster forms.
+    nodes.last().setting 'node.roles', '[cluster_manager, data]'
+}
+
 testClusters.maybeCreate(nodeModeTask)
 testClusters.matching { it.name == nodeModeTask }.all {
     plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
@@ -451,6 +468,7 @@ tasks.named('yamlRestTest').configure {
         excludeTestsMatching replicaTests
         excludeTestsMatching multiNodeTests
         excludeTestsMatching storageTests
+        excludeTestsMatching nonIngestTests
     }
     def catalog = System.getProperty('infino.uri', defaultUri)
     def fixture = System.getProperty('infino.fixture', defaultFixture)
@@ -537,6 +555,19 @@ def multiNodeTest = tasks.register(multiNodeTask, RestIntegTestTask) {
     }
 }
 
+def nonIngestNodeTest = tasks.register(nonIngestTask, RestIntegTestTask) {
+    description = 'Runs the bulk test on a two-node cluster whose second node has no ingest role.'
+    group = 'verification'
+    testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
+    classpath = sourceSets.yamlRestTest.runtimeClasspath
+    filter {
+        includeTestsMatching nonIngestTests
+    }
+    doFirst {
+        delete nonIngestData
+    }
+}
+
 def unsharedStorageTest = tasks.register(unsharedTask, RestIntegTestTask) {
     description = 'Runs the storage test on a two-node cluster whose nodes each keep their own catalog.'
     group = 'verification'
@@ -555,6 +586,7 @@ tasks.named('check').configure {
     dependsOn engineReplicaTest
     dependsOn engineReplicaStaleReadTest
     dependsOn multiNodeTest
+    dependsOn nonIngestNodeTest
     dependsOn unsharedStorageTest
     dependsOn nodeModeYamlRestTest
 }

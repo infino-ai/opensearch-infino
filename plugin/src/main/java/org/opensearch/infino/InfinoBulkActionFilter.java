@@ -785,6 +785,13 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             createAndServe(bulk, clusters, new BulkItemResponse[bulk.requests().size()], writes, tables, listener, stock);
             return;
         }
+        // A node without the ingest role cannot run the pipelines. The stock bulk sends the
+        // whole bulk on to an ingest node before it creates any index, and this filter runs
+        // again there and judges the bulk by that node's view of the cluster.
+        if (!clusters.localNode().isIngestNode()) {
+            stock.run();
+            return;
+        }
         // A bulk bound for no table goes on as it came, its pipelines run by the stock bulk. Not while
         // the cluster holds an attached index: a pipeline may send a document to it from an index
         // served by its shards, and the stock bulk would write it to that index's own shard. The
