@@ -598,6 +598,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         return List.of(
             new InfinoBulkActionFilter(InfinoServices::clusterService, TABLES, InfinoServices::writer),
             new InfinoUpdateActionFilter(InfinoServices::clusterService, TABLES, InfinoServices::writer),
+            new InfinoRefreshActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, InfinoServices::writer),
             new InfinoSearchActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, InfinoServices::scriptService),
             new InfinoScrollActionFilter(InfinoServices::clusterService, InfinoServices::scriptService),
             new InfinoGetActionFilter(InfinoServices::clusterService, InfinoServices::indexNameExpressionResolver, TABLES),
