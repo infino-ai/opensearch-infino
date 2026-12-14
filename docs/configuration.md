@@ -33,7 +33,7 @@ A table backs one live index. If two indices name the same table (explicitly, or
 
 | Setting | Default | |
 |---|---|---|
-| `infino.index.default_enabled` | `true` | Whether new indices are Infino-backed unless their settings say otherwise. |
+| `infino.index.default_enabled` | `true` | Whether new indices are Infino-backed unless their settings say otherwise. Set it the same on every node: the cluster manager's value decides a new index, while the node a bulk arrives at uses its own to choose the path of the bulk that creates it, and a bulk sent down the shard path to a new proxy-mode index lands where no search finds it. |
 | `infino.index.mode` | `proxy` | The mode a new Infino-backed index is created in when its settings and templates name none: `proxy` or `shard`. `shard` needs `infino.shard_mode.enabled` on. Set it the same on every node. A cluster upgraded from a release that created shard-mode indices sets it to `shard` to keep creating them (see [Upgrading a cluster that holds shard-mode indices](../README.md#upgrading-a-cluster-that-holds-shard-mode-indices)). An existing index keeps its mode. |
 | `infino.shard_mode.enabled` | `true` (`false` when neural search is installed) | Whether this node serves shard-mode indices. Off: it serves proxy mode only. Its former name, `infino.default_mode.enabled`, is still read when it is unset. |
 | `infino.platform.url` | none | The hosted service the tables live on. |

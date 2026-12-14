@@ -197,6 +197,8 @@ infino.index.mode: shard
 
 Without it, new indices come up in proxy mode beside the old shard-mode ones under the same pattern, alias or data stream, and a search over both is refused. Existing indices keep their mode either way. Don't add the line to a node still on an earlier release: that release does not know the setting, and the node does not start.
 
+Without the line, also send the bulks that create new indices to nodes already on this release until every node is upgraded. A node on an earlier release sends a bulk with an ingest pipeline to a missing index down the shard path, the upgraded cluster manager creates the index in proxy mode, and its documents land where no search finds them. Set `infino.index.default_enabled` the same on every node for the same reason.
+
 ## Hosted account and stateless nodes
 
 With an Infino account, the tables live on the hosted service. It runs the engine, compacts the tables, and serves Infino's own SQL and search APIs over the same data. The account stores the tables in an Infino bucket or in your own bucket, with customer-managed encryption keys (CMEK) supported. The node holds no table data.

@@ -90,12 +90,18 @@ YML
   (cd "$home" && nohup bin/opensearch -d -p "$NODES/$name/pid" > "$NODES/$name/start.log" 2>&1)
 }
 
+# Every name is checked before any node starts, so a typo starts nothing.
+for n in $ONLY; do
+  case $n in
+    shard|stock|proxy) ;;
+    *) echo "ONLY names an unknown node: $n (stock, shard or proxy)" >&2; exit 1 ;;
+  esac
+done
 for n in $ONLY; do
   case $n in
     shard)   node shard "$BASE_PORT" $((BASE_PORT + 100)) ;;
     stock)   node stock $((BASE_PORT + 1)) $((BASE_PORT + 101)) ;;
     proxy)   node proxy $((BASE_PORT + 2)) $((BASE_PORT + 102)) ;;
-    *)       echo "ONLY names an unknown node: $n (stock, shard or proxy)" >&2; exit 1 ;;
   esac
 done
 for n in $ONLY; do
