@@ -26,6 +26,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -40,6 +41,7 @@ import com.sun.jna.Pointer;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -85,7 +87,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
     }
 
     /** A refresh of an index this node writes waits for that table's writes, then goes on to the shards. */
-    public void testAnIndexWrittenHereWaitsForItsWrites() {
+    public void testAnIndexWrittenHereWaitsForItsWrites() throws Exception {
         IndexMetadata md = proxyIndex(INDEX);
         state(md, true, false);
         pendingWrite(md);
@@ -97,10 +99,15 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         assertEquals(0, proceeded.get());
         assertNull(failure.get());
         runAppends();
-        assertEquals(1, proceeded.get());
+        // This node's view of the table moves first, off the caller's thread.
+        assertBusy(() -> assertEquals(1, proceeded.get()));
     }
 
-    /** An index another node writes is refreshed there, marked forwarded, and goes on once that node answers. */
+    /**
+     * An index another node writes is refreshed there, marked forwarded, and
+     * goes on once that node answers, and once every other node has moved
+     * its view of the table to the latest commit.
+     */
     public void testAnIndexWrittenElsewhereIsRefreshedOnItsWriterNode() throws Exception {
         IndexMetadata md = proxyIndex(INDEX);
         DiscoveryNode remote = state(md, false, true);
@@ -117,6 +124,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
             handler.set(invocation.getArgument(3));
             return null;
         }).when(transport).sendRequest(any(), any(), any(), any());
+        List<String> asked = answerViewRefreshes(transport);
         AtomicInteger proceeded = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 
@@ -128,8 +136,10 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         assertEquals(0, proceeded.get());
         handler.get().handleResponse(null);
         assertEquals("the writer's answer alone leaves this node's own write", 0, proceeded.get());
+        assertTrue("no view moves before the writes are in", asked.isEmpty());
         runAppends();
-        assertEquals(1, proceeded.get());
+        assertBusy(() -> assertEquals(1, proceeded.get()));
+        assertEquals("every other node moves its view of the table", List.of(remote.getId()), asked);
         assertNull(failure.get());
     }
 
@@ -168,7 +178,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         handler.get().handleResponse(null);
         assertEquals("the writer's answer alone leaves this node's own write", 0, proceeded.get());
         runAppends();
-        assertEquals(1, proceeded.get());
+        assertEquals("the node the refresh came to moves the views, not this one", 1, proceeded.get());
     }
 
     /** A refresh forwarded again to the node that writes its index waits for its writes and goes no further. */
@@ -210,7 +220,7 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
     }
 
     /** A refresh whose index went away while it waited fails rather than leave its caller waiting. */
-    public void testAProceedFailureFailsTheRefresh() {
+    public void testAProceedFailureFailsTheRefresh() throws Exception {
         IndexMetadata md = proxyIndex(INDEX);
         state(md, true, false);
         pendingWrite(md);
@@ -223,8 +233,8 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
         assertEquals(0, proceeded.get());
         assertNull(failure.get());
         runAppends();
+        assertBusy(() -> assertSame(gone, failure.get()));
         assertEquals(1, proceeded.get());
-        assertSame(gone, failure.get());
     }
 
     /** A refresh sent on to the node writing its index fails when that node cannot be reached. */
@@ -275,6 +285,24 @@ public class InfinoRefreshActionFilterTests extends OpenSearchTestCase {
             chainListener.onResponse(null);
         };
         filter.apply(null, RefreshAction.NAME, request, listener, chain);
+    }
+
+    /**
+     * Have {@code transport} answer each request to move a node's view of a
+     * table ({@link InfinoViewRefresh#ACTION}) at once: the ids of the nodes
+     * asked, in order.
+     */
+    private static List<String> answerViewRefreshes(TransportService transport) {
+        List<String> asked = Collections.synchronizedList(new ArrayList<>());
+        doAnswer(invocation -> {
+            if (InfinoViewRefresh.ACTION.equals(invocation.getArgument(1))) {
+                asked.add(((DiscoveryNode) invocation.getArgument(0)).getId());
+                TransportResponseHandler<TransportResponse.Empty> handler = invocation.getArgument(4);
+                handler.handleResponse(TransportResponse.Empty.INSTANCE);
+            }
+            return null;
+        }).when(transport).sendRequest(any(), any(), any(), any(), any());
+        return asked;
     }
 
     /** A write accepted before the refresh: its append is held until the test runs it. */

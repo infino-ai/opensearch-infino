@@ -252,7 +252,6 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                 }
                 assertEquals(Long.valueOf(0), coveredByReader.get(searched));
                 // The next external refresh publishes the latest of them, with its own cover.
-                processed.set(99);
                 external.maybeRefreshBlocking();
                 assertEquals(Long.valueOf(20), external.published.get(version(external)));
             }
