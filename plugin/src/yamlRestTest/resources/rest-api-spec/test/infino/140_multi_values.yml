@@ -233,6 +233,7 @@
   - match: { aggregations.t.buckets.0.key: a }
   - match: { aggregations.t.buckets.1.key: b }
 
+---
 "Terms over a multi-valued field under a match query and a range filter, as on stock":
   - do:
       indices.create:
