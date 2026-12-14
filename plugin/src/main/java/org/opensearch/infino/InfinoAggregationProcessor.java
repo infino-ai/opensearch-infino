@@ -280,9 +280,8 @@ public class InfinoAggregationProcessor {
     private static final String FIGURES = "figures_";
     private static final String FIGURE_DOC = "figure_doc";
     private static final String FIGURE_VALUE = "figure_value";
-    /** The columns of {@link #readValues}: each value a document gives, and how many times it gives it. */
+    /** The column of {@link #readValues} holding one value a document gives, and the rows of those values. */
     private static final String VALUE = "value";
-    private static final String VALUE_WEIGHT = "value_weight";
     private static final String DOCUMENT_VALUES = "document_values";
 
     private final Index index;
@@ -4590,10 +4589,9 @@ public class InfinoAggregationProcessor {
      * them: one statement per metric over the documents of {@code from} that
      * {@code where} keeps, each once per bucket (keyed as {@code keyCols}
      * name, and per value of the keys over fields of {@code multi}, as
-     * {@link #groupStatement} keys them), joined to each document's distinct
-     * values with how often it gives each. A t-digest reads its percents
-     * (each value weighted by its count), least, greatest and count; an HDR
-     * histogram the count of values in each of its buckets
+     * {@link #groupStatement} keys them), joined to a row per value of each
+     * document. A t-digest reads its percents, least, greatest and count; an
+     * HDR histogram the count of values in each of its buckets
      * ({@link Metric#hdrBucket}).
      */
     private static void readValues(List<Metric> metrics, List<Map<String, Object>> rows, List<String> keyCols, String from, String where, List<Source> multi) {
@@ -4623,19 +4621,18 @@ public class InfinoAggregationProcessor {
             }
             Values v = m.source.values();
             String own = v.table() == null ? from : quoteIdent(v.table());
+            // A row per value, a value the document repeats on a row each time.
             String each = "SELECT " + String.join(", ", valueDocsAs) + ", unnest(" + v.each(m.source.expr()) + ") AS " + VALUE + " FROM " + own;
-            String values = "SELECT " + String.join(", ", valueDocs) + ", " + VALUE + ", COUNT(*) AS " + VALUE_WEIGHT + " FROM ("
-                + each + ") WHERE " + VALUE + " IS NOT NULL GROUP BY " + String.join(", ", valueDocs) + ", " + VALUE;
+            String values = "SELECT * FROM (" + each + ") WHERE " + VALUE + " IS NOT NULL";
             String joined = " FROM (" + documents + ") " + BUCKET_KEYS + " JOIN (" + values + ") " + DOCUMENT_VALUES + " ON "
                 + sameDocument(DOCUMENT_VALUES, valueDocs, BUCKET_KEYS, docs);
             // The value as a double, a date's as its epoch milliseconds, as stock records it.
             String raw = DOCUMENT_VALUES + "." + VALUE;
             String at = m.hdrValue(raw);
-            String weight = DOCUMENT_VALUES + "." + VALUE_WEIGHT;
             List<String> cols = new ArrayList<>(keys);
             if (m.hdr()) {
                 cols.add(m.hdrBucket(raw) + " AS k" + n);
-                cols.add("SUM(" + weight + ") AS doc_count");
+                cols.add("COUNT(*) AS doc_count");
                 String sql = "SELECT " + String.join(", ", cols) + joined + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1);
                 Map<String, DoubleHistogram> byKeys = new HashMap<>();
                 for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
@@ -4653,13 +4650,13 @@ public class InfinoAggregationProcessor {
             for (int i = 0; i < m.percents.length; i++) {
                 cols.add(
                     m.kind == MetricKind.PERCENTILES
-                        ? "approx_percentile_cont_with_weight(" + at + ", " + weight + ", " + (m.percents[i] / 100.0) + ") AS " + m.alias + "_p" + i
-                        : "SUM(CASE WHEN " + at + " < " + m.percents[i] + " THEN " + weight + " ELSE 0 END) AS " + m.alias + "_r" + i
+                        ? "approx_percentile_cont(" + at + ", " + (m.percents[i] / 100.0) + ") AS " + m.alias + "_p" + i
+                        : "SUM(CASE WHEN " + at + " < " + m.percents[i] + " THEN 1 ELSE 0 END) AS " + m.alias + "_r" + i
                 );
             }
             cols.add("MIN(" + at + ") AS " + m.alias + "_mn");
             cols.add("MAX(" + at + ") AS " + m.alias + "_mx");
-            cols.add("SUM(" + weight + ") AS " + m.alias + "_c");
+            cols.add("COUNT(*) AS " + m.alias + "_c");
             String sql = "SELECT " + String.join(", ", cols) + joined + (n == 0 ? "" : " GROUP BY " + positions);
             Map<String, Map<String, Object>> byKeys = new HashMap<>();
             for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
