@@ -398,6 +398,7 @@ public final class InfinoWriter {
      * never waits behind it.
      */
     private ReadSetting readSeq(Batch batch, String table, String index, String allocation) {
+        boolean heldForRead = false;
         for (int tries = 1;; tries++) {
             InfinoNative.InfinoException failure = null;
             synchronized (batch.seqLock) {
@@ -405,8 +406,13 @@ public final class InfinoWriter {
                 if (batch.nextSeq == UNREAD || newIndex || !Objects.equals(allocation, batch.reads.allocation())) {
                     // Held from here, so the read below and the batch's lookups go
                     // through one connection; and no realtime read takes this node
-                    // as caught up while the allocation changes.
-                    batch.readLatest();
+                    // as caught up while the allocation changes. Every try of one
+                    // read shares the hold and its setting: take them again only if
+                    // a commit or a close let the reads go between tries.
+                    if (!heldForRead || !batch.reads.latest()) {
+                        batch.readLatest();
+                        heldForRead = true;
+                    }
                     batch.deletedVersions.clear();
                     try {
                         batch.nextSeq = nextSeq(batch.nextSeq, InfinoNative.maxSeq(table) + 1, !newIndex);
