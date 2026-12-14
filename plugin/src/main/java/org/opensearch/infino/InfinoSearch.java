@@ -3368,7 +3368,7 @@ public final class InfinoSearch {
             return out;
         }
         List<CompletableFuture<T>> started = new ArrayList<>(indices.size());
-        RuntimeException first = null;
+        Throwable first = null;
         T own = null;
         try {
             for (Index index : indices.subList(1, indices.size())) {
@@ -3387,12 +3387,16 @@ public final class InfinoSearch {
             }
             try {
                 out.add(InfinoServices.await(future));
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | Error e) {
                 first = e;
             }
         }
         if (first != null) {
-            throw first;
+            // Only a RuntimeException or an Error is caught above.
+            if (first instanceof RuntimeException r) {
+                throw r;
+            }
+            throw (Error) first;
         }
         return out;
     }

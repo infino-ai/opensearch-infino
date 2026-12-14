@@ -81,6 +81,29 @@ public class InfinoEachIndexTests extends OpenSearchTestCase {
         assertEquals("every index was done before the failure was thrown", 3, done.get());
     }
 
+    /** An Error from a worker read is thrown as raised, after every index still running is done. */
+    public void testAnErrorFromAWorkerReadWaitsForTheRest() {
+        AtomicInteger done = new AtomicInteger();
+        withPool(pool -> {
+            AssertionError thrown = expectThrows(AssertionError.class, () -> InfinoSearch.eachIndex(INDICES, index -> {
+                if (index.getName().equals("c")) {
+                    sleepQuietly(100);
+                    done.incrementAndGet();
+                    return index.getName();
+                }
+                if (index.getName().equals("b")) {
+                    done.incrementAndGet();
+                    throw new AssertionError("b failed");
+                }
+                done.incrementAndGet();
+                return index.getName();
+            }));
+            assertEquals("b failed", thrown.getMessage());
+            assertEquals("every index was done before the failure was thrown", 3, done.get());
+            return null;
+        });
+    }
+
     /** With no thread pool bound, the indices are read in turn on the calling thread. */
     public void testInTurnWithoutAPool() {
         Thread caller = Thread.currentThread();
