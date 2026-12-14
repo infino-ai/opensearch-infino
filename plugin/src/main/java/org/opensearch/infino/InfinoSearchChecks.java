@@ -566,13 +566,18 @@ final class InfinoSearchChecks {
      * hit has no doc value under one.
      */
     static Set<String> nestedPaths(MappingMetadata mapping) {
-        if (mapping == null) {
-            return Set.of();
-        }
+        return mapping == null ? Set.of() : NESTED_PATHS.get(mapping);
+    }
+
+    /**
+     * Each mapping's nested paths, found once: a search over many indices
+     * otherwise walks every field of each one's mapping on every request.
+     */
+    private static final InfinoPerMapping<Set<String>> NESTED_PATHS = new InfinoPerMapping<>(mapping -> {
         Set<String> out = new LinkedHashSet<>();
         collectNested("", properties(mapping), out);
-        return out;
-    }
+        return Collections.unmodifiableSet(out);
+    });
 
     @SuppressWarnings("unchecked")
     private static void collectNested(String prefix, Map<String, Object> properties, Set<String> out) {

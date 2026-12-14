@@ -52,6 +52,7 @@ public class InfinoSearchChecksTests extends OpenSearchTestCase {
             )
         );
         assertEquals(Set.of("cert", "obj.inner"), InfinoSearchChecks.nestedPaths(m));
+        assertSame("found once per mapping", InfinoSearchChecks.nestedPaths(m), InfinoSearchChecks.nestedPaths(m));
         assertEquals(Set.of(), InfinoSearchChecks.nestedPaths(null));
         assertEquals(Set.of(), InfinoSearchChecks.nestedPaths(mapping(Map.of("tag", Map.of("type", "keyword")))));
     }
