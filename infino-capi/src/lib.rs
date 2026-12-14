@@ -818,6 +818,20 @@ impl Bridge {
     /// the schema is the same, so a wide table's map is not built again for
     /// every document checked before it is acknowledged.
     fn columns(&self, name: &str, schema: &Schema) -> Arc<Columns> {
+        self.columns_read(name, schema, || self.table_schema(name))
+    }
+
+    /// [`Bridge::columns`], reading the table's indexes with `read`. Columns
+    /// built when that read failed are not kept: they count every vector
+    /// column as indexed, so keeping them would refuse a document without a
+    /// vector a mapping added later until the schema changed. The next check
+    /// reads the indexes again instead.
+    fn columns_read<E>(
+        &self,
+        name: &str,
+        schema: &Schema,
+        read: impl FnOnce() -> Result<TableSchema, E>,
+    ) -> Arc<Columns> {
         let kept = self
             .columns
             .read()
@@ -826,7 +840,10 @@ impl Bridge {
         if let Some(columns) = kept.filter(|c| c.is_of(schema)) {
             return columns;
         }
-        let columns = Arc::new(Columns::indexed(schema, || self.table_schema(name)));
+        let columns = Arc::new(Columns::indexed(schema, read));
+        if columns.read_failed {
+            return columns;
+        }
         if let Ok(mut all) = self.columns.write() {
             all.insert(name.to_string(), Arc::clone(&columns));
         }
@@ -2972,6 +2989,9 @@ struct Columns {
     /// The columns the engine indexes as vectors ([`Columns::indexed`]),
     /// which it holds no row without ([`missing_vector`]).
     vectors: Vec<String>,
+    /// Whether reading the table's indexes failed, so `vectors` counts every
+    /// vector column ([`Bridge::columns_read`]).
+    read_failed: bool,
 }
 
 impl Columns {
@@ -2987,6 +3007,7 @@ impl Columns {
             at,
             under: OnceLock::new(),
             vectors: Vec::new(),
+            read_failed: false,
         }
     }
 
@@ -3010,12 +3031,15 @@ impl Columns {
                 .filter(|c| matches!(c.index, Some(ColumnIndex::Vector { .. })))
                 .map(|c| c.name.clone())
                 .collect(),
-            Err(_) => schema
-                .fields()
-                .iter()
-                .filter(|f| is_vector(f.data_type()))
-                .map(|f| f.name().clone())
-                .collect(),
+            Err(_) => {
+                columns.read_failed = true;
+                schema
+                    .fields()
+                    .iter()
+                    .filter(|f| is_vector(f.data_type()))
+                    .map(|f| f.name().clone())
+                    .collect()
+            }
         };
         columns
     }
@@ -18681,6 +18705,40 @@ mod tests {
         let after = bridge.columns("logs", &schema());
         assert!(!Arc::ptr_eq(&first, &after));
         assert!(after.has("o.p") && after.holds_under("o") && !after.holds_under("o.p"));
+        close(h);
+    }
+
+    /// The dimension of the vector column in
+    /// [`columns_from_a_failed_index_read_are_not_kept`], the engine's least.
+    const FAILED_READ_DIMENSION: i32 = 16;
+
+    /// Columns built when the table's indexes could not be read count every
+    /// vector column as indexed, and are not kept: the next check reads the
+    /// indexes again, and keeps what that read gives.
+    #[test]
+    fn columns_from_a_failed_index_read_are_not_kept() {
+        let h = open_storage();
+        let bridge = bridge_ref(h).unwrap();
+        let schema = Schema::new(vec![Field::new(
+            "emb",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                FAILED_READ_DIMENSION,
+            ),
+            true,
+        )]);
+        let failed = || Err::<TableSchema, &str>("read failed");
+        let first = bridge.columns_read("logs", &schema, failed);
+        assert_eq!(first.vectors, vec!["emb".to_string()]);
+        let again = bridge.columns_read("logs", &schema, failed);
+        assert!(!Arc::ptr_eq(&first, &again));
+        let unindexed = || Ok::<_, &str>(typed_doc(false));
+        let read = bridge.columns_read("logs", &schema, unindexed);
+        assert!(read.vectors.is_empty());
+        assert!(Arc::ptr_eq(
+            &read,
+            &bridge.columns_read("logs", &schema, failed)
+        ));
         close(h);
     }
 }
