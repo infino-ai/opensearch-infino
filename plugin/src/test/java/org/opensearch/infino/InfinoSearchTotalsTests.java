@@ -108,9 +108,6 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
     public void testAPageThatCountsNoExactTotalReadsItsHitsAlone() {
         assertFalse(InfinoSearch.countsFirst(new SearchSourceBuilder().trackTotalHits(false), true, true));
         assertFalse(InfinoSearch.countsFirst(new SearchSourceBuilder(), false, true));
-        // One of several indices a search reads counts first, so one holding no matching row reads no page.
-        assertTrue(InfinoSearch.countsFirst(new SearchSourceBuilder(), true, true));
-        assertFalse(InfinoSearch.countsFirst(new SearchSourceBuilder().trackTotalHits(false), true, true));
         assertFalse(InfinoSearch.countsFirst(new SearchSourceBuilder(), true, false));
         List<String> calls = new ArrayList<>();
         CountedRows read = InfinoSearch.countedRows(false, () -> {

@@ -1,0 +1,472 @@
+# An index none of whose rows the query keeps adds nothing to the
+# aggregations that answer nothing over it, and an index whose rows all miss
+# the query is still read for the aggregations that see past it. Each request
+# runs on Lucene twins, proxy-mode indices and default-mode indices.
+setup:
+  - do:
+      indices.create:
+        index: eia_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: eia_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: eia_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: eia_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: eia_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: eia_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              kind: { type: keyword }
+              tag: { type: keyword }
+              ts: { type: date }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_a_luc
+        body:
+          - index: { _id: "1" }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - index: { _id: "2" }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - index: { _id: "3" }
+          - { kind: keep, ts: 1704153600000, n: 30 }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_b_luc
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - index: { _id: "2" }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - index: { _id: "3" }
+          - { kind: other, ts: 1704412800000, n: 300 }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_a_prx
+        body:
+          - index: { _id: "1" }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - index: { _id: "2" }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - index: { _id: "3" }
+          - { kind: keep, ts: 1704153600000, n: 30 }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_b_prx
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - index: { _id: "2" }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - index: { _id: "3" }
+          - { kind: other, ts: 1704412800000, n: 300 }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_a_def
+        body:
+          - index: { _id: "1" }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - index: { _id: "2" }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - index: { _id: "3" }
+          - { kind: keep, ts: 1704153600000, n: 30 }
+  - do:
+      bulk:
+        refresh: true
+        index: eia_b_def
+        body:
+          - index: { _id: "1" }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - index: { _id: "2" }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - index: { _id: "3" }
+          - { kind: other, ts: 1704412800000, n: 300 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: eia_a_luc,eia_b_luc,eia_a_prx,eia_b_prx,eia_a_def,eia_b_def
+        ignore_unavailable: true
+
+---
+"An index with no kept row adds nothing, and an all-empty request answers as stock":
+  - do:
+      search:
+        index: eia_a_luc,eia_b_luc
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - set: { aggregations: stock, hits.total.value: total }
+  - match: { hits.total.value: 3 }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0: { key: none, doc_count: 1 } }
+  - match: { aggregations.t.buckets.1: { key: x, doc_count: 1 } }
+  - match: { aggregations.t.buckets.2: { key: y, doc_count: 1 } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.r.buckets.low.doc_count: 1 }
+  - match: { aggregations.r.buckets.mid.doc_count: 2 }
+  - match: { aggregations.r.buckets.high.doc_count: 0 }
+  - match: { aggregations.f.buckets.a.doc_count: 1 }
+  - match: { aggregations.f.buckets.b.doc_count: 1 }
+  - match: { aggregations.f.buckets.other.doc_count: 1 }
+  - match: { aggregations.m.doc_count: 1 }
+  - match: { aggregations.c.value: 2 }
+  - match: { aggregations.avg_n.value: 20.0 }
+  - match: { aggregations.min_n.value: 10.0 }
+  - match: { aggregations.max_n.value: 30.0 }
+  - match: { aggregations.vc_n.value: 3 }
+  - do:
+      search:
+        index: eia_a_prx,eia_b_prx
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - match: { aggregations: $stock, hits.total.value: $total }
+  - do:
+      search:
+        index: eia_a_def,eia_b_def
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - match: { aggregations: $stock, hits.total.value: $total }
+
+  # No index holds a row the query keeps: the empty answer still has its
+  # buckets, metrics and key formats.
+  - do:
+      search:
+        index: eia_a_luc,eia_b_luc
+        body:
+          size: 0
+          query: { term: { kind: absent } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - set: { aggregations: empty, hits.total.value: empty_total }
+  - match: { hits.total.value: 0 }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.doc_count: 0 }
+  - match: { aggregations.h.buckets.4.doc_count: 0 }
+  - match: { aggregations.r.buckets.low.doc_count: 0 }
+  - match: { aggregations.r.buckets.mid.doc_count: 0 }
+  - match: { aggregations.r.buckets.high.doc_count: 0 }
+  - match: { aggregations.m.doc_count: 0 }
+  - match: { aggregations.c.value: 0 }
+  - match: { aggregations.avg_n.value: null }
+  - match: { aggregations.min_n.value: null }
+  - match: { aggregations.max_n.value: null }
+  - match: { aggregations.vc_n.value: 0 }
+  - do:
+      search:
+        index: eia_a_prx,eia_b_prx
+        body:
+          size: 0
+          query: { term: { kind: absent } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - match: { aggregations: $empty, hits.total.value: $empty_total }
+  - do:
+      search:
+        index: eia_a_def,eia_b_def
+        body:
+          size: 0
+          query: { term: { kind: absent } }
+          aggs:
+            t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+            h:
+              date_histogram:
+                field: ts
+                calendar_interval: day
+                min_doc_count: 0
+                extended_bounds: { min: 1704067200000, max: 1704412800000 }
+            r:
+              range:
+                field: n
+                keyed: true
+                ranges:
+                  - { key: low, to: 15 }
+                  - { key: mid, from: 15, to: 35 }
+                  - { key: high, from: 35 }
+            f:
+              filters:
+                filters:
+                  a: { term: { tag: x } }
+                  b: { term: { tag: y } }
+                other_bucket: true
+                other_bucket_key: other
+            m: { missing: { field: tag } }
+            c: { cardinality: { field: tag } }
+            avg_n: { avg: { field: n } }
+            min_n: { min: { field: n } }
+            max_n: { max: { field: n } }
+            vc_n: { value_count: { field: n } }
+  - match: { aggregations: $empty, hits.total.value: $empty_total }
+
+---
+"Aggregations that read past the query read an index whose rows it misses":
+  # global ignores the query: without the second index, its bucket is short.
+  - do:
+      search:
+        index: eia_a_luc,eia_b_luc
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - set: { aggregations: global_stock }
+  - do:
+      search:
+        index: eia_a_prx,eia_b_prx
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - match: { aggregations: $global_stock }
+  - do:
+      search:
+        index: eia_a_def,eia_b_def
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - match: { aggregations: $global_stock }
+
+  # terms with min_doc_count 0 lists the terms the second index holds even
+  # though none of its rows matches the query.
+  - do:
+      search:
+        index: eia_a_luc,eia_b_luc
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - set: { aggregations: terms_stock }
+  - do:
+      search:
+        index: eia_a_prx,eia_b_prx
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - match: { aggregations: $terms_stock }
+  - do:
+      search:
+        index: eia_a_def,eia_b_def
+        body:
+          size: 0
+          query: { term: { kind: keep } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - match: { aggregations: $terms_stock }

@@ -1385,8 +1385,8 @@ public final class InfinoSearch {
      * its total before its rows, as a scored page does ({@link #countsFirst}),
      * so an index holding no row the query keeps plans no hit statement. A
      * search over many indices, few of which hold its rows, otherwise reads a
-     * page of hits from each: Arkime's session views read 97 indices, 1 to 3
-     * of which hold the rows of a capture file.
+     * page of hits from each: a session view reads about 100 time-rotated
+     * indices, 1 to 3 of which hold the rows.
      */
     static Page page(
         Index index,
@@ -3708,10 +3708,14 @@ public final class InfinoSearch {
         // aggregations that answer nothing over such an index
         // (emptyAddsNothing): they are not read there. A search over many
         // indices, a few of which hold its rows, otherwise runs every
-        // aggregation's statement over every index: Arkime's session views
-        // read 97 indices, 1 to 3 of which hold the rows of a capture file.
+        // aggregation's statement over every index: a session view reads
+        // about 100 time-rotated indices, 1 to 3 of which hold the rows.
         // A scroll's first page skips them too: each index still reads its own page of hits.
         boolean skipsEmpty = indices.size() > 1 && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
+        // Count an index's total before its page only when the whole index can
+        // be skipped: a request whose aggregations leave a bucket, a hit or an
+        // overAll value on an empty index still has to read it.
+        boolean countsFirst = overAll.isEmpty() && !perIndexBuilders.isEmpty() && skipsEmpty;
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -3729,7 +3733,7 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
-            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom, indices.size() > 1);
+            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom, countsFirst);
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
@@ -3760,12 +3764,15 @@ public final class InfinoSearch {
             return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
         });
         if (!builders.isEmpty() && answers.stream().allMatch(a -> a.counted() == null)) {
-            // No index holds a row the query keeps: the first answers the
-            // aggregations over none, so the response carries each one's empty answer.
-            IndexAnswer first = answers.get(0);
-            InfinoAggregationProcessor.Counted none = new InfinoAggregationProcessor(indices.get(0)).evaluate(perIndexBuilders, first.plan(), 0L);
+            // No index holds a row the query keeps: the first index the search
+            // reads answers the aggregations over none, so the response carries
+            // each one's empty answer and its mapping's key formats.
+            int first = read.isEmpty() ? 0 : indices.indexOf(read.get(0));
+            IndexAnswer firstAnswer = answers.get(first);
+            InfinoAggregationProcessor.Counted none = new InfinoAggregationProcessor(indices.get(first))
+                .evaluate(perIndexBuilders, firstAnswer.plan(), 0L);
             answers = new ArrayList<>(answers);
-            answers.set(0, new IndexAnswer(first.plan(), first.page(), none, first.early()));
+            answers.set(first, new IndexAnswer(firstAnswer.plan(), firstAnswer.page(), none, firstAnswer.early()));
         }
         for (int i = 0; i < indices.size(); i++) {
             Index index = indices.get(i);
