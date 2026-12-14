@@ -3040,6 +3040,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     /** The value a text column's pattern predicate reads, as in {@code regexp_like("message", '...', 'i')}. */
     private static final Pattern TEXT_PATTERN = Pattern.compile("regexp_like\\((lower\\()?\"message\"\\)?, '((?:[^']|'')*)'(, 'i')?\\)");
 
+    /** A text wildcard's candidate rows, as in {@code "message" ILIKE '%web%03%'}. */
+    private static final Pattern TEXT_CANDIDATES = Pattern.compile("\"message\" ILIKE '((?:[^']|'')*)'");
+
     /**
      * Whether the pattern predicate {@code where} on the message column holds
      * for a document whose message is {@code text}, read with Java's regex
@@ -3057,6 +3060,17 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             // Java names the engine's Alphabetic property IsAlphabetic.
             String regex = m.group(2).replace("''", "'").replace("\\p{Alphabetic}", "\\p{IsAlphabetic}");
             all &= Pattern.compile(regex, flags).matcher(value).find();
+        }
+        // The candidates a wildcard names hold every row its pattern matches:
+        // read as the engine's ILIKE reads an ASCII pattern, case folded
+        // between ASCII letters only.
+        Matcher candidates = TEXT_CANDIDATES.matcher(where);
+        while (candidates.find()) {
+            StringBuilder regex = new StringBuilder();
+            for (String run : candidates.group(1).replace("''", "'").split("%", -1)) {
+                regex.append(regex.length() == 0 ? "" : ".*").append(Pattern.quote(run));
+            }
+            all &= Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(text).find();
         }
         if (!any) {
             assertEquals(where, "1=0", where);
@@ -3202,6 +3216,32 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
         // The standard field reads words: web-03 is two of them.
         assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
+    }
+
+    /**
+     * A wildcard on a standard text column names its candidate rows by its
+     * runs of ASCII letters and digits, {@code "message" ILIKE '%run%'}, which
+     * the engine reads from the term dictionary, and its pattern reads only
+     * those rows. Case does not matter to either. A run's last {@code i} is
+     * left off it, as a capital I with a dot lowercases to an {@code i} and a
+     * combining dot, which ILIKE does not fold to {@code i}; a wildcard with
+     * no run names no candidates.
+     */
+    public void testATextWildcardNamesItsCandidatesForTheDictionary() {
+        String disk = translate(QueryBuilders.wildcardQuery("message", "disk*")).where();
+        assertTrue(disk, disk.startsWith("(\"message\" ILIKE '%disk%' AND regexp_like(lower(\"message\"), "));
+        assertTrue(translate(QueryBuilders.wildcardQuery("message", "web*03")).where().startsWith("(\"message\" ILIKE '%web%03%' AND "));
+        assertTrue(translate(QueryBuilders.wildcardQuery("message", "example.c*")).where().startsWith("(\"message\" ILIKE '%example%c%' AND "));
+        assertTrue(translate(QueryBuilders.wildcardQuery("message", "wifi*")).where().startsWith("(\"message\" ILIKE '%wif%' AND "));
+        for (String none : List.of("*", "?*", "i*", "*i")) {
+            String where = translate(QueryBuilders.wildcardQuery("message", none)).where();
+            assertFalse(none + ": " + where, where.contains("ILIKE"));
+        }
+        assertWords(QueryBuilders.wildcardQuery("message", "disk*"), "DISKS full", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "disk*"), "a risk", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "web*03"), "WEB03 up", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "xi*"), "x\u0130", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "i*"), "\u0130stanbul", true);
     }
 
     /**

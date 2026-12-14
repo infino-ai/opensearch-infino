@@ -6024,7 +6024,48 @@ final class InfinoQueryTranslator {
             }
         }
         String exact = wordStart(parts.get(0)) + "\\b" + body + (open ? "" : "\\b" + wordEnd(parts.get(parts.size() - 1)));
-        return textWords(c, exact);
+        String candidates = wordCandidates(c, parts);
+        return candidates == null ? textWords(c, exact) : "(" + candidates + " AND " + textWords(c, exact) + ")";
+    }
+
+    /**
+     * The rows of text column {@code c} that may hold a match of a wildcard
+     * whose characters are {@code parts} ({@link #textWordPattern}): those
+     * holding its runs of ASCII letters and digits in order, without regard
+     * to case, as {@code c ILIKE '%run%run%'}; null when it has none. The
+     * engine answers that from the column's term dictionary and decodes only
+     * the rows it names, which the exact pattern then reads; the pattern
+     * alone lowercases and reads the text of every row.
+     *
+     * <p>It holds every row the pattern matches: in a match on the
+     * lowercased text each run's characters lie side by side, the runs in
+     * order, and {@code ILIKE} compares them without regard to case. The one
+     * character whose lowercase holds an ASCII letter it does not fold to is
+     * {@code U+0130}, a capital I with a dot, which lowercases to an {@code i}
+     * and a combining dot. Only the last {@code i} of a run can be that one,
+     * since the dot comes between it and the next character, so it is left
+     * off the run.
+     */
+    private static String wordCandidates(Column c, List<Integer> parts) {
+        StringBuilder pattern = new StringBuilder("%");
+        StringBuilder run = new StringBuilder();
+        boolean any = false;
+        for (int k = 0; k <= parts.size(); k++) {
+            int p = k < parts.size() ? parts.get(k) : ANY_RUN;
+            if ((p >= 'a' && p <= 'z') || (p >= '0' && p <= '9')) {
+                run.append((char) p);
+                continue;
+            }
+            if (run.length() > 0 && run.charAt(run.length() - 1) == 'i') {
+                run.setLength(run.length() - 1);
+            }
+            if (run.length() > 0) {
+                pattern.append(run).append('%');
+                any = true;
+                run.setLength(0);
+            }
+        }
+        return any ? quoteIdent(c.name()) + " ILIKE " + literal(pattern.toString()) : null;
     }
 
     /**
@@ -6089,11 +6130,12 @@ final class InfinoQueryTranslator {
 
     /**
      * The rows where a text column's lowercased value holds a match of
-     * {@code exact}, read case and all. It is the only test: a looser
-     * pre-check under AND (a plain word boundary, without regard to case)
-     * costs more than it saves, as the engine reads both sides of the AND on
-     * every row, and the case-insensitive flag makes a pattern slower to read
-     * than lowercasing the value first.
+     * {@code exact}, read case and all. A looser pre-check under AND pays
+     * only when the engine answers it from the term dictionary
+     * ({@link #wordCandidates}): one it reads on every row, such as a plain
+     * word boundary without regard to case, costs more than it saves. The
+     * case-insensitive flag makes a pattern slower to read than lowercasing
+     * the value first.
      */
     private static String textWords(Column c, String exact) {
         return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(exact) + ")";

@@ -115,10 +115,10 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
         assertEquals("1=1", where(QueryBuilders.queryStringQuery("logs*").defaultField("_index")));
         assertEquals("1=0", where(QueryBuilders.queryStringQuery("metrics*").defaultField("_index")));
         assertEquals(
-            "(1=0 OR regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\bsl'))",
+            "(1=0 OR (\"msg\" ILIKE '%sl%' AND regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\bsl')))",
             where(QueryBuilders.queryStringQuery("sl*").field("msg").field("_index")));
         assertEquals(
-            "(1=1 OR regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\blogs_'))",
+            "(1=1 OR (\"msg\" ILIKE '%logs%' AND regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\blogs_')))",
             where(QueryBuilders.queryStringQuery("logs_*").field("msg").field("_index")));
         String onKeyword = where(QueryBuilders.queryStringQuery("sl*").field("service").field("_index"));
         assertTrue(onKeyword, onKeyword.startsWith("(1=0 OR "));
