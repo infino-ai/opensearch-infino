@@ -102,7 +102,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final int REFRESH_TRIES = 200;
     /** The ways a write is refreshed in the refresh tests: the {@code refresh} parameter's values, and a {@code _refresh} after it. */
     private static final List<String> REFRESH_KINDS = List.of("true", "wait_for", "_refresh");
-    /** The default-mode refresh test's refresh interval: {@code wait_for} waits for the next scheduled refresh, so a short one keeps the test quick. */
+    /** The refresh tests' refresh interval: {@code wait_for} waits for the next scheduled refresh, so a short one keeps the tests quick. */
     private static final String QUICK_REFRESH = "100ms";
 
     /** A client per node, each reaching that node alone. */
@@ -916,30 +916,32 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
 
     /**
      * A write refreshed with {@code refresh=true}, {@code refresh=wait_for}
-     * or a {@code _refresh} after it is found at once by a search on the node
-     * that does not write the proxy index's table, every time, as on a stock
-     * index. Before, that node read the table up to the engine's staleness
-     * window (a second) behind the writer's commit, and a third of such
-     * searches missed the write.
+     * or a {@code _refresh} after it is found at once by a search on the
+     * other node, every time, as on a stock index: for a proxy index, whose
+     * table one node writes and both nodes read. Before, a node read the
+     * table up to the engine's staleness window (a second) behind another
+     * node's commit, and most such searches missed the write.
      */
     public void testAProxyWriteIsFoundOnTheOtherNodeAfterARefresh() throws IOException {
-        String index = "multi_refresh_proxy";
-        createIndex(index);
-        int writer = primaryNode(index);
-        assertRefreshedWritesFound(index, writer, (writer + 1) % NODES, null);
+        assertRefreshedWritesFound(createRefreshIndex("multi_refresh_proxy", "proxy"), null);
     }
 
     /**
-     * The same for a default-mode index searched on its replica, on the node
-     * that does not write the table: the primary has the replica's node read
-     * the table's latest commit before the refresh is acknowledged.
+     * The same for a default-mode index searched on its replica: the primary
+     * has the replica's node read the table's latest commit before the
+     * refresh is acknowledged.
      */
     public void testADefaultModeWriteIsFoundOnTheReplicaAfterARefresh() throws IOException {
-        String index = "multi_refresh_default";
+        assertRefreshedWritesFound(createRefreshIndex("multi_refresh_default", "default"), "_replica");
+    }
+
+    /** An index in {@code mode} of one shard and one replica, refreshed every {@link #QUICK_REFRESH}. */
+    private String createRefreshIndex(String index, String mode) throws IOException {
         Request create = new Request("PUT", "/" + index);
         create.setJsonEntity(
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"number_of_shards\":1,"
-                + "\"number_of_replicas\":1,\"index.refresh_interval\":\""
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\""
+                + mode
+                + "\",\"number_of_shards\":1,\"number_of_replicas\":1,\"index.refresh_interval\":\""
                 + QUICK_REFRESH
                 + "\"}}"
         );
@@ -947,30 +949,29 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
         Request health = new Request("GET", "/_cluster/health/" + index);
         health.addParameter("wait_for_status", "green");
         client().performRequest(health);
-        int writer = primaryNode(index);
-        assertRefreshedWritesFound(index, writer, (writer + 1) % NODES, "_replica");
+        return index;
     }
 
     /**
-     * Write {@link #REFRESH_TRIES} documents to {@code index} through node
-     * {@code writer} for each way of refreshing, and search for each at once
-     * through node {@code searcher} (with {@code preference}, when given):
-     * every search finds its document. A {@code _refresh} goes to each node
-     * in turn, so both the node that writes and the one that sends it on run
-     * it.
+     * Write {@link #REFRESH_TRIES} documents to {@code index} for each way of
+     * refreshing, each through one node in turn, and search for each at once
+     * through the other node (with {@code preference}, when given): every
+     * search finds its document. A {@code _refresh} goes to the node the
+     * write went to.
      */
     @SuppressWarnings("unchecked")
-    private void assertRefreshedWritesFound(String index, int writer, int searcher, String preference) throws IOException {
+    private void assertRefreshedWritesFound(String index, String preference) throws IOException {
         Map<String, Integer> missed = new TreeMap<>();
         for (String kind : REFRESH_KINDS) {
             int misses = 0;
             for (int i = 0; i < REFRESH_TRIES; i++) {
+                int writer = i % NODES;
                 String id = kind + "-" + i;
                 Request put = new Request("PUT", "/" + index + "/_doc/" + id);
                 put.setJsonEntity("{\"n\":" + i + "}");
                 if (kind.startsWith("_")) {
                     performOn(writer, put);
-                    performOn(i % NODES, new Request("POST", "/" + index + "/_refresh"));
+                    performOn(writer, new Request("POST", "/" + index + "/_refresh"));
                 } else {
                     put.addParameter("refresh", kind);
                     performOn(writer, put);
@@ -980,7 +981,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
                     search.addParameter("preference", preference);
                 }
                 search.setJsonEntity("{\"query\":{\"ids\":{\"values\":[\"" + id + "\"]}}}");
-                Map<String, Object> hits = (Map<String, Object>) on(searcher, search).get("hits");
+                Map<String, Object> hits = (Map<String, Object>) on((writer + 1) % NODES, search).get("hits");
                 if (((Number) ((Map<String, Object>) hits.get("total")).get("value")).longValue() != 1) {
                     misses++;
                 }
@@ -988,7 +989,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
             missed.put(kind, misses);
         }
         assertEquals(
-            "searches on node " + searcher + " that missed a refreshed write, of " + REFRESH_TRIES + " for each way of refreshing",
+            "searches that missed a refreshed write, of " + REFRESH_TRIES + " for each way of refreshing",
             Map.of("true", 0, "wait_for", 0, "_refresh", 0),
             missed
         );
