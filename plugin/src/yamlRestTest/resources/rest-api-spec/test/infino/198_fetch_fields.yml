@@ -592,3 +592,42 @@
       search:
         index: ff_luc
         body: { docvalue_fields: [ count_without_dv ] }
+
+---
+"docvalue_fields gives list values in doc-value order, fields in the source's order":
+  - do:
+      indices.create:
+        index: ff_dv_order
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              protocol: { type: keyword }
+              port: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: ff_dv_order
+        body:
+          - { index: { _id: "1" } }
+          - { protocol: [ "tcp", "http" ], port: [ 443, 80, 443 ] }
+  - match: { errors: false }
+
+  # docvalue_fields reads the field's doc values: keywords sorted and each
+  # once, numbers sorted with every repeat.
+  - do:
+      search:
+        index: ff_dv_order
+        body: { _source: false, docvalue_fields: [ protocol, port ] }
+  - is_false: hits.hits.0._source
+  - match: { hits.hits.0.fields.protocol: [ "http", "tcp" ] }
+  - match: { hits.hits.0.fields.port: [ 80, 443, 443 ] }
+
+  # The fields option reads the source: the values in the order it holds them.
+  - do:
+      search:
+        index: ff_dv_order
+        body: { _source: false, fields: [ protocol, port ] }
+  - is_false: hits.hits.0._source
+  - match: { hits.hits.0.fields.protocol: [ "tcp", "http" ] }
+  - match: { hits.hits.0.fields.port: [ 443, 80, 443 ] }
