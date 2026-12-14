@@ -14,10 +14,13 @@ import com.sun.jna.Pointer;
 
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -27,6 +30,16 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     private static final String LOCAL = "file:///var/lib/infino/data";
     /** How long a storage check that never answers is waited for in a test. */
     private static final long SHORT_WAIT_MILLIS = 200;
+    /** The table the column-cache tests look up. */
+    private static final String COLUMNS_TABLE = "columns-race";
+    /** The field a write or mapping adds to {@link #COLUMNS_TABLE} in the column-cache tests. */
+    private static final String ADDED = "added";
+    /** The columns of {@link #COLUMNS_TABLE} before the change. */
+    private static final String BEFORE = "[{\"name\":\"msg\",\"type\":\"string\"}]";
+    /** The columns of {@link #COLUMNS_TABLE} once the change adds {@link #ADDED}. */
+    private static final String AFTER = "[{\"name\":\"msg\",\"type\":\"string\"},{\"name\":\"" + ADDED + "\",\"type\":\"string\"}]";
+    /** What the stand-in bridge answers a write that took every row. */
+    private static final String WRITTEN_ALL = "{\"ok\":1,\"failed\":[]}";
 
     /** A mapping with an alias at the root and one inside an object, multi-fields, dates with and without a format. */
     private static final String MAPPING = """
@@ -356,6 +369,94 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertFalse(message, message.contains("s3cret"));
         assertTrue(message, message.contains("s3://***@host/bucket"));
         assertEquals("file:///data", InfinoNative.scrubbed(s3, "file:///data"));
+    }
+
+    /**
+     * A lookup that read a table's columns before a write added a field, and
+     * keeps them once the write is done, does not hide the field: a search
+     * on it after the write finds it, not only after the next write.
+     */
+    public void testALookupThatOverlapsAWriteDoesNotHideWhatTheWriteAdded() {
+        assertALookupThatOverlapsAChangeSeesIt("infino_index_batch_buf", () -> InfinoNative.indexBatch(COLUMNS_TABLE, new String[] { "1" }, new String[] { "{}" }, 1));
+    }
+
+    /** As a write, a mapping that adds a field is not hidden by a lookup that overlapped it. */
+    public void testALookupThatOverlapsAMappingDoesNotHideWhatTheMappingAdded() {
+        assertALookupThatOverlapsAChangeSeesIt("infino_ensure_table", () -> InfinoNative.ensureTable(COLUMNS_TABLE, "{}"));
+    }
+
+    /**
+     * A lookup made while a write runs reads the columns from before the
+     * write; what it read is not kept past the write, so the field the write
+     * added is found once it is done.
+     */
+    public void testALookupDuringAWriteIsNotKeptPastIt() {
+        AtomicReference<String> schema = new AtomicReference<>(BEFORE);
+        Map<String, Supplier<Object>> bridge = new HashMap<>();
+        bridge.put("infino_columns", () -> cString(schema.get()));
+        bridge.put("infino_index_batch_buf", () -> {
+            // A search on another thread looks the table up while the write runs.
+            Thread lookup = new Thread(() -> InfinoNative.columns(COLUMNS_TABLE));
+            lookup.start();
+            try {
+                lookup.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            schema.set(AFTER);
+            return cString(WRITTEN_ALL);
+        });
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            assertFalse(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+            InfinoNative.indexBatch(COLUMNS_TABLE, new String[] { "1" }, new String[] { "{}" }, 1);
+            assertTrue(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+        });
+    }
+
+    /**
+     * Run {@code change}, which the stand-in bridge answers at {@code call}
+     * by adding {@link #ADDED} to the table's columns, while a lookup on
+     * another thread has read the columns from before it and has not yet
+     * kept them; once both are done, a lookup finds {@link #ADDED}.
+     */
+    private void assertALookupThatOverlapsAChangeSeesIt(String call, Runnable change) {
+        AtomicReference<String> schema = new AtomicReference<>(BEFORE);
+        AtomicBoolean pauseNext = new AtomicBoolean();
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        Map<String, Supplier<Object>> bridge = new HashMap<>();
+        bridge.put("infino_columns", () -> {
+            String seen = schema.get();
+            if (pauseNext.compareAndSet(true, false)) {
+                read.countDown();
+                try {
+                    resume.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return cString(seen);
+        });
+        bridge.put(call, () -> {
+            schema.set(AFTER);
+            return cString(WRITTEN_ALL);
+        });
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            assertFalse(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+            InfinoNative.forgetColumns(COLUMNS_TABLE);
+            pauseNext.set(true);
+            Thread lookup = new Thread(() -> InfinoNative.columns(COLUMNS_TABLE));
+            lookup.start();
+            try {
+                read.await();
+                change.run();
+                resume.countDown();
+                lookup.join();
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+            assertTrue("a lookup that overlapped the change hid what it added", InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+        });
     }
 
     /**

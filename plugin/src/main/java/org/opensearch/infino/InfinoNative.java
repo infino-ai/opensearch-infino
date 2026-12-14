@@ -40,6 +40,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -155,6 +156,15 @@ public final class InfinoNative {
     /** When each table was last written on the hosted service ({@link System#nanoTime}), until a wait sees the window pass. */
     private static final Map<String, Long> WRITTEN = new ConcurrentHashMap<>();
     private static final Map<String, Map<String, Column>> COLUMNS = new ConcurrentHashMap<>();
+    /**
+     * How many times each table's {@link #COLUMNS} were forgotten
+     * ({@link #forgetColumns}). A lookup that read a table while its columns
+     * were forgotten does not keep what it read, which may predate the change
+     * that forgot them: a lookup that read the old mapping, then cached its
+     * columns after a new mapping was declared, would hide the new mapping's
+     * keyword multi-fields until the next write.
+     */
+    private static final Map<String, Long> COLUMNS_FORGOTTEN = new ConcurrentHashMap<>();
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
@@ -1195,7 +1205,7 @@ public final class InfinoNative {
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
-        COLUMNS.remove(name);
+        forgetColumns(name);
         InfinoRequestCache.changed(name);
         try {
             takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson));
@@ -1221,7 +1231,7 @@ public final class InfinoNative {
         }
         PATTERNS.put(name, Set.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
-        COLUMNS.remove(name);
+        forgetColumns(name);
     }
 
     /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
@@ -1713,6 +1723,7 @@ public final class InfinoNative {
         if (cached != null) {
             return cached;
         }
+        Long forgotten = COLUMNS_FORGOTTEN.get(name);
         String json = take(lib.infino_columns(conn, name));
         // A table that could not be read lists no columns here, as one that does not exist.
         if (json == null || json.isEmpty() || json.startsWith("{\"error\"")) {
@@ -1775,6 +1786,10 @@ public final class InfinoNative {
         }
         Map<String, Column> view = Collections.unmodifiableMap(out);
         COLUMNS.put(name, view);
+        // Forgotten while this read the table: the view may be from before the change.
+        if (!Objects.equals(forgotten, COLUMNS_FORGOTTEN.get(name))) {
+            COLUMNS.remove(name, view);
+        }
         return view;
     }
 
@@ -1801,7 +1816,14 @@ public final class InfinoNative {
         return !key.equals(InfinoQueryTranslator.keyOf(column.name()));
     }
 
+    /**
+     * Forget the columns {@link #columns} keeps of table {@code name}, so the
+     * next lookup reads them from the table, and a lookup that was reading
+     * them meanwhile does not keep what it read. A call that changes the
+     * table's columns or mapping forgets them once the change is made.
+     */
     public static void forgetColumns(String name) {
+        COLUMNS_FORGOTTEN.merge(name, 1L, Long::sum);
         COLUMNS.remove(name);
     }
 
@@ -1812,7 +1834,7 @@ public final class InfinoNative {
 
     public static int dropTable(String name) {
         init();
-        COLUMNS.remove(name);
+        forgetColumns(name);
         InfinoRequestCache.changed(name);
         boolean gone = false;
         try {
@@ -1822,7 +1844,7 @@ public final class InfinoNative {
         } finally {
             WRITTEN.remove(name); // nothing of it is left to see
             InfinoReadWindow.dropped(name);
-            COLUMNS.remove(name);
+            forgetColumns(name);
             if (gone) {
                 // Nothing of the table is kept past its drop: a node that creates and drops
                 // indices all day would otherwise keep every mapping it ever declared. Only
@@ -1830,6 +1852,7 @@ public final class InfinoNative {
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
                 forgetMapping(name);
+                COLUMNS_FORGOTTEN.remove(name);
                 InfinoWriter writer = InfinoServices.writer();
                 if (writer != null) {
                     writer.forget(name);
@@ -2157,7 +2180,7 @@ public final class InfinoNative {
     @SuppressWarnings("unchecked")
     public static PreparedResult appendPrepared(String name, List<Pointer> prepared, Collection<String> replaced, long[] seqs, long[] versions) {
         init();
-        COLUMNS.remove(name); // the batch may have added paths to the schema
+        forgetColumns(name); // the batch may add paths to the schema
         String[] ids = replaced.toArray(new String[0]);
         int seqCount = seqs == null ? 0 : seqs.length;
         InfinoRequestCache.changed(name);
@@ -2168,6 +2191,7 @@ public final class InfinoNative {
             );
         } finally {
             InfinoRequestCache.changed(name);
+            forgetColumns(name); // and the paths it added, once they are there
             wrote(name);
         }
         List<PreparedFailure> failed = new ArrayList<>();
@@ -2221,7 +2245,7 @@ public final class InfinoNative {
     @SuppressWarnings("unchecked")
     public static BatchResult indexBatch(String name, String[] osids, String[] sources, int n) {
         init();
-        COLUMNS.remove(name); // the batch may have added paths to the schema
+        forgetColumns(name); // the batch may add paths to the schema
         Packed p = Packed.of(List.of(osids).subList(0, n), List.of(sources).subList(0, n), null);
         InfinoRequestCache.changed(name);
         Map<String, Object> out;
@@ -2229,6 +2253,7 @@ public final class InfinoNative {
             out = object(takeOrThrow(lib.infino_index_batch_buf(conn, name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
         } finally {
             InfinoRequestCache.changed(name);
+            forgetColumns(name); // and the paths it added, once they are there
             wrote(name);
         }
         List<Failure> failed = new ArrayList<>();
