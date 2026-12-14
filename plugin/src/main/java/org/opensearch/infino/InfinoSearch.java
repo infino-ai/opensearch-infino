@@ -3257,7 +3257,7 @@ public final class InfinoSearch {
      * a masked field by the values it masks, which are not at hand.
      */
      private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-         if (c == null || c.fts() || c.masked() || values.size() < 2) {
+         if (c == null || c.fts() || c.masked()) {
              return values;
          }
          Column e = c.element();
@@ -3272,6 +3272,9 @@ public final class InfinoSearch {
                  }
              }
              return docValuesOrder(addresses, true);
+         }
+         if (values.size() < 2) {
+             return values;
          }
          if (e.isString() && text) {
              return docValuesOrder(values, false);

@@ -201,5 +201,16 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
             List.of("10.0.0.10", "::ffff:10.0.0.2", "not-an-ip", "10.0.0.2", "2001:DB8::1"),
             fields.field("addr").getValues()
         );
+
+        // A lone value is read as the field reads it too: a malformed one is left out, and a mapped spelling prints as its IPv4 address.
+        String malformed = "{\"addr\":\"not-an-ip\"}";
+        SearchHit none = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(none, malformed, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, addr, List.of(), cols, List.of());
+        assertEquals(List.of(), none.field("addr").getValues());
+
+        String lone = "{\"addr\":\"::ffff:10.0.0.2\"}";
+        SearchHit one = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(one, lone, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, addr, List.of(), cols, List.of());
+        assertEquals(List.of("10.0.0.2"), one.field("addr").getValues());
     }
 }
