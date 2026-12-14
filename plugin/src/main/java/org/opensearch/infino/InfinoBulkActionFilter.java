@@ -7,7 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
-import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
@@ -20,7 +19,6 @@ import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.AutoCreateIndex;
-import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
@@ -1345,12 +1343,17 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             listener.onFailure(new IllegalStateException("[infino] the node that writes the table cannot be reached"));
             return;
         }
-        ActionListener<BulkResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
-        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
-            // A header once set stays for the request's life: one sent on again carries a second.
-            context.putHeader(context.getHeader(FORWARDED) == null ? FORWARDED : FORWARDED_AGAIN, "true");
-            transport.sendRequest(node, BulkAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, BulkResponse::new));
-        }
+        InfinoForwarding.send(
+            transport,
+            context,
+            node,
+            BulkAction.NAME,
+            part,
+            BulkResponse::new,
+            FORWARDED,
+            FORWARDED_AGAIN,
+            listener
+        );
     }
 
     /**

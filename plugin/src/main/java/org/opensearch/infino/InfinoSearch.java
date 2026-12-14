@@ -22,6 +22,8 @@ import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.cache.Cache;
+import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.regex.Regex;
@@ -1498,6 +1500,8 @@ public final class InfinoSearch {
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
+        // Stock keeps each nested object in a document of its own, so a top-level hit has no doc value under one.
+        Set<String> nested = InfinoSearchChecks.nestedPaths(mapping(index));
         boolean version = Boolean.TRUE.equals(source.version());
         SearchShardTarget target = target(index);
         List<SearchHit> hits = new ArrayList<>();
@@ -1607,7 +1611,8 @@ public final class InfinoSearch {
                         ignoredFields,
                         copies,
                         indexed.getOrDefault(id.toString(), Map.of()),
-                        plan.access()
+                        plan.access(),
+                        nested
                     );
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
@@ -2082,6 +2087,15 @@ public final class InfinoSearch {
     }
 
     /**
+     * The columns, by table, that {@link #sortsNothing} found holding a
+     * value. Kept so a sorted search does not count them again on every
+     * request, per index: the answer only lets a search skip a sort, so a
+     * column kept here after its values are gone (deleted, or the table made
+     * again under its name) is sorted as any other, with the same hits.
+     */
+    private static final Cache<String, Boolean> HOLDS_VALUES = CacheBuilder.<String, Boolean>builder().setMaximumWeight(100_000).build();
+
+    /**
      * Whether the page's sort orders nothing: one field's own column, then
      * the row id, from the page's start, over a column no row of the table
      * holds a value in (where every value is missing, missing first or last
@@ -2102,7 +2116,14 @@ public final class InfinoSearch {
             || !first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()))) {
             return false;
         }
+        String key = plan.table() + '\u0000' + first.expr();
+        if (HOLDS_VALUES.get(key) != null) {
+            return false;
+        }
         long[] present = InfinoNative.countWhere(plan.table(), List.of(first.expr() + " IS NOT NULL"));
+        if (present.length == 1 && present[0] > 0) {
+            HOLDS_VALUES.put(key, Boolean.TRUE);
+        }
         return present.length == 1 && present[0] == 0;
     }
 
@@ -2720,6 +2741,7 @@ public final class InfinoSearch {
         InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
             ? null
             : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
+        Set<String> nested = index == null ? Set.of() : InfinoSearchChecks.nestedPaths(mapping(index));
         float score = sorts.isEmpty() ? 1.0f : Float.NaN;
         SearchShardTarget target = index == null ? null : target(index);
         List<SearchHit> hits = new ArrayList<>();
@@ -2745,7 +2767,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access, nested);
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -2868,6 +2890,27 @@ public final class InfinoSearch {
         Map<String, Object> indexed,
         InfinoAccess access
     ) {
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, copies, indexed, access, Set.of());
+    }
+
+    /**
+     * {@link #fillRequested}, with {@code nested} the mapping's nested object
+     * paths (see {@link InfinoSearchChecks#nestedPaths}).
+     */
+    static void fillRequested(
+        SearchHit h,
+        String src,
+        InfinoMappingSource stored,
+        InfinoRangeFetch.Requested ranges,
+        List<FieldAndFormat> docValueFields,
+        List<FieldAndFormat> fetchFields,
+        Map<String, Column> cols,
+        List<String> ignored,
+        CopyTargets copies,
+        Map<String, Object> indexed,
+        InfinoAccess access,
+        Set<String> nested
+    ) {
         Map<String, Object> flat = null;
         if (!docValueFields.isEmpty()) {
             flat = withoutIgnored(flat(src), ignored);
@@ -2885,12 +2928,12 @@ public final class InfinoSearch {
                     }
                 }
             }
-            fillFields(h, docValues, docValueFields, cols, true);
+            fillFields(h, docValues, docValueFields, cols, true, nested);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
             if (ranges.isEmpty()) {
                 Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
-                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false);
+                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -2898,7 +2941,7 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false);
+            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
             ranges.fill(h, kept, ignored);
         }
     }
@@ -2947,10 +2990,18 @@ public final class InfinoSearch {
         if (copies.isEmpty() || requested.isEmpty()) {
             return Set.of();
         }
+        // Each field's aliases, read from the columns once: a table has hundreds
+        // of columns and few aliases, and every hit of every index asks.
+        Map<String, List<String>> aliases = new HashMap<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (InfinoNative.isAlias(e.getKey(), e.getValue())) {
+                aliases.computeIfAbsent(InfinoQueryTranslator.fieldOf(e.getValue().name()), k -> new ArrayList<>()).add(e.getKey());
+            }
+        }
         Set<String> out = new LinkedHashSet<>();
         for (List<String> targets : copies.values()) {
             for (String target : targets) {
-                if (cols.containsKey(target) && names(requested, target, cols)) {
+                if (cols.containsKey(target) && names(requested, target, aliases.getOrDefault(target, List.of()))) {
                     out.add(target);
                 }
             }
@@ -2958,16 +3009,14 @@ public final class InfinoSearch {
         return out;
     }
 
-    /** Whether a pattern of {@code requested} names {@code field}, or a field alias of it in {@code cols}. */
-    private static boolean names(List<FieldAndFormat> requested, String field, Map<String, Column> cols) {
+    /** Whether a pattern of {@code requested} names {@code field}, or one of its field {@code aliases}. */
+    private static boolean names(List<FieldAndFormat> requested, String field, List<String> aliases) {
         for (FieldAndFormat f : requested) {
             if (Regex.simpleMatch(f.field, field)) {
                 return true;
             }
-            for (Map.Entry<String, Column> e : cols.entrySet()) {
-                if (InfinoNative.isAlias(e.getKey(), e.getValue())
-                    && field.equals(InfinoQueryTranslator.fieldOf(e.getValue().name()))
-                    && Regex.simpleMatch(f.field, e.getKey())) {
+            for (String alias : aliases) {
+                if (Regex.simpleMatch(f.field, alias)) {
                     return true;
                 }
             }
@@ -3201,23 +3250,69 @@ public final class InfinoSearch {
      * table holds what was sent, so a field's value is the source's value at
      * that path): a date column in the requested format, else its mapping's,
      * everything else as it is. A field alias carries the values of the field
-     * it names, as stock reads it. A missing path is left out, as stock does.
+     * it names, as stock reads it. A field under a plain array of objects
+     * ({@code cert.notAfter} of {@code "cert": [{...}, {...}]}), which the
+     * leaves keep whole at the array's path, carries the values every object
+     * holds there ({@link #valuesAt}), as stock's mapper indexed each object
+     * of the array under the field. For {@code docvalue_fields} that fallback
+     * stops where the array's path maps as {@code nested}: stock keeps each
+     * nested object in a document of its own, so a top-level hit has no doc
+     * value under one. {@code fields} reads the source, which holds every
+     * object, as stock's does. A missing path is left out, as stock does.
      */
-    private static void fillFields(SearchHit h, Map<String, Object> flat, List<FieldAndFormat> fields, Map<String, Column> cols, boolean docValues) {
+    private static void fillFields(
+        SearchHit h,
+        Map<String, Object> flat,
+        List<FieldAndFormat> fields,
+        Map<String, Column> cols,
+        boolean docValues,
+        Set<String> nested
+    ) {
         for (FieldAndFormat f : fields) {
+            boolean found = false;
             for (Map.Entry<String, Object> e : flat.entrySet()) {
+                if (docValues && underNested(e.getKey(), nested)) {
+                    continue;
+                }
                 if (Regex.simpleMatch(f.field, e.getKey())) {
                     fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+                    found = true;
+                }
+            }
+            if (!found && !Regex.isSimpleMatchPattern(f.field) && !(docValues && underNested(f.field, nested))) {
+                List<Object> inObjects = valuesAt(flat, f.field);
+                if (!inObjects.isEmpty()) {
+                    fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
                 }
             }
             for (Map.Entry<String, Column> e : cols.entrySet()) {
                 Column c = e.getValue();
                 String target = InfinoQueryTranslator.fieldOf(c.name());
                 if (InfinoNative.isAlias(e.getKey(), c) && Regex.simpleMatch(f.field, e.getKey()) && flat.containsKey(target)) {
+                    if (docValues && (underNested(e.getKey(), nested) || underNested(target, nested))) {
+                        continue;
+                    }
                     fillField(h, e.getKey(), flat.get(target), c, f.format, docValues);
                 }
             }
         }
+    }
+
+    /**
+     * Whether {@code path} lies under an object the mapping marks
+     * {@code nested}: stock keeps each of its objects in a document of its
+     * own, so a top-level hit has no doc value under it.
+     */
+    private static boolean underNested(String path, Set<String> nested) {
+        if (nested.contains(path)) {
+            return true;
+        }
+        for (int dot = path.indexOf('.'); dot > 0; dot = path.indexOf('.', dot + 1)) {
+            if (nested.contains(path.substring(0, dot))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -3459,10 +3554,12 @@ public final class InfinoSearch {
 
     /**
      * A response, the indices that answered it (those named, less any that
-     * failed), and, for a scroll, the cursor it stopped at: the sort values
-     * of the last hit handed out from each index.
+     * failed), for a scroll the cursor it stopped at (the sort values of the
+     * last hit handed out from each index), and the ids of the response's
+     * hits in order, kept even when {@code stored_fields: _none_} leaves them
+     * out of the hits, so a scroll can tell which documents it handed out.
      */
-    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after) {}
+    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after, List<String> ids) {}
 
     /**
      * Whether a search may answer when some of its shards fail: the request's
@@ -3569,8 +3666,10 @@ public final class InfinoSearch {
         // stands for one shard here, as the response counts them.
         List<Index> indices = new ArrayList<>(named.size());
         List<ShardSearchFailure> failures = new ArrayList<>();
+        boolean aggregates = source.aggregations() != null && source.aggregations().count() > 0;
         for (Index index : named) {
-            String why = InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index)));
+            // Only an aggregation reads the mapping here: a search with none parses no mapping for it.
+            String why = aggregates ? InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index))) : null;
             if (why == null) {
                 indices.add(index);
             } else {
@@ -3673,6 +3772,7 @@ public final class InfinoSearch {
                 }
             }
         }
+        List<String> ids = Arrays.stream(hits.getHits()).map(SearchHit::getId).toList();
         if (source.storedFields() != null && !source.storedFields().fetchFields()) {
             hits = withoutIds(hits);
         }
@@ -3705,7 +3805,7 @@ public final class InfinoSearch {
             failures.toArray(ShardSearchFailure[]::new),
             SearchResponse.Clusters.EMPTY
         );
-        return new Searched(response, indices, cursor);
+        return new Searched(response, indices, cursor, ids);
     }
 
     /**
@@ -3799,6 +3899,32 @@ public final class InfinoSearch {
             }
         }
         return response;
+    }
+
+    /** {@code response} handing out {@code hits} in place of its own, the rest of it as it is. */
+    static SearchResponse withHits(SearchResponse response, SearchHit[] hits) {
+        SearchHits was = response.getHits();
+        SearchHits now = new SearchHits(hits, was.getTotalHits(), was.getMaxScore(), was.getSortFields(), was.getCollapseField(), was.getCollapseValues());
+        InternalAggregations aggs = response.getAggregations() == null ? null : (InternalAggregations) response.getAggregations();
+        SearchResponseSections sections = new SearchResponseSections(
+            now,
+            aggs,
+            null,
+            response.isTimedOut(),
+            response.isTerminatedEarly(),
+            null,
+            response.getNumReducePhases()
+        );
+        return new SearchResponse(
+            sections,
+            response.getScrollId(),
+            response.getTotalShards(),
+            response.getSuccessfulShards(),
+            response.getSkippedShards(),
+            response.getTook().millis(),
+            response.getShardFailures(),
+            response.getClusters()
+        );
     }
 
     /**

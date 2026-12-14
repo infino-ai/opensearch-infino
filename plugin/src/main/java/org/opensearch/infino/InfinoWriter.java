@@ -48,6 +48,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -211,9 +212,13 @@ public final class InfinoWriter {
     /**
      * A bulk in its batch: the waiter, its prepared batch (null when it writes
      * nothing), the ids of the prepared rows in order, the documents and source
-     * bytes it counts toward the bound, and the ids it names (see {@link #names}).
+     * bytes it counts toward the bound, the ids it names (see {@link #names}),
+     * and the ticket its batch admitted it under ({@link Batch#tickets}).
      */
-    private record Staged(Waiter waiter, Pointer prepared, List<String> preparedIds, int docs, long bytes, Set<String> named) {}
+    private record Staged(Waiter waiter, Pointer prepared, List<String> preparedIds, int docs, long bytes, Set<String> named, long ticket) {}
+
+    /** What runs once every bulk its batch admitted up to ticket {@code upTo} is answered ({@link #afterAdmitted}). */
+    private record Settle(long upTo, Runnable then) {}
 
     /**
      * Whether a write names its id: a client chose it, so another write may
@@ -268,6 +273,12 @@ public final class InfinoWriter {
         String runningIndex;
         /** The ids the running appends name, with how many of them name each. */
         final Map<String, Integer> busy = new HashMap<>();
+        /** The last ticket given to a bulk the batch admitted; each admitted bulk takes the next. Under {@link #lock}. */
+        long tickets;
+        /** The tickets of the bulks admitted and not answered yet. Under {@link #lock}. */
+        final TreeSet<Long> unanswered = new TreeSet<>();
+        /** What waits for the bulks admitted up to a ticket to be answered ({@link InfinoWriter#afterAdmitted}). Under {@link #lock}. */
+        final List<Settle> settles = new ArrayList<>();
         /**
          * Set when the table was dropped while a write was staged or running
          * for it ({@link InfinoWriter#forget}): the batch goes once nothing
@@ -519,7 +530,7 @@ public final class InfinoWriter {
                 updates++;
             }
         }
-        Staged staged = new Staged(waiter, prepared, ids, ids.size() + updates, bytes, named);
+        int docs = ids.size() + updates;
 
         Batch batch = lockedBatch(table);
         boolean admitted;
@@ -534,6 +545,8 @@ public final class InfinoWriter {
             admitted = !refuse(batch.running > 0, batch.docs, batch.bytes);
             if (admitted) {
                 batch.forgotten = false;
+                Staged staged = new Staged(waiter, prepared, ids, docs, bytes, named, ++batch.tickets);
+                batch.unanswered.add(staged.ticket());
                 batch.staged.add(staged);
                 batch.docs += staged.docs();
                 batch.bytes += bytes;
@@ -623,9 +636,11 @@ public final class InfinoWriter {
                 }
             }
             boolean removed;
+            List<Runnable> settled;
             batch.lock.lock();
             try {
                 release(batch, next);
+                settled = answered(batch, next);
                 batch.running--;
                 while (batch.running < maxAppends) {
                     List<Staged> more = take(batch);
@@ -639,6 +654,7 @@ public final class InfinoWriter {
             } finally {
                 batch.lock.unlock();
             }
+            runSettled(table, settled);
             if (removed) {
                 releaseReads(batch);
             }
@@ -711,6 +727,81 @@ public final class InfinoWriter {
     }
 
     /**
+     * Marks an append's bulks answered, under the batch's lock, and takes what
+     * waited for them ({@link #afterAdmitted}): each settle whose bulks are
+     * all answered now. The caller runs them once it lets go of the lock.
+     */
+    private static List<Runnable> answered(Batch batch, List<Staged> staged) {
+        for (Staged s : staged) {
+            batch.unanswered.remove(s.ticket());
+        }
+        if (batch.settles.isEmpty()) {
+            return List.of();
+        }
+        long firstUnanswered = batch.unanswered.isEmpty() ? Long.MAX_VALUE : batch.unanswered.first();
+        List<Runnable> ready = new ArrayList<>();
+        batch.settles.removeIf(settle -> {
+            if (settle.upTo() < firstUnanswered) {
+                ready.add(settle.then());
+                return true;
+            }
+            return false;
+        });
+        return ready;
+    }
+
+    /**
+     * Run the callbacks of the settles whose bulks are all answered, under no
+     * lock. A callback that throws is logged and stops neither the other
+     * callbacks nor the appends counted in {@link Batch#running}, whose bulks
+     * still start and are answered.
+     */
+    private static void runSettled(String table, List<Runnable> settled) {
+        for (Runnable then : settled) {
+            try {
+                then.run();
+            } catch (Exception e) {
+                log.warn("[infino] a callback after the writes admitted to {} failed", table, e);
+            }
+        }
+    }
+
+    /**
+     * Run {@code then} once every bulk this node admitted to {@code table}
+     * before the call has been answered: written and acknowledged, or failed.
+     * A bulk admitted after the call does not hold it back. Runs it on the
+     * calling thread when none is pending, and otherwise on the thread that
+     * answers the last of them (an append thread).
+     *
+     * <p>A refresh waits on this ({@link InfinoRefreshActionFilter}): a stock
+     * shard acknowledges a write before a refresh that follows it, and the
+     * refresh then shows it; here a write is acknowledged when its append
+     * commits, so a refresh that did not wait could return while a write
+     * accepted before it is still committing, and a search after it would
+     * read the document as it stood before that write.
+     */
+    void afterAdmitted(String table, Runnable then) {
+        Batch batch = batches.get(table);
+        if (batch == null) {
+            then.run();
+            return;
+        }
+        boolean now;
+        batch.lock.lock();
+        try {
+            now = batch.unanswered.isEmpty();
+            if (!now) {
+                batch.settles.add(new Settle(batch.tickets, then));
+            }
+        } finally {
+            batch.lock.unlock();
+        }
+        if (now) {
+            then.run();
+        }
+    }
+
+    /**
      * Append the bulks taken for this append and answer them; then, while
      * more can go, take the next ones and append them on this thread, and
      * start appends for any further free slots.
@@ -739,9 +830,11 @@ public final class InfinoWriter {
             }
             List<List<Staged>> more = new ArrayList<>();
             boolean removed;
+            List<Runnable> settled;
             batch.lock.lock();
             try {
                 release(batch, staged);
+                settled = answered(batch, staged);
                 batch.running--;
                 staged = take(batch);
                 if (!staged.isEmpty()) {
@@ -760,6 +853,7 @@ public final class InfinoWriter {
             } finally {
                 batch.lock.unlock();
             }
+            runSettled(table, settled);
             if (removed) {
                 releaseReads(batch);
             }

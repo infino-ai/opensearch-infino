@@ -12,14 +12,18 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -50,6 +54,12 @@ final class InfinoScrolls {
     static final TimeValue DEFAULT_KEEP_ALIVE = TimeValue.timeValueMinutes(5);
     /** The id a clear request names to close every scroll. */
     static final String ALL = "_all";
+    /**
+     * Ids of documents handed out that a scroll keeps at most (see
+     * {@link #once}): about a hundred megabytes, enough for a scroll over a
+     * million documents.
+     */
+    static final int MAX_HANDED_OUT_IDS = 1_000_000;
 
     private InfinoScrolls() {}
 
@@ -67,6 +77,12 @@ final class InfinoScrolls {
         final TotalHits total;
         final int sortValues;
         volatile Map<Index, Object[]> after;
+        /** For each index, the ids of the documents handed out from it ({@link #once}); guarded by the scroll. */
+        private final Map<String, Set<String>> handedOut = new HashMap<>();
+        /** How many ids {@link #handedOut} holds over every index. */
+        private int handedOutIds;
+        /** Whether the scroll has handed out a document past its cap and said so. */
+        private boolean pastCap;
         volatile long expiresAtMillis;
 
         Scroll(
@@ -90,6 +106,76 @@ final class InfinoScrolls {
             this.after = after;
             this.expiresAtMillis = expiresAtMillis;
         }
+    }
+
+    /**
+     * The hits of a page of {@code scroll} that it has not handed out
+     * already, recording those it hands out now.
+     *
+     * <p>A scroll pages after its cursor in the order a search with its sorts
+     * reads (ties by the engine's row id, the order the rows were written in,
+     * as stock orders tied documents by their place in the index). An update
+     * writes a document again as a new row, with a greater row id and its new
+     * sort values. So a document handed out and then updated sorts after the
+     * cursor again when its sort values tie with the cursor's (a client that
+     * tags each document a scroll hands it, as an application's test suite
+     * does) or when the update moves them past the cursor. A stock scroll
+     * reads the point in time it opened at and hands each document out once.
+     *
+     * <p>So the scroll keeps, per index, the id of every document it handed
+     * out, and drops a hit whose id it holds. In proxy mode this node is the
+     * coordinator: the hits a page returns are the hits the client gets, so
+     * the ids kept are exactly those handed out. A document updated before
+     * its page is read is still handed out at its new version, where stock
+     * hands out the version at the point in time the scroll opened.
+     *
+     * <p>Cost: stock's point in time costs nothing per hit; here the ids grow
+     * with the hits handed out (about a hundred bytes each) and are freed
+     * when the scroll is cleared or expires. Past {@link #MAX_HANDED_OUT_IDS}
+     * a scroll records no more ids and logs a warning, so a document it
+     * hands out after that may come back if an update writes it past the
+     * cursor.
+     *
+     * <p>A scroll paged by the document id alone resumes after an id and
+     * never meets one again, so it keeps none and every hit is kept.
+     */
+    static SearchHit[] once(Scroll scroll, SearchHit[] hits, List<String> ids) {
+        return once(scroll, hits, ids, MAX_HANDED_OUT_IDS);
+    }
+
+    /**
+     * {@link #once(Scroll, SearchHit[], List)} recording at most
+     * {@code maxIds} ids. {@code ids} are the ids of {@code hits} in order:
+     * a hit under {@code stored_fields: _none_} carries none of its own.
+     */
+    static SearchHit[] once(Scroll scroll, SearchHit[] hits, List<String> ids, int maxIds) {
+        if (scroll.sortValues == 0) {
+            return hits;
+        }
+        List<SearchHit> kept = new ArrayList<>(hits.length);
+        synchronized (scroll) {
+            for (int i = 0; i < hits.length; i++) {
+                SearchHit h = hits[i];
+                String id = ids.get(i);
+                Set<String> handed = scroll.handedOut.computeIfAbsent(h.getIndex(), index -> new HashSet<>());
+                if (handed.contains(id)) {
+                    continue;
+                }
+                if (scroll.handedOutIds < maxIds) {
+                    handed.add(id);
+                    scroll.handedOutIds++;
+                } else if (!scroll.pastCap) {
+                    scroll.pastCap = true;
+                    log.warn(
+                        "[infino] scroll {} handed out more than {} documents and keeps no more of their ids: a document updated past its cursor may be handed out again",
+                        scroll.id,
+                        maxIds
+                    );
+                }
+                kept.add(h);
+            }
+        }
+        return kept.size() == hits.length ? hits : kept.toArray(new SearchHit[0]);
     }
 
     /** How many sort values the hits of a scroll OpenSearch serves over shard-mode indices hand the client, until it expires. */
@@ -131,7 +217,7 @@ final class InfinoScrolls {
     }
 
     /** Register a scroll under the id {@link #newId} gave, after its first page ran. */
-    static void register(
+    static Scroll register(
         String id,
         String principal,
         List<Index> indices,
@@ -142,7 +228,9 @@ final class InfinoScrolls {
         Map<Index, Object[]> after,
         TimeValue keepAlive
     ) {
-        OPEN.put(id, new Scroll(id, principal, indices, source, access, total, sortValues, after, expiry(keepAlive)));
+        Scroll scroll = new Scroll(id, principal, indices, source, access, total, sortValues, after, expiry(keepAlive));
+        OPEN.put(id, scroll);
+        return scroll;
     }
 
     /**

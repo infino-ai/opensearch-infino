@@ -2016,6 +2016,35 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
+    public void testBoolMinimumShouldMatchAsStockResolvesIt() {
+        // No must or filter clause: one should clause must match even when
+        // minimum_should_match resolves to none, as a Lucene boolean query
+        // with no required clause matches only where a should clause does.
+        for (String none : new String[] { "0", "-0", "50%", "-100%" }) {
+            BoolQueryBuilder b = QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("level", "error"))
+                .mustNot(QueryBuilders.termQuery("status", 500))
+                .minimumShouldMatch(none);
+            assertEquals(none, "((\"level\" = 'error') AND NOT COALESCE((\"status\" = 500), FALSE))", translate(b).where());
+        }
+        // More should clauses asked for than there are: nothing matches, beside a must too.
+        BoolQueryBuilder over = QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch(2);
+        assertEquals("(1=0)", translate(over).where());
+        over.must(QueryBuilders.termQuery("status", 500));
+        assertEquals("(\"status\" = 500 AND 1=0)", translate(over).where());
+        // A combination is read as stock reads it: below three clauses all are needed, from three on 90%.
+        BoolQueryBuilder combo = QueryBuilders.boolQuery()
+            .should(QueryBuilders.termQuery("level", "error"))
+            .should(QueryBuilders.termQuery("status", 500))
+            .minimumShouldMatch("2<90%");
+        assertTrue(translate(combo).where(), translate(combo).where().contains(">= 2)"));
+        // A malformed form fails the query, as stock fails to build it.
+        expectThrows(
+            QueryShardException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch("two"))
+        );
+    }
+
     public void testQueryStringReadsMinimumShouldMatch() {
         // Two of three optional words: the engine query still ranks, and a count narrows it.
         Translation ranked = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("2"));
@@ -4976,6 +5005,40 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "a")).filter(QueryBuilders.termQuery("status", 1)))
             .should(QueryBuilders.boolQuery().must(QueryBuilders.termQuery("status", 2)).must(QueryBuilders.termQuery("level", "b")));
         assertEquals("((\"level\", \"status\") IN (('a', 1), ('b', 2)))", translate(b).where());
+    }
+
+    /**
+     * A bool of one should clause under a should is read as its clause, so
+     * pairs each wrapped that way (as Arkime's multi-cluster viewer writes a
+     * file expression) are still one IN list of tuples, with no connective.
+     */
+    public void testShouldPairsEachWrappedInOneShouldAreOneTupleList() {
+        BoolQueryBuilder b = QueryBuilders.boolQuery();
+        for (int i = 0; i < 8; i++) {
+            b.should(
+                QueryBuilders.boolQuery()
+                    .should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "test")).filter(QueryBuilders.termQuery("status", i)))
+            );
+        }
+        String where = translate(b).where();
+        assertEquals(where, 1, connectives(where));
+        assertTrue(where, where.contains("\"level\" = 'test' AND \"status\" IN (0, 1, 2, 3, 4, 5, 6, 7)"));
+        // A wrap that asks for more than its one clause can match is not read through.
+        BoolQueryBuilder two = QueryBuilders.boolQuery()
+            .should(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "a")).minimumShouldMatch(2))
+            .should(QueryBuilders.termQuery("level", "b"));
+        assertFalse(translate(two).where(), translate(two).where().contains(" IN ("));
+        // Nor is a wrap with a clause beside its should: reading through would
+        // lose that clause, which a filter or must requires and must_not excludes.
+        String readThrough = translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1))).where();
+        for (BoolQueryBuilder wrap : List.of(
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).filter(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).must(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).mustNot(QueryBuilders.termQuery("level", "a")))) {
+            String withClause = translate(QueryBuilders.boolQuery().should(wrap)).where();
+            assertNotEquals(readThrough, withClause);
+            assertTrue(withClause, withClause.contains("\"level\" = 'a'"));
+        }
     }
 
     public void testShouldTermsOnOneFieldAreOneInList() {

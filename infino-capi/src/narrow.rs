@@ -45,9 +45,10 @@ fn table_of(factor: &TableFactor) -> Option<(String, Option<String>)> {
     }
     match args {
         None => Some((function.value.clone(), None)),
-        Some(args) => {
-            Some((searched(&args.args)?.to_string(), Some(function.value.to_ascii_lowercase())))
-        }
+        Some(args) => Some((
+            searched(&args.args)?.to_string(),
+            Some(function.value.to_ascii_lowercase()),
+        )),
     }
 }
 
@@ -256,7 +257,8 @@ mod tests {
     use super::text_subqueries;
 
     const RANGE: &str = r#""time" >= '2025-05-08T15:00:00Z' AND "time" <= '2025-05-08T21:00:00Z'"#;
-    const PHRASE: &str = r#"osid IN (SELECT osid FROM token_match('t', 'title', '"pope leo"', 'and'))"#;
+    const PHRASE: &str =
+        r#"osid IN (SELECT osid FROM token_match('t', 'title', '"pope leo"', 'and'))"#;
 
     #[test]
     fn a_lookup_beside_a_range_is_given_the_range() {
@@ -278,21 +280,31 @@ mod tests {
             r#"SELECT osid, score FROM bm25_search('t', 'title', 'conclave', 3, 'or') WHERE {PHRASE} AND "lang" = 'en' ORDER BY score DESC"#
         );
         let narrowed = text_subqueries(&sql).unwrap();
-        assert!(narrowed.contains(r#"'and') WHERE ("lang" = 'en'))"#), "{narrowed}");
+        assert!(
+            narrowed.contains(r#"'and') WHERE ("lang" = 'en'))"#),
+            "{narrowed}"
+        );
     }
 
     #[test]
     fn a_lookup_under_not_or_or_is_narrowed_by_the_filters_beside_it() {
         let sql = format!(r#"SELECT osid FROM "t" WHERE NOT ({PHRASE}) AND "hits" > 4"#);
-        assert!(text_subqueries(&sql).unwrap().contains(r#"'and') WHERE ("hits" > 4))"#));
+        assert!(text_subqueries(&sql)
+            .unwrap()
+            .contains(r#"'and') WHERE ("hits" > 4))"#));
         // An excluded clause, as the plugin writes one.
-        let sql = format!(
-            r#"SELECT osid FROM "t" WHERE NOT COALESCE(({PHRASE}), FALSE) AND "hits" > 4"#
-        );
-        assert!(text_subqueries(&sql).unwrap().contains(r#"'and') WHERE ("hits" > 4))"#));
-        let sql = format!(r#"SELECT osid FROM "t" WHERE ({PHRASE} OR "lang" = 'de') AND "hits" > 4"#);
+        let sql =
+            format!(r#"SELECT osid FROM "t" WHERE NOT COALESCE(({PHRASE}), FALSE) AND "hits" > 4"#);
+        assert!(text_subqueries(&sql)
+            .unwrap()
+            .contains(r#"'and') WHERE ("hits" > 4))"#));
+        let sql =
+            format!(r#"SELECT osid FROM "t" WHERE ({PHRASE} OR "lang" = 'de') AND "hits" > 4"#);
         let narrowed = text_subqueries(&sql).unwrap();
-        assert!(narrowed.contains(r#"'and') WHERE ("hits" > 4))"#), "{narrowed}");
+        assert!(
+            narrowed.contains(r#"'and') WHERE ("hits" > 4))"#),
+            "{narrowed}"
+        );
     }
 
     #[test]
@@ -300,7 +312,11 @@ mod tests {
         let other = r#"osid IN (SELECT osid FROM token_match('t', 'title', '"leo xiv"', 'and'))"#;
         let sql = format!(r#"SELECT osid FROM "t" WHERE {PHRASE} AND {other} AND "hits" > 4"#);
         let narrowed = text_subqueries(&sql).unwrap();
-        assert_eq!(narrowed.matches(r#"'and') WHERE ("hits" > 4))"#).count(), 2, "{narrowed}");
+        assert_eq!(
+            narrowed.matches(r#"'and') WHERE ("hits" > 4))"#).count(),
+            2,
+            "{narrowed}"
+        );
     }
 
     #[test]
@@ -331,7 +347,10 @@ mod tests {
             r#"SELECT osid FROM bm25_search('t', 'title', 'x', 3, 'or') AS s WHERE {PHRASE} AND score > 1 AND s."lang" = 'en' AND "k" IN (SELECT k FROM "t") AND "hits" > 4"#
         );
         let narrowed = text_subqueries(&sql).unwrap();
-        assert!(narrowed.contains(r#"'and') WHERE ("hits" > 4))"#), "{narrowed}");
+        assert!(
+            narrowed.contains(r#"'and') WHERE ("hits" > 4))"#),
+            "{narrowed}"
+        );
     }
 
     #[test]
@@ -340,7 +359,13 @@ mod tests {
             r#"SELECT osid FROM "t" WHERE {PHRASE} AND "hits" > 4 UNION ALL SELECT osid FROM "t" WHERE {PHRASE} AND "hits" < 2"#
         );
         let narrowed = text_subqueries(&sql).unwrap();
-        assert!(narrowed.contains(r#"'and') WHERE ("hits" > 4))"#), "{narrowed}");
-        assert!(narrowed.contains(r#"'and') WHERE ("hits" < 2))"#), "{narrowed}");
+        assert!(
+            narrowed.contains(r#"'and') WHERE ("hits" > 4))"#),
+            "{narrowed}"
+        );
+        assert!(
+            narrowed.contains(r#"'and') WHERE ("hits" < 2))"#),
+            "{narrowed}"
+        );
     }
 }
