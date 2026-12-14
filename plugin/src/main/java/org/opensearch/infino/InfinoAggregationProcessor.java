@@ -5427,7 +5427,15 @@ public class InfinoAggregationProcessor {
             // stock never runs on a row missing the key may fail on it.
             String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
-            List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+            List<Map<String, Object>> rows;
+            if (i == 0 && level.terms && level.minDocCount == 0 && total == 0) {
+                // No row of this index matches the query. A terms level at
+                // min_doc_count 0 still lists the index's terms, each with a
+                // zero count, as a stock shard's term dictionary does.
+                rows = zeroCountTerms(level, from);
+            } else {
+                rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+            }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);
             }
@@ -5477,6 +5485,40 @@ public class InfinoAggregationProcessor {
             prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, where);
         }
         return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, where);
+    }
+
+    /**
+     * The buckets of a top-level terms level with {@code min_doc_count} 0
+     * over an index none of whose rows the query keeps: every term the index
+     * holds, each with a zero count. Stock reads them from the shard's term
+     * dictionary; the grouped statement over the query cannot see them.
+     */
+    private static List<Map<String, Object>> zeroCountTerms(Grouped level, String from) {
+        if (level.source.unmappedField()) {
+            return List.of();
+        }
+        String inner = levelInner(List.of(level), 0, from, InfinoQueryTranslator.ALL, "", true);
+        List<Map<String, Object>> groups = new ArrayList<>();
+        for (Map<String, Object> row : InfinoNative.sqlRows("SELECT k0 FROM (" + inner + ") terms GROUP BY k0")) {
+            Map<String, Object> zero = new HashMap<>();
+            zero.put("k0", row.get("k0"));
+            zero.put("doc_count", 0L);
+            zero.put("keyed_total", 0L);
+            groups.add(zero);
+        }
+        // Every bucket has a zero count and empty metrics, so they tie on
+        // every order but the key's; orderClause appends it when it is absent.
+        int direction = 1;
+        for (String term : level.orderTemplate.split(", ")) {
+            String[] parts = term.split(" ");
+            if (parts[0].equals("{key}")) {
+                direction = parts[1].equals("DESC") ? -1 : 1;
+                break;
+            }
+        }
+        int by = direction;
+        groups.sort((a, b) -> by * compareKeys(level.keyKind, a.get("k0"), b.get("k0")));
+        return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
     }
 
     /**
