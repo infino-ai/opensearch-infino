@@ -1,0 +1,366 @@
+---
+setup:
+  - do:
+      indices.create:
+        index: ww_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}, "w": {"type": "text", "analyzer": "whitespace"}, "k": {"type": "text", "analyzer": "keyword"}}}
+  - do:
+      indices.create:
+        index: ww_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}, "w": {"type": "text", "analyzer": "whitespace"}, "k": {"type": "text", "analyzer": "keyword"}}}
+  - do:
+      indices.create:
+        index: ww_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings: {"properties": {"s": {"type": "text"}, "w": {"type": "text", "analyzer": "whitespace"}, "k": {"type": "text", "analyzer": "keyword"}}}
+  - do:
+      bulk:
+        refresh: true
+        index: ww_luc
+        body:
+          - index: { _id: "1" }
+          - {"s": "user=bob,role=admin"}
+          - index: { _id: "2" }
+          - {"s": "status:ok,code:200"}
+          - index: { _id: "3" }
+          - {"s": "error,timeout"}
+          - index: { _id: "4" }
+          - {"s": "a:b;c"}
+          - index: { _id: "5" }
+          - {"s": "step1.done"}
+          - index: { _id: "6" }
+          - {"s": "v2.beta"}
+          - index: { _id: "7" }
+          - {"w": "web-03 served", "k": "Alice Smith"}
+          - index: { _id: "8" }
+          - {"s": "we@ home"}
+          - index: { _id: "9" }
+          - {"s": "web.03 a,b"}
+  - do:
+      bulk:
+        refresh: true
+        index: ww_def
+        body:
+          - index: { _id: "1" }
+          - {"s": "user=bob,role=admin"}
+          - index: { _id: "2" }
+          - {"s": "status:ok,code:200"}
+          - index: { _id: "3" }
+          - {"s": "error,timeout"}
+          - index: { _id: "4" }
+          - {"s": "a:b;c"}
+          - index: { _id: "5" }
+          - {"s": "step1.done"}
+          - index: { _id: "6" }
+          - {"s": "v2.beta"}
+          - index: { _id: "7" }
+          - {"w": "web-03 served", "k": "Alice Smith"}
+          - index: { _id: "8" }
+          - {"s": "we@ home"}
+          - index: { _id: "9" }
+          - {"s": "web.03 a,b"}
+  - do:
+      bulk:
+        refresh: true
+        index: ww_prx
+        body:
+          - index: { _id: "1" }
+          - {"s": "user=bob,role=admin"}
+          - index: { _id: "2" }
+          - {"s": "status:ok,code:200"}
+          - index: { _id: "3" }
+          - {"s": "error,timeout"}
+          - index: { _id: "4" }
+          - {"s": "a:b;c"}
+          - index: { _id: "5" }
+          - {"s": "step1.done"}
+          - index: { _id: "6" }
+          - {"s": "v2.beta"}
+          - index: { _id: "7" }
+          - {"w": "web-03 served", "k": "Alice Smith"}
+          - index: { _id: "8" }
+          - {"s": "we@ home"}
+          - index: { _id: "9" }
+          - {"s": "web.03 a,b"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: ww_luc,ww_def,ww_prx
+        ignore_unavailable: true
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp alternation finds a word before a comma":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "(bob|alice)"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "(bob|alice)"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "(bob|alice)"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a wildcard ending in ? finds a word before a comma":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "bo?"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "bo?"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "bo?"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a query_string regexp alternation finds a word before a comma":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"query_string": {"query": "s:/(bob|alice)/"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"query_string": {"query": "s:/(bob|alice)/"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"query_string": {"query": "s:/(bob|alice)/"}}, {"ids": {"values": ["1"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp class finds digits after a colon":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[0-9]+"}}, {"ids": {"values": ["2"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[0-9]+"}}, {"ids": {"values": ["2"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[0-9]+"}}, {"ids": {"values": ["2"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp ending in an optional group finds a word before a comma":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "err(or)?"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "err(or)?"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "err(or)?"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a wildcard starting with ? finds a word after a comma":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?imeout"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?imeout"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?imeout"}}, {"ids": {"values": ["3"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp alternation finds a word after a semicolon":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "b|c"}}, {"ids": {"values": ["4"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "b|c"}}, {"ids": {"values": ["4"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "b|c"}}, {"ids": {"values": ["4"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp class finds a word after a dot between a digit and a letter":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[a-z]+"}}, {"ids": {"values": ["5"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[a-z]+"}}, {"ids": {"values": ["5"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "[a-z]+"}}, {"ids": {"values": ["5"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a wildcard starting with ? finds a word after a dot between a digit and a letter":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?eta"}}, {"ids": {"values": ["6"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?eta"}}, {"ids": {"values": ["6"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"wildcard": {"s": "?eta"}}, {"ids": {"values": ["6"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a term on a whitespace field is one of its words":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"term": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"term": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"term": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp on a whitespace field reads its words":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"w": "web-03"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a term on a keyword-analyzed text field is its whole value":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"term": {"k": "Alice Smith"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"term": {"k": "Alice Smith"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"term": {"k": "Alice Smith"}}, {"ids": {"values": ["7"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp operator its flags turn off is a literal":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": {"value": "we@", "flags": "NONE"}}}, {"ids": {"values": ["8"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": {"value": "we@", "flags": "NONE"}}}, {"ids": {"values": ["8"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": {"value": "we@", "flags": "NONE"}}}, {"ids": {"values": ["8"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp dot between a letter and a digit does not join them":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "web.0[1-3]"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "web.0[1-3]"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "web.0[1-3]"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+
+---
+"term-level queries on text at a word's edge, as on a Lucene twin: a regexp comma between two letters does not join them":
+  - do:
+      search:
+        index: ww_luc
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "a,b"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_def
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "a,b"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: ww_prx
+        body: {"query": {"bool": {"filter": [{"regexp": {"s": "a,b"}}, {"ids": {"values": ["9"]}}]}}, "size": 0, "track_total_hits": true}
+  - match: { hits.total.value: 0 }
