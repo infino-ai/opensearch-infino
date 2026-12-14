@@ -2130,7 +2130,7 @@ dependencies = [
 [[package]]
 name = "infino"
 version = "0.13.6"
-source = "git+https://github.com/infino-ai/infino?rev=0211dc2010943dfe8b84f847fd3031929b26eee9#0211dc2010943dfe8b84f847fd3031929b26eee9"
+source = "git+https://github.com/infino-ai/infino?rev=e51c0f3d442d851c9c23214abb4c0bc8db61a21b#e51c0f3d442d851c9c23214abb4c0bc8db61a21b"
 dependencies = [
  "apache-avro",
  "arc-swap",
