@@ -52,7 +52,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -4973,6 +4974,11 @@ struct Gate {
     /// through it, so this node's writes to the table run one at a time, in
     /// the order of their numbers.
     writer: Mutex<Option<WriterSeq>>,
+    /// Set once this node tried to take the table's writes over, so
+    /// [`Gate::append_tokened`] can tell without waiting on `writer` (held
+    /// across every commit) whether appends may carry a token. Only a hint:
+    /// `writer` decides the token either way.
+    taking_over: AtomicBool,
 }
 
 /// The sequence one writer commits a table's writes under: a number per
@@ -5120,6 +5126,39 @@ impl Gate {
         }
         seq.next += 1;
         write(fence_token(&seq.scope, n))
+    }
+
+    /// Append `batch` to `table` under this node's next number
+    /// ([`Self::tokened`]), building and writing its superfiles first,
+    /// beside this node's other appends to the table: the batch is staged
+    /// ([`Supertable::stage`]), and only the commit that publishes it holds
+    /// the writer. The number is still taken under the writer as the commit
+    /// begins, so the table records this node's commits in the order of
+    /// their numbers, and a retry within the commit keeps its number, as
+    /// with [`Self::tokened`]. Holding the writer across the build instead
+    /// made one node's appends to a table run one at a time.
+    ///
+    /// A batch the table refuses to stage (vector columns, or rows that add
+    /// a column), or whose staging the commit refuses (another write moved
+    /// the schema meanwhile; nothing of it landed), is appended whole under
+    /// the writer, under a new number. Before this node took the writes
+    /// over, the batch is appended at once, as without a writer. A node that
+    /// was taken over still builds its staged superfiles before its commit
+    /// is refused; the table lists none of them, and a gc removes them.
+    fn append_tokened(&self, table: &Supertable, batch: &RecordBatch) -> Result<(), InfinoError> {
+        let whole = || self.tokened(|t| waiting(|| table.append(batch, t)));
+        if !self.taking_over.load(Ordering::Acquire) {
+            return whole();
+        }
+        let staged = match waiting(|| table.stage(batch)) {
+            Ok(staged) => staged,
+            Err(InfinoError::Unsupported(_)) => return whole(),
+            Err(e) => return Err(e),
+        };
+        match self.tokened(|t| waiting(|| table.commit_staged(slice::from_ref(&staged), t))) {
+            Err(InfinoError::Unsupported(_)) => whole(),
+            other => other,
+        }
     }
 
     /// Whether this node still writes `table`: no writer has committed under
@@ -5401,7 +5440,13 @@ fn append_checked(
 ) -> Result<(), InfinoError> {
     write_checked(rows, failed, &|values| {
         let _pass = gate.append();
-        gate.tokened(|t| waiting(|| append_typed(table, typed_by, values, t)))
+        match typed_by {
+            Some(doc) => gate.append_tokened(
+                table,
+                &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
+            ),
+            None => gate.tokened(|t| waiting(|| append_typed(table, None, values, t))),
+        }
     })
 }
 
@@ -7320,10 +7365,7 @@ fn append_prepared(
         if replaced.is_empty() {
             let _pass = gate.append();
             fresh_landed = landed(
-                noting_mismatch(
-                    gate.tokened(|t| waiting(|| table.append(batch, t))),
-                    &mut mismatch,
-                ),
+                noting_mismatch(gate.append_tokened(table, batch), &mut mismatch),
                 &mut stop,
             )?;
             replaced_landed = true;
@@ -7358,10 +7400,7 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(
-                                    gate.tokened(|t| waiting(|| table.append(&fresh, t))),
-                                    &mut mismatch,
-                                ),
+                                noting_mismatch(gate.append_tokened(table, &fresh), &mut mismatch),
                                 &mut stop,
                             )?
                         });
@@ -8571,6 +8610,7 @@ pub unsafe extern "C" fn infino_take_over(
         // In the order every write takes them: its pass, then the sequence.
         let _pass = gate.whole();
         let mut writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.taking_over.store(true, Ordering::Release);
         // A takeover below the epoch this node already writes under is a
         // flush that read an older cluster state: two allocations of the
         // copy on this node, the later one taken over first. It is refused,
@@ -10582,6 +10622,100 @@ mod tests {
         close(a);
         close(b);
         close(never);
+    }
+
+    /// One node's appends to a table build and write their superfiles at
+    /// once; only their commits take the writer, one at a time. While the
+    /// writer is held, two appends both stage their superfiles; once it is
+    /// free, both commit, under rising numbers (out of order, the later
+    /// number would land first and the earlier be skipped as its retry). A
+    /// node another took the table over from has its staged append refused
+    /// as fenced, and none of its rows land.
+    #[test]
+    fn appends_stage_together_and_commit_in_turn() {
+        /// The epochs of the first writer and of the node that takes over from it.
+        const EPOCH: u64 = 3;
+        const NEXT_EPOCH: u64 = 4;
+        /// How long the two appends get to stage while the writer is held.
+        const STAGE_WAIT: Duration = Duration::from_secs(30);
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-staged-appends-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let a = unsafe { infino_open(uri.as_ptr()) };
+        let b = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!a.is_null() && !b.is_null());
+        assert!(ensure(a, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+        let first = EPOCH << COUNTER_BITS;
+        assert_eq!(take_over(a, scope, EPOCH)["seq"], json!(first));
+
+        // The superfiles written under the table's directory, listed or not.
+        fn superfiles(dir: &Path) -> usize {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| {
+                            let path = e.path();
+                            if path.is_dir() {
+                                superfiles(&path)
+                            } else {
+                                usize::from(path.to_string_lossy().ends_with(".sf.parquet"))
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        let before = superfiles(&dir);
+        let conn = bridge_ref(a).expect("an open bridge");
+        let gate = conn.gate("logs");
+        let held = gate.writer.lock().unwrap();
+        let node = a as usize;
+        std::thread::scope(|s| {
+            let one = s.spawn(move || {
+                append_through(node as *mut Bridge, &[("x", r#"{"level":"one"}"#)], &[])
+            });
+            let two = s.spawn(move || {
+                append_through(node as *mut Bridge, &[("y", r#"{"level":"two"}"#)], &[])
+            });
+            let deadline = Instant::now() + STAGE_WAIT;
+            while superfiles(&dir) < before + 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "both appends stage while the writer is held"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+            assert_eq!(one.join().unwrap()["ok"], 1);
+            assert_eq!(two.join().unwrap()["ok"], 1);
+        });
+        let table = conn.table("logs").expect("the table opens");
+        assert_eq!(
+            latest_of(&table, scope, EPOCH).unwrap(),
+            Some(first + 2),
+            "the two appends committed the two numbers after the barrier"
+        );
+        assert_eq!(
+            sql(a, r#"SELECT osid FROM "logs" ORDER BY osid"#),
+            json!([{"osid": "x"}, {"osid": "y"}])
+        );
+
+        assert!(take_over(b, scope, NEXT_EPOCH)["seq"].is_u64());
+        let late = append_through(a, &[("z", r#"{"level":"late"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert_eq!(
+            sql(b, r#"SELECT osid FROM "logs" ORDER BY osid"#),
+            json!([{"osid": "x"}, {"osid": "y"}]),
+            "none of the fenced node's rows"
+        );
+        close(a);
+        close(b);
     }
 
     /// A writer never commits the last counter of its epoch, so its numbers
