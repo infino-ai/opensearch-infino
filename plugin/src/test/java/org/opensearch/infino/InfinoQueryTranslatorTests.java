@@ -4978,6 +4978,29 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("((\"level\", \"status\") IN (('a', 1), ('b', 2)))", translate(b).where());
     }
 
+    /**
+     * A bool of one should clause under a should is read as its clause, so
+     * pairs each wrapped that way (as Arkime's multi-cluster viewer writes a
+     * file expression) are still one IN list of tuples, with no connective.
+     */
+    public void testShouldPairsEachWrappedInOneShouldAreOneTupleList() {
+        BoolQueryBuilder b = QueryBuilders.boolQuery();
+        for (int i = 0; i < 8; i++) {
+            b.should(
+                QueryBuilders.boolQuery()
+                    .should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "test")).filter(QueryBuilders.termQuery("status", i)))
+            );
+        }
+        String where = translate(b).where();
+        assertEquals(where, 1, connectives(where));
+        assertTrue(where, where.contains("\"level\" = 'test' AND \"status\" IN (0, 1, 2, 3, 4, 5, 6, 7)"));
+        // A wrap that asks for more than its one clause can match is not read through.
+        BoolQueryBuilder two = QueryBuilders.boolQuery()
+            .should(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "a")).minimumShouldMatch(2))
+            .should(QueryBuilders.termQuery("level", "b"));
+        assertFalse(translate(two).where(), translate(two).where().contains(" IN ("));
+    }
+
     public void testShouldTermsOnOneFieldAreOneInList() {
         BoolQueryBuilder b = QueryBuilders.boolQuery()
             .should(QueryBuilders.termQuery("level", "a"))
