@@ -41,7 +41,7 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     public void testEveryPathAliasAndDateFormatIsRead() {
         Mapping m = Mapping.of(MAPPING);
         assertEquals(
-            Set.of("timestamp", "@timestamp", "when", "agent", "agent.keyword", "geo", "geo.src", "geo.origin"),
+            Set.of("timestamp", "@timestamp", "when", "agent", "agent.keyword", "geo.src", "geo.origin"),
             m.paths()
         );
         assertEquals(Map.of("@timestamp", "timestamp", "geo.origin", "geo.src"), m.aliases());
@@ -100,6 +100,60 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
+     * A copy_to under an object with enabled: false, at any depth, copies nothing, as stock
+     * never parses what such an object holds; one under an enabled object, or beside the
+     * disabled one, still copies.
+     */
+    public void testACopyUnderADisabledObjectCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"properties":{
+              "o":{"type":"object","enabled":false,"properties":{
+                "a":{"type":"keyword","copy_to":"target"},
+                "in":{"properties":{"b":{"type":"keyword","copy_to":["target"]}}}}},
+              "s":{"enabled":"false","properties":{"c":{"type":"keyword","copy_to":"target"}}},
+              "on":{"enabled":true,"properties":{"d":{"type":"keyword","copy_to":"target"}}},
+              "e":{"type":"keyword","copy_to":"other"},
+              "target":{"type":"keyword"},"other":{"type":"keyword"}}}""");
+        assertEquals(Map.of("on.d", List.of("target"), "e", List.of("other")), m.copies());
+        assertEquals(Set.of("target", "other"), m.copyTargets());
+    }
+
+    /**
+     * A mapping update that declares a field again without one of the targets its copy_to
+     * named is refused when no field copies into that target any longer: the target's column
+     * keeps the values copied before. One that keeps every target, adds one, leaves the field
+     * out, or drops a target another field still copies into is served.
+     */
+    public void testAMappingUpdateThatDropsACopyIsRefused() {
+        Mapping m = Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["t","u"]},"b":{"type":"keyword","copy_to":"t"},"t":{"type":"keyword"},"u":{"type":"keyword"}}}""");
+        String dropped = m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"t"}}}"""));
+        assertNotNull(dropped);
+        assertTrue(dropped, dropped.contains("drops [u] from the copy_to of field [a], the last field that copies into it, is not served"));
+        // b drops t, but a still copies into it: t stays a target.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"}}}""")));
+        // Both drop t in one update: it loses its last source.
+        assertNotNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":"u"},"b":{"type":"keyword"}}}""")));
+        // b drops t while a new field c copies into it.
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"b":{"type":"keyword"},"c":{"type":"keyword","copy_to":"t"}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"a":{"type":"keyword","copy_to":["u","t","v"]}}}""")));
+        assertNull(m.droppedCopyRefusal(Mapping.of("""
+            {"properties":{"c":{"type":"keyword"}}}""")));
+    }
+
+    /** A mapping with enabled: false at its root copies nothing. */
+    public void testACopyUnderADisabledRootCopiesNothing() {
+        Mapping m = Mapping.of("""
+            {"_doc":{"enabled":false,"properties":{"a":{"type":"keyword","copy_to":"target"}}}}""");
+        assertTrue(m.copies().isEmpty());
+    }
+
+    /**
      * A wildcard multi-field reads its field's value whole, as a keyword one; one with a
      * normalizer, and a keyword or wildcard field with one, are normalized, not read as written.
      */
@@ -132,21 +186,16 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
-     * The id probe asks for plain terms: a leading + or - (a phone number, a
-     * negative number) and a double quote are clause syntax to the engine,
-     * and with a required clause the union found only one id's rows.
+     * The id probe looks each id up as one whole value, an {@code IN} list
+     * of quoted ids: no id is split into its terms, so a uuid does not match
+     * every row sharing one of its groups, and a leading + or - or a quote is
+     * part of the value, not query syntax.
      */
-    public void testIdsAreAskedForAsPlainTerms() {
-        assertEquals("15551234 15559876", InfinoNative.idTerms(List.of("+15551234", "+15559876")));
-        assertEquals("7 a b x y z", InfinoNative.idTerms(List.of("-7", "a\"b", "x y", "--z")));
-        assertEquals("", InfinoNative.idTerms(List.of("---", "+")));
-    }
-
-    public void testAnIdWithNoLetterOrDigitHasNoTerm() {
-        assertFalse(InfinoNative.hasTerm("---"));
-        assertFalse(InfinoNative.hasTerm("+/-"));
-        assertTrue(InfinoNative.hasTerm("+1"));
-        assertTrue(InfinoNative.hasTerm("é"));
+    public void testIdsAreLookedUpAsWholeValues() {
+        assertEquals(
+            "SELECT osid FROM \"t\" WHERE osid IN ('550e8400-e29b-41d4-a716-446655440000', '+15551234', 'it''s', '---')",
+            InfinoNative.byIds("t", "osid", List.of("550e8400-e29b-41d4-a716-446655440000", "+15551234", "it's", "---"), null)
+        );
     }
 
     /**

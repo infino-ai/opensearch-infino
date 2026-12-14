@@ -22,14 +22,12 @@ import java.net.InetAddress;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
-import java.util.WeakHashMap;
 
 /**
  * The range fields of a mapping as a search's {@code fields} reads them, the
@@ -50,7 +48,9 @@ final class InfinoRangeFetch {
      * ({@link InfinoNative#rangeField}): that is keyed by table and held only
      * where the table is open, which a node checking a request may not be.
      */
-    private static final Map<MappingMetadata, InfinoRangeFetch> READ = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final InfinoPerMapping<InfinoRangeFetch> READ = new InfinoPerMapping<>(
+        mapping -> of(InfinoNative.Mapping.of(mapping.source().string()))
+    );
 
     /**
      * A range field as stock's field type holds it: its range type, its date
@@ -127,12 +127,7 @@ final class InfinoRangeFetch {
         if (mapping == null) {
             return NONE;
         }
-        InfinoRangeFetch read = READ.get(mapping);
-        if (read == null) {
-            read = of(InfinoNative.Mapping.of(mapping.source().string()));
-            READ.put(mapping, read);
-        }
-        return read;
+        return READ.get(mapping);
     }
 
     /** The range fields {@code mapping} declares, through objects and nested objects, and the aliases naming them. */

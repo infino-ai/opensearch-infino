@@ -226,7 +226,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         // A row with no range reads none: GREATEST and LEAST would pass over its null ends.
         assertTrue(relation, relation.contains("WHERE \"value_layer_0_low\" IS NOT NULL AND \"value_layer_0_high\" IS NOT NULL AND "));
         // The documents in a bucket are those whose range reaches it.
-        assertEquals("(\"r.from\" < 1400000 AND \"r.to\" >= 1200000)", g.docPredicate(1200000.0));
+        assertEquals("(\"r.from\" < 1400000 AND \"r.to\" >= 1200000)", g.docPredicate(1200000.0, null, null));
     }
 
     public void testHardBoundsCutEachRangeBeforeItIsRead() {
@@ -249,7 +249,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         assertTrue(relation, relation.contains("arrow_cast(CAST(LEAST("));
         long jan = Instant.parse("2016-01-01T00:00:00Z").toEpochMilli();
         long feb = Instant.parse("2016-02-01T00:00:00Z").toEpochMilli();
-        assertEquals("(\"span.from\" < arrow_cast(" + feb + UTC + " AND \"span.to\" >= arrow_cast(" + jan + UTC + ")", g.docPredicate(jan));
+        assertEquals("(\"span.from\" < arrow_cast(" + feb + UTC + " AND \"span.to\" >= arrow_cast(" + jan + UTC + ")", g.docPredicate(jan, null, null));
         // A numeric range field has no dates to bucket.
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,

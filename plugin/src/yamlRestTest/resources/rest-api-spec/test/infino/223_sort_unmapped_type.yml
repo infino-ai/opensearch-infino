@@ -1,0 +1,843 @@
+# A sort with unmapped_type on a field one index of the search does not
+# map (or none maps), as Discover sends it: the index without the field
+# reads it as a field of that type with no values, so its rows sort as
+# missing and carry the type's stand-in, as on stock. On stock indices, in
+# proxy mode and in default mode: the same hits and sort values.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: su_luc_a
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date } } }
+  - do:
+      indices.create:
+        index: su_luc_b
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: keyword }, rank: { type: long } } }
+  - do:
+      indices.create:
+        index: su_px_a
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date } } }
+  - do:
+      indices.create:
+        index: su_px_b
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: keyword }, rank: { type: long } } }
+  - do:
+      indices.create:
+        index: su_def_a
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date } } }
+  - do:
+      indices.create:
+        index: su_def_b
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: keyword }, rank: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: su_luc_a, _id: a1 } }
+          - { ts: "2026-01-01T00:00:00Z" }
+          - { index: { _index: su_luc_a, _id: a2 } }
+          - { ts: "2026-01-02T00:00:00Z" }
+          - { index: { _index: su_luc_b, _id: b1 } }
+          - { ts: "2026-01-03T00:00:00Z", region: "west", rank: 5 }
+          - { index: { _index: su_luc_b, _id: b2 } }
+          - { ts: "2026-01-04T00:00:00Z", region: "east", rank: 9 }
+          - { index: { _index: su_luc_b, _id: b3 } }
+          - { ts: "2026-01-05T00:00:00Z" }
+          - { index: { _index: su_px_a, _id: a1 } }
+          - { ts: "2026-01-01T00:00:00Z" }
+          - { index: { _index: su_px_a, _id: a2 } }
+          - { ts: "2026-01-02T00:00:00Z" }
+          - { index: { _index: su_px_b, _id: b1 } }
+          - { ts: "2026-01-03T00:00:00Z", region: "west", rank: 5 }
+          - { index: { _index: su_px_b, _id: b2 } }
+          - { ts: "2026-01-04T00:00:00Z", region: "east", rank: 9 }
+          - { index: { _index: su_px_b, _id: b3 } }
+          - { ts: "2026-01-05T00:00:00Z" }
+          - { index: { _index: su_def_a, _id: a1 } }
+          - { ts: "2026-01-01T00:00:00Z" }
+          - { index: { _index: su_def_a, _id: a2 } }
+          - { ts: "2026-01-02T00:00:00Z" }
+          - { index: { _index: su_def_b, _id: b1 } }
+          - { ts: "2026-01-03T00:00:00Z", region: "west", rank: 5 }
+          - { index: { _index: su_def_b, _id: b2 } }
+          - { ts: "2026-01-04T00:00:00Z", region: "east", rank: 9 }
+          - { index: { _index: su_def_b, _id: b3 } }
+          - { ts: "2026-01-05T00:00:00Z" }
+
+  - do:
+      indices.create:
+        index: su_luc_r
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: integer_range } } }
+  - do:
+      indices.create:
+        index: su_px_r
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: integer_range } } }
+  - do:
+      indices.create:
+        index: su_def_r
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { ts: { type: date }, region: { type: integer_range } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: su_luc_r, _id: r1 } }
+          - { ts: "2026-01-01T00:00:00Z", region: { gte: 7, lte: 9 } }
+          - { index: { _index: su_luc_r, _id: r2 } }
+          - { ts: "2026-01-02T00:00:00Z", region: { gte: 1, lte: 3 } }
+          - { index: { _index: su_luc_r, _id: r3 } }
+          - { ts: "2026-01-03T00:00:00Z" }
+          - { index: { _index: su_px_r, _id: r1 } }
+          - { ts: "2026-01-01T00:00:00Z", region: { gte: 7, lte: 9 } }
+          - { index: { _index: su_px_r, _id: r2 } }
+          - { ts: "2026-01-02T00:00:00Z", region: { gte: 1, lte: 3 } }
+          - { index: { _index: su_px_r, _id: r3 } }
+          - { ts: "2026-01-03T00:00:00Z" }
+          - { index: { _index: su_def_r, _id: r1 } }
+          - { ts: "2026-01-01T00:00:00Z", region: { gte: 7, lte: 9 } }
+          - { index: { _index: su_def_r, _id: r2 } }
+          - { ts: "2026-01-02T00:00:00Z", region: { gte: 1, lte: 3 } }
+          - { index: { _index: su_def_r, _id: r3 } }
+          - { ts: "2026-01-03T00:00:00Z" }
+---
+teardown:
+  - do:
+      indices.delete:
+        index: su_luc_a,su_luc_b,su_px_a,su_px_b,su_def_a,su_def_b,su_luc_r,su_px_r,su_def_r,su_luc_o,su_px_o,su_def_o
+        ignore_unavailable: true
+
+---
+"A sort on a field no index maps sorts every row as missing":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ 2147483647, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 2147483647, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 2147483647, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 2147483647, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ 2147483647, 1767225600000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ 2147483647, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 2147483647, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 2147483647, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 2147483647, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ 2147483647, 1767225600000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ 2147483647, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 2147483647, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 2147483647, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 2147483647, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ 2147483647, 1767225600000 ] }
+
+---
+"Missing first on a field no index maps":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean, missing: _first } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -2147483648, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean, missing: _first } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -2147483648, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: boolean, missing: _first } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -2147483648, 1767571200000 ] }
+
+---
+"A missing value stands in for a field no index maps":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: long, missing: 7 } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ 7, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ 7, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 7, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ 7, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 7, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: long, missing: 7 } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ 7, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ 7, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 7, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ 7, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 7, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { nope: { order: asc, unmapped_type: long, missing: 7 } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ 7, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ 7, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ 7, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ 7, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 7, 1767571200000 ] }
+
+---
+"A keyword sort puts the index without the field after the values":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { region: { order: asc, unmapped_type: keyword } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ "east", 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ "west", 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { region: { order: asc, unmapped_type: keyword } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ "east", 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ "west", 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { region: { order: asc, unmapped_type: keyword } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ "east", 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ "west", 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+
+---
+"A long sort puts the index without the field after the values":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { rank: { order: asc, unmapped_type: long } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b1 }
+  - match: { hits.hits.0.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ 9223372036854775807, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 9223372036854775807, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 9223372036854775807, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { rank: { order: asc, unmapped_type: long } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b1 }
+  - match: { hits.hits.0.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ 9223372036854775807, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 9223372036854775807, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 9223372036854775807, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { rank: { order: asc, unmapped_type: long } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b1 }
+  - match: { hits.hits.0.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ 9223372036854775807, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ 9223372036854775807, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ 9223372036854775807, 1767571200000 ] }
+
+---
+"A descending sort as Discover sends it on a long field one index maps":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { size: 5, sort: [ { rank: { order: desc, unmapped_type: boolean } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -9223372036854775808, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { size: 5, sort: [ { rank: { order: desc, unmapped_type: boolean } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -9223372036854775808, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { size: 5, sort: [ { rank: { order: desc, unmapped_type: boolean } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b2 }
+  - match: { hits.hits.0.sort: [ 9, 1767484800000 ] }
+  - match: { hits.hits.1._id: b1 }
+  - match: { hits.hits.1.sort: [ 5, 1767398400000 ] }
+  - match: { hits.hits.2._id: a1 }
+  - match: { hits.hits.2.sort: [ -2147483648, 1767225600000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ -2147483648, 1767312000000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ -9223372036854775808, 1767571200000 ] }
+
+---
+"A sort with an unmapped type that has no mapper is refused, the table not calling the type unknown":
+  - do:
+      catch: /No mapper found for type \[bogus\]/
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: bogus } } ] }
+  - do:
+      catch: /unmapped_type \[bogus\] is not served/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: bogus } } ] }
+  - do:
+      catch: /unmapped_type \[bogus\] is not served/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: bogus } } ] }
+
+---
+"A sort with unmapped_type integer_range on a field no index maps carries null, as stock":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: integer_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: integer_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: integer_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+
+---
+"A sort with unmapped_type join on a field no index maps carries null, as stock":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: desc, unmapped_type: join } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ null, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ null, 1767225600000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: desc, unmapped_type: join } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ null, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ null, 1767225600000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: desc, unmapped_type: join } }, { ts: desc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: b3 }
+  - match: { hits.hits.0.sort: [ null, 1767571200000 ] }
+  - match: { hits.hits.1._id: b2 }
+  - match: { hits.hits.1.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: a2 }
+  - match: { hits.hits.3.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.4._id: a1 }
+  - match: { hits.hits.4.sort: [ null, 1767225600000 ] }
+
+---
+"A sort with unmapped_type ip_range on a field no index maps carries null, as stock":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: ip_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: ip_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+  - do:
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: ip_range } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - match: { hits.hits.0.sort: [ null, 1767225600000 ] }
+  - match: { hits.hits.1._id: a2 }
+  - match: { hits.hits.1.sort: [ null, 1767312000000 ] }
+  - match: { hits.hits.2._id: b1 }
+  - match: { hits.hits.2.sort: [ null, 1767398400000 ] }
+  - match: { hits.hits.3._id: b2 }
+  - match: { hits.hits.3.sort: [ null, 1767484800000 ] }
+  - match: { hits.hits.4._id: b3 }
+  - match: { hits.hits.4.sort: [ null, 1767571200000 ] }
+
+---
+"A text field as an unmapped type is refused, as stock refuses it":
+  - do:
+      catch: /Text fields are not optimised for operations that require per-document field data/
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: text } } ] }
+  - do:
+      catch: /Text fields are not optimised for operations that require per-document field data/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: text } } ] }
+  - do:
+      catch: /Text fields are not optimised for operations that require per-document field data/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: text } } ] }
+
+---
+"A match_only_text field as an unmapped type is refused, as stock refuses it":
+  - do:
+      catch: /set fielddata=true on \[__anonymous_match_only_text\]/
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: match_only_text } } ] }
+  - do:
+      catch: /set fielddata=true on \[__anonymous_match_only_text\]/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: match_only_text } } ] }
+  - do:
+      catch: /set fielddata=true on \[__anonymous_match_only_text\]/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: match_only_text } } ] }
+
+---
+"A scaled_float with no scaling_factor as an unmapped type is refused, as stock refuses it":
+  - do:
+      catch: /Field \[scaling_factor\] is required/
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: scaled_float } } ] }
+  - do:
+      catch: /Field \[scaling_factor\] is required/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: scaled_float } } ] }
+  - do:
+      catch: /Field \[scaling_factor\] is required/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: scaled_float } } ] }
+
+---
+"A constant_keyword with no value as an unmapped type is refused, as stock refuses it":
+  - do:
+      catch: /missing required parameter \[value\]/
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: constant_keyword } } ] }
+  - do:
+      catch: /missing required parameter \[value\]/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: constant_keyword } } ] }
+  - do:
+      catch: /missing required parameter \[value\]/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: constant_keyword } } ] }
+
+---
+"An unsigned_long unmapped type, whose stand-in is past every long, is refused by the table":
+  - do:
+      search:
+        index: su_luc_a,su_luc_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: unsigned_long } }, { ts: asc } ] }
+  - length: { hits.hits: 5 }
+  - match: { hits.hits.0._id: a1 }
+  - do:
+      catch: /unmapped_type \[unsigned_long\] is not served/
+      search:
+        index: su_px_a,su_px_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: unsigned_long } }, { ts: asc } ] }
+  - do:
+      catch: /unmapped_type \[unsigned_long\] is not served/
+      search:
+        index: su_def_a,su_def_b
+        body: { sort: [ { nope: { order: asc, unmapped_type: unsigned_long } }, { ts: asc } ] }
+
+---
+"A field the index maps but the table keeps no column of is not read as the unmapped type":
+  # Stock sorts by the range field's own encoded values. Its twin is not
+  # searched here: formatting those bytes as text trips an assertion in a
+  # test cluster that runs with assertions on.
+  - do:
+      catch: /which the table has no column for/
+      search:
+        index: su_px_r
+        body: { sort: [ { region: { order: asc, unmapped_type: boolean } }, { ts: asc } ] }
+  - do:
+      catch: /which the table has no column for/
+      search:
+        index: su_def_r
+        body: { sort: [ { region: { order: asc, unmapped_type: boolean } }, { ts: asc } ] }
+
+---
+"A sort or an aggregation on an object, a nested field or a disabled object reads it as unmapped, as stock":
+  # None has a value of its own, and stock has no field type for any of them.
+  - do:
+      indices.create:
+        index: su_luc_o
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
+  - do:
+      indices.create:
+        index: su_px_o
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
+  - do:
+      indices.create:
+        index: su_def_o
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: integer }, obj: { properties: { a: { type: keyword } } }, nst: { type: nested, properties: { b: { type: keyword } } }, "off": { type: object, enabled: false } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: su_luc_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
+          - { index: { _index: su_luc_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+          - { index: { _index: su_px_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
+          - { index: { _index: su_px_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+          - { index: { _index: su_def_o, _id: o1 } }
+          - { n: 1, obj: { a: x }, nst: [ { b: y } ], "off": { z: 1 } }
+          - { index: { _index: su_def_o, _id: o2 } }
+          - { n: 2, obj: { a: w } }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_luc_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_px_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { obj: { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { nst: { unmapped_type: long } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 9223372036854775807 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { "off": { unmapped_type: boolean } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - match: { hits.hits.0.sort.0: 2147483647 }
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { sort: [ { "off.z": { unmapped_type: keyword } }, { n: asc } ] }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: o1 }
+  - is_false: hits.hits.0.sort.0
+  - match: { hits.hits.0.sort.1: 1 }
+  - do:
+      search:
+        index: su_def_o
+        body: { size: 0, aggs: { t: { terms: { field: obj } }, m: { terms: { field: nst, missing: none } }, vc: { value_count: { field: "off" } } } }
+  - length: { aggregations.t.buckets: 0 }
+  - length: { aggregations.m.buckets: 1 }
+  - match: { aggregations.m.buckets.0.key: none }
+  - match: { aggregations.m.buckets.0.doc_count: 2 }
+  - match: { aggregations.vc.value: 0 }

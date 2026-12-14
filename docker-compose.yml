@@ -39,6 +39,7 @@ services:
       INFINO_DATABASE: ${INFINO_DATABASE:-}               # cloud; defaults to cluster.name
       INFINO_URI: ${INFINO_URI:-}                         # local; defaults to the infino-data volume
       INFINO_LOG_LEVEL: ${INFINO_LOG_LEVEL:-}             # e.g. DEBUG logs the SQL each request runs
+      MIMALLOC_PURGE_DELAY: ${MIMALLOC_PURGE_DELAY:-}     # empty: the bridge's default, 1 ms
 
       # Plain node settings pass straight through (empty values are ignored).
       infino.index.default_enabled: ${INFINO_INDEX_DEFAULT_ENABLED:-}

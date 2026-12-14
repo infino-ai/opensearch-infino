@@ -1,0 +1,152 @@
+# An update that asks for _source answers the updated document under
+# get._source, filtered as asked, as stock does: in a single update and in
+# a bulk's update, on a stock index, in proxy mode and in default mode.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: usf_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: long }, c: { type: keyword } } }
+  - do:
+      indices.create:
+        index: usf_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: long }, c: { type: keyword } } }
+  - do:
+      indices.create:
+        index: usf_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, b: { type: long }, c: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: usf_luc, _id: "1" } }
+          - { a: "x", b: 1, c: "hidden" }
+          - { index: { _index: usf_px, _id: "1" } }
+          - { a: "x", b: 1, c: "hidden" }
+          - { index: { _index: usf_def, _id: "1" } }
+          - { a: "x", b: 1, c: "hidden" }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: usf_luc,usf_px,usf_def
+        ignore_unavailable: true
+
+---
+"An update with a _source filter answers the filtered document":
+  - do:
+      update:
+        index: usf_luc
+        id: "1"
+        _source: [ a, b ]
+        body: { doc: { b: 2 } }
+  - match: { result: updated }
+  - match: { get._source.a: x }
+  - match: { get._source.b: 2 }
+  - is_false: get._source.c
+  - do:
+      update:
+        index: usf_luc
+        id: "1"
+        _source: true
+        body: { doc: { b: 3 } }
+  - match: { get._source: { a: x, b: 3, c: hidden } }
+  - do:
+      update:
+        index: usf_luc
+        id: "2"
+        _source: [ a ]
+        body: { doc: { b: 9 }, upsert: { a: "new", c: "hidden" } }
+  - match: { result: created }
+  - match: { get._source.a: new }
+  - is_false: get._source.c
+  - do:
+      update:
+        index: usf_px
+        id: "1"
+        _source: [ a, b ]
+        body: { doc: { b: 2 } }
+  - match: { result: updated }
+  - match: { get._source.a: x }
+  - match: { get._source.b: 2 }
+  - is_false: get._source.c
+  - do:
+      update:
+        index: usf_px
+        id: "1"
+        _source: true
+        body: { doc: { b: 3 } }
+  - match: { get._source: { a: x, b: 3, c: hidden } }
+  - do:
+      update:
+        index: usf_px
+        id: "2"
+        _source: [ a ]
+        body: { doc: { b: 9 }, upsert: { a: "new", c: "hidden" } }
+  - match: { result: created }
+  - match: { get._source.a: new }
+  - is_false: get._source.c
+  - do:
+      update:
+        index: usf_def
+        id: "1"
+        _source: [ a, b ]
+        body: { doc: { b: 2 } }
+  - match: { result: updated }
+  - match: { get._source.a: x }
+  - match: { get._source.b: 2 }
+  - is_false: get._source.c
+  - do:
+      update:
+        index: usf_def
+        id: "1"
+        _source: true
+        body: { doc: { b: 3 } }
+  - match: { get._source: { a: x, b: 3, c: hidden } }
+  - do:
+      update:
+        index: usf_def
+        id: "2"
+        _source: [ a ]
+        body: { doc: { b: 9 }, upsert: { a: "new", c: "hidden" } }
+  - match: { result: created }
+  - match: { get._source.a: new }
+  - is_false: get._source.c
+
+---
+"A bulk update with a _source filter answers the filtered document":
+  - do:
+      bulk:
+        index: usf_luc
+        body:
+          - { update: { _id: "1", _source: { includes: b } } }
+          - { doc: { b: 4 } }
+  - match: { errors: false }
+  - match: { items.0.update.get._source.b: 4 }
+  - is_false: items.0.update.get._source.a
+  - do:
+      bulk:
+        index: usf_px
+        body:
+          - { update: { _id: "1", _source: { includes: b } } }
+          - { doc: { b: 4 } }
+  - match: { errors: false }
+  - match: { items.0.update.get._source.b: 4 }
+  - is_false: items.0.update.get._source.a
+  - do:
+      bulk:
+        index: usf_def
+        body:
+          - { update: { _id: "1", _source: { includes: b } } }
+          - { doc: { b: 4 } }
+  - match: { errors: false }
+  - match: { items.0.update.get._source.b: 4 }
+  - is_false: items.0.update.get._source.a
