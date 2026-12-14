@@ -124,6 +124,7 @@ public class InfinoEachIndexTests extends OpenSearchTestCase {
 
     /** With no thread pool bound, the indices are read in turn on the calling thread. */
     public void testInTurnWithoutAPool() {
+        InfinoServices.bind(null, null);
         Thread caller = Thread.currentThread();
         assertEquals(List.of(true, true, true), InfinoSearch.eachIndex(INDICES, index -> Thread.currentThread() == caller));
     }
