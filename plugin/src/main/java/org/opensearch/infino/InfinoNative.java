@@ -186,6 +186,8 @@ public final class InfinoNative {
     /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
+    /** The mapping key naming a text field's index analyzer. */
+    private static final String ANALYZER = "analyzer";
     private static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
@@ -1224,6 +1226,15 @@ public final class InfinoNative {
         COLUMNS.remove(name);
     }
 
+    /**
+     * The index analyzer field {@code field} of {@code table} names in its
+     * mapping; null when it names none, or no mapping has been declared yet.
+     */
+    static String analyzer(String table, String field) {
+        Mapping mapping = table == null ? null : MAPPINGS.get(table);
+        return mapping == null || field == null ? null : mapping.analyzers().get(field);
+    }
+
     /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
     static Set<String> patternFields(String table) {
         return PATTERNS.getOrDefault(table, Set.of());
@@ -1271,7 +1282,9 @@ public final class InfinoNative {
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
      * each typed field reads a value the fields option takes from the source
-     * ({@link InfinoSourceRule}), by its path.
+     * ({@link InfinoSourceRule}), by its path. {@code analyzers} are the
+     * index analyzer each field names ({@code analyzer}), by its path, for
+     * the fields that name one.
      */
     record Mapping(
         Set<String> paths,
@@ -1290,6 +1303,7 @@ public final class InfinoNative {
         Map<String, String> types,
         Set<String> noValueGap,
         Map<String, InfinoSourceRule> sourceRules,
+        Map<String, String> analyzers,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1327,6 +1341,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new HashSet<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1363,6 +1378,9 @@ public final class InfinoNative {
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
                     sourceRules.put(path, InfinoSourceRule.of(field));
+                }
+                if (field.get(ANALYZER) instanceof String analyzer) {
+                    analyzers.put(path, analyzer);
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
