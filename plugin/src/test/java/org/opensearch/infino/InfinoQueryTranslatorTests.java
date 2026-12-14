@@ -5052,7 +5052,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     /**
      * A bool of one should clause under a should is read as its clause, so
-     * pairs each wrapped that way (as Arkime's multi-cluster viewer writes a
+     * pairs each wrapped that way (as a multi-cluster viewer writes a
      * file expression) are still one IN list of tuples, with no connective.
      */
     public void testShouldPairsEachWrappedInOneShouldAreOneTupleList() {
