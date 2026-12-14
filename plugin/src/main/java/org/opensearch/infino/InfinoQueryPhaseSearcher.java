@@ -101,7 +101,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     private static final TimeValue KEPT_HIT_TTL = TimeValue.timeValueMinutes(5);
     /** How a date sort value read back from the table as text is parsed to the epoch millis a sort compares. */
     private static final String SORT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
-    /** Pages one later scroll round reads at most while it looks for rows its reader knows (see scrollRows). */
+    /** Pages holding a row its reader does not know that one later scroll round reads at most (see scrollRows). */
     private static final int MAX_SCROLL_PAGES = 100;
     /**
      * The refusal of a search that returns hits from a copy whose skeleton
@@ -598,7 +598,11 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      * round whose page held only such rows would come back empty and end
      * the scroll before its last row. The round pages on, after the last row
      * read, until it holds as many known rows as it asks for or the table
-     * runs out.
+     * runs out. A row this scroll handed out already is skipped too (see
+     * {@link HandedOut}), but a page of those does not count toward the
+     * bound: updates that write such rows again just past the cursor would
+     * otherwise end the round short, and the scroll before the rows behind
+     * them, which stock hands out.
      */
     private static List<SearchHit> scrollRows(
         ContextIndexSearcher searcher,
@@ -615,16 +619,23 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         List<SearchHit> known = new ArrayList<>();
         List<SearchHit> page = first.hits();
         int chosen = first.chosen();
-        for (int pages = 1;; pages++) {
+        int unknownPages = 0;
+        while (true) {
+            boolean unknown = false;
             for (SearchHit h : page) {
                 if (known.size() < size) {
                     int doc = docId(searcher, h.getId());
-                    if (doc >= 0 && (handed == null || !handed.handedOut(doc))) {
+                    if (doc < 0) {
+                        unknown = true;
+                    } else if (handed == null || !handed.handedOut(doc)) {
                         known.add(h);
                     }
                 }
             }
-            if (scrollRoundDone(known.size(), page.size(), chosen, size) || pages == MAX_SCROLL_PAGES) {
+            if (unknown) {
+                unknownPages++;
+            }
+            if (scrollRoundDone(known.size(), page.size(), chosen, size) || unknownPages == MAX_SCROLL_PAGES) {
                 return known;
             }
             SearchHit last = page.get(page.size() - 1);
