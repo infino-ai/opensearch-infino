@@ -1095,6 +1095,44 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * An append that reads a just-declared table again holds the latest-read
+     * connection once for all its reads, not once per try.
+     */
+    public void testARetryOfAJustDeclaredTableHoldsLatestOnce() {
+        String table = "declared_one_latest_hold";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        AtomicInteger holds = new AtomicInteger();
+        InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE, 1, millis -> {});
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            case "infino_hold_latest" -> {
+                holds.incrementAndGet();
+                yield null;
+            }
+            // The first two reads of the table's highest sequence number find no table; the third finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() <= 2 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> nativeString("{\"ok\":2,\"failed\":[]}");
+            default -> null; // the latest release and the frees
+        }));
+        try {
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+            assertEquals("one latest-read hold across the retries", 1, holds.get());
+            // readingLatestAs makes one more setting; the append's retries must have made one, not one each.
+            assertEquals("one latest-read setting across the retries", 2, writer.readingLatestAs(table, "after"));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
     private static Pointer nativeString(String s) {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         Memory m = new Memory(bytes.length + 1);
