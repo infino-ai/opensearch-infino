@@ -258,6 +258,10 @@ public class InfinoAggregationProcessor {
     private static final String UNION_ALIAS = "_infino_shards";
     /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
     private static final String UNION_AS = " AS " + quoteIdent(UNION_ALIAS);
+    /** How {@link #unionOf}'s relation starts: its first branch's shard number, which no other text holds. */
+    private static final String UNION_START = "(SELECT 0 AS " + quoteIdent(SHARD_COLUMN) + ", ";
+    /** What a statement names each union it reads more than once ({@link #readOnce}), before a number of its own. */
+    private static final String SHARED_UNION = "_infino_union_";
     /** The alias of a significant_terms level's background rows. */
     private static final String BACKGROUND_ALIAS = "_infino_background";
     /** What separates a field's name from the name of one of its per-document figures ({@link Values#figure}). */
@@ -1030,6 +1034,73 @@ public class InfinoAggregationProcessor {
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
         }
         return "(" + String.join(" UNION ALL ", branches) + ")" + UNION_AS;
+    }
+
+    /** The rows of {@code sql}, which reads each union ({@link #unionOf}) once however often it names it ({@link #readOnce}). */
+    static List<Map<String, Object>> sqlRows(String sql) {
+        return InfinoNative.sqlRows(readOnce(sql));
+    }
+
+    /**
+     * {@code sql} with each union ({@link #unionOf}) it names more than once
+     * written once, as a common table expression the statement names in its
+     * place. A union holds the request's predicates once in each branch, one
+     * branch per table, so a statement naming it twice (a bucket's documents
+     * joined back for its metrics, say) holds them twice for every table, and
+     * over a hundred indices passes the engine's limit of AND / OR
+     * connectives in one statement, which counts the statement's text. The
+     * engine plans a common table expression in place, as if written where
+     * it is named, so the rows read are the same.
+     */
+    static String readOnce(String sql) {
+        Map<String, Integer> named = new LinkedHashMap<>();
+        int at = sql.indexOf(UNION_START);
+        while (at >= 0) {
+            int end = closingParenthesis(sql, at);
+            if (end < 0) {
+                return sql;
+            }
+            named.merge(sql.substring(at, end + 1), 1, Integer::sum);
+            at = sql.indexOf(UNION_START, end + 1);
+        }
+        List<String> shared = new ArrayList<>();
+        String out = sql;
+        for (Map.Entry<String, Integer> union : named.entrySet()) {
+            if (union.getValue() > 1) {
+                String name = quoteIdent(SHARED_UNION + shared.size());
+                shared.add(name + " AS " + union.getKey());
+                out = out.replace(union.getKey(), name);
+            }
+        }
+        return shared.isEmpty() ? sql : "WITH " + String.join(", ", shared) + " " + out;
+    }
+
+    /**
+     * Where the parenthesis opened at {@code open} of {@code sql} closes,
+     * outside quoted literals and identifiers; -1 when it does not.
+     */
+    static int closingParenthesis(String sql, int open) {
+        int depth = 0;
+        int i = open;
+        while (i < sql.length()) {
+            char ch = sql.charAt(i);
+            if (ch == '\'' || ch == '"') {
+                // A doubled quote inside closes and opens again, which skips the same text.
+                int close = sql.indexOf(ch, i + 1);
+                if (close < 0) {
+                    return -1;
+                }
+                i = close + 1;
+                continue;
+            }
+            if (ch == '(') {
+                depth++;
+            } else if (ch == ')' && --depth == 0) {
+                return i;
+            }
+            i++;
+        }
+        return -1;
     }
 
     /**
@@ -2837,8 +2908,8 @@ public class InfinoAggregationProcessor {
                 Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
             }
-            if (dh.order() != null && !byCountOrKey(dh.order())) {
-                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count or key");
+            if (dh.order() != null && !reduceSorts(dh.order(), dh)) {
+                throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
             return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
@@ -2868,8 +2939,8 @@ public class InfinoAggregationProcessor {
                 throw masked(h, c);
             }
             String keyExpr = histExpr(h.getName(), c, h.interval(), h.offset());
-            if (h.order() != null && !byCountOrKey(h.order())) {
-                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count or key");
+            if (h.order() != null && !reduceSorts(h.order(), h)) {
+                throw new Unsupported("aggregation [" + h.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
             String within = null;
             if (hardBounds != null) {
@@ -2889,6 +2960,33 @@ public class InfinoAggregationProcessor {
         static boolean byCountOrKey(BucketOrder order) {
             // With no metrics to sort by, the terms order accepts exactly the count and key orders.
             return orderClause(order, List.of()) != null;
+        }
+
+        /**
+         * Whether the reduce can sort the buckets of {@code histogram} by
+         * {@code order}, as stock's does: each element by count, by key, or by
+         * a path that starts at one of the histogram's own sub-aggregations,
+         * which every bucket carries. A histogram keeps every bucket, so
+         * nothing is cut by the order: a shard sends its buckets by key, and
+         * the reduce sorts them once merged, reading the path in each bucket's
+         * sub-aggregations. A path past that first name is checked there, as
+         * stock checks it.
+         */
+        static boolean reduceSorts(BucketOrder order, AggregationBuilder histogram) {
+            List<BucketOrder> elements = order instanceof InternalOrder.CompoundOrder compound ? compound.orderElements() : List.of(order);
+            for (BucketOrder element : elements) {
+                if (byCountOrKey(element)) {
+                    continue;
+                }
+                if (!(element instanceof InternalOrder.Aggregation by)) {
+                    return false;
+                }
+                String first = by.path().getPathElements().get(0).name;
+                if (histogram.getSubAggregations().stream().noneMatch(sub -> sub.getName().equals(first))) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /**
@@ -4645,7 +4743,7 @@ public class InfinoAggregationProcessor {
             // an AND, and stock never runs it on a row in no bucket.
             String sql = groupStatement(cols, "", from, where, multi, "");
             Map<String, DoubleHistogram> byKeys = new HashMap<>();
-            for (Map<String, Object> r : InfinoNative.sqlRows(sql)) {
+            for (Map<String, Object> r : sqlRows(sql)) {
                 if (r.get(bucket) == null) {
                     continue;
                 }
@@ -4671,7 +4769,7 @@ public class InfinoAggregationProcessor {
     }
 
     private static Map<String, Object> oneRow(String sql) {
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(sql);
+        List<Map<String, Object>> rows = sqlRows(sql);
         return rows.isEmpty() ? Map.of() : rows.get(0);
     }
 
@@ -4803,7 +4901,7 @@ public class InfinoAggregationProcessor {
     private static List<Map<String, Object>> topHitRows(TopHits th, String from, String where) {
         List<String> cols = new ArrayList<>(List.of(InfinoQueryTranslator.OSID, InfinoQueryTranslator.SOURCE));
         cols.addAll(th.rowColumns());
-        return InfinoNative.sqlRows("SELECT " + String.join(", ", cols) + " FROM " + from + " WHERE " + where + " ORDER BY " + th.order() + " LIMIT " + th.fetch());
+        return sqlRows("SELECT " + String.join(", ", cols) + " FROM " + from + " WHERE " + where + " ORDER BY " + th.order() + " LIMIT " + th.fetch());
     }
 
     /**
@@ -4821,7 +4919,7 @@ public class InfinoAggregationProcessor {
         Map<String, List<Map<String, Object>>> prefetched = foregrounds.get(s);
         List<Map<String, Object>> foreground = prefetched == null ? null : prefetched.get(where);
         if (foreground == null) {
-            foreground = InfinoNative.sqlRows(
+            foreground = sqlRows(
                 "SELECT " + select + " FROM " + from + " WHERE (" + where + ") AND " + key + " IS NOT NULL GROUP BY 1"
             );
         }
@@ -4922,7 +5020,7 @@ public class InfinoAggregationProcessor {
             // At most MAX_PREFETCHED_ROWS terms go in one IN list.
             for (int from = 0; from < literals.size(); from += MAX_PREFETCHED_ROWS) {
                 List<String> part = literals.subList(from, Math.min(literals.size(), from + MAX_PREFETCHED_ROWS));
-                for (Map<String, Object> row : InfinoNative.sqlRows(
+                for (Map<String, Object> row : sqlRows(
                     "SELECT k0, COUNT(*) AS bg FROM " + backgroundRows + " WHERE k0 IN (" + String.join(", ", part) + ") GROUP BY 1"
                 )) {
                     background.put(keyString(row.get("k0")), asLong(row.get("bg")));
@@ -5229,7 +5327,7 @@ public class InfinoAggregationProcessor {
         long until;
         boolean unfiltered = "1=1".equals(where);
         if (unfiltered) {
-            List<Map<String, Object>> ends = InfinoNative.sqlRows("SELECT MIN(" + column + ") AS lo, MAX(" + column + ") AS hi FROM " + from);
+            List<Map<String, Object>> ends = sqlRows("SELECT MIN(" + column + ") AS lo, MAX(" + column + ") AS hi FROM " + from);
             if (ends.isEmpty() || ends.get(0).get("lo") == null || ends.get(0).get("hi") == null) {
                 return null;
             }
@@ -5414,7 +5512,7 @@ public class InfinoAggregationProcessor {
         String w = present.isEmpty() ? where : "(" + where + ") AND " + String.join(" AND ", present);
         String inner = groupStatement(keyCols, metrics, from, w, multi, "");
         String page = c.after == null ? "" : " WHERE " + c.keysetPredicate();
-        return InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + page + " ORDER BY " + c.order() + " LIMIT " + c.size);
+        return sqlRows("SELECT * FROM (" + inner + ") t" + page + " ORDER BY " + c.order() + " LIMIT " + c.size);
     }
 
     /**
@@ -5493,7 +5591,7 @@ public class InfinoAggregationProcessor {
                     // window drops is counted exactly, without the field-less rows.
                     String sql = "SELECT * FROM (SELECT t.*, ROW_NUMBER() OVER (" + partition + "ORDER BY " + level.order("k" + i) + ") AS rn, SUM(doc_count) OVER ("
                         + partition.trim() + ") AS keyed_total FROM (" + inner + ") t) WHERE rn <= " + level.size + " ORDER BY " + (i == 0 ? "rn" : parents + ", rn");
-                    rows = InfinoNative.sqlRows(sql);
+                    rows = sqlRows(sql);
                 } else {
                     rows = boundedByMaxBuckets(inner, aliases, InfinoSearch.maxBuckets());
                 }
@@ -5569,7 +5667,7 @@ public class InfinoAggregationProcessor {
         // Each key's own NULLS LAST is not enough under a parent: (0, NULL)
         // sorts before (1, 0). The flag puts every group missing a key last.
         String order = " ORDER BY (" + String.join(" OR ", missing) + "), " + String.join(", ", aliases);
-        List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
+        List<Map<String, Object>> rows = sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
         List<Map<String, Object>> keyed = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
             if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
@@ -5578,7 +5676,7 @@ public class InfinoAggregationProcessor {
         }
         if (keyed.size() > maxBuckets) {
             String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
-            long groups = asLong(InfinoNative.sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
+            long groups = asLong(sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
                 (int) Math.min(Integer.MAX_VALUE, Math.max(groups, keyed.size()))
             );
@@ -5732,7 +5830,7 @@ public class InfinoAggregationProcessor {
             parents.add(chain.get(j).keyExpr + " AS p" + j);
         }
         String key = s.keyExpr();
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
+        List<Map<String, Object>> rows = sqlRows(
             "SELECT " + String.join(", ", parents) + ", " + key + " AS k0, COUNT(*) AS doc_count FROM " + from + " WHERE (" + where + ") AND "
                 + restriction + " AND " + key + " IS NOT NULL GROUP BY " + positions(n + 1) + " LIMIT " + (MAX_BATCHED_FOREGROUND_ROWS + 1)
         );
@@ -5915,7 +6013,7 @@ public class InfinoAggregationProcessor {
         if (ahead != null && n == 1 && ahead.from().equals(from) && ahead.where().equals(where)) {
             rows = ahead.rows();
         } else {
-            rows = InfinoNative.sqlRows(
+            rows = sqlRows(
                 fencedForegroundSql(parents, s.keyExpr(), from, where, restriction, bg.size, fence, null, 0) + " LIMIT " + (MAX_BATCHED_FOREGROUND_ROWS + 1)
             );
             if (rows.size() > MAX_BATCHED_FOREGROUND_ROWS) {
@@ -6161,7 +6259,7 @@ public class InfinoAggregationProcessor {
             }
             groups = valueCounts(level, q);
         } else {
-            groups = InfinoNative.sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
+            groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
         }
         // One group more than are picked here may be the missing key's.
         if (groups == null || groups.size() > MAX_GROUPS_PICKED_HERE + 1) {
@@ -6222,7 +6320,7 @@ public class InfinoAggregationProcessor {
         }
         // The level's order over the buckets' sizes: a count or key order (totalFromTopTerms checks).
         String parentOrder = level.order("p0").replace("doc_count", "ptotal");
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
+        List<Map<String, Object>> rows = sqlRows(
             fencedForegroundSql(List.of(level.keyExpr), s.keyExpr(), q.from(), q.where(), null, bg.size, fence, parentOrder, level.size)
         );
         long total = rows.isEmpty() ? 0 : asLong(rows.get(0).get("total"));
@@ -6458,7 +6556,7 @@ public class InfinoAggregationProcessor {
             }
             groups = new ArrayList<>(read);
         } else {
-            groups = new ArrayList<>(InfinoNative.sqlRows(inner + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 1)));
+            groups = new ArrayList<>(sqlRows(inner + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 1)));
         }
         if (groups.size() > MAX_GROUPS_PICKED_HERE && fusedKeyedTotal == null) {
             return null;
@@ -6596,7 +6694,7 @@ public class InfinoAggregationProcessor {
             String sql = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
                 + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + from + " t WHERE (" + where + ") AND " + restriction
                 + ") WHERE hit_rank <= " + th.fetch() + " ORDER BY " + String.join(", ", aliases) + ", hit_rank";
-            for (Map<String, Object> row : InfinoNative.sqlRows(sql)) {
+            for (Map<String, Object> row : sqlRows(sql)) {
                 List<Object> tuple = new ArrayList<>();
                 for (int j = 0; j <= i; j++) {
                     tuple.add(row.get("k" + j));
