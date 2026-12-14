@@ -40,7 +40,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,6 +47,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
@@ -156,15 +156,26 @@ public final class InfinoNative {
     /** When each table was last written on the hosted service ({@link System#nanoTime}), until a wait sees the window pass. */
     private static final Map<String, Long> WRITTEN = new ConcurrentHashMap<>();
     private static final Map<String, Map<String, Column>> COLUMNS = new ConcurrentHashMap<>();
+    /** How many times any table's {@link #COLUMNS} were forgotten ({@link #forgetColumns}); it only grows. */
+    private static final AtomicLong COLUMNS_FORGETS = new AtomicLong();
     /**
-     * How many times each table's {@link #COLUMNS} were forgotten
-     * ({@link #forgetColumns}). A lookup that read a table while its columns
-     * were forgotten does not keep what it read, which may predate the change
-     * that forgot them: a lookup that read the old mapping, then cached its
-     * columns after a new mapping was declared, would hide the new mapping's
-     * keyword multi-fields until the next write.
+     * {@link #COLUMNS_FORGETS} at each table's last forget. A lookup that read
+     * a table while its columns were forgotten does not keep what it read,
+     * which may predate the change that forgot them: a lookup that read the
+     * old mapping, then cached its columns after a new mapping was declared,
+     * would hide the new mapping's keyword multi-fields until the next write.
      */
     private static final Map<String, Long> COLUMNS_FORGOTTEN = new ConcurrentHashMap<>();
+    /**
+     * {@link #COLUMNS_FORGOTTEN} of the last table dropped, which a dropped
+     * table's entry leaves behind: a table with no entry counts as forgotten
+     * then. A lookup that read a table before it was dropped and recreated so
+     * does not keep the dropped table's columns, while a node that creates
+     * and drops tables all day keeps one count, not one per table.
+     */
+    private static final AtomicLong DROPPED_FORGOTTEN = new AtomicLong();
+    /** Run once a lookup has kept its columns, or not; for tests, which pause a lookup there. */
+    private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
@@ -1723,7 +1734,7 @@ public final class InfinoNative {
         if (cached != null) {
             return cached;
         }
-        Long forgotten = COLUMNS_FORGOTTEN.get(name);
+        long seen = COLUMNS_FORGETS.get();
         String json = take(lib.infino_columns(conn, name));
         // A table that could not be read lists no columns here, as one that does not exist.
         if (json == null || json.isEmpty() || json.startsWith("{\"error\"")) {
@@ -1785,11 +1796,11 @@ public final class InfinoNative {
             }
         }
         Map<String, Column> view = Collections.unmodifiableMap(out);
-        COLUMNS.put(name, view);
-        // Forgotten while this read the table: the view may be from before the change.
-        if (!Objects.equals(forgotten, COLUMNS_FORGOTTEN.get(name))) {
-            COLUMNS.remove(name, view);
-        }
+        // Forgotten while this read the table: the view may be from before the change, so it is
+        // not kept. The check and the keep are one step, as a forget's removal waits for it, so
+        // no lookup ever finds a view a forget that is done has outdated.
+        COLUMNS.compute(name, (key, kept) -> lastForgotten(name) > seen ? kept : view);
+        columnsKept.run();
         return view;
     }
 
@@ -1823,8 +1834,19 @@ public final class InfinoNative {
      * table's columns or mapping forgets them once the change is made.
      */
     public static void forgetColumns(String name) {
-        COLUMNS_FORGOTTEN.merge(name, 1L, Long::sum);
+        COLUMNS_FORGOTTEN.merge(name, COLUMNS_FORGETS.incrementAndGet(), Math::max);
         COLUMNS.remove(name);
+    }
+
+    /** {@link #COLUMNS_FORGETS} at table {@code name}'s last forget, or at the last drop's for a table with none. */
+    private static long lastForgotten(String name) {
+        Long at = COLUMNS_FORGOTTEN.get(name);
+        return at != null ? at : DROPPED_FORGOTTEN.get();
+    }
+
+    /** Run {@code hook} once each lookup has kept its columns, or not; for tests. */
+    static void onColumnsKept(Runnable hook) {
+        columnsKept = hook;
     }
 
     /** Forget what {@link #keepMapping} kept of table {@code name}. */
@@ -1852,7 +1874,11 @@ public final class InfinoNative {
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
                 forgetMapping(name);
-                COLUMNS_FORGOTTEN.remove(name);
+                // Its count is left behind for a lookup still reading it (DROPPED_FORGOTTEN).
+                COLUMNS_FORGOTTEN.computeIfPresent(name, (key, at) -> {
+                    DROPPED_FORGOTTEN.accumulateAndGet(at, Math::max);
+                    return null;
+                });
                 InfinoWriter writer = InfinoServices.writer();
                 if (writer != null) {
                     writer.forget(name);

@@ -38,6 +38,8 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     private static final String BEFORE = "[{\"name\":\"msg\",\"type\":\"string\"}]";
     /** The columns of {@link #COLUMNS_TABLE} once the change adds {@link #ADDED}. */
     private static final String AFTER = "[{\"name\":\"msg\",\"type\":\"string\"},{\"name\":\"" + ADDED + "\",\"type\":\"string\"}]";
+    /** The table the drop-and-recreate column-cache test looks up; no other test uses it, so its count starts afresh. */
+    private static final String RECREATED_TABLE = "columns-recreated";
     /** What the stand-in bridge answers a write that took every row. */
     private static final String WRITTEN_ALL = "{\"ok\":1,\"failed\":[]}";
 
@@ -411,6 +413,120 @@ public class InfinoNativeTests extends OpenSearchTestCase {
             InfinoNative.indexBatch(COLUMNS_TABLE, new String[] { "1" }, new String[] { "{}" }, 1);
             assertTrue(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
         });
+    }
+
+    /**
+     * A lookup that read a table's columns before a write added a field, and
+     * is still keeping them once the write is done, never lets a search that
+     * starts after the write find them: the search reads the field the write
+     * added, though the lookup has not yet returned.
+     */
+    public void testASearchAfterAWriteNeverFindsWhatAnOverlappingLookupKept() {
+        AtomicReference<String> schema = new AtomicReference<>(BEFORE);
+        AtomicBoolean pauseNext = new AtomicBoolean();
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        CountDownLatch kept = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Map<String, Supplier<Object>> bridge = new HashMap<>();
+        bridge.put("infino_columns", () -> {
+            String seen = schema.get();
+            if (pauseNext.compareAndSet(true, false)) {
+                read.countDown();
+                awaitLatch(resume);
+            }
+            return cString(seen);
+        });
+        bridge.put("infino_index_batch_buf", () -> {
+            schema.set(AFTER);
+            return cString(WRITTEN_ALL);
+        });
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            assertFalse(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+            InfinoNative.forgetColumns(COLUMNS_TABLE);
+            pauseNext.set(true);
+            Thread lookup = new Thread(() -> InfinoNative.columns(COLUMNS_TABLE));
+            // The lookup stops once it has kept its columns, or not, before it returns.
+            InfinoNative.onColumnsKept(() -> {
+                if (Thread.currentThread() == lookup) {
+                    kept.countDown();
+                    awaitLatch(release);
+                }
+            });
+            try {
+                lookup.start();
+                awaitLatch(read);
+                InfinoNative.indexBatch(COLUMNS_TABLE, new String[] { "1" }, new String[] { "{}" }, 1);
+                resume.countDown();
+                awaitLatch(kept);
+                assertTrue("a search after the write found the columns from before it", InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+            } finally {
+                release.countDown();
+                joinThread(lookup);
+                InfinoNative.onColumnsKept(() -> {});
+            }
+            assertTrue(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+        });
+    }
+
+    /**
+     * A lookup that read a table's columns before the table was dropped and
+     * created again does not keep the dropped table's columns: a search on
+     * the new table finds its own.
+     */
+    public void testALookupThatOverlapsADropAndRecreateDoesNotKeepTheDroppedColumns() {
+        AtomicReference<String> schema = new AtomicReference<>(BEFORE);
+        AtomicReference<String> created = new AtomicReference<>(BEFORE);
+        AtomicBoolean pauseNext = new AtomicBoolean();
+        CountDownLatch read = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        Map<String, Supplier<Object>> bridge = new HashMap<>();
+        bridge.put("infino_columns", () -> {
+            String seen = schema.get();
+            if (pauseNext.compareAndSet(true, false)) {
+                read.countDown();
+                awaitLatch(resume);
+            }
+            return cString(seen);
+        });
+        bridge.put("infino_ensure_table", () -> {
+            schema.set(created.get());
+            return cString(WRITTEN_ALL);
+        });
+        bridge.put("infino_drop", () -> 0);
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            InfinoNative.dropTable(RECREATED_TABLE);
+            InfinoNative.ensureTable(RECREATED_TABLE, "{}");
+            pauseNext.set(true);
+            Thread lookup = new Thread(() -> InfinoNative.columns(RECREATED_TABLE));
+            lookup.start();
+            awaitLatch(read);
+            // The table is dropped and created again, with the added field, while the lookup reads the old one.
+            InfinoNative.dropTable(RECREATED_TABLE);
+            created.set(AFTER);
+            InfinoNative.ensureTable(RECREATED_TABLE, "{}");
+            resume.countDown();
+            joinThread(lookup);
+            assertTrue("a lookup that overlapped the drop kept the dropped table's columns", InfinoNative.columns(RECREATED_TABLE).containsKey(ADDED));
+        });
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void joinThread(Thread thread) {
+        try {
+            thread.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     /**
