@@ -1869,7 +1869,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         for (org.opensearch.index.query.QueryBuilder under : List.of(
             QueryBuilders.multiMatchQuery("disk").lenient(true),
             QueryBuilders.queryStringQuery("disk"),
-            QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true))
+            QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true)),
+            QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("disk"))
         )) {
             String not = InfinoQueryTranslator.translate(QueryBuilders.boolQuery().mustNot(under), columns(), TABLE, NOW, none).where();
             assertEquals(List.of(), reads);
