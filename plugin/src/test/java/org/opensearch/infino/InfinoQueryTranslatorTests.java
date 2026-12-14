@@ -11,6 +11,8 @@ import org.opensearch.index.query.Operator;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
+import org.opensearch.index.query.SimpleQueryStringBuilder;
+import org.opensearch.index.query.SimpleQueryStringFlag;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoQueryTranslator.Translation;
@@ -118,6 +120,29 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // An exclusive bound on a day rounds past the day.
         t = translate(QueryBuilders.rangeQuery("@timestamp").gt("2026-10-23"));
         assertEquals("(\"@timestamp\" > '2026-10-23T23:59:59.999Z')", t.where());
+    }
+
+    public void testATermOnADateCoversEveryInstantTheValueNames() {
+        // As stock's date field reads a term: from the value rounded down to the value rounded up.
+        String day = "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')";
+        assertEquals(day, translate(QueryBuilders.termQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.matchQuery("@timestamp", "2026-10-24")).where());
+        assertEquals(day, translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24")).where());
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T10:00:00Z' AND \"@timestamp\" <= '2026-10-24T10:59:59.999Z')",
+            translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10")).where()
+        );
+        // A value to the millisecond is that instant alone.
+        assertEquals("\"@timestamp\" = '2026-10-24T10:00:00.250Z'", translate(QueryBuilders.termQuery("@timestamp", "2026-10-24T10:00:00.250Z")).where());
+        assertEquals(
+            "\"@timestamp\" IN ('2026-10-24T10:00:00.250Z', '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24T10:00:00.250Z", 1000L)).where()
+        );
+        // A terms query with a day among its values: each value its own span.
+        assertEquals(
+            "(" + day + " OR \"@timestamp\" = '1970-01-01T00:00:01Z')",
+            translate(QueryBuilders.termsQuery("@timestamp", "2026-10-24", 1000L)).where()
+        );
     }
 
     public void testPhrasesOnExactColumnsAreEqualities() {
@@ -440,6 +465,174 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         org.opensearch.search.sort.FieldSortBuilder dateText = org.opensearch.search.sort.SortBuilders.fieldSort("@timestamp").order(desc).missing("2020-01-01");
         expectThrows(IllegalArgumentException.class, () -> InfinoSearch.sorts(java.util.List.of(dateText), columns(), NOW));
+    }
+
+    /**
+     * A query string's word on the date field it names is read in the
+     * query's time_zone, as stock reads it; a quoted phrase is read through
+     * the field's term query, in UTC.
+     */
+    public void testAQueryStringDayOnANamedDateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-23T19:00:00Z' AND \"@timestamp\" <= '2026-10-24T18:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T04:00:00Z' AND \"@timestamp\" <= '2026-10-25T03:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            "(\"@timestamp\" >= '2026-10-24T00:00:00Z' AND \"@timestamp\" <= '2026-10-24T23:59:59.999Z')",
+            translate(QueryBuilders.queryStringQuery("@timestamp:\"2026-10-24\"").timeZone("+05:00")).where()
+        );
+    }
+
+    /**
+     * A query string's range on a date field, bracketed or a comparison, is
+     * read in its time_zone too, as stock reads it: so one string reads all
+     * its dates in one zone.
+     */
+    public void testAQueryStringRangeOnADateFieldIsReadInItsTimeZone() {
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").lt("2026-10-24").timeZone("America/New_York")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:<2026-10-24").timeZone("America/New_York")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24").lte("2026-10-25").timeZone("+05:00")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:[2026-10-24 TO 2026-10-25]").timeZone("+05:00")).where()
+        );
+        // With none set, UTC, and on a number field the zone changes nothing.
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24")).where()
+        );
+        assertEquals(
+            translate(QueryBuilders.rangeQuery("status").gte(500)).where(),
+            translate(QueryBuilders.queryStringQuery("status:>=500").timeZone("+05:00")).where()
+        );
+        assertNotEquals(
+            translate(QueryBuilders.rangeQuery("@timestamp").gte("2026-10-24")).where(),
+            translate(QueryBuilders.queryStringQuery("@timestamp:>=2026-10-24").timeZone("+05:00")).where()
+        );
+    }
+
+    /** The sort on a field the table has no column for, asc, with {@code unmappedType} and {@code missing} (null for none). */
+    private static InfinoSearch.SortSpec unmappedSort(String unmappedType, Object missing) {
+        org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType(unmappedType);
+        if (missing != null) {
+            sort.missing(missing);
+        }
+        java.util.List<InfinoSearch.SortSpec> sorts = InfinoSearch.sorts(java.util.List.of(sort), columns(), NOW);
+        assertEquals(1, sorts.size());
+        return sorts.get(0);
+    }
+
+    public void testASortWithAnUnmappedTypeReadsAFieldWithNoColumnAsMissingEverywhere() {
+        // Without unmapped_type the sort is refused, as before.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoSearch.sorts(java.util.List.of(org.opensearch.search.sort.SortBuilders.fieldSort("region")), columns(), NOW)
+        );
+        // Every row missing, each carries the type's stand-in, as stock's do.
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("boolean", null).orStandIn(null));
+        assertEquals((long) Integer.MIN_VALUE, unmappedSort("boolean", "_first").orStandIn(null));
+        assertEquals((long) Integer.MAX_VALUE, unmappedSort("integer", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("long", null).orStandIn(null));
+        assertEquals(Long.MAX_VALUE, unmappedSort("date", null).orStandIn(null));
+        assertEquals(Double.POSITIVE_INFINITY, unmappedSort("double", null).orStandIn(null));
+        assertNull(unmappedSort("keyword", null).orStandIn(null));
+        assertEquals(java.util.List.of("CAST(NULL AS BIGINT) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort("boolean", null))));
+        // A missing value stands in for every row.
+        assertEquals("COALESCE(CAST(NULL AS BIGINT), 7)", unmappedSort("long", 7).expr());
+        // A type the table does not serve is refused, and the refusal does not call it unknown.
+        IllegalArgumentException bogus = expectThrows(IllegalArgumentException.class, () -> unmappedSort("bogus", null));
+        assertEquals("[infino] a sort on [region] with unmapped_type [bogus] is not served", bogus.getMessage());
+    }
+
+    /**
+     * The unmapped types stock serves with a null sort value, those it
+     * refuses, and unsigned_long, whose stand-in is past every long, as
+     * stock 3.9 answers each.
+     */
+    public void testASortWithAnUnmappedTypeServesAndRefusesAsStock() {
+        for (String type : java.util.List.of("integer_range", "long_range", "float_range", "double_range", "date_range", "ip_range", "join")) {
+            assertNull(type, unmappedSort(type, null).orStandIn(null));
+            assertEquals(type, java.util.List.of("CAST(NULL AS VARCHAR) ASC NULLS LAST"), InfinoSearch.orderBy(java.util.List.of(unmappedSort(type, null))));
+        }
+        for (String type : java.util.List.of("text", "match_only_text")) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> unmappedSort(type, null));
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Text fields are not optimised for operations that require per-document field data"));
+            assertTrue(e.getMessage(), e.getMessage().contains("set fielddata=true on [__anonymous_" + type + "]"));
+        }
+        assertEquals("Field [scaling_factor] is required", expectThrows(IllegalArgumentException.class, () -> unmappedSort("scaled_float", null)).getMessage());
+        assertEquals(
+            "Field [__anonymous_constant_keyword] is missing required parameter [value]",
+            expectThrows(org.opensearch.OpenSearchParseException.class, () -> unmappedSort("constant_keyword", null)).getMessage()
+        );
+        assertEquals(
+            "[infino] a sort on [region] with unmapped_type [unsigned_long] is not served",
+            expectThrows(IllegalArgumentException.class, () -> unmappedSort("unsigned_long", null)).getMessage()
+        );
+    }
+
+    /**
+     * A field the index maps but the table keeps no column of is not
+     * unmapped: stock sorts by its values, so the sort is refused rather
+     * than read as the unmapped type.
+     */
+    public void testASortWithAnUnmappedTypeOnAMappedFieldWithNoColumnIsRefused() {
+        String table = "os_unmapped_sort_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"region\":{\"type\":\"integer_range\"}}}", true);
+        try {
+            org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort("region").unmappedType("boolean");
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("which the table has no column for"));
+            org.opensearch.search.sort.FieldSortBuilder other = org.opensearch.search.sort.SortBuilders.fieldSort("nowhere").unmappedType("boolean");
+            assertEquals(
+                (long) Integer.MAX_VALUE,
+                InfinoSearch.sorts(java.util.List.of(other), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+            );
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+    }
+
+    /**
+     * An object, a nested field and an object with {@code enabled: false}
+     * have no value of their own, and stock has no field type for them: a
+     * sort on one with an {@code unmapped_type} reads it as unmapped, as a
+     * sort on a field the index does not map.
+     */
+    public void testASortWithAnUnmappedTypeOnAnObjectPathReadsItAsUnmapped() {
+        String table = "os_unmapped_sort_objects_0";
+        InfinoNative.keepMapping(
+            table,
+            "{\"properties\":{\"obj\":{\"properties\":{\"a\":{\"type\":\"keyword\"}}},"
+                + "\"nst\":{\"type\":\"nested\",\"properties\":{\"b\":{\"type\":\"keyword\"}}},"
+                + "\"off\":{\"type\":\"object\",\"enabled\":false}}}",
+            true
+        );
+        try {
+            for (String field : List.of("obj", "nst", "off", "off.z")) {
+                org.opensearch.search.sort.FieldSortBuilder sort = org.opensearch.search.sort.SortBuilders.fieldSort(field).unmappedType("boolean");
+                assertEquals(
+                    field,
+                    (long) Integer.MAX_VALUE,
+                    InfinoSearch.sorts(java.util.List.of(sort), columns(), java.util.Set.of(), java.util.Set.of(), NOW, false, table).get(0).orStandIn(null)
+                );
+            }
+            assertFalse(InfinoNative.maps(table, "obj"));
+            assertTrue(InfinoNative.maps(table, "obj.a"));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
     }
 
     public void testACollapseUnderASortsMissingValueKeepsItsOwnValue() {
@@ -2111,7 +2304,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         // A number is a value of a number field too, and a date of a date field: the whole day it names.
         assertEquals(
-            "((\"@timestamp\" >= '1970-01-01T00:00:00.500Z' AND \"@timestamp\" <= '1970-01-01T00:00:00.500Z') OR \"level\" = '500' OR \"status\" = 500 "
+            "(\"@timestamp\" = '1970-01-01T00:00:00.500Z' OR \"level\" = '500' OR \"status\" = 500 "
                 + "OR \"host.name\" = '500' OR text_match(\"message\", '500', 'or'))",
             translate(QueryBuilders.multiMatchQuery("500")).where()
         );
@@ -2252,7 +2445,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String id = translate(QueryBuilders.multiMatchQuery("1234567890123456789")).where();
         assertTrue(id, id.contains("\"status\" = 1234567890123456789"));
         // Read as epoch milliseconds it is a date past 2262, compared as the milliseconds the column holds.
-        assertTrue(id, id.contains("\"@timestamp\" >= arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
+        assertTrue(id, id.contains("\"@timestamp\" = arrow_cast(1234567890123456789, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
         // So is a date word past 2262, and a range reaching there.
         String far = translate(QueryBuilders.multiMatchQuery("3000-01-01")).where();
         assertTrue(far, far.contains("\"@timestamp\" >= arrow_cast(32503680000000, 'Timestamp(Millisecond, Some(\"UTC\"))')"));
@@ -2263,7 +2456,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", "1234567890123456789")).where());
         assertEquals("\"status\" = 1234567890123456789", translate(QueryBuilders.termQuery("status", 1234567890123456789L)).where());
         // A date the table compares is still read as one.
-        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" >="));
+        assertTrue(translate(QueryBuilders.multiMatchQuery("1700000000000")).where().contains("\"@timestamp\" = "));
     }
 
     /**
@@ -2784,6 +2977,249 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("regexp_like(\"message\", '\\bd[^\\s]sk\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?sk")).where());
         assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.regexpQuery("message", "d.sk")).where());
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
+    }
+
+    /**
+     * Stock does not analyze a prefix or wildcard query, and a text column's
+     * terms are lowercase: an uppercase letter matches no term (#424), unless
+     * the query asks to ignore case. A query_string pattern is lowercased by
+     * stock first, so it still ignores case.
+     */
+    public void testPatternsOnTextColumnsKeepCase() {
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "Dis")).where());
+        assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "d?SK")).where());
+        assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
+        assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
+        assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+        // A prefix is literal, so its * and ? are characters no word holds: stock finds nothing.
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis?")).where());
+        assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis*")).where());
+        // A wildcard whose own characters hold one no word has matches nothing, as on stock.
+        assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "#ab*")).where());
+        assertEquals("regexp_like(\"message\", '\\bab[^\\s]*', 'i')", translate(QueryBuilders.wildcardQuery("message", "ab*")).where());
+    }
+
+    /**
+     * simple_query_string reads its own syntax, as Lucene's simple parser
+     * does (#425): {@code -x} under OR is an optional clause, the documents
+     * without x, and {@code +} and {@code |} join the clauses on either side.
+     * Each is checked against the query_string that means the same.
+     */
+    public void testSimpleQueryStringReadsItsOwnOperators() {
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk (-full)").defaultField("message"), simple("disk -full"));
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk OR (-full)").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk | -full").defaultOperator(Operator.AND)
+        );
+        assertSameTranslation(QueryBuilders.queryStringQuery("+disk -full").defaultField("message"), simple("disk -full").defaultOperator(Operator.AND));
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk AND full").defaultField("message"), simple("disk +full"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("-full").defaultField("message"), simple("-full"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("full").defaultField("message"), simple("--full"));
+        // Operators take over the clauses before them: (disk AND full) OR cache.
+        assertSameTranslation(QueryBuilders.queryStringQuery("(disk AND full) OR cache").defaultField("message"), simple("disk +full | cache"));
+        // A clause the analyzer makes no word of is dropped, as stock drops it; nothing left matches nothing.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk + !!!").defaultOperator(Operator.AND)
+        );
+        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("-")).where());
+        // Under OR, a -term beside a word leaves no ranked clause: the hits are not ranked (README).
+        assertNull(translate(simple("disk -full")).principal());
+    }
+
+    /**
+     * In simple_query_string syntax brackets, braces, a colon and a caret
+     * are text, never a range, a field or a boost (#367), and {@code flags}
+     * turns its operators on and off. Each is checked against the
+     * query_string that escapes the same text.
+     */
+    public void testSimpleQueryStringReadsBracketsAsText() {
+        assertSameTranslation(QueryBuilders.queryStringQuery("\\[Logs\\] Web*").defaultField("message"), simple("[Logs] Web*"));
+        assertSameTranslation(QueryBuilders.queryStringQuery("\\{Logs\\} title\\:web\\^2").defaultField("message"), simple("{Logs} title:web^2"));
+        // Without NOT a dash is text; without PREFIX a star is.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk \\-full").defaultField("message"),
+            simple("disk -full").flags(SimpleQueryStringFlag.OR, SimpleQueryStringFlag.AND, SimpleQueryStringFlag.WHITESPACE)
+        );
+        String star = String.valueOf(translate(simple("dis*").flags(SimpleQueryStringFlag.OR, SimpleQueryStringFlag.WHITESPACE)));
+        assertFalse(star, star.contains("regexp_like"));
+        assertTrue(String.valueOf(translate(simple("dis*"))).contains("regexp_like"));
+        // With no WHITESPACE the whole text is one clause.
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk\\ full").defaultField("message"), simple("disk full").flags(SimpleQueryStringFlag.OR));
+    }
+
+    /**
+     * A simple_query_string clause with no word in it is dropped only when
+     * every field it reaches is a text field. Stock reads it on a keyword
+     * field with that field's analyzer, which keeps the whole value.
+     */
+    public void testSimpleQueryStringKeepsWordlessClausesOnKeywordFields() {
+        assertEquals(translate(QueryBuilders.termQuery("level", "#")).where(), translate(onLevel("#")).where());
+        assertEquals(translate(QueryBuilders.termQuery("level", "/")).where(), translate(onLevel("/")).where());
+        // On a text field alone it still matches nothing.
+        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("#")).where());
+        // Over a text and a keyword field, # stays a required clause on the keyword one.
+        String both = translate(QueryBuilders.simpleQueryStringQuery("disk + #").field("message").field("level").defaultOperator(Operator.AND)).where();
+        assertTrue(both, both.contains("\"level\" = '#'"));
+        // On the text field alone, # is dropped and disk is all that is left.
+        assertSameTranslation(
+            QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND),
+            simple("disk + #").defaultOperator(Operator.AND)
+        );
+    }
+
+    /**
+     * Beside a keyword field where no row holds it, a clause with no word
+     * matches nothing, as stock's clause on that field does: the keyword
+     * field is left out (no row matches there), and the text fields left
+     * make nothing of the clause. Required, it fails the list; optional or
+     * prohibited, it changes nothing. A lone {@code *} still matches every
+     * row, and beside other clauses {@code *} is a clause with no word.
+     */
+    public void testSimpleQueryStringWordlessClauseMatchesNothingWhereNoRowHoldsIt() {
+        String nothing = translate(simple("#")).where();
+        for (SimpleQueryStringBuilder qb : List.of(
+            messageAndLevel("disk + %").defaultOperator(Operator.AND),
+            messageAndLevel("disk %").defaultOperator(Operator.AND),
+            messageAndLevel("full + %"),
+            messageAndLevel("* + disk").defaultOperator(Operator.AND),
+            messageAndLevel("% *"),
+            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("message.keyword").defaultOperator(Operator.AND),
+            QueryBuilders.simpleQueryStringQuery("disk + %").defaultOperator(Operator.AND)
+        )) {
+            assertEquals(qb.toString(), nothing, noRowMatches(qb).where());
+        }
+        // Optional or prohibited, it leaves the text query as it is without it.
+        assertEquals(String.valueOf(noRowMatches(messageAndLevel("disk"))), String.valueOf(noRowMatches(messageAndLevel("disk | %"))));
+        String prohibited = String.valueOf(noRowMatches(messageAndLevel("disk -%").defaultOperator(Operator.AND)));
+        assertTrue(prohibited, prohibited.contains("column=message, query=+disk, mode=or]"));
+        assertFalse(prohibited, prohibited.contains("%"));
+        assertEquals("1=1", noRowMatches(messageAndLevel("-%")).where());
+        assertEquals("1=1", noRowMatches(messageAndLevel("*")).where());
+        // On the text field alone it is still dropped.
+        assertSameTranslation(QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND), simple("disk + %").defaultOperator(Operator.AND));
+    }
+
+    /**
+     * Beside a number field, which cannot read it, a clause with no word
+     * matches nothing, as stock's clause there does (a lenient number
+     * field adds nothing; {@code _index} is covered by the YAML suite): it
+     * is not folded into the text query, where the engine would read it as
+     * no word and require nothing. Optional, it adds nothing.
+     */
+    public void testSimpleQueryStringWordlessClauseBesideFieldsThatCannotReadIt() {
+        String nothing = translate(simple("#")).where();
+        for (SimpleQueryStringBuilder qb : List.of(
+            QueryBuilders.simpleQueryStringQuery("disk + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true),
+            QueryBuilders.simpleQueryStringQuery("disk + 5 + %").field("message").field("status").defaultOperator(Operator.AND).lenient(true)
+        )) {
+            assertEquals(qb.toString(), nothing, translate(qb).where());
+        }
+        String optional = String.valueOf(translate(QueryBuilders.simpleQueryStringQuery("disk %").field("message").field("status").lenient(true)));
+        assertFalse(optional, optional.contains("%"));
+    }
+
+    private static SimpleQueryStringBuilder messageAndLevel(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("message").field("level");
+    }
+
+    /** {@code qb} translated over a table where no row matches what a query string's keyword clauses ask for. */
+    private static Translation noRowMatches(org.opensearch.index.query.QueryBuilder qb) {
+        return InfinoQueryTranslator.translate(qb, columns(), TABLE, NOW, sql -> List.of());
+    }
+
+    /**
+     * A simple_query_string prefix is its text taken literally: simple
+     * syntax has no ? operator, and an escaped star is a star.
+     */
+    public void testSimpleQueryStringPrefixIsLiteral() {
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a?b")).where(), translate(onLevel("a?b*")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a*b")).where(), translate(onLevel("a\\*b*")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "a\\b")).where(), translate(onLevel("a\\\\b*")).where());
+        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(simple("dis*")).where());
+        // A refusal names the prefix as the query wrote it.
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.simpleQueryStringQuery("a?b*").field("message").field("status"))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("the wildcard [a?b*]"));
+        // An escaped star stays escaped there, as the query wrote it.
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.simpleQueryStringQuery("a\\*b*").field("message").field("status"))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("the wildcard [a\\*b*]"));
+    }
+
+    /**
+     * On a text field stock matches a prefix or wildcard against the field's
+     * words, so one whose own characters hold one the standard analyzer
+     * never keeps in a word matches nothing there. On a keyword field it is
+     * matched against the whole value. A character a word may hold inside
+     * it ({@code .}, {@code '}, {@code _}) still makes a pattern.
+     */
+    /**
+     * Under analyze_wildcard a prefix term on a text field is read as stock
+     * reads it: its text split by the standard analyzer, every word but the
+     * last a term and the last a prefix. So a character no word holds no
+     * longer makes it match nothing: {@code #ab*} is a word starting
+     * {@code ab}, and {@code user-ag*} is {@code user} and a word starting
+     * {@code ag}.
+     */
+    public void testAnalyzedPrefixOnATextFieldIsSplitIntoWords() {
+        String ab = "regexp_like(\"message\", '\\bab[^\\s]*', 'i')";
+        assertEquals(ab, translate(QueryBuilders.queryStringQuery("message:#ab*").analyzeWildcard(true)).where());
+        assertEquals(ab, translate(simple("#ab*").analyzeWildcard(true)).where());
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.queryStringQuery("message:user-ag*").analyzeWildcard(true),
+            simple("user-ag*").analyzeWildcard(true)
+        )) {
+            String where = translate(qb).where();
+            assertTrue(where, where.contains("\\bag[^\\s]*"));
+            assertTrue(where, where.contains("user"));
+            assertFalse(where, where.contains("user-ag") || where.contains("user\\-ag"));
+        }
+        // Without the flag no word holds the character, so it matches nothing.
+        assertEquals("1=0", translate(QueryBuilders.queryStringQuery("message:user-ag*")).where());
+    }
+
+    public void testAPatternOnATextFieldMatchesNoWordWithACharacterNoWordHolds() {
+        for (String q : List.of("dis?*", "a\\*b*", "#ab*", "a\\\\b*", "a-b*")) {
+            assertEquals(q, "1=0", translate(simple(q)).where());
+        }
+        assertEquals("1=0", translate(QueryBuilders.queryStringQuery("#ab*").defaultField("message")).where());
+        assertEquals("regexp_like(\"message\", '\\ba\\.b[^\\s]*', 'i')", translate(simple("a.b*")).where());
+        assertEquals("regexp_like(\"message\", '\\bit''s[^\\s]*', 'i')", translate(simple("it's*")).where());
+        assertEquals("regexp_like(\"message\", '\\ba_b[^\\s]*', 'i')", translate(simple("a_b*")).where());
+        // Over a keyword and a text field, only the keyword field's value can match it.
+        String both = translate(QueryBuilders.simpleQueryStringQuery("dis\\?*").field("level").field("message")).where();
+        assertTrue(both, both.contains(translate(QueryBuilders.prefixQuery("level", "dis?")).where()));
+        assertFalse(both, both.contains("regexp_like"));
+    }
+
+    /**
+     * A blank simple_query_string matches nothing, and its *:* is the
+     * prefix *: on each field, as stock reads them. A lone * matches every
+     * document in both.
+     */
+    public void testSimpleQueryStringBlankMatchesNothing() {
+        assertEquals("1=0", translate(simple("")).where());
+        assertEquals("1=0", translate(simple("   ")).where());
+        assertEquals(translate(QueryBuilders.prefixQuery("level", "*:")).where(), translate(onLevel("*:*")).where());
+        assertEquals("1=1", translate(simple("*")).where());
+        assertEquals("1=1", translate(QueryBuilders.queryStringQuery("*:*").defaultField("message")).where());
+    }
+
+    private static SimpleQueryStringBuilder onLevel(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("level");
+    }
+
+    private static SimpleQueryStringBuilder simple(String q) {
+        return QueryBuilders.simpleQueryStringQuery(q).field("message");
+    }
+
+    private static void assertSameTranslation(org.opensearch.index.query.QueryBuilder expected, org.opensearch.index.query.QueryBuilder actual) {
+        assertEquals(actual.toString(), String.valueOf(translate(expected)), String.valueOf(translate(actual)));
     }
 
     /**

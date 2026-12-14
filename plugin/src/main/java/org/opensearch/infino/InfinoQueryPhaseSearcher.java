@@ -596,7 +596,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     /** The score, least first: a {@code _score} sort ascending. */
     private static final SortField SCORE_ASCENDING = new SortField(null, SortField.Type.SCORE, true);
 
-    private static SortField[] sortFields(List<SortSpec> sorts) {
+    static SortField[] sortFields(List<SortSpec> sorts) {
         SortField[] out = new SortField[sorts.size()];
         for (int i = 0; i < out.length; i++) {
             SortSpec s = sorts.get(i);
@@ -635,7 +635,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     }
 
     /** A hit's sort values from the table as its sort fields compare them. */
-    private static Object[] sortValues(Object[] values, List<SortSpec> sorts) {
+    static Object[] sortValues(Object[] values, List<SortSpec> sorts) {
         Object[] out = new Object[sorts.size()];
         for (int i = 0; i < out.length; i++) {
             Object v = values != null && i < values.length ? values[i] : null;
