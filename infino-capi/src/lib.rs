@@ -656,6 +656,7 @@ struct LatestFrom {
     uri: String,
     api_key: Option<String>,
     cache_dir: Option<String>,
+    azure_account: Option<String>,
 }
 
 impl Bridge {
@@ -923,7 +924,10 @@ impl Bridge {
         if let Some(dir) = &from.cache_dir {
             options = options.with_cache_dir(dir);
         }
-        let conn = connect_with(&from.uri, with_azure_account(options, &from.uri)?)?;
+        let conn = connect_with(
+            &from.uri,
+            with_azure_account(options, &from.uri, from.azure_account.as_deref())?,
+        )?;
         *latest = Some(conn.clone());
         Ok(conn)
     }
@@ -1288,11 +1292,19 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
             Duration::from_millis(staleness),
         ));
     }
-    let conn = connect_with(uri, with_azure_account(options, uri)?)?;
+    let azure_account = AZURE_ACCOUNT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let conn = connect_with(
+        uri,
+        with_azure_account(options, uri, azure_account.as_deref())?,
+    )?;
     let latest_from = (!hosted && !uri.starts_with(MEMORY_SCHEME)).then(|| LatestFrom {
         uri: uri.to_string(),
         api_key: api_key.map(str::to_string),
         cache_dir: cache_dir.map(str::to_string),
+        azure_account,
     });
     if hosted {
         match conn.list_tables() {
@@ -1355,18 +1367,21 @@ pub unsafe extern "C" fn infino_set_azure_account(account: *const c_char) {
     *slot = account.map(str::to_string);
 }
 
-/// `options` with the Azure account added when `uri` is `az://` (or
-/// `azure://`); other URIs pass through. An `az://` URI with no account set
+/// `options` with Azure `account` added when `uri` is `az://` (or
+/// `azure://`); other URIs pass through. An `az://` URI with no account
 /// fails here with an error that names the setting.
-fn with_azure_account(options: ConnectOptions, uri: &str) -> Result<ConnectOptions, InfinoError> {
+fn with_azure_account(
+    options: ConnectOptions,
+    uri: &str,
+    account: Option<&str>,
+) -> Result<ConnectOptions, InfinoError> {
     if !(uri.starts_with("az://") || uri.starts_with("azure://")) {
         return Ok(options);
     }
-    let account = AZURE_ACCOUNT.read().unwrap_or_else(PoisonError::into_inner);
-    match account.as_deref() {
+    match account {
         Some(account) => Ok(options.with_storage_option("azure_storage_account_name", account)),
         None => Err(InfinoError::Unsupported(format!(
-            "{uri} names an Azure container but no storage account: set -Dinfino.azure.account"
+            "{uri} names an Azure container but no storage account: set -Dinfino.azure.account (INFINO_AZURE_ACCOUNT in Docker)"
         ))),
     }
 }
@@ -14190,8 +14205,8 @@ mod tests {
 
     /// An `az://` URI opens once the Azure account is set, and without one
     /// fails with the reason naming the setting. The connection that reads
-    /// the latest commit is opened with the account too. One test, as the
-    /// account is the process's.
+    /// the latest commit is opened with the handle's account too. One test,
+    /// as the account is the process's.
     #[test]
     fn an_azure_uri_opens_with_the_account_and_names_the_setting_without_it() {
         let uri = c("az://container/prefix");
@@ -14210,10 +14225,10 @@ mod tests {
         unsafe { infino_set_azure_account(account.as_ptr()) };
         let h = unsafe { infino_open(uri.as_ptr()) };
         assert!(!h.is_null(), "{}", take(unsafe { infino_open_error() }));
-        // `latest` opens its own connection to the same container, so it
-        // needs the account as much as the one above does.
-        let latest = bridge_ref(h).unwrap().latest();
+        // `latest` opens its own connection to the same container with the
+        // account the handle was opened with, even once the setting is cleared.
         unsafe { infino_set_azure_account(ptr::null()) };
+        let latest = bridge_ref(h).unwrap().latest();
         assert!(latest.is_ok(), "{:?}", latest.err());
         unsafe { infino_close(h) };
     }
