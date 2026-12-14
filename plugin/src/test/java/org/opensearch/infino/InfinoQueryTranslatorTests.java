@@ -14,6 +14,8 @@ import org.opensearch.index.query.QueryStringQueryBuilder;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoQueryTranslator.Translation;
+import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
@@ -1986,7 +1988,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         for (org.opensearch.index.query.QueryBuilder q : List.of(
             QueryBuilders.multiMatchQuery("disk").lenient(true),
             QueryBuilders.queryStringQuery("disk"),
+            QueryBuilders.queryStringQuery("NOT disk"),
             QueryBuilders.simpleQueryStringQuery("disk"),
+            QueryBuilders.simpleQueryStringQuery("-disk"),
             QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("disk").lenient(true)),
             QueryBuilders.boolQuery().filter(QueryBuilders.queryStringQuery("disk"))
         )) {
@@ -2001,6 +2005,43 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertEquals(q.toString(), List.of(), reads);
             assertTrue(rule, rule.contains("\"level\" = 'disk'"));
         }
+    }
+
+    /**
+     * A filters aggregation builds every bucket, the other bucket included,
+     * from the static predicate entry, which reads no row: its other bucket is
+     * a negation, so a value column dropped on a read would put a new row in
+     * the wrong bucket.
+     */
+    public void testAFiltersAggregationReadsNoRowsForItsBucketsOrOtherBucket() {
+        List<String> reads = new java.util.ArrayList<>();
+        java.util.function.Function<String, List<Map<String, Object>>> none = sql -> {
+            reads.add(sql);
+            return List.of();
+        };
+        FiltersAggregationBuilder filters = new FiltersAggregationBuilder(
+            "by_value",
+            new FiltersAggregator.KeyedFilter("disk", QueryBuilders.multiMatchQuery("disk").lenient(true)),
+            new FiltersAggregator.KeyedFilter(
+                "full",
+                QueryBuilders.boolQuery().filter(QueryBuilders.multiMatchQuery("full").lenient(true))
+            ),
+            new FiltersAggregator.KeyedFilter("not_timeout", QueryBuilders.queryStringQuery("NOT timeout"))
+        ).otherBucket(true);
+        InfinoAggregationProcessor.Explicit explicit = InfinoAggregationProcessor.Explicit.filters(
+            filters,
+            q -> InfinoQueryTranslator.predicate(q, columns(), TABLE, NOW, none),
+            InfinoAggregationProcessor.Leaves.NONE,
+            null
+        );
+        assertEquals(List.of(), reads);
+        assertEquals(4, explicit.buckets.size());
+        InfinoAggregationProcessor.ExplicitBucket other = explicit.buckets.get(3);
+        assertEquals(filters.otherBucketKey(), other.key());
+        assertTrue(other.predicate(), other.predicate().startsWith("NOT COALESCE("));
+        assertTrue(other.predicate(), other.predicate().contains("\"level\" = 'disk'"));
+        assertTrue(other.predicate(), other.predicate().contains("\"level\" = 'full'"));
+        assertTrue(other.predicate(), other.predicate().contains("\"level\" = 'timeout'"));
     }
 
     public void testARunIsOneTermWhenAsked() {

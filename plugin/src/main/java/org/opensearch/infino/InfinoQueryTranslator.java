@@ -3779,12 +3779,19 @@ final class InfinoQueryTranslator {
      * <p>In a filter, where the hits do not rank, the read is made for its
      * cost alone, and the gap between the two reads only misses the new row,
      * as a search before the next refresh does. Under a must_not it would
-     * return a row the query excludes, so no read is made there. Beside a
-     * column that reads a value whole, a text clause is no longer a read of the text index but a test of every row
-     * the rest of the query keeps, and so is each value column's. A word no
-     * row holds on those columns is the common case (a word of a title, a
-     * message), and the table answers that in one short read, from what it
-     * keeps about each column.
+     * return a row the query excludes, so no read is made there. On the
+     * hosted service the read answers under the staleness bound
+     * ({@link InfinoNative#sqlRows}), so it can be up to
+     * {@code infino.platform.read_window} behind the commit the search reads:
+     * there a filter can miss a row a refresh already covered, not only one
+     * written since.
+     *
+     * <p>Beside a column that reads a value whole, a text clause is no longer
+     * a read of the text index but a test of every row the rest of the query
+     * keeps, and so is each value column's. A word no row holds on those
+     * columns is the common case (a word of a title, a message), and the
+     * table answers that in one short read, from what it keeps about each
+     * column.
      */
     private List<String> liveTargets(Node parsed, List<String> targets, String q, Operator op) {
         List<String> values = new ArrayList<>();
@@ -3819,13 +3826,8 @@ final class InfinoQueryTranslator {
             return text;
         }
         // Only the rows the query may return matter: those its enclosing must and filter clauses keep.
-        List<String> and = new ArrayList<>();
-        and.add(or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")");
-        and.addAll(enclosingConstraints());
-        if (!rows.apply("SELECT 1 AS infino_hit FROM " + quoteIdent(table) + " WHERE " + String.join(" AND ", and) + " LIMIT 1").isEmpty()) {
-            return targets;
-        }
-        return text;
+        String match = or.size() == 1 ? or.get(0) : "(" + String.join(" OR ", or) + ")";
+        return rowHeld(match) ? targets : text;
     }
 
     /** Whether the clause being translated scores the hits: a required or optional one outside any filter. */
@@ -3845,7 +3847,9 @@ final class InfinoQueryTranslator {
      *
      * <p>Where the multi_match scores the hits it is left as it is: the
      * value columns are a bonus on the text column's ranking
-     * ({@link ValueRanking}), which costs no read.
+     * ({@link ValueRanking}), which costs no read. The read, when made, has
+     * the same gap to the search as {@link #liveTargets}, and the same hosted
+     * read window.
      */
     private List<String> fieldsAValueIsOn(List<String> fields, String value, Operator op, boolean asPhrase) {
         if (columnValuesOnly) {
@@ -3867,11 +3871,22 @@ final class InfinoQueryTranslator {
         if (NONE.equals(matches)) {
             return rest;
         }
+        return rowHeld(matches) ? fields : rest;
+    }
+
+    /**
+     * Whether any row the enclosing must and filter clauses keep matches
+     * {@code predicate}: the one short read that decides whether the value
+     * columns can be left out. As of the commit {@link InfinoNative#sqlRows}
+     * sees, which on the hosted service can be a read window behind the search.
+     */
+    private boolean rowHeld(String predicate) {
         List<String> and = new ArrayList<>();
-        and.add(matches);
+        and.add(predicate);
         and.addAll(enclosingConstraints());
-        boolean held = !rows.apply("SELECT 1 AS infino_hit FROM " + quoteIdent(table) + " WHERE " + String.join(" AND ", and) + " LIMIT 1").isEmpty();
-        return held ? fields : rest;
+        return !rows
+            .apply("SELECT 1 AS infino_hit FROM " + quoteIdent(table) + " WHERE " + String.join(" AND ", and) + " LIMIT 1")
+            .isEmpty();
     }
 
     /**
