@@ -244,4 +244,29 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         );
         assertNull(single.field("cert.notAfter"));
     }
+
+    /**
+     * docvalue_fields hands a field's values out as its doc values hold
+     * them: a keyword's sorted and each once, a number's sorted with repeats;
+     * the fields option keeps the source's order.
+     */
+    public void testDocValueFieldsAreInDocValueOrder() {
+        String doc = "{\"protocol\":[\"tcp\",\"http\",\"tcp\"],\"port\":[443,80,443]}";
+        Map<String, InfinoNative.Column> cols = Map.of(
+            "protocol",
+            new InfinoNative.Column("protocol", "list", false, false, null, null, "str"),
+            "port",
+            new InfinoNative.Column("port", "list", false, false, null, null, "i64")
+        );
+        List<FieldAndFormat> both = List.of(new FieldAndFormat("protocol", null), new FieldAndFormat("port", null));
+
+        SearchHit docValues = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, both, List.of(), cols, List.of());
+        assertEquals(List.of("http", "tcp"), docValues.field("protocol").getValues());
+        assertEquals(List.of(80, 443, 443), docValues.field("port").getValues());
+
+        SearchHit fields = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), both, cols, List.of());
+        assertEquals(List.of("tcp", "http", "tcp"), fields.field("protocol").getValues());
+    }
 }

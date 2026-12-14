@@ -3302,7 +3302,8 @@ public final class InfinoSearch {
             ? new DocValueFormat.Decimal(format)
             : null;
         List<Object> values = new ArrayList<>();
-        for (Object v : leaves(value, new ArrayList<>())) {
+        List<Object> read = leaves(value, new ArrayList<>());
+        for (Object v : docValues ? inDocValueOrder(read, c) : read) {
             if (decimal != null && v instanceof Number n) {
                 // A long field's doc values are longs, a double field's doubles.
                 values.add("i64".equals(c.element().type()) ? decimal.format(n.longValue()) : decimal.format(n.doubleValue()));
@@ -3311,6 +3312,33 @@ public final class InfinoSearch {
             values.add(c != null && c.isTimestamp() ? formatDate(v, format, c.dateFormat()) : v);
         }
         h.setDocumentField(name, new DocumentField(name, values));
+    }
+
+    /**
+     * A field's values as its doc values hold them, which is how stock hands
+     * out {@code docvalue_fields} ({@link #docValuesOrder}): a keyword's
+     * sorted by their UTF-8 bytes and each once, an address's by its 16-byte
+     * form and each once, a number's or boolean's in order with repeats kept.
+     * The source holds them as they were sent, so a session's protocols sent
+     * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
+     * stock. A text or date column, an unknown field, and values the source
+     * holds as another type than the column's keep the source's order. So
+     * does a masked column: its values here are already the masks, and stock
+     * orders a masked field by the values it masks, which are not at hand.
+     */
+    private static List<Object> inDocValueOrder(List<Object> values, Column c) {
+        if (c == null || c.fts() || c.masked() || values.size() < 2) {
+            return values;
+        }
+        Column e = c.element();
+        boolean text = values.stream().allMatch(v -> v instanceof String);
+        if ((isIp(e) || e.isString()) && text) {
+            return docValuesOrder(values, isIp(e));
+        }
+        if ((e.isNumeric() || e.isBoolean()) && values.stream().allMatch(v -> v instanceof Number || v instanceof Boolean)) {
+            return docValuesOrder(values, false);
+        }
+        return values;
     }
 
     /** A source value's values, in order: an array inside an array is read through, as OpenSearch flattens arrays of arrays. */
