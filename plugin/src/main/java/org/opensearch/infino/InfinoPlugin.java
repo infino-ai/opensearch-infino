@@ -845,9 +845,37 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     /** Appends that may wait for a thread of {@link #APPEND_POOL}; past this, the next is refused with 429. */
     private static final int APPEND_QUEUE = 1_000;
 
+    /**
+     * Where a search over several Infino-backed indices reads each index
+     * beside the others ({@link InfinoSearch#eachIndex}). A read here waits on
+     * one other task at most: an exact total it counts on the {@code generic}
+     * pool ({@link InfinoServices#beside}). That pool grows with demand and no
+     * thread of it waits on this pool, so the wait always ends. Keep that total
+     * off this pool: a read waiting on a task queued behind other reads here
+     * could wait forever.
+     */
+    public static final String SEARCH_POOL = "infino_search";
+    /** Index reads that may wait for a thread of {@link #SEARCH_POOL}; past this, the search is refused with 429. */
+    private static final int SEARCH_QUEUE = 10_000;
+
     @Override
     public List<ExecutorBuilder<?>> getExecutorBuilders(Settings settings) {
-        return List.of(appendPool(settings));
+        return List.of(appendPool(settings), searchPool(settings));
+    }
+
+    /**
+     * {@link #SEARCH_POOL}: one thread per allocated processor, sized with its
+     * own settings under {@code thread_pool.infino_search}. Its queue holds
+     * the indices of every search the {@code search} pool can run at once.
+     */
+    static ExecutorBuilder<?> searchPool(Settings settings) {
+        return new FixedExecutorBuilder(
+            settings,
+            SEARCH_POOL,
+            OpenSearchExecutors.allocatedProcessors(settings),
+            SEARCH_QUEUE,
+            "thread_pool." + SEARCH_POOL
+        );
     }
 
     /**
