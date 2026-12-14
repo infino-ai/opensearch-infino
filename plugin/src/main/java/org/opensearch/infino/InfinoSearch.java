@@ -3836,6 +3836,28 @@ public final class InfinoSearch {
     }
 
     /**
+     * {@code pages}, a proxy-mode scroll's page request, with the document id
+     * as its last sort, unless it sorts by the id already. A sorted request
+     * otherwise breaks ties by the engine's row id ({@link #plan}), and an
+     * update writes the document again as a new row with a greater row id:
+     * a document a page handed out and then updated before the next page
+     * sorted after that page's last hit again and came back, page after
+     * page, while a stock scroll reads a point in time and hands each
+     * document out once. The id stays the document's own through an
+     * update, so a document the scroll has passed stays passed. The client
+     * is handed only the sort values its request names
+     * ({@link #requestedSortValues}), so the id is not among them.
+     */
+    static SearchSourceBuilder idLast(SearchSourceBuilder pages) {
+        boolean byId = pages.sorts() != null
+            && pages.sorts().stream().anyMatch(s -> s instanceof FieldSortBuilder fs && ID_SORT_FIELD.equals(fs.getFieldName()));
+        if (!byId) {
+            pages.sort(ID_SORT_FIELD);
+        }
+        return pages;
+    }
+
+    /**
      * Whether a scroll of {@code source} pages by the id alone: its request
      * names no sort but {@code _doc} or the score, which a scroll reads in
      * the id's order (see {@link #scrollSource}).

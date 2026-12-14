@@ -4459,6 +4459,28 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A proxy-mode scroll sorted by a field breaks ties by the document id,
+     * which an update keeps, not the engine's row id, which an update moves
+     * past the cursor; the client is still handed only its own sort values.
+     */
+    public void testAProxyScrollBreaksTiesByTheId() {
+        org.opensearch.search.builder.SearchSourceBuilder written = new org.opensearch.search.builder.SearchSourceBuilder().sort("status");
+        org.opensearch.search.builder.SearchSourceBuilder pages = InfinoSearch.idLast(InfinoSearch.scrollSource(written));
+        assertEquals(2, pages.sorts().size());
+        assertEquals("_id", ((org.opensearch.search.sort.FieldSortBuilder) pages.sorts().get(1)).getFieldName());
+        assertEquals(1, InfinoSearch.requestedSortValues(written));
+        // A scroll that pages by the id already gets no second one.
+        org.opensearch.search.builder.SearchSourceBuilder unsorted = InfinoSearch.idLast(
+            InfinoSearch.scrollSource(new org.opensearch.search.builder.SearchSourceBuilder())
+        );
+        assertEquals(1, unsorted.sorts().size());
+        org.opensearch.search.builder.SearchSourceBuilder byId = InfinoSearch.idLast(
+            InfinoSearch.scrollSource(new org.opensearch.search.builder.SearchSourceBuilder().sort("_id", org.opensearch.search.sort.SortOrder.DESC))
+        );
+        assertEquals(1, byId.sorts().size());
+    }
+
+    /**
      * A scored query sorted by the score then a field ranks a window of
      * candidates by its score and orders them by the score, then the field,
      * then the id; each hit carries the score, and the least score a cut

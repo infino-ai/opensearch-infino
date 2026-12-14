@@ -162,7 +162,8 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
             || InfinoStockKnn.is(source.query())) {
             throw new IllegalArgumentException("[infino] a vector query is not served with a scroll");
         }
-        SearchSourceBuilder pages = InfinoSearch.scrollSource(source);
+        // Ties broken by the id, which an update keeps, so no page hands out a document again (InfinoSearch.idLast).
+        SearchSourceBuilder pages = InfinoSearch.idLast(InfinoSearch.scrollSource(source));
         SearchSourceBuilder first = pages.shallowCopy();
         if (source.aggregations() != null) {
             for (AggregationBuilder b : source.aggregations().getAggregatorFactories()) {
