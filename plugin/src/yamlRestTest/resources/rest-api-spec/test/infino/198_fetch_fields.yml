@@ -592,3 +592,99 @@
       search:
         index: ff_luc
         body: { docvalue_fields: [ count_without_dv ] }
+
+---
+"A field under an array of objects carries every object's values, in each mode and on a Lucene twin":
+  - do:
+      indices.create:
+        index: foa_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_def
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+  - do:
+      indices.create:
+        index: foa_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_px
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+  - do:
+      indices.create:
+        index: foa_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_luc
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+
+  # foa_def
+  - do:
+      search:
+        index: foa_def
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_def
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+
+  # foa_px
+  - do:
+      search:
+        index: foa_px
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_px
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+
+  # foa_luc
+  - do:
+      search:
+        index: foa_luc
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_luc
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }

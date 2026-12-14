@@ -117,3 +117,17 @@
   - match: { hits.hits.1._id: c2 }
   - is_false: hits.hits.0._nested
   - is_false: hits.hits.1._nested
+
+  # A top-level hit has no doc value under a nested object: stock keeps each
+  # nested object in a document of its own. The fields option reads the source,
+  # which holds every object's values.
+  - do: { search: { index: nh_luc, body: { query: { term: { rank: 2 } }, docvalue_fields: [ "items.sku" ] } } }
+  - match: { hits.total.value: 1 }
+  - is_false: hits.hits.0.fields
+  - do: { search: { index: nh_inf, body: { query: { term: { rank: 2 } }, docvalue_fields: [ "items.sku" ] } } }
+  - match: { hits.total.value: 1 }
+  - is_false: hits.hits.0.fields
+  - do: { search: { index: nh_luc, body: { query: { term: { rank: 2 } }, fields: [ "items.sku" ] } } }
+  - match: { hits.hits.0.fields.items\.sku: [b, c, d] }
+  - do: { search: { index: nh_inf, body: { query: { term: { rank: 2 } }, fields: [ "items.sku" ] } } }
+  - match: { hits.hits.0.fields.items\.sku: [b, c, d] }

@@ -47,6 +47,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -521,6 +522,41 @@ final class InfinoSearchChecks {
      */
     static Map<String, Object> properties(MappingMetadata mapping) {
         return mapping == null ? Map.of() : PROPERTIES.get(mapping);
+    }
+
+    /**
+     * The paths of the mapping's {@code nested} objects, at any depth: stock
+     * indexes each of their objects as a document of its own, so a top-level
+     * hit has no doc value under one.
+     */
+    static Set<String> nestedPaths(MappingMetadata mapping) {
+        return mapping == null ? Set.of() : NESTED_PATHS.get(mapping);
+    }
+
+    /**
+     * Each mapping's nested paths, found once: a search over many indices
+     * otherwise walks every field of each one's mapping on every request.
+     */
+    private static final InfinoPerMapping<Set<String>> NESTED_PATHS = new InfinoPerMapping<>(mapping -> {
+        Set<String> out = new LinkedHashSet<>();
+        collectNested("", properties(mapping), out);
+        return Collections.unmodifiableSet(out);
+    });
+
+    @SuppressWarnings("unchecked")
+    private static void collectNested(String prefix, Map<String, Object> properties, Set<String> out) {
+        for (Map.Entry<String, Object> e : properties.entrySet()) {
+            if (!(e.getValue() instanceof Map<?, ?> field)) {
+                continue;
+            }
+            String path = prefix.isEmpty() ? e.getKey() : prefix + "." + e.getKey();
+            if ("nested".equals(field.get("type"))) {
+                out.add(path);
+            }
+            if (field.get("properties") instanceof Map<?, ?> children) {
+                collectNested(path, (Map<String, Object>) children, out);
+            }
+        }
     }
 
     /** {@code node}, a mapping's parsed {@code properties}, as a map no caller can change, at any depth. */
