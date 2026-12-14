@@ -3302,10 +3302,6 @@ public final class InfinoSearch {
             }
             values.add(c != null && c.isTimestamp() ? formatDate(v, format, c.dateFormat()) : v);
         }
-        if (docValues && values.isEmpty()) {
-            // No doc value, such as an address field holding no address: stock leaves the field out.
-            return;
-        }
         h.setDocumentField(name, new DocumentField(name, values));
     }
 
