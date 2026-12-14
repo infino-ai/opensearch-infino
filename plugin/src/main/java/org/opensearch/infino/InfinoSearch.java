@@ -3483,10 +3483,12 @@ public final class InfinoSearch {
 
     /**
      * A response, the indices that answered it (those named, less any that
-     * failed), and, for a scroll, the cursor it stopped at: the sort values
-     * of the last hit handed out from each index.
+     * failed), for a scroll the cursor it stopped at (the sort values of the
+     * last hit handed out from each index), and the ids of the response's
+     * hits in order, kept even when {@code stored_fields: _none_} leaves them
+     * out of the hits, so a scroll can tell which documents it handed out.
      */
-    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after) {}
+    record Searched(SearchResponse response, List<Index> answered, Map<Index, Object[]> after, List<String> ids) {}
 
     /**
      * Whether a search may answer when some of its shards fail: the request's
@@ -3697,6 +3699,7 @@ public final class InfinoSearch {
                 }
             }
         }
+        List<String> ids = Arrays.stream(hits.getHits()).map(SearchHit::getId).toList();
         if (source.storedFields() != null && !source.storedFields().fetchFields()) {
             hits = withoutIds(hits);
         }
@@ -3729,7 +3732,7 @@ public final class InfinoSearch {
             failures.toArray(ShardSearchFailure[]::new),
             SearchResponse.Clusters.EMPTY
         );
-        return new Searched(response, indices, cursor);
+        return new Searched(response, indices, cursor, ids);
     }
 
     /**

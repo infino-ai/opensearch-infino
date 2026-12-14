@@ -18,7 +18,6 @@ import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -55,6 +54,12 @@ final class InfinoScrolls {
     static final TimeValue DEFAULT_KEEP_ALIVE = TimeValue.timeValueMinutes(5);
     /** The id a clear request names to close every scroll. */
     static final String ALL = "_all";
+    /**
+     * Ids of documents handed out that a scroll keeps at most (see
+     * {@link #once}): about a hundred megabytes, enough for a scroll over a
+     * million documents.
+     */
+    static final int MAX_HANDED_OUT_IDS = 1_000_000;
 
     private InfinoScrolls() {}
 
@@ -72,8 +77,10 @@ final class InfinoScrolls {
         final TotalHits total;
         final int sortValues;
         volatile Map<Index, Object[]> after;
-        /** For each index, where its cursor stands and what was handed out there ({@link #once}). */
-        volatile Map<String, Tie> ties = Map.of();
+        /** For each index, the ids of the documents handed out from it ({@link #once}); guarded by the scroll. */
+        private final Map<String, Set<String>> handedOut = new HashMap<>();
+        /** How many ids {@link #handedOut} holds over every index. */
+        private int handedOutIds;
         volatile long expiresAtMillis;
 
         Scroll(
@@ -100,56 +107,73 @@ final class InfinoScrolls {
     }
 
     /**
-     * The sort values an index's cursor stands at, as the client is handed
-     * them, and the ids of the documents handed out from that index with
-     * those values.
-     */
-    record Tie(Object[] values, Set<String> ids) {}
-
-    /**
      * The hits of a page of {@code scroll} that it has not handed out
      * already, recording those it hands out now.
      *
      * <p>A scroll pages after its cursor in the order a search with its sorts
      * reads (ties by the engine's row id, the order the rows were written in,
-     * as stock orders tied documents by their place in the index), so a page
-     * and a search order tied documents alike. An update writes a document
-     * again as a new row with a greater row id, so a document handed out and
-     * then updated sorts after the cursor again when it ties with the
-     * cursor's sort values: Arkime's hunts tag each session they match while
-     * scrolling over them, and a stock scroll, reading a point in time, hands
-     * each document out once. Such a document is dropped here. It can come
-     * back only while it ties with its index's cursor, since a document
-     * sorted strictly before the cursor stays before it, so what is kept is
-     * the ids handed out at each index's current sort values, not every id
-     * the scroll handed out.
+     * as stock orders tied documents by their place in the index). An update
+     * writes a document again as a new row, with a greater row id and its new
+     * sort values. So a document handed out and then updated sorts after the
+     * cursor again when its sort values tie with the cursor's (a client that
+     * tags each document a scroll hands it, as an application's test suite
+     * does) or when the update moves them past the cursor. A stock scroll
+     * reads the point in time it opened at and hands each document out once.
      *
-     * <p>A scroll paged by the document id alone hands out no sort values
-     * and no ties: every hit is kept.
+     * <p>So the scroll keeps, per index, the id of every document it handed
+     * out, and drops a hit whose id it holds. In proxy mode this node is the
+     * coordinator: the hits a page returns are the hits the client gets, so
+     * the ids kept are exactly those handed out. A document updated before
+     * its page is read is still handed out at its new version, where stock
+     * hands out the version at the point in time the scroll opened.
+     *
+     * <p>Cost: stock's point in time costs nothing per hit; here the ids grow
+     * with the hits handed out (about a hundred bytes each) and are freed
+     * when the scroll is cleared or expires. Past {@link #MAX_HANDED_OUT_IDS}
+     * a scroll records no more ids and logs a warning, so a document it
+     * hands out after that may come back if an update writes it past the
+     * cursor.
+     *
+     * <p>A scroll paged by the document id alone resumes after an id and
+     * never meets one again, so it keeps none and every hit is kept.
      */
-    static SearchHit[] once(Scroll scroll, SearchHit[] hits) {
-        int n = scroll.sortValues;
-        if (n == 0) {
+    static SearchHit[] once(Scroll scroll, SearchHit[] hits, List<String> ids) {
+        return once(scroll, hits, ids, MAX_HANDED_OUT_IDS);
+    }
+
+    /**
+     * {@link #once(Scroll, SearchHit[], List)} recording at most
+     * {@code maxIds} ids. {@code ids} are the ids of {@code hits} in order:
+     * a hit under {@code stored_fields: _none_} carries none of its own.
+     */
+    static SearchHit[] once(Scroll scroll, SearchHit[] hits, List<String> ids, int maxIds) {
+        if (scroll.sortValues == 0) {
             return hits;
         }
-        Map<String, Tie> ties = new HashMap<>(scroll.ties);
         List<SearchHit> kept = new ArrayList<>(hits.length);
-        for (SearchHit h : hits) {
-            Object[] all = h.getSortValues();
-            Object[] values = Arrays.copyOf(all, Math.min(n, all.length));
-            Tie tie = ties.get(h.getIndex());
-            boolean tied = tie != null && Arrays.equals(tie.values(), values);
-            if (tied && tie.ids().contains(h.getId())) {
-                continue;
+        synchronized (scroll) {
+            boolean wasFull = scroll.handedOutIds >= maxIds;
+            for (int i = 0; i < hits.length; i++) {
+                SearchHit h = hits[i];
+                String id = ids.get(i);
+                Set<String> handed = scroll.handedOut.computeIfAbsent(h.getIndex(), index -> new HashSet<>());
+                if (handed.contains(id)) {
+                    continue;
+                }
+                if (scroll.handedOutIds < maxIds) {
+                    handed.add(id);
+                    scroll.handedOutIds++;
+                }
+                kept.add(h);
             }
-            if (!tied) {
-                tie = new Tie(values, new HashSet<>());
-                ties.put(h.getIndex(), tie);
+            if (!wasFull && scroll.handedOutIds >= maxIds) {
+                log.warn(
+                    "[infino] scroll {} handed out {} documents and keeps no more of their ids: a document updated past its cursor may be handed out again",
+                    scroll.id,
+                    maxIds
+                );
             }
-            tie.ids().add(h.getId());
-            kept.add(h);
         }
-        scroll.ties = ties;
         return kept.size() == hits.length ? hits : kept.toArray(new SearchHit[0]);
     }
 

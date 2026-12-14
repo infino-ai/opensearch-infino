@@ -238,3 +238,237 @@
       clear_scroll:
         body: { scroll_id: $sid }
   - match: { succeeded: true }
+
+---
+"Scroll: a document updated after it was handed out is not handed out again":
+  # An update writes the document again as a new row. A scroll sorted by a
+  # field met it again when its value tied with the cursor's or moved past
+  # it; a stock scroll reads the point in time it opened at and hands each
+  # document out once.
+  - do:
+      indices.create:
+        index: onceone
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              ts: { type: long }
+              tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: onceone, _id: "t1" }
+          - { ts: 1 }
+          - index: { _index: onceone, _id: "t2" }
+          - { ts: 1 }
+          - index: { _index: onceone, _id: "t3" }
+          - { ts: 1 }
+  - match: { errors: false }
+
+  # A tie group: each page's hit is tagged before the next page.
+  - do:
+      search:
+        index: onceone
+        scroll: 1m
+        body: { size: 1, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.0._id: "t1" }
+  - do:
+      update: { index: onceone, id: "t1", refresh: true, body: { doc: { tag: seen } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t2" }
+  - do:
+      update: { index: onceone, id: "t2", refresh: true, body: { doc: { tag: seen } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t3" }
+  - do:
+      update: { index: onceone, id: "t3", refresh: true, body: { doc: { tag: seen } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # Distinct values; the update keeps the sort value.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: onceone, _id: "t1" }
+          - { ts: 1 }
+          - index: { _index: onceone, _id: "t2" }
+          - { ts: 2 }
+          - index: { _index: onceone, _id: "t3" }
+          - { ts: 3 }
+  - do:
+      search:
+        index: onceone
+        scroll: 1m
+        body: { size: 1, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.0._id: "t1" }
+  - do:
+      update: { index: onceone, id: "t1", refresh: true, body: { doc: { tag: kept } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t2" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t3" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The update moves the sort value past the cursor.
+  - do:
+      search:
+        index: onceone
+        scroll: 1m
+        body: { size: 1, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.0._id: "t1" }
+  - do:
+      update: { index: onceone, id: "t1", refresh: true, body: { doc: { ts: 4 } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t2" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "t3" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+  # The last page reads only documents handed out already (t1, t2 written again past the
+  # cursor): it is read past to the end, and the scroll ends with an empty page.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: onceone, _id: "t1" }
+          - { ts: 1 }
+          - index: { _index: onceone, _id: "t2" }
+          - { ts: 2 }
+          - index: { _index: onceone, _id: "t3" }
+          - { ts: 3 }
+          - index: { _index: onceone, _id: "t4" }
+          - { ts: 4 }
+  - do:
+      search:
+        index: onceone
+        scroll: 1m
+        body: { size: 2, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.0._id: "t1" }
+  - match: { hits.hits.1._id: "t2" }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: onceone, _id: "t1" }
+          - { doc: { ts: 5 } }
+          - update: { _index: onceone, _id: "t2" }
+          - { doc: { ts: 6 } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: "t3" }
+  - match: { hits.hits.1._id: "t4" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+---
+"Scroll: over two shards, a document updated past the cursor is handed out once":
+  - do:
+      indices.create:
+        index: oncetwo
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 2, number_of_replicas: 0 }
+          mappings:
+            properties:
+              ts: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: oncetwo, _id: "a", routing: r1 }
+          - { ts: 1 }
+          - index: { _index: oncetwo, _id: "b", routing: r2 }
+          - { ts: 2 }
+          - index: { _index: oncetwo, _id: "c", routing: r1 }
+          - { ts: 3 }
+          - index: { _index: oncetwo, _id: "d", routing: r2 }
+          - { ts: 4 }
+  - match: { errors: false }
+  - do:
+      search:
+        index: oncetwo
+        scroll: 1m
+        body: { size: 1, sort: [ { ts: asc } ] }
+  - set: { _scroll_id: sid }
+  - match: { hits.hits.0._id: "a" }
+  - do:
+      update: { index: oncetwo, id: "a", routing: r1, refresh: true, body: { doc: { ts: 9 } } }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "b" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "c" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - match: { hits.hits.0._id: "d" }
+  - do:
+      scroll:
+        body: { scroll_id: $sid, scroll: 1m }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        body: { scroll_id: $sid }
+
+---
+"Scroll: size 0 is refused, as stock refuses it":
+  - do:
+      indices.create:
+        index: oncesize0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              ts: { type: long }
+  - do:
+      index: { index: oncesize0, id: "a", refresh: true, body: { ts: 1 } }
+  - do:
+      catch: /\[size\] cannot be \[0\] in a scroll context/
+      search:
+        index: oncesize0
+        scroll: 1m
+        body: { size: 0, sort: [ { ts: asc } ] }

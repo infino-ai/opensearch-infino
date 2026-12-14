@@ -196,7 +196,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
             keepAlive
         );
         // The first page hands nothing out twice; this records what it hands out.
-        InfinoScrolls.once(scroll, out.response().getHits().getHits());
+        InfinoScrolls.once(scroll, out.response().getHits().getHits(), out.ids());
         return out.response();
     }
 
@@ -236,11 +236,12 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 );
                 scroll.after = out.after();
                 SearchHit[] read = out.response().getHits().getHits();
-                SearchHit[] fresh = InfinoScrolls.once(scroll, read);
+                SearchHit[] fresh = InfinoScrolls.once(scroll, read, out.ids());
                 page = fresh == read ? out.response() : InfinoSearch.withHits(out.response(), fresh);
                 // A full page of documents handed out already is not the end:
                 // an empty page tells the client there is no more, so read on.
-                if (fresh.length > 0 || read.length < size) {
+                // A page that read nothing, or less than a page, is the end.
+                if (fresh.length > 0 || read.length == 0 || read.length < size) {
                     break;
                 }
             }

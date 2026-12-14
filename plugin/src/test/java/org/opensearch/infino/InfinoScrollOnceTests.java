@@ -31,8 +31,23 @@ public class InfinoScrollOnceTests extends OpenSearchTestCase {
         return h;
     }
 
+    /** {@link #hit} as {@code stored_fields: _none_} shows it: without its id. */
+    private static SearchHit bare(String index, long value, long row) {
+        return hit(index, null, value, row);
+    }
+
     private static List<String> ids(SearchHit[] hits) {
         return Arrays.stream(hits).map(SearchHit::getId).toList();
+    }
+
+    /** What {@code s} hands out of a page of {@code hits}. */
+    private static SearchHit[] once(Scroll s, SearchHit... hits) {
+        return InfinoScrolls.once(s, hits, ids(hits));
+    }
+
+    /** What {@code s} hands out of a page of {@code hits}, recording at most one id. */
+    private static SearchHit[] onceCapped(Scroll s, SearchHit... hits) {
+        return InfinoScrolls.once(s, hits, ids(hits), 1);
     }
 
     /**
@@ -43,29 +58,65 @@ public class InfinoScrollOnceTests extends OpenSearchTestCase {
     public void testADocumentUpdatedAtTheCursorIsHandedOutOnce() {
         Scroll s = scroll(1);
         SearchHit[] first = { hit("i", "a", 5, 1), hit("i", "b", 7, 2), hit("i", "c", 7, 3) };
-        assertSame(first, InfinoScrolls.once(s, first));
+        assertSame(first, once(s, first));
         // b and c written again: they tie with the cursor (7) and sort after it.
         SearchHit[] next = { hit("i", "d", 7, 4), hit("i", "b", 7, 8), hit("i", "c", 7, 9) };
-        assertEquals(List.of("d"), ids(InfinoScrolls.once(s, next)));
-        // Past the tied value, what was handed out there is forgotten.
-        SearchHit[] later = { hit("i", "e", 9, 5), hit("i", "f", 9, 6) };
-        assertEquals(List.of("e", "f"), ids(InfinoScrolls.once(s, later)));
+        assertEquals(List.of("d"), ids(once(s, next)));
+        // Past the tied value, b and c are still known as handed out.
+        SearchHit[] later = { hit("i", "e", 9, 5), hit("i", "b", 9, 10), hit("i", "f", 9, 6) };
+        assertEquals(List.of("e", "f"), ids(once(s, later)));
         // A page of nothing but those written again keeps none of them.
-        assertEquals(List.of(), ids(InfinoScrolls.once(s, new SearchHit[] { hit("i", "e", 9, 10), hit("i", "f", 9, 11) })));
+        assertEquals(List.of(), ids(once(s, hit("i", "e", 9, 10), hit("i", "f", 9, 11))));
     }
 
-    /** Each index keeps its own cursor: the same id and value in another index is another document. */
-    public void testEachIndexKeepsItsOwnTies() {
+    /**
+     * A document handed out, then updated so its sort value moves past the
+     * cursor, is not handed out again when the scroll reaches its new value.
+     */
+    public void testADocumentUpdatedPastTheCursorIsHandedOutOnce() {
         Scroll s = scroll(1);
-        InfinoScrolls.once(s, new SearchHit[] { hit("i", "a", 7, 1), hit("j", "a", 7, 1) });
+        assertEquals(List.of("a"), ids(once(s, hit("i", "a", 1, 1))));
+        assertEquals(List.of("b"), ids(once(s, hit("i", "b", 2, 2))));
+        assertEquals(List.of("c"), ids(once(s, hit("i", "c", 3, 3))));
+        // a written again with the value 4, past the cursor.
+        assertEquals(List.of(), ids(once(s, hit("i", "a", 4, 4))));
+    }
+
+    /** Past its cap a scroll records no more ids, and hands out what it did not record. */
+    public void testAScrollPastItsCapRecordsNoMoreIds() {
+        Scroll s = scroll(1);
+        assertEquals(List.of("a", "b"), ids(onceCapped(s, hit("i", "a", 1, 1), hit("i", "b", 2, 2))));
+        SearchHit[] again = { hit("i", "a", 3, 3), hit("i", "b", 3, 4) };
+        assertEquals(List.of("b"), ids(onceCapped(s, again)));
+    }
+
+    /** Each index keeps its own ids: the same id in another index is another document. */
+    public void testEachIndexKeepsItsOwnIds() {
+        Scroll s = scroll(1);
+        once(s, hit("i", "a", 7, 1), hit("j", "a", 7, 1));
         SearchHit[] next = { hit("i", "a", 7, 5), hit("j", "b", 7, 2) };
-        assertEquals(List.of("b"), ids(InfinoScrolls.once(s, next)));
+        assertEquals(List.of("b"), ids(once(s, next)));
+    }
+
+    /**
+     * Under {@code stored_fields: _none_} a hit carries no id: the ids read
+     * beside the page tell the documents apart, and one handed out is
+     * dropped when it comes back.
+     */
+    public void testHitsWithoutIdsAreToldApartByTheIdsBesideThem() {
+        Scroll s = scroll(1);
+        SearchHit[] first = { bare("i", 1, 1), bare("i", 2, 2) };
+        assertEquals(2, InfinoScrolls.once(s, first, List.of("a", "b")).length);
+        SearchHit[] next = { bare("i", 3, 3), bare("i", 4, 4) };
+        SearchHit[] kept = InfinoScrolls.once(s, next, List.of("c", "a"));
+        assertEquals(1, kept.length);
+        assertSame(next[0], kept[0]);
     }
 
     /** A scroll paged by the id alone hands out no sort values, and keeps every hit. */
     public void testAScrollByTheIdKeepsEveryHit() {
         Scroll s = scroll(0);
         SearchHit[] page = { hit("i", "a", 7, 1), hit("i", "a", 7, 1) };
-        assertSame(page, InfinoScrolls.once(s, page));
+        assertSame(page, once(s, page));
     }
 }
