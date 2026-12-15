@@ -1,0 +1,407 @@
+# Terms over a field some documents give several values, under another
+# terms level, each level with a cardinality, over twenty indices read as
+# one in shard mode: on a stock index and in shard mode the same
+# buckets and counts. A bucket's documents are read once per value and
+# joined back for the cardinality, so the statement names the indices
+# twice, and each index carries the query's sixteen ranges: written out
+# twice it passed the engine's limit of AND / OR connectives in one
+# statement and the search failed.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: nu_luc_0
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_1
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_2
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_3
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_4
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_5
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_6
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_7
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_8
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_9
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_10
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_11
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_12
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_13
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_14
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_15
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_16
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_17
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_18
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_luc_19
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_3
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_4
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_5
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_6
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_7
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_8
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_9
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_10
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_11
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_12
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_13
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_14
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_15
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_16
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_17
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_18
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: nu_def_19
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: nu_luc_0, _id: "1" }
+          - { a: y, f: [ p, q ], n: 0 }
+          - index: { _index: nu_luc_1, _id: "1" }
+          - { a: x, f: [ q, r ], n: 1 }
+          - index: { _index: nu_luc_2, _id: "1" }
+          - { a: x, f: [ p ], n: 2 }
+          - index: { _index: nu_luc_3, _id: "1" }
+          - { a: y, f: [ r, s ], n: 3 }
+          - index: { _index: nu_luc_4, _id: "1" }
+          - { a: x, f: [ p, q ], n: 4 }
+          - index: { _index: nu_luc_5, _id: "1" }
+          - { a: x, f: [ q, r ], n: 5 }
+          - index: { _index: nu_luc_6, _id: "1" }
+          - { a: y, f: [ p ], n: 6 }
+          - index: { _index: nu_luc_7, _id: "1" }
+          - { a: x, f: [ r, s ], n: 7 }
+          - index: { _index: nu_luc_8, _id: "1" }
+          - { a: x, f: [ p, q ], n: 8 }
+          - index: { _index: nu_luc_9, _id: "1" }
+          - { a: y, f: [ q, r ], n: 9 }
+          - index: { _index: nu_luc_10, _id: "1" }
+          - { a: x, f: [ p ], n: 10 }
+          - index: { _index: nu_luc_11, _id: "1" }
+          - { a: x, f: [ r, s ], n: 11 }
+          - index: { _index: nu_luc_12, _id: "1" }
+          - { a: y, f: [ p, q ], n: 12 }
+          - index: { _index: nu_luc_13, _id: "1" }
+          - { a: x, f: [ q, r ], n: 13 }
+          - index: { _index: nu_luc_14, _id: "1" }
+          - { a: x, f: [ p ], n: 14 }
+          - index: { _index: nu_luc_15, _id: "1" }
+          - { a: y, f: [ r, s ], n: 15 }
+          - index: { _index: nu_luc_16, _id: "1" }
+          - { a: x, f: [ p, q ], n: 16 }
+          - index: { _index: nu_luc_17, _id: "1" }
+          - { a: x, f: [ q, r ], n: 17 }
+          - index: { _index: nu_luc_18, _id: "1" }
+          - { a: y, f: [ p ], n: 18 }
+          - index: { _index: nu_luc_19, _id: "1" }
+          - { a: x, f: [ r, s ], n: 19 }
+          - index: { _index: nu_def_0, _id: "1" }
+          - { a: y, f: [ p, q ], n: 0 }
+          - index: { _index: nu_def_1, _id: "1" }
+          - { a: x, f: [ q, r ], n: 1 }
+          - index: { _index: nu_def_2, _id: "1" }
+          - { a: x, f: [ p ], n: 2 }
+          - index: { _index: nu_def_3, _id: "1" }
+          - { a: y, f: [ r, s ], n: 3 }
+          - index: { _index: nu_def_4, _id: "1" }
+          - { a: x, f: [ p, q ], n: 4 }
+          - index: { _index: nu_def_5, _id: "1" }
+          - { a: x, f: [ q, r ], n: 5 }
+          - index: { _index: nu_def_6, _id: "1" }
+          - { a: y, f: [ p ], n: 6 }
+          - index: { _index: nu_def_7, _id: "1" }
+          - { a: x, f: [ r, s ], n: 7 }
+          - index: { _index: nu_def_8, _id: "1" }
+          - { a: x, f: [ p, q ], n: 8 }
+          - index: { _index: nu_def_9, _id: "1" }
+          - { a: y, f: [ q, r ], n: 9 }
+          - index: { _index: nu_def_10, _id: "1" }
+          - { a: x, f: [ p ], n: 10 }
+          - index: { _index: nu_def_11, _id: "1" }
+          - { a: x, f: [ r, s ], n: 11 }
+          - index: { _index: nu_def_12, _id: "1" }
+          - { a: y, f: [ p, q ], n: 12 }
+          - index: { _index: nu_def_13, _id: "1" }
+          - { a: x, f: [ q, r ], n: 13 }
+          - index: { _index: nu_def_14, _id: "1" }
+          - { a: x, f: [ p ], n: 14 }
+          - index: { _index: nu_def_15, _id: "1" }
+          - { a: y, f: [ r, s ], n: 15 }
+          - index: { _index: nu_def_16, _id: "1" }
+          - { a: x, f: [ p, q ], n: 16 }
+          - index: { _index: nu_def_17, _id: "1" }
+          - { a: x, f: [ q, r ], n: 17 }
+          - index: { _index: nu_def_18, _id: "1" }
+          - { a: y, f: [ p ], n: 18 }
+          - index: { _index: nu_def_19, _id: "1" }
+          - { a: x, f: [ r, s ], n: 19 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: nu_luc_*,nu_def_*
+        ignore_unavailable: true
+
+---
+"Terms over a multi-valued field under terms, with cardinalities, over twenty indices keep stock's buckets":
+  - do:
+      search:
+        index: nu_luc_*
+        body: { size: 0, query: { bool: { filter: [ { bool: { should: [ { range: { n: { gte: 0, lt: 1 } } }, { range: { n: { gte: 1, lt: 2 } } }, { range: { n: { gte: 2, lt: 3 } } }, { range: { n: { gte: 3, lt: 4 } } }, { range: { n: { gte: 4, lt: 5 } } }, { range: { n: { gte: 5, lt: 6 } } }, { range: { n: { gte: 6, lt: 7 } } }, { range: { n: { gte: 7, lt: 8 } } }, { range: { n: { gte: 8, lt: 9 } } }, { range: { n: { gte: 9, lt: 10 } } }, { range: { n: { gte: 10, lt: 11 } } }, { range: { n: { gte: 11, lt: 12 } } }, { range: { n: { gte: 12, lt: 13 } } }, { range: { n: { gte: 13, lt: 14 } } }, { range: { n: { gte: 14, lt: 15 } } }, { range: { n: { gte: 15, lt: 16 } } } ] } } ] } }, aggs: { t: { terms: { field: a, size: 2 }, aggs: { c: { cardinality: { field: n } }, v: { terms: { field: f, size: 3 }, aggs: { c: { cardinality: { field: n } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 10 }
+  - match: { aggregations.t.buckets.0.c.value: 10 }
+  - length: { aggregations.t.buckets.0.v.buckets: 3 }
+  - match: { aggregations.t.buckets.0.v.buckets.0.key: p }
+  - match: { aggregations.t.buckets.0.v.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.0.c.value: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.1.key: q }
+  - match: { aggregations.t.buckets.0.v.buckets.1.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.1.c.value: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.2.key: r }
+  - match: { aggregations.t.buckets.0.v.buckets.2.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.2.c.value: 5 }
+  - match: { aggregations.t.buckets.1.key: y }
+  - match: { aggregations.t.buckets.1.doc_count: 6 }
+  - match: { aggregations.t.buckets.1.c.value: 6 }
+  - length: { aggregations.t.buckets.1.v.buckets: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.0.key: p }
+  - match: { aggregations.t.buckets.1.v.buckets.0.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.0.c.value: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.1.key: q }
+  - match: { aggregations.t.buckets.1.v.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.1.c.value: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.2.key: r }
+  - match: { aggregations.t.buckets.1.v.buckets.2.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.2.c.value: 3 }
+  - do:
+      search:
+        index: nu_def_*
+        body: { size: 0, query: { bool: { filter: [ { bool: { should: [ { range: { n: { gte: 0, lt: 1 } } }, { range: { n: { gte: 1, lt: 2 } } }, { range: { n: { gte: 2, lt: 3 } } }, { range: { n: { gte: 3, lt: 4 } } }, { range: { n: { gte: 4, lt: 5 } } }, { range: { n: { gte: 5, lt: 6 } } }, { range: { n: { gte: 6, lt: 7 } } }, { range: { n: { gte: 7, lt: 8 } } }, { range: { n: { gte: 8, lt: 9 } } }, { range: { n: { gte: 9, lt: 10 } } }, { range: { n: { gte: 10, lt: 11 } } }, { range: { n: { gte: 11, lt: 12 } } }, { range: { n: { gte: 12, lt: 13 } } }, { range: { n: { gte: 13, lt: 14 } } }, { range: { n: { gte: 14, lt: 15 } } }, { range: { n: { gte: 15, lt: 16 } } } ] } } ] } }, aggs: { t: { terms: { field: a, size: 2 }, aggs: { c: { cardinality: { field: n } }, v: { terms: { field: f, size: 3 }, aggs: { c: { cardinality: { field: n } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 10 }
+  - match: { aggregations.t.buckets.0.c.value: 10 }
+  - length: { aggregations.t.buckets.0.v.buckets: 3 }
+  - match: { aggregations.t.buckets.0.v.buckets.0.key: p }
+  - match: { aggregations.t.buckets.0.v.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.0.c.value: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.1.key: q }
+  - match: { aggregations.t.buckets.0.v.buckets.1.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.1.c.value: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.2.key: r }
+  - match: { aggregations.t.buckets.0.v.buckets.2.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.v.buckets.2.c.value: 5 }
+  - match: { aggregations.t.buckets.1.key: y }
+  - match: { aggregations.t.buckets.1.doc_count: 6 }
+  - match: { aggregations.t.buckets.1.c.value: 6 }
+  - length: { aggregations.t.buckets.1.v.buckets: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.0.key: p }
+  - match: { aggregations.t.buckets.1.v.buckets.0.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.0.c.value: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.1.key: q }
+  - match: { aggregations.t.buckets.1.v.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.1.c.value: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.2.key: r }
+  - match: { aggregations.t.buckets.1.v.buckets.2.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.v.buckets.2.c.value: 3 }

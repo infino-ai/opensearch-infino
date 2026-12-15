@@ -282,7 +282,7 @@ public class InfinoNotMappedYetTests extends OpenSearchTestCase {
      * the deadline, the bulk goes on to its next step.
      */
     public void testAWaitForAMappingGoesOnUnderTheMappingHeldPastTheDeadline() throws Exception {
-        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool);
         try {
             InfinoServices.bind(clusters, threadPool);

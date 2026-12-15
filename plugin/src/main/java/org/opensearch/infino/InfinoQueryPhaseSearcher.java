@@ -18,6 +18,7 @@ import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.document.DocumentField;
@@ -54,8 +55,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -97,7 +101,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     private static final TimeValue KEPT_HIT_TTL = TimeValue.timeValueMinutes(5);
     /** How a date sort value read back from the table as text is parsed to the epoch millis a sort compares. */
     private static final String SORT_DATE_FORMAT = "strict_date_optional_time||epoch_millis";
-    /** Pages one later scroll round reads at most while it looks for rows its reader knows (see scrollRows). */
+    /** Pages holding a row its reader does not know that one later scroll round reads at most (see scrollRows). */
     private static final int MAX_SCROLL_PAGES = 100;
     /**
      * The refusal of a search that returns hits from a copy whose skeleton
@@ -115,7 +119,80 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         .setExpireAfterAccess(KEPT_HIT_TTL)
         .build();
 
+    /**
+     * What each shard of a scroll sorted by a field has handed out, by the
+     * shard's scroll context; dropped with the context (see {@link HandedOut}).
+     */
+    private static final Map<ScrollContext, HandedOut> HANDED_OUT = Collections.synchronizedMap(new WeakHashMap<>());
+
     private final QueryPhaseSearcher fallback = new QueryPhaseSearcherWrapper();
+
+    /**
+     * The documents one shard of a scroll sorted by a field has handed out. An
+     * update writes a document again as a new row, after every row written
+     * before it, and the reader the scroll holds still has its id, so a
+     * later round reads the new row again when its sort values tie with the
+     * cursor's or moved past it: a hunt that tags each document it is handed
+     * would be handed the same one without end. Stock's scroll reads the
+     * point in time it opened at and hands each document out once, so a
+     * later round skips the documents handed out already. A scroll ordered
+     * by the id resumes after an id and never meets one again, so it keeps
+     * none.
+     *
+     * <p>A document is kept as its number in the reader the scroll holds:
+     * the scroll keeps that reader for its whole life, so a number names the
+     * same id in every round. The set keeps a bit per document only in the
+     * blocks of 4,096 it has handed one out of: a scroll of a thousand
+     * documents of a ten-million-document shard keeps about 50 KB, one that
+     * hands out all ten million about 1.3 MB, where an id each took about
+     * 100 bytes. Which ones were handed out cannot be dropped as the cursor
+     * passes their sort values: an update can move a document's sort value
+     * past the cursor, the case this guards.
+     */
+    private static final class HandedOut {
+        private final SparseFixedBitSet docs;
+        /** The last round's documents from this shard, in order. */
+        private List<ScoreDoc> roundDocs = List.of();
+
+        HandedOut(int maxDoc) {
+            // The set holds at least one document; an empty shard's reader has none.
+            docs = new SparseFixedBitSet(Math.max(1, maxDoc));
+        }
+
+        /**
+         * Count the last round's documents up to {@code lastEmitted}, the last
+         * one handed out from this shard, as handed out; the rest come again.
+         * When it is none of them, none of the last round's was handed out.
+         * Over several shards the coordinating node records the last document
+         * only for a shard it took one from, so a shard it took none from
+         * still holds an earlier round's: handed out already, and never one
+         * of the last round's, which skipped those.
+         */
+        synchronized void settle(ScoreDoc lastEmitted) {
+            int upTo = -1;
+            if (lastEmitted != null && !docs.get(lastEmitted.doc)) {
+                for (int i = 0; i < roundDocs.size(); i++) {
+                    if (roundDocs.get(i).doc == lastEmitted.doc) {
+                        upTo = i;
+                        break;
+                    }
+                }
+            }
+            for (int i = 0; i <= upTo; i++) {
+                docs.set(roundDocs.get(i).doc);
+            }
+            roundDocs = List.of();
+        }
+
+        /** Record the documents this round reads from the shard. */
+        synchronized void round(List<ScoreDoc> read) {
+            roundDocs = read;
+        }
+
+        synchronized boolean handedOut(int doc) {
+            return docs.get(doc);
+        }
+    }
 
     /** Whether a shard's index is served by its table in shard mode. */
     static boolean isEngineShard(SearchContext context) {
@@ -286,6 +363,12 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             throw new IllegalArgumentException(InfinoSearch.TERMINATE_AFTER_SCROLL);
         }
         boolean laterRound = scroll != null && scroll.totalHits != null;
+        HandedOut handed = scroll == null || InfinoSearch.scrollsById(carried.source())
+            ? null
+            : HANDED_OUT.computeIfAbsent(scroll, s -> new HandedOut(searcher.getIndexReader().maxDoc()));
+        if (handed != null && laterRound) {
+            handed.settle(scroll.lastEmittedDoc);
+        }
         // The sorts a later round's last hit carries values of, read only when it resumes from them.
         Supplier<List<SortSpec>> roundSorts = () -> InfinoSearch.plan(table, InfinoSearch.scrollSource(carried.source()), clock(context, carried), access)
             .sorts();
@@ -364,7 +447,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
 
         List<SearchHit> rows = page.hits();
         if (laterRound) {
-            rows = scrollRows(searcher, carried.source(), source, plan, index, page, cut, generation);
+            rows = scrollRows(searcher, carried.source(), source, plan, index, page, cut, generation, handed);
         }
         boolean sorted = !plan.sorts().isEmpty();
         boolean collapsed = plan.collapse() != null;
@@ -427,6 +510,9 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             }
         }
         context.queryResult().topDocs(new TopDocsAndMaxScore(topDocs, page.maxScore()), formats);
+        if (handed != null) {
+            handed.round(List.copyOf(docs));
+        }
         if (scroll != null && !laterRound) {
             scroll.totalHits = totalHits;
             scroll.maxScore = page.maxScore();
@@ -512,7 +598,11 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      * round whose page held only such rows would come back empty and end
      * the scroll before its last row. The round pages on, after the last row
      * read, until it holds as many known rows as it asks for or the table
-     * runs out.
+     * runs out. A row this scroll handed out already is skipped too (see
+     * {@link HandedOut}), but a page of those does not count toward the
+     * bound: updates that write such rows again just past the cursor would
+     * otherwise end the round short, and the scroll before the rows behind
+     * them, which stock hands out.
      */
     private static List<SearchHit> scrollRows(
         ContextIndexSearcher searcher,
@@ -522,19 +612,30 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         Index index,
         InfinoSearch.Page first,
         Long cut,
-        long generation
+        long generation,
+        HandedOut handed
     ) throws IOException {
         int size = round.size() < 0 ? InfinoSearch.DEFAULT_SIZE : round.size();
         List<SearchHit> known = new ArrayList<>();
         List<SearchHit> page = first.hits();
         int chosen = first.chosen();
-        for (int pages = 1;; pages++) {
+        int unknownPages = 0;
+        while (true) {
+            boolean unknown = false;
             for (SearchHit h : page) {
-                if (known.size() < size && docId(searcher, h.getId()) >= 0) {
-                    known.add(h);
+                if (known.size() < size) {
+                    int doc = docId(searcher, h.getId());
+                    if (doc < 0) {
+                        unknown = true;
+                    } else if (handed == null || !handed.handedOut(doc)) {
+                        known.add(h);
+                    }
                 }
             }
-            if (scrollRoundDone(known.size(), page.size(), chosen, size) || pages == MAX_SCROLL_PAGES) {
+            if (unknown) {
+                unknownPages++;
+            }
+            if (scrollRoundDone(known.size(), page.size(), chosen, size) || unknownPages == MAX_SCROLL_PAGES) {
                 return known;
             }
             SearchHit last = page.get(page.size() - 1);

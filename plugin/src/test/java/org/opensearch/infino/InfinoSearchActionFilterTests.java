@@ -248,7 +248,7 @@ public class InfinoSearchActionFilterTests extends OpenSearchTestCase {
      * scroll has it cleared.
      */
     public void testTheFilterKeepsAPartialResultOnlyWhenTheSearchAskedForOne() throws Exception {
-        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool);
         try {
             IndexMetadata md = IndexMetadata.builder("idx")
