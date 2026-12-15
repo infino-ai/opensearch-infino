@@ -1,0 +1,518 @@
+# A global bucket reads every row of the index whatever the query, a text
+# query included, and is refused under another aggregation as stock refuses it.
+# A terms level at min_doc_count 0 lists every term of the index, those no
+# matching row holds with a zero count, beside the matched ones. Each request
+# runs on Lucene twins, proxy-mode indices and default-mode indices.
+setup:
+  - do:
+      indices.create:
+        index: gzt_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: gzt_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: gzt_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: gzt_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: gzt_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: gzt_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              kind: { type: keyword }
+              tag: { type: keyword }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_a_luc
+        body:
+          - index: { _id: "1" }
+          - { msg: "hello world", kind: a, tag: x, n: 1 }
+          - index: { _id: "2" }
+          - { msg: "goodbye world", kind: b, tag: y, n: 2 }
+          - index: { _id: "3" }
+          - { msg: goodbye, kind: b, tag: w, n: 3 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_b_luc
+        body:
+          - index: { _id: "1" }
+          - { msg: "world peace", kind: c, tag: p, n: 10 }
+          - index: { _id: "2" }
+          - { msg: peace, kind: c, tag: q, n: 20 }
+          - index: { _id: "3" }
+          - { msg: quiet, kind: c, tag: r, n: 30 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_a_prx
+        body:
+          - index: { _id: "1" }
+          - { msg: "hello world", kind: a, tag: x, n: 1 }
+          - index: { _id: "2" }
+          - { msg: "goodbye world", kind: b, tag: y, n: 2 }
+          - index: { _id: "3" }
+          - { msg: goodbye, kind: b, tag: w, n: 3 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_b_prx
+        body:
+          - index: { _id: "1" }
+          - { msg: "world peace", kind: c, tag: p, n: 10 }
+          - index: { _id: "2" }
+          - { msg: peace, kind: c, tag: q, n: 20 }
+          - index: { _id: "3" }
+          - { msg: quiet, kind: c, tag: r, n: 30 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_a_def
+        body:
+          - index: { _id: "1" }
+          - { msg: "hello world", kind: a, tag: x, n: 1 }
+          - index: { _id: "2" }
+          - { msg: "goodbye world", kind: b, tag: y, n: 2 }
+          - index: { _id: "3" }
+          - { msg: goodbye, kind: b, tag: w, n: 3 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_b_def
+        body:
+          - index: { _id: "1" }
+          - { msg: "world peace", kind: c, tag: p, n: 10 }
+          - index: { _id: "2" }
+          - { msg: peace, kind: c, tag: q, n: 20 }
+          - index: { _id: "3" }
+          - { msg: quiet, kind: c, tag: r, n: 30 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: gzt_a_luc,gzt_b_luc,gzt_a_prx,gzt_b_prx,gzt_a_def,gzt_b_def
+        ignore_unavailable: true
+
+---
+"A global bucket under a text query counts every row of the index":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, order: { _key: asc } } }
+                a: { avg: { field: n } }
+            bare: { global: {} }
+  - set: { aggregations: one, hits.total.value: one_total }
+  - match: { hits.total.value: 1 }
+  - match: { aggregations.g.doc_count: 3 }
+  - match: { aggregations.bare.doc_count: 3 }
+  - length: { aggregations.g.t.buckets: 3 }
+  - match: { aggregations.g.t.buckets.0: { key: w, doc_count: 1 } }
+  - match: { aggregations.g.t.buckets.1: { key: x, doc_count: 1 } }
+  - match: { aggregations.g.t.buckets.2: { key: y, doc_count: 1 } }
+  - match: { aggregations.g.a.value: 2.0 }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, order: { _key: asc } } }
+                a: { avg: { field: n } }
+            bare: { global: {} }
+  - match: { aggregations: $one }
+  - match: { hits.total.value: $one_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, order: { _key: asc } } }
+                a: { avg: { field: n } }
+            bare: { global: {} }
+  - match: { aggregations: $one }
+  - match: { hits.total.value: $one_total }
+
+---
+"A global bucket over two indices counts every row of both":
+  - do:
+      search:
+        index: gzt_a_luc,gzt_b_luc
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: kind, order: { _key: asc } } }
+  - set: { aggregations: two, hits.total.value: two_total }
+  - match: { hits.total.value: 1 }
+  - match: { aggregations.g.doc_count: 6 }
+  - length: { aggregations.g.t.buckets: 3 }
+  - match: { aggregations.g.t.buckets.2: { key: c, doc_count: 3 } }
+  - do:
+      search:
+        index: gzt_a_prx,gzt_b_prx
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: kind, order: { _key: asc } } }
+  - match: { aggregations: $two }
+  - match: { hits.total.value: $two_total }
+  - do:
+      search:
+        index: gzt_a_def,gzt_b_def
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: kind, order: { _key: asc } } }
+  - match: { aggregations: $two }
+  - match: { hits.total.value: $two_total }
+
+---
+"A global bucket ignores a text clause and a filter with hits on the page":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 5
+          query:
+            bool:
+              must: { match: { msg: world } }
+              filter: { term: { kind: b } }
+          aggs:
+            g: { global: {} }
+  - set: { aggregations: mixed, hits.total.value: mixed_total }
+  - match: { hits.total.value: 1 }
+  - match: { aggregations.g.doc_count: 3 }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 5
+          query:
+            bool:
+              must: { match: { msg: world } }
+              filter: { term: { kind: b } }
+          aggs:
+            g: { global: {} }
+  - match: { aggregations: $mixed }
+  - match: { hits.total.value: $mixed_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 5
+          query:
+            bool:
+              must: { match: { msg: world } }
+              filter: { term: { kind: b } }
+          aggs:
+            g: { global: {} }
+  - match: { aggregations: $mixed }
+  - match: { hits.total.value: $mixed_total }
+
+---
+"A global aggregation under another is refused as stock refuses it":
+  - do:
+      catch: /cannot have a global sub-aggregation \[g\]/
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { field: tag }
+              aggs:
+                g: { global: {} }
+  - do:
+      catch: /cannot have a global sub-aggregation \[g\]/
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { field: tag }
+              aggs:
+                g: { global: {} }
+  - do:
+      catch: /cannot have a global sub-aggregation \[g\]/
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { field: tag }
+              aggs:
+                g: { global: {} }
+
+---
+"Terms at min_doc_count 0 list every term when a text query matches nothing":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0 } }
+  - set: { aggregations: absent, hits.total.value: absent_total }
+  - match: { hits.total.value: 0 }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0: { key: w, doc_count: 0 } }
+  - match: { aggregations.t.buckets.2: { key: y, doc_count: 0 } }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0 } }
+  - match: { aggregations: $absent }
+  - match: { hits.total.value: $absent_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0 } }
+  - match: { aggregations: $absent }
+  - match: { hits.total.value: $absent_total }
+
+---
+"Terms at min_doc_count 0 list the terms no matching row holds beside the matched ones":
+  - do:
+      search:
+        index: gzt_a_luc,gzt_b_luc
+        body:
+          size: 0
+          query: { term: { kind: a } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10 } }
+  - set: { aggregations: several, hits.total.value: several_total }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.t.buckets: 6 }
+  - match: { aggregations.t.buckets.0: { key: x, doc_count: 1 } }
+  - match: { aggregations.t.buckets.1: { key: p, doc_count: 0 } }
+  - match: { aggregations.t.buckets.5: { key: y, doc_count: 0 } }
+  - do:
+      search:
+        index: gzt_a_prx,gzt_b_prx
+        body:
+          size: 0
+          query: { term: { kind: a } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10 } }
+  - match: { aggregations: $several }
+  - match: { hits.total.value: $several_total }
+  - do:
+      search:
+        index: gzt_a_def,gzt_b_def
+        body:
+          size: 0
+          query: { term: { kind: a } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10 } }
+  - match: { aggregations: $several }
+  - match: { hits.total.value: $several_total }
+
+---
+"Terms at min_doc_count 0 under a text query keep their sub-aggregations":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            t:
+              terms: { field: tag, min_doc_count: 0 }
+              aggs:
+                a: { avg: { field: n } }
+  - set: { aggregations: subs, hits.total.value: subs_total }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.a.value: 1.0 }
+  - match: { aggregations.t.buckets.1: { key: w, doc_count: 0, a: { value: null } } }
+  - match: { aggregations.t.buckets.2: { key: y, doc_count: 0, a: { value: null } } }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            t:
+              terms: { field: tag, min_doc_count: 0 }
+              aggs:
+                a: { avg: { field: n } }
+  - match: { aggregations: $subs }
+  - match: { hits.total.value: $subs_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            t:
+              terms: { field: tag, min_doc_count: 0 }
+              aggs:
+                a: { avg: { field: n } }
+  - match: { aggregations: $subs }
+  - match: { hits.total.value: $subs_total }
+
+---
+"Terms at min_doc_count 0 put zero counts first in ascending count order":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          query: { match: { msg: world } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, order: { _count: asc } } }
+  - set: { aggregations: countasc, hits.total.value: countasc_total }
+  - match: { hits.total.value: 2 }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0: { key: w, doc_count: 0 } }
+  - match: { aggregations.t.buckets.1: { key: x, doc_count: 1 } }
+  - match: { aggregations.t.buckets.2: { key: y, doc_count: 1 } }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          query: { match: { msg: world } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, order: { _count: asc } } }
+  - match: { aggregations: $countasc }
+  - match: { hits.total.value: $countasc_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          query: { match: { msg: world } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, order: { _count: asc } } }
+  - match: { aggregations: $countasc }
+  - match: { hits.total.value: $countasc_total }
+
+---
+"Terms at min_doc_count 0 interleave zero counts in key order and cut to size":
+  - do:
+      search:
+        index: gzt_a_luc
+        body:
+          size: 0
+          query: { term: { kind: b } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 2, order: { _key: desc } } }
+  - set: { aggregations: keydesc, hits.total.value: keydesc_total }
+  - match: { hits.total.value: 2 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: y, doc_count: 1 } }
+  - match: { aggregations.t.buckets.1: { key: x, doc_count: 0 } }
+  - match: { aggregations.t.sum_other_doc_count: 1 }
+  - do:
+      search:
+        index: gzt_a_prx
+        body:
+          size: 0
+          query: { term: { kind: b } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 2, order: { _key: desc } } }
+  - match: { aggregations: $keydesc }
+  - match: { hits.total.value: $keydesc_total }
+  - do:
+      search:
+        index: gzt_a_def
+        body:
+          size: 0
+          query: { term: { kind: b } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 2, order: { _key: desc } } }
+  - match: { aggregations: $keydesc }
+  - match: { hits.total.value: $keydesc_total }
