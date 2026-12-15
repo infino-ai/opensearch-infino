@@ -2,7 +2,7 @@
 "A multi_match over several text fields ranks as a Lucene twin ranks it":
   # Stock scores a multi_match as a dis_max over its fields: best_fields and
   # phrase by the best field, most_fields (or a tie_breaker of 1) by their
-  # sum, each field weighted by its boost and the query's. Proxy and default
+  # sum, each field weighted by its boost and the query's. Proxy and shard
   # mode rank the same way. Every document is under 16 tokens, so the engine
   # keeps the same lengths as Lucene and the scores agree.
   - do:

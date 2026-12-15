@@ -49,7 +49,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode engine on a fake of the hosted service whose reads trail
+ * A shard-mode engine on a fake of the hosted service whose reads trail
  * each commit by the read window, as the service's may: what the engine's
  * commits keep in memory for the window, how a realtime read finds a write
  * there, and how what is kept is bounded and dropped.
@@ -71,7 +71,7 @@ public class InfinoEngineReadWindowTests extends EngineTestCase {
         return Settings.builder()
             .put(super.indexSettings())
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .build();
     }
 

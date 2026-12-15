@@ -10,7 +10,7 @@ setup:
       indices.create:
         index: chk_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, index.max_terms_count: 2, index.max_docvalue_fields_search: 2, index.max_script_fields: 2 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, index.max_terms_count: 2, index.max_docvalue_fields_search: 2, index.max_script_fields: 2 }
           mappings: { properties: { text: { type: text, fields: { raw: { type: keyword } } }, user: { type: keyword }, n: { type: long } } }
   - do:
       bulk:

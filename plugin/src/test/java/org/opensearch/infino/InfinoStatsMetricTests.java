@@ -1,0 +1,365 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.opensearch.infino;
+
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.script.Script;
+import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.BucketOrder;
+import org.opensearch.search.aggregations.InternalAggregation;
+import org.opensearch.search.aggregations.bucket.filter.Filter;
+import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.metrics.Avg;
+import org.opensearch.search.aggregations.metrics.Max;
+import org.opensearch.search.aggregations.metrics.Min;
+import org.opensearch.search.aggregations.metrics.Stats;
+import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.aggregations.metrics.ValueCount;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.test.OpenSearchTestCase;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The {@code stats} metric read through the engine: its count, least,
+ * greatest, sum and average are what the value_count, min, max, sum and avg
+ * metrics read over the same values, at the top and under a bucket, over a
+ * field some documents give several values, with a missing value or a
+ * script, ordering a terms level by one of its values, and over several
+ * indices read as one. A bucket with no values is stock's empty stats: a
+ * count and sum of 0 and bounds that render as null.
+ */
+public class InfinoStatsMetricTests extends OpenSearchTestCase {
+
+    private static final String TABLE = "stats_metric";
+    /** A second table of the same mapping, read with {@link #TABLE} as one. */
+    private static final String OTHER = "stats_metric_other";
+    /** g a keyword to group by, l a long and d a double to read, h a long to histogram, t a date, n a long some documents give several values. */
+    private static final String MAPPING = "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"},"
+        + "\"h\":{\"type\":\"long\"},\"t\":{\"type\":\"date\"},\"n\":{\"type\":\"long\"}}}";
+    /** Documents the random comparison writes, at most. */
+    private static final int MAX_DOCS = 60;
+    /** The bound on each side of zero of the random longs. */
+    private static final long LONG_BOUND = 1_000_000L;
+    /**
+     * How far two sums of the same doubles may differ: the engine may add
+     * them in another order in each statement. Far above the rounding
+     * error of adding {@link #MAX_DOCS} values below {@link #LONG_BOUND} in
+     * any order.
+     */
+    private static final double DOUBLE_SUM_DELTA = 1e-3;
+    /** One random document in this many gives no value, so a bucket counts fewer values than documents. */
+    private static final int ONE_IN_WITHOUT = 5;
+    /** The histogram's interval: the documents fall in its first and third buckets, the second empty between them. */
+    private static final double INTERVAL = 10;
+    /** What a stats over no value renders as, as stock's does. */
+    private static final String EMPTY_STATS_JSON = "\"s\":{\"count\":0,\"min\":null,\"max\":null,\"avg\":null,\"sum\":0.0}";
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        // A filter's and a date histogram's results are read back through the plugin's registry, as on a node.
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        for (String t : List.of(TABLE, OTHER)) {
+            InfinoNative.dropTable(t);
+            InfinoNative.ensureTable(t, MAPPING);
+        }
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            InfinoNative.dropTable(TABLE);
+            InfinoNative.dropTable(OTHER);
+        } finally {
+            super.tearDown();
+        }
+    }
+
+    private static void index(String table, List<String> sources) {
+        String[] ids = new String[sources.size()];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = Integer.toString(i);
+        }
+        assertEquals(ids.length, InfinoNative.indexBatch(table, ids, sources.toArray(new String[0]), ids.length).ok());
+    }
+
+    private static InternalAggregation run(AggregationBuilder agg) {
+        return run(agg, null);
+    }
+
+    /** {@code agg} over {@link #TABLE}'s documents that match {@code query} (null: every one), as one shard answers it. */
+    private static InternalAggregation run(AggregationBuilder agg, QueryBuilder query) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+        if (query != null) {
+            source.query(query);
+        }
+        InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
+        return new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null).aggregations().get(agg.getName());
+    }
+
+    /** The whole search over {@code tables}, each an index of its own, reduced and rendered as the response stock sends. */
+    private static InfinoSearch.Searched search(SearchSourceBuilder source, String... tables) {
+        List<Index> indices = new ArrayList<>();
+        Map<Index, String> tableOf = new HashMap<>();
+        for (String t : tables) {
+            Index index = new Index(t + "_index", "_na_");
+            indices.add(index);
+            tableOf.put(index, t);
+        }
+        return InfinoSearch.search(indices, tableOf::get, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+    }
+
+    private static void assertEmpty(Stats s) {
+        assertEquals(0, s.getCount());
+        assertEquals(0.0, s.getSum(), 0.0);
+        assertEquals(Double.POSITIVE_INFINITY, s.getMin(), 0.0);
+        assertEquals(Double.NEGATIVE_INFINITY, s.getMax(), 0.0);
+        assertTrue(Double.isNaN(s.getAvg()));
+    }
+
+    private static void assertStats(Stats s, long count, double min, double max, double sum) {
+        assertEquals(count, s.getCount());
+        assertEquals(min, s.getMin(), 0.0);
+        assertEquals(max, s.getMax(), 0.0);
+        assertEquals(sum, s.getSum(), 0.0);
+        assertEquals(sum / count, s.getAvg(), 0.0);
+    }
+
+    /**
+     * Random longs, some documents giving none: the stats are the values'
+     * count, bounds, sum and average, and each is what the metric of its
+     * own reads, exactly. Over doubles the sum is the sum metric's.
+     */
+    public void testAtTheTopAsTheOtherMetricsReadThem() {
+        int docs = randomIntBetween(1, MAX_DOCS);
+        List<String> sources = new ArrayList<>();
+        long count = 0;
+        long sum = 0;
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        for (int i = 0; i < docs; i++) {
+            if (randomIntBetween(1, ONE_IN_WITHOUT) == 1) {
+                sources.add("{\"g\":\"a\"}");
+                continue;
+            }
+            long l = randomLongBetween(-LONG_BOUND, LONG_BOUND);
+            double d = randomDoubleBetween(-LONG_BOUND, LONG_BOUND, true);
+            sources.add("{\"g\":\"a\",\"l\":" + l + ",\"d\":" + d + "}");
+            count++;
+            sum += l;
+            min = Math.min(min, l);
+            max = Math.max(max, l);
+        }
+        index(TABLE, sources);
+        Stats s = (Stats) run(AggregationBuilders.stats("s").field("l"));
+        if (count == 0) {
+            assertEmpty(s);
+        } else {
+            assertStats(s, count, min, max, sum);
+        }
+        assertEquals(((ValueCount) run(AggregationBuilders.count("s").field("l"))).getValue(), s.getCount());
+        assertEquals(((Sum) run(AggregationBuilders.sum("s").field("l"))).getValue(), s.getSum(), 0.0);
+        assertEquals(((Min) run(AggregationBuilders.min("s").field("l"))).getValue(), s.getMin(), 0.0);
+        assertEquals(((Max) run(AggregationBuilders.max("s").field("l"))).getValue(), s.getMax(), 0.0);
+        assertEquals(((Avg) run(AggregationBuilders.avg("s").field("l"))).getValue(), s.getAvg(), 0.0);
+        Stats overDoubles = (Stats) run(AggregationBuilders.stats("s").field("d"));
+        assertEquals(count, overDoubles.getCount());
+        assertEquals(((Sum) run(AggregationBuilders.sum("s").field("d"))).getValue(), overDoubles.getSum(), DOUBLE_SUM_DELTA);
+        assertEquals(((Min) run(AggregationBuilders.min("s").field("d"))).getValue(), overDoubles.getMin(), 0.0);
+        assertEquals(((Max) run(AggregationBuilders.max("s").field("d"))).getValue(), overDoubles.getMax(), 0.0);
+    }
+
+    /**
+     * Under terms, each bucket's own stats; a bucket whose documents give no
+     * value, a field no document gives and a field the index does not map
+     * are stock's empty stats.
+     */
+    public void testABucketWithNoValuesIsStocksEmptyStats() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":3}", "{\"g\":\"a\",\"l\":7}", "{\"g\":\"b\"}"));
+        Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").subAggregation(AggregationBuilders.stats("s").field("l")));
+        assertStats(t.getBucketByKey("a").getAggregations().get("s"), 2, 3, 7, 10);
+        assertEquals(1, t.getBucketByKey("b").getDocCount());
+        assertEmpty(t.getBucketByKey("b").getAggregations().get("s"));
+        assertEmpty((Stats) run(AggregationBuilders.stats("s").field("d")));
+        assertEmpty((Stats) run(AggregationBuilders.stats("s").field("unmapped")));
+        assertEmpty((Stats) run(AggregationBuilders.stats("s").field("l"), QueryBuilders.termQuery("g", "none")));
+    }
+
+    /**
+     * The whole search, reduced: a histogram's empty bucket between two
+     * others carries an empty stats, and a search that matches nothing
+     * renders its stats as stock does, the bounds and average null.
+     */
+    public void testEmptyStatsRenderAsStocks() {
+        index(TABLE, List.of("{\"h\":0,\"l\":3}", "{\"h\":1,\"l\":7}", "{\"h\":20,\"l\":1}"));
+        SearchSourceBuilder histogram = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.histogram("h").field("h").interval(INTERVAL).subAggregation(AggregationBuilders.stats("s").field("l")));
+        Histogram h = search(histogram, TABLE).response().getAggregations().get("h");
+        List<? extends Histogram.Bucket> buckets = h.getBuckets();
+        assertEquals(3, buckets.size());
+        assertStats(buckets.get(0).getAggregations().get("s"), 2, 3, 7, 10);
+        assertEquals(0, buckets.get(1).getDocCount());
+        assertEmpty(buckets.get(1).getAggregations().get("s"));
+        assertStats(buckets.get(2).getAggregations().get("s"), 1, 1, 1, 1);
+        SearchSourceBuilder none = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("g", "none"))
+            .aggregation(AggregationBuilders.stats("s").field("l"));
+        String rendered = search(none, TABLE).response().toString();
+        assertTrue(rendered, rendered.contains(EMPTY_STATS_JSON));
+    }
+
+    /** Over a field some documents give several values, every value counts, a repeated one each time, as stock's doc values keep it. */
+    public void testSeveralValuesPerDocumentEachCount() {
+        index(TABLE, List.of("{\"g\":\"a\",\"n\":[1,9]}", "{\"g\":\"a\",\"n\":3}", "{\"g\":\"b\",\"n\":[4,4]}", "{\"g\":\"b\"}"));
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("n")), 5, 1, 9, 21);
+        Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").subAggregation(AggregationBuilders.stats("s").field("n")));
+        assertStats(t.getBucketByKey("a").getAggregations().get("s"), 3, 1, 9, 13);
+        assertStats(t.getBucketByKey("b").getAggregations().get("s"), 2, 4, 4, 8);
+    }
+
+    /** A missing value stands in for a document that gives none, and a script's values are read as a field's are. */
+    public void testMissingAndScript() {
+        index(TABLE, List.of("{\"l\":3}", "{\"l\":7}", "{\"g\":\"a\"}"));
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("l").missing(10)), 3, 3, 10, 20);
+        assertStats(
+            (Stats) run(AggregationBuilders.stats("s").script(new Script("doc['l'].value * 2")), QueryBuilders.existsQuery("l")),
+            2,
+            6,
+            14,
+            20
+        );
+    }
+
+    /** A date's values are not summed, as an avg's or a sum's are not. */
+    public void testADateIsRefused() {
+        index(TABLE, List.of("{\"t\":\"2026-01-01T00:00:00Z\"}"));
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> run(AggregationBuilders.stats("s").field("t"))
+        );
+        assertEquals("[infino] aggregation [s] cannot sum a date field", e.getMessage());
+    }
+
+    /**
+     * A terms level ordered by one value of a stats under it, its path the
+     * stats' name and the value's, ties broken by key; by the stats' name
+     * alone, which names no one value, it is refused.
+     */
+    public void testATermsLevelOrderedByOneOfItsValues() {
+        index(
+            TABLE,
+            List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}", "{\"g\":\"d\"}")
+        );
+        assertEquals(List.of("a", "c", "b", "d"), keys(BucketOrder.aggregation("s.max", false)));
+        assertEquals(List.of("d", "b", "c", "a"), keys(BucketOrder.aggregation("s.max", true)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.min", true)));
+        assertEquals(List.of("d", "c", "a", "b"), keys(BucketOrder.aggregation("s.sum", true)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.sum", false)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.count", false)));
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> keys(BucketOrder.aggregation("s", false))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("has an order the table cannot sort by"));
+    }
+
+    /** The same order by the average, over buckets that all hold values, as stock orders it. */
+    public void testATermsLevelOrderedByItsAverage() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}"));
+        assertEquals(List.of("c", "a", "b"), keys(BucketOrder.aggregation("s.avg", false)));
+    }
+
+    /**
+     * A bucket with no values has a NaN average, which stock sorts last in
+     * both directions. With a size cut, the buckets stock keeps are the ones
+     * returned, not the empty one.
+     */
+    public void testATermsLevelOrderedByAnEmptyStatsAverage() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}", "{\"g\":\"d\"}"));
+        assertEquals(List.of("c", "a"), keys(BucketOrder.aggregation("s.avg", false), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.avg", true), 2));
+    }
+
+    /**
+     * A bucket whose documents give no value has stock's empty stats, and a
+     * terms order reads those values: a sum of 0 and a max of -Infinity. With
+     * a size cut, the bucket stock keeps is the one returned.
+     */
+    public void testATermsLevelOrderedByAnEmptyStatsSumOrMax() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\"}"));
+        assertEquals(List.of("c", "b"), keys(BucketOrder.aggregation("s.sum", true), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.sum", false), 2));
+        assertEquals(List.of("c", "b"), keys(BucketOrder.aggregation("s.max", true), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.max", false), 2));
+    }
+
+    private static List<String> keys(BucketOrder order) {
+        Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").order(order).subAggregation(AggregationBuilders.stats("s").field("l")));
+        return keys(t);
+    }
+
+    private static List<String> keys(BucketOrder order, int size) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .aggregation(
+                // The shard's own cut is the requested one, so an order SQL gets
+                // wrong loses a bucket before the reduce can sort it.
+                AggregationBuilders.terms("t")
+                    .field("g")
+                    .size(size)
+                    .shardSize(size)
+                    .order(order)
+                    .subAggregation(AggregationBuilders.stats("s").field("l"))
+            );
+        return keys((Terms) search(source, TABLE).response().getAggregations().get("t"));
+    }
+
+    private static List<String> keys(Terms t) {
+        List<String> keys = new ArrayList<>();
+        for (Terms.Bucket b : t.getBuckets()) {
+            keys.add(b.getKeyAsString());
+        }
+        return keys;
+    }
+
+    /** Under a filter whose aggregations are all metrics, read in its parent's statement, the stats read only where the filter holds. */
+    public void testUnderAFilterOfMetrics() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}"));
+        Filter f = (Filter) run(AggregationBuilders.filter("f", QueryBuilders.termQuery("g", "a")).subAggregation(AggregationBuilders.stats("s").field("l")));
+        assertEquals(2, f.getDocCount());
+        assertStats(f.getAggregations().get("s"), 2, 1, 9, 10);
+        Filter none = (Filter) run(
+            AggregationBuilders.filter("f", QueryBuilders.termQuery("g", "none")).subAggregation(AggregationBuilders.stats("s").field("l"))
+        );
+        assertEquals(0, none.getDocCount());
+        assertEmpty(none.getAggregations().get("s"));
+    }
+
+    /** Over two indices, at the top and under terms, the stats are the values of both, one index's empty bucket taking no part. */
+    public void testOverSeveralIndices() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"b\"}"));
+        index(OTHER, List.of("{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"a\",\"n\":[2,3]}"));
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.stats("s").field("l"))
+            .aggregation(AggregationBuilders.terms("t").field("g").subAggregation(AggregationBuilders.stats("s").field("l")))
+            .aggregation(AggregationBuilders.stats("n").field("n"));
+        InfinoSearch.Searched searched = search(source, TABLE, OTHER);
+        assertStats(searched.response().getAggregations().get("s"), 3, 1, 9, 15);
+        Terms t = searched.response().getAggregations().get("t");
+        assertStats(t.getBucketByKey("a").getAggregations().get("s"), 2, 1, 9, 10);
+        assertStats(t.getBucketByKey("b").getAggregations().get("s"), 1, 5, 5, 5);
+        assertStats(searched.response().getAggregations().get("n"), 2, 2, 3, 5);
+    }
+}

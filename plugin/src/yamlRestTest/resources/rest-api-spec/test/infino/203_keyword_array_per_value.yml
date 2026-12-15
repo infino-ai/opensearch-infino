@@ -1,6 +1,6 @@
 # A keyword field given an array of values that each fit in one Lucene term
 # (32,766 bytes in UTF-8) but, joined, do not: three values of 11,000 bytes,
-# on a Lucene index, in proxy mode and in default mode. Stock indexes each
+# on a Lucene index, in proxy mode and in shard mode. Stock indexes each
 # value as a term of its own and stores the document. Every index stores it,
 # finds it by a term on any one of its values, counts each value in a terms
 # aggregation, and never takes the values joined for one term. Nothing is
@@ -35,7 +35,7 @@
       indices.create:
         index: kwa_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               tags: { type: keyword }
@@ -201,7 +201,7 @@
       indices.create:
         index: kwq_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               tags: { type: keyword }
@@ -320,7 +320,7 @@
       indices.create:
         index: kwv_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               tags: { type: keyword }
