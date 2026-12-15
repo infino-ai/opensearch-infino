@@ -2377,9 +2377,9 @@ public class InfinoAggregationProcessor {
          * sorts on (the order's path is the metric's name, a dot, and one of
          * {@link #STATS_VALUES}), read from the same columns as the value
          * count's, sum's, min's, max's and avg's own; null for any other
-         * metric or value. A bucket with no values has a null sum here, so
-         * the sum is coalesced to stock's 0; its max stays null for the sort
-         * term to place where stock's -Infinity sorts.
+         * metric or value. A bucket with no values has null columns: its sum
+         * is stock's 0 and its max stock's -Infinity, both coalesced here so
+         * either direction sorts it where stock does.
          */
         String statOrderExpr(String stat) {
             if (kind != MetricKind.STATS) {
@@ -2389,7 +2389,7 @@ public class InfinoAggregationProcessor {
                 case STAT_COUNT -> alias + "_c";
                 case STAT_SUM -> "COALESCE(" + alias + "_s, 0)";
                 case STAT_MIN -> alias + "_mn";
-                case STAT_MAX -> alias + "_mx";
+                case STAT_MAX -> "COALESCE(" + alias + "_mx, CAST('-inf' AS DOUBLE))";
                 case STAT_AVG -> average();
                 default -> null;
             };
@@ -4804,7 +4804,7 @@ public class InfinoAggregationProcessor {
                 return term;
             }
             for (String stat : STATS_VALUES) {
-                term = sortedStat(order, name + "." + stat, stat, m.statOrderExpr(stat));
+                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat));
                 if (term != null) {
                     return term;
                 }
@@ -4829,21 +4829,6 @@ public class InfinoAggregationProcessor {
             return expr + " DESC";
         }
         return null;
-    }
-
-    /**
-     * A stats order's sort term. A bucket with no values has a null max,
-     * which DataFusion puts last ascending and first descending, where
-     * stock's empty max is -Infinity: first ascending, last descending. Name
-     * its side; the sum is coalesced to stock's 0, and a min's and an avg's
-     * nulls already fall where stock's +Infinity and NaN do.
-     */
-    private static String sortedStat(BucketOrder order, String path, String stat, String expr) {
-        String term = sortedBy(order, path, expr);
-        if (term == null || !STAT_MAX.equals(stat)) {
-            return term;
-        }
-        return term + (order.equals(BucketOrder.aggregation(path, true)) ? " NULLS FIRST" : " NULLS LAST");
     }
 
     // ---- evaluation ----

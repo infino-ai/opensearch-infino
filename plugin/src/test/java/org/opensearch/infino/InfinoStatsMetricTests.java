@@ -259,17 +259,27 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
      * alone, which names no one value, it is refused.
      */
     public void testATermsLevelOrderedByOneOfItsValues() {
-        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}"));
-        assertEquals(List.of("a", "c", "b"), keys(BucketOrder.aggregation("s.max", false)));
-        assertEquals(List.of("a", "b", "c"), keys(BucketOrder.aggregation("s.min", true)));
-        assertEquals(List.of("c", "a", "b"), keys(BucketOrder.aggregation("s.avg", false)));
-        assertEquals(List.of("c", "a", "b"), keys(BucketOrder.aggregation("s.sum", true)));
-        assertEquals(List.of("a", "b", "c"), keys(BucketOrder.aggregation("s.count", false)));
+        index(
+            TABLE,
+            List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}", "{\"g\":\"d\"}")
+        );
+        assertEquals(List.of("a", "c", "b", "d"), keys(BucketOrder.aggregation("s.max", false)));
+        assertEquals(List.of("d", "b", "c", "a"), keys(BucketOrder.aggregation("s.max", true)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.min", true)));
+        assertEquals(List.of("d", "c", "a", "b"), keys(BucketOrder.aggregation("s.sum", true)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.sum", false)));
+        assertEquals(List.of("a", "b", "c", "d"), keys(BucketOrder.aggregation("s.count", false)));
         InfinoAggregationProcessor.Unsupported e = expectThrows(
             InfinoAggregationProcessor.Unsupported.class,
             () -> keys(BucketOrder.aggregation("s", false))
         );
         assertTrue(e.getMessage(), e.getMessage().contains("has an order the table cannot sort by"));
+    }
+
+    /** The same order by the average, over buckets that all hold values, as stock orders it. */
+    public void testATermsLevelOrderedByItsAverage() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}"));
+        assertEquals(List.of("c", "a", "b"), keys(BucketOrder.aggregation("s.avg", false)));
     }
 
     /**
