@@ -497,6 +497,13 @@ final class InfinoRangeField {
     /** What {@link #samples} reads; see there. */
     record Samples(InfinoRangeField range, String agg, double step, Double low, Double high, long maxSamples, long maxBuckets) {
 
+        /** The columns of the field's table its values are read from: each range's ends, and their lists when a document may give several. */
+        List<String> columns() {
+            return range.multi()
+                ? List.of(range.from.name(), range.to.name(), range.fromList.name(), range.toList.name())
+                : List.of(range.from.name(), range.to.name());
+        }
+
         /** The lowest and highest value of each range of a row of {@code relation}, cut to the bounds, as {@code low} and {@code high}. */
         private String ends(String relation, String low, String high) {
             String lo;
