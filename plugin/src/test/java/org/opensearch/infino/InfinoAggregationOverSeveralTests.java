@@ -4,9 +4,14 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
@@ -14,6 +19,9 @@ import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
@@ -91,6 +99,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         LIST_LONG,
         LIST_FLOAT
     );
+
     /** Rows of {@link #WITH}: user u(i mod USERS), latency i. */
     private static final int ROWS = 100;
     private static final int USERS = 10;
@@ -259,6 +268,264 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(USERS, c.getValue());
     }
 
+    /**
+     * A terms level at {@code min_doc_count} 0 over no matching row lists
+     * only terms of the documents the request's document rule keeps.
+     */
+    public void testZeroCountTermsKeepTheDocumentRule() {
+        Index a = new Index("over_several_a", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u1"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(0));
+        InfinoAccess access = new InfinoAccess(List.of(QueryBuilders.termQuery("tags", "blue")), null, null);
+        InfinoSearch.Searched searched = InfinoSearch.search(
+            List.of(a),
+            tables::get,
+            index -> access,
+            source,
+            null,
+            null,
+            null,
+            true,
+            null,
+            System.nanoTime()
+        );
+        assertEquals(0, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        List<String> keys = new ArrayList<>();
+        for (Terms.Bucket bucket : t.getBuckets()) {
+            keys.add(bucket.getKeyAsString());
+            assertEquals(0, bucket.getDocCount());
+        }
+        keys.sort(null);
+        assertEquals(List.of("u0", "u2", "u4", "u6", "u8"), keys);
+    }
+
+    /**
+     * A size-0 aggregation over several indices counts each index once: the
+     * count that decides whether the index holds a row is the total the
+     * aggregations take, not a capped check before it. Removing that reuse
+     * leaves a "LIMIT 1) capped" statement for every index with rows.
+     */
+    public void testASizeZeroAggregationCountsEachIndexOnce() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u5"))
+            .aggregation(AggregationBuilders.terms("t").field("uid"));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals("u5", t.getBuckets().get(0).getKeyAsString());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("LIMIT 1) capped")));
+    }
+
+    /**
+     * A multi-index page with no aggregation that an empty index could be
+     * skipped for keeps the short-page total it reads: a count before the hits
+     * on every multi-index page adds one statement per index here.
+     */
+    public void testAMultiIndexHitPageIsNotCountedFirst() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(10).query(QueryBuilders.termQuery("uid", "u5"));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        assertEquals(2, searched.response().getHits().getHits().length);
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("SELECT COUNT(*) AS c")));
+    }
+
+    /**
+     * A size-10 aggregation page with rows in every index reads its hits as
+     * #495 does: a short page is its own total, so no index counts first.
+     */
+    public void testAMultiIndexAggregationPageIsNotCountedFirst() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+            .query(
+                QueryBuilders.boolQuery()
+                    .filter(QueryBuilders.matchQuery("name", "n5"))
+                    .filter(QueryBuilders.termQuery("uid", "u5"))
+            )
+            .aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(1));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        assertEquals(2, searched.response().getHits().getHits().length);
+        Terms t = searched.response().getAggregations().get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals("u5", t.getBuckets().get(0).getKeyAsString());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("SELECT COUNT(*) AS c")));
+    }
+
+    /**
+     * A size-0 aggregation over one index with a kept row and one with none
+     * reads only the first index's buckets: setting {@code skipsEmpty} to
+     * false adds an aggregation statement over the empty index.
+     */
+    public void testAnIndexWithNoKeptRowRunsNoAggregationStatement() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u0"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").subAggregation(AggregationBuilders.avg("a").field("n")));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(1, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals("u0", t.getBuckets().get(0).getKeyAsString());
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().anyMatch(s -> s.contains(MULTI_A) && s.contains("doc_count")));
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains(MULTI_B) && s.contains("doc_count")));
+    }
+
+    /**
+     * The all-empty answer takes its key formats from the first index the
+     * search reads, not an earlier index it reads no row of: here an unmapped
+     * {@code ts} there must not replace the read index's date format.
+     */
+    public void testAnAllEmptyAnswerUsesTheFirstIndexRead() {
+        String unreadTable = "over_several_unread_ts";
+        String readTable = "over_several_read_ts";
+        InfinoNative.dropTable(unreadTable);
+        InfinoNative.dropTable(readTable);
+        InfinoNative.ensureTable(unreadTable, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        InfinoNative.ensureTable(
+            readTable,
+            "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"ts\":{\"type\":\"date\",\"format\":\"yyyy-MM-dd\"}}}"
+        );
+        try {
+            Index unread = new Index("over_several_unread", "_na_");
+            Index read = new Index("over_several_read", "_na_");
+            Map<Index, String> tables = Map.of(unread, unreadTable, read, readTable);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .query(QueryBuilders.termQuery("kind", "absent"))
+                .aggregation(
+                    AggregationBuilders.dateHistogram("h")
+                        .field("ts")
+                        .calendarInterval(DateHistogramInterval.DAY)
+                        .minDocCount(0)
+                        .extendedBounds(new LongBounds(0L, 86_400_000L))
+                );
+            InfinoSearch.Searched searched = InfinoSearch.search(
+                List.of(unread, read),
+                tables::get,
+                index -> index.equals(unread) ? InfinoAccess.NO_ROWS : InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+            Histogram h = searched.response().getAggregations().get("h");
+            assertEquals("1970-01-01", h.getBuckets().get(0).getKeyAsString());
+        } finally {
+            InfinoNative.dropTable(unreadTable);
+            InfinoNative.dropTable(readTable);
+        }
+    }
+
     public void testIntegersOfAnyWidthAreOneKind() {
         // latency is a long in one table, an integer in the other: stock reads both as longs.
         long now = System.currentTimeMillis();
@@ -385,6 +652,32 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
         assertEquals(
             "[infino] a bucket over [n], which documents give several values, read per document over several indices read as one is not served",
+            e.getMessage()
+        );
+    }
+
+    /**
+     * A global bucket and a terms level at {@code min_doc_count} 0 read rows
+     * the query does not keep, which the union of several indices does not
+     * hold: beside a cardinality over several indices each is refused rather
+     * than answered from the query's rows only.
+     */
+    public void testAggregationsOfRowsTheQueryDropsAreRefusedOverSeveral() {
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> over(AggregationBuilders.global("g").subAggregation(AggregationBuilders.cardinality("c").field("user")), WITH, WITHOUT)
+        );
+        assertEquals(
+            "[infino] aggregation [g] of type [global] with a cardinality or percentiles under it, over several indices, is not served",
+            e.getMessage()
+        );
+        AggregationBuilder zeroCounts = AggregationBuilders.terms("t")
+            .field("user")
+            .minDocCount(0)
+            .subAggregation(AggregationBuilders.cardinality("c").field("latency"));
+        e = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> over(zeroCounts, WITH, WITHOUT));
+        assertEquals(
+            "[infino] an aggregation that reads rows the query does not keep, with an exact aggregation over several indices, is not served",
             e.getMessage()
         );
     }

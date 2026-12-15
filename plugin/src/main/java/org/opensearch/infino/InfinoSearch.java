@@ -199,6 +199,10 @@ public final class InfinoSearch {
      * (null when none), {@code searchAfter} the sort values the page starts
      * after (null when none), {@code access} what the request may see of
      * each document, {@code nowMillis} the time {@code now} means in it.
+     * {@code required} is what {@link #requiring} added to the query (null
+     * when nothing): a condition on every row any read of the plan sees,
+     * which a read that leaves the query out (a global bucket, zero-count
+     * terms) keeps.
      */
     record Plan(
         String table,
@@ -211,8 +215,25 @@ public final class InfinoSearch {
         Object[] searchAfter,
         List<ScriptedField> scriptFields,
         InfinoAccess access,
-        long nowMillis
+        long nowMillis,
+        String required
     ) {
+        Plan(
+            String table,
+            Map<String, Column> cols,
+            Translation query,
+            List<SortSpec> sorts,
+            VectorRequest vector,
+            String postWhere,
+            Column collapse,
+            Object[] searchAfter,
+            List<ScriptedField> scriptFields,
+            InfinoAccess access,
+            long nowMillis
+        ) {
+            this(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, null);
+        }
+
         List<String> orderBy() {
             return InfinoSearch.orderBy(sorts);
         }
@@ -239,7 +260,7 @@ public final class InfinoSearch {
          * statement reads the hits ranked as an unsorted page reads them.
          */
         Plan unsorted(Translation query, String postWhere) {
-            return new Plan(table, cols, query, List.of(), vector, postWhere, null, null, List.of(), access, nowMillis);
+            return new Plan(table, cols, query, List.of(), vector, postWhere, null, null, List.of(), access, nowMillis, required);
         }
 
         /** The predicate the hits satisfy: the query's and the post_filter's. */
@@ -247,11 +268,15 @@ public final class InfinoSearch {
             return postWhere == null ? query.where() : "(" + query.where() + ") AND (" + postWhere + ")";
         }
 
-        /** This plan with {@code predicate} required of every row, the hits', the total's and the aggregations' alike. */
+        /**
+         * This plan with {@code predicate} required of every row, the hits',
+         * the total's and the aggregations' alike, a global bucket's too.
+         */
         Plan requiring(String predicate) {
             String where = InfinoQueryTranslator.ALL.equals(query.where()) ? predicate : "(" + query.where() + ") AND " + predicate;
             Translation narrowed = query.withWhere(where);
-            return new Plan(table, cols, narrowed, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis);
+            String all = required == null ? predicate : "(" + required + ") AND " + predicate;
+            return new Plan(table, cols, narrowed, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, all);
         }
     }
 
@@ -3926,6 +3951,19 @@ public final class InfinoSearch {
         // at once (eachIndex), and their answers are then taken in the order
         // the indices were named, so the response is the one reading them in
         // turn would give.
+        // An index none of whose rows the query keeps adds nothing to
+        // aggregations that answer nothing over such an index
+        // (emptyAddsNothing): they are not read there. A search over many
+        // indices, a few of which hold its rows, otherwise runs every
+        // aggregation's statement over every index: a session view reads
+        // about 100 time-rotated indices, 1 to 3 of which hold the rows.
+        // A scroll's first page skips them too: each index still reads its own page of hits.
+        boolean skipsEmpty = indices.size() > 1 && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
+        // Leave a hit page's order as on main: an unscored short page is its
+        // own total, and a scored page counts first. That total also says
+        // whether the index is empty, so an unscored non-empty index pays no
+        // count before its hits. A size-0 request has no page to give the
+        // total and counts each index below.
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -3946,13 +3984,24 @@ public final class InfinoSearch {
             Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
-                counted = new InfinoAggregationProcessor(index).evaluate(
-                    perIndexBuilders,
-                    plan,
-                    sharedTotal && !countWithAggs ? page.total() : null
-                );
-                if (countWithAggs) {
-                    page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
+                Long known = sharedTotal && !countWithAggs ? page.total() : null;
+                if (known == null && skipsEmpty && plan.vector() == null) {
+                    // The aggregations take the same rows as their total: count them once here,
+                    // not a capped check and then again when evaluate needs the total (a text
+                    // count ignores the cap).
+                    known = count(plan.table(), plan.query());
+                }
+                boolean empty = skipsEmpty && plan.vector() == null && known != null && known == 0;
+                if (empty) {
+                    if (countWithAggs) {
+                        page = new Page(page.hits(), 0, page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                    }
+                } else {
+                    counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
+                    if (countWithAggs) {
+                        page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                    }
                 }
             }
             // The index's table holds every shard's rows.
@@ -3962,6 +4011,17 @@ public final class InfinoSearch {
             }
             return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
         });
+        if (!builders.isEmpty() && answers.stream().allMatch(a -> a.counted() == null)) {
+            // No index holds a row the query keeps: the first index the search
+            // reads answers the aggregations over none, so the response carries
+            // each one's empty answer and its mapping's key formats.
+            int first = read.isEmpty() ? 0 : indices.indexOf(read.get(0));
+            IndexAnswer firstAnswer = answers.get(first);
+            InfinoAggregationProcessor.Counted none = new InfinoAggregationProcessor(indices.get(first))
+                .evaluate(perIndexBuilders, firstAnswer.plan(), 0L);
+            answers = new ArrayList<>(answers);
+            answers.set(first, new IndexAnswer(firstAnswer.plan(), firstAnswer.page(), none, firstAnswer.early()));
+        }
         for (int i = 0; i < indices.size(); i++) {
             Index index = indices.get(i);
             IndexAnswer answer = answers.get(i);

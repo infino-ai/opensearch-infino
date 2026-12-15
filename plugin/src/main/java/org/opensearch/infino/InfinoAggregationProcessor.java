@@ -58,6 +58,7 @@ import org.opensearch.search.aggregations.bucket.filter.FilterAggregationBuilder
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.filter.InternalFilters;
+import org.opensearch.search.aggregations.bucket.global.GlobalAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DateIntervalWrapper;
@@ -67,6 +68,7 @@ import org.opensearch.search.aggregations.bucket.histogram.HistogramAggregationB
 import org.opensearch.search.aggregations.bucket.histogram.InternalDateHistogram;
 import org.opensearch.search.aggregations.bucket.histogram.InternalHistogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
+import org.opensearch.search.aggregations.bucket.missing.MissingAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.missing.MissingOrder;
 import org.opensearch.search.aggregations.bucket.range.DateRangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.range.InternalDateRange;
@@ -312,6 +314,27 @@ public class InfinoAggregationProcessor {
     /** The tables the aggregations read: the plan's, or each reached shard's (see {@link #evaluateOver}); set by {@link #evaluate}. */
     private List<String> tables = List.of();
     /**
+     * The table whose every row a global bucket and a terms level's zero-count
+     * buckets read: the plan's own, or null over a union of several, which
+     * holds only the query's rows (see {@link #evaluateOver}); set by
+     * {@link #evaluate}.
+     */
+    private String ownTable;
+    /**
+     * Which of {@link #ownTable}'s rows the request may see, without its
+     * query: read on first use ({@link #globalWhere()}), since only a global
+     * bucket or zero-count terms need it, and a document rule reads the
+     * table's columns to build it.
+     */
+    private String globalWhere;
+    /**
+     * The relation a global bucket reads: every row of {@link #ownTable},
+     * not the query's (a text query's relation holds only its matches), with
+     * the request's per-document figures joined in as its own relation has
+     * them; null when the request has no global aggregation.
+     */
+    private String globalRelation;
+    /**
      * Groups of a top terms level read ahead to count the request, by the
      * statement the level would run for them; a null value marks a level
      * with more groups than are picked here (see {@link #totalFromTopTerms}).
@@ -544,6 +567,17 @@ public class InfinoAggregationProcessor {
      * count is needed.
      */
     Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
+        // A global bucket that holds a cardinality or percentiles comes here
+        // with it (a global beside one does not): it reads every row of each
+        // index, not the query's, and the exact aggregation's union holds only
+        // the query's rows, so the two cannot share it.
+        for (AggregationBuilder b : builders) {
+            if (b instanceof GlobalAggregationBuilder) {
+                throw new Unsupported(
+                    "aggregation [" + b.getName() + "] of type [global] with a cardinality or percentiles under it, over several indices, is not served"
+                );
+            }
+        }
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
@@ -817,6 +851,44 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * The rows a global aggregation reads of {@code plan}'s index: the document
+     * rule and filtering alias without the request's query, which a global
+     * bucket ignores, and what the plan requires of every row it reads
+     * ({@link Plan#required}): a shard's reader sees no row written after it
+     * opened, the global bucket's included.
+     */
+    private static String visibleRows(Plan plan) {
+        InfinoAccess access = plan.access();
+        String rule = access == null || !access.restrictsDocuments()
+            ? null
+            : access.documentsWhere(InfinoNative.columns(plan.table()), plan.table(), plan.nowMillis());
+        if (rule == null) {
+            return plan.required() == null ? InfinoQueryTranslator.ALL : plan.required();
+        }
+        return plan.required() == null ? rule : "(" + rule + ") AND (" + plan.required() + ")";
+    }
+
+    /** {@link #visibleRows} of the evaluated plan, read once per request. */
+    private String globalWhere() {
+        if (globalWhere == null) {
+            globalWhere = visibleRows(plan);
+        }
+        return globalWhere;
+    }
+
+    /**
+     * Every row of the evaluated index as a relation, which a global bucket
+     * and zero-count terms read whatever the query keeps. Over a union of
+     * several indices, which holds only the query's rows, they are refused.
+     */
+    private String allRows() {
+        if (ownTable == null) {
+            throw new Unsupported("an aggregation that reads rows the query does not keep, with an exact aggregation over several indices, is not served");
+        }
+        return InfinoQueryTranslator.quoteIdent(ownTable);
+    }
+
+    /**
      * The aggregations over {@code from WHERE where}. When the count is
      * needed it comes from a top terms level's own groups if the relation is
      * the plan's own query ({@code own}, null when it is not; see
@@ -839,6 +911,9 @@ public class InfinoAggregationProcessor {
         this.plan = plan;
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
+        // Only the plan's own relation is one table; a union holds only the query's rows.
+        this.ownTable = own == null ? null : plan.table();
+        this.globalWhere = null;
         List<Spec> specs = new ArrayList<>();
         int position = 0;
         for (AggregationBuilder b : builders) {
@@ -849,6 +924,14 @@ public class InfinoAggregationProcessor {
         List<Source> figured = new ArrayList<>();
         multiMetricSources(specs, figured);
         String relation = figured.isEmpty() ? from : perDocument(from, figured);
+        this.globalRelation = null;
+        for (Spec spec : specs) {
+            if (spec instanceof Explicit e && e.kind == ExplicitKind.GLOBAL) {
+                String all = allRows();
+                this.globalRelation = figured.isEmpty() ? all : perDocument(all, figured);
+                break;
+            }
+        }
         Map<String, InternalAggregation> byName = new HashMap<>();
         List<Metric> rootMetrics = new ArrayList<>();
         for (Spec spec : specs) {
@@ -856,7 +939,9 @@ public class InfinoAggregationProcessor {
                 rootMetrics.add(m);
                 continue;
             }
-            if (total == null && spec instanceof Explicit e && countsOnly(e)) {
+            // A global bucket's statement counts the request's matches too only
+            // when its relation is the request's: a text query's is its matches.
+            if (total == null && spec instanceof Explicit e && countsOnly(e) && (e.kind != ExplicitKind.GLOBAL || from.equals(globalRelation))) {
                 // The buckets' statement counts the request's matches too.
                 Map<String, Object> counted = explicitCounts(e, from, where, true);
                 total = asLong(counted.get(TOTAL_ALIAS));
@@ -1601,6 +1686,64 @@ public class InfinoAggregationProcessor {
 
     // ---- servability (shared with the hit path's plan) ----
 
+    /**
+     * The aggregation types whose answer over an index none of whose rows a
+     * search's query keeps adds nothing to the answer reduced over several
+     * indices: each builds its buckets and values from the rows the query
+     * keeps alone, so an index holding none of them gives no bucket, and its
+     * empty values merge into the others' as nothing. Not among them:
+     * {@code global} (it reads every row, whatever the query), a
+     * {@code significant_terms} or {@code significant_text} (their
+     * background is every row of the index), a {@code scripted_metric}
+     * (its reduce script sees one state per index), and any type not named
+     * here. A {@code terms} with {@code min_doc_count} 0 is not among them
+     * either: it lists the index's terms no matching row holds.
+     */
+    private static final Set<String> EMPTY_ADDS_NOTHING = Set.of(
+        "terms",
+        "date_histogram",
+        "histogram",
+        "range",
+        "date_range",
+        "ip_range",
+        "filter",
+        "filters",
+        "missing",
+        "composite",
+        "cardinality",
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "value_count",
+        "stats",
+        "extended_stats",
+        "percentiles",
+        "percentile_ranks",
+        "top_hits"
+    );
+
+    /**
+     * Whether {@code builders}, and every aggregation under them, answer
+     * nothing over an index none of whose rows the query keeps
+     * ({@link #EMPTY_ADDS_NOTHING}), so such an index need not be read for
+     * them: the answer reduced over the others is the same.
+     */
+    static boolean emptyAddsNothing(Collection<AggregationBuilder> builders) {
+        for (AggregationBuilder b : builders) {
+            if (!EMPTY_ADDS_NOTHING.contains(b.getType())) {
+                return false;
+            }
+            if (b instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+                return false;
+            }
+            if (!emptyAddsNothing(b.getSubAggregations())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Plans every requested aggregation; throws {@link Unsupported} naming the first that cannot be served. */
     static void check(Collection<AggregationBuilder> builders, Plan plan) {
         int position = 0;
@@ -1690,6 +1833,10 @@ public class InfinoAggregationProcessor {
             List<BucketSpec> children = new ArrayList<>();
             int i = 0;
             for (AggregationBuilder sub : b.getSubAggregations()) {
+                if (sub instanceof GlobalAggregationBuilder) {
+                    // Stock's own refusal: a global bucket is every document, which no parent can narrow.
+                    throw new Unsupported("Aggregation [" + b.getName() + "] cannot have a global sub-aggregation [" + sub.getName() + "]");
+                }
                 Spec s = of(sub, cols, table, tables, predicates, access, i++, shardOfMany, now);
                 if (s instanceof Metric m) {
                     metrics.add(m);
@@ -1727,6 +1874,12 @@ public class InfinoAggregationProcessor {
             }
             if (b instanceof CompositeAggregationBuilder c) {
                 return Composite.of(c, cols, table, leaves, child, now);
+            }
+            if (b instanceof MissingAggregationBuilder m) {
+                return Explicit.missing(m, sourceOf(m, cols, table, now).noValue(), leaves, child);
+            }
+            if (b instanceof GlobalAggregationBuilder g) {
+                return Explicit.global(g, leaves, child);
             }
             throw new Unsupported("aggregation [" + b.getName() + "] of type [" + b.getType() + "] is not served");
         }
@@ -4213,10 +4366,14 @@ public class InfinoAggregationProcessor {
         FILTER,
         FILTERS,
         RANGE,
-        DATE_RANGE
+        DATE_RANGE,
+        /** The documents with no value of its field. */
+        MISSING,
+        /** Every document of the index, whatever the query. */
+        GLOBAL
     }
 
-    /** An explicit bucket level: filter, filters, range or date_range, each bucket its own predicate. */
+    /** An explicit bucket level: filter, filters, range, date_range, missing or global, each bucket its own predicate. */
     static final class Explicit extends BucketSpec {
         final ExplicitKind kind;
         final List<ExplicitBucket> buckets;
@@ -4236,6 +4393,18 @@ public class InfinoAggregationProcessor {
             String p = filterPredicate(f, predicates);
             List<ExplicitBucket> buckets = List.of(new ExplicitBucket(f.getName(), p, Double.NaN, Double.NaN));
             return new Explicit(f, leaves, child, ExplicitKind.FILTER, buckets, false, DocValueFormat.RAW);
+        }
+
+        /** A {@code missing} aggregation: the one bucket of the documents with no value of its field. */
+        static Explicit missing(MissingAggregationBuilder m, String noValue, Leaves leaves, BucketSpec child) {
+            List<ExplicitBucket> buckets = List.of(new ExplicitBucket(m.getName(), noValue, Double.NaN, Double.NaN));
+            return new Explicit(m, leaves, child, ExplicitKind.MISSING, buckets, false, DocValueFormat.RAW);
+        }
+
+        /** A {@code global} aggregation: the one bucket of every document, whatever the query keeps. */
+        static Explicit global(GlobalAggregationBuilder g, Leaves leaves, BucketSpec child) {
+            List<ExplicitBucket> buckets = List.of(new ExplicitBucket(g.getName(), InfinoQueryTranslator.ALL, Double.NaN, Double.NaN));
+            return new Explicit(g, leaves, child, ExplicitKind.GLOBAL, buckets, false, DocValueFormat.RAW);
         }
 
         static Explicit filters(FiltersAggregationBuilder f, Function<QueryBuilder, String> predicates, Leaves leaves, BucketSpec child) {
@@ -4365,6 +4534,12 @@ public class InfinoAggregationProcessor {
             switch (kind) {
                 case FILTER -> {
                     return InfinoAggregationWire.filter(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
+                }
+                case MISSING -> {
+                    return InfinoAggregationWire.missing(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
+                }
+                case GLOBAL -> {
+                    return InfinoAggregationWire.global(name, meta, asLong(rows.get(0).get("doc_count")), subs(rows.get(0), topHits.get(0), nested.get(0)));
                 }
                 case FILTERS -> {
                     List<InternalFilters.InternalBucket> out = new ArrayList<>();
@@ -5171,14 +5346,19 @@ public class InfinoAggregationProcessor {
     }
 
     private InternalAggregation evalExplicit(Explicit e, String from, String where) {
+        if (e.kind == ExplicitKind.GLOBAL) {
+            // Every row of the index, not the query's relation.
+            from = globalRelation;
+        }
         if (countsOnly(e)) {
             return buildExplicitCounts(e, explicitCounts(e, from, where, false));
         }
+        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere() : where;
         List<Map<String, Object>> rows = new ArrayList<>();
         List<List<InternalAggregation>> topHits = new ArrayList<>();
         List<List<InternalAggregation>> nested = new ArrayList<>();
         for (ExplicitBucket b : e.buckets) {
-            String w = "(" + where + ") AND (" + b.predicate() + ")";
+            String w = "(" + base + ") AND (" + b.predicate() + ")";
             String select = "COUNT(*) AS doc_count" + (e.metrics.isEmpty() ? "" : ", " + metricColumns(e.metrics));
             Map<String, Object> row = oneRow("SELECT " + select + " FROM " + from + " WHERE " + w);
             readHistograms(e.metrics, List.of(row), List.of(), from, w, List.of());
@@ -5209,11 +5389,12 @@ public class InfinoAggregationProcessor {
     private Map<String, Object> explicitCounts(Explicit e, String from, String where, boolean withTotal) {
         if (table != null && from.equals(InfinoQueryTranslator.quoteIdent(table))) {
             List<String> predicates = new ArrayList<>();
+            String base = e.kind == ExplicitKind.GLOBAL ? globalWhere() : where;
             if (withTotal) {
                 predicates.add(where);
             }
             for (ExplicitBucket b : e.buckets) {
-                predicates.add("(" + where + ") AND (" + b.predicate() + ")");
+                predicates.add("(" + base + ") AND (" + b.predicate() + ")");
             }
             long[] counted = InfinoNative.countWhere(table, predicates);
             Map<String, Object> row = new HashMap<>();
@@ -5228,12 +5409,13 @@ public class InfinoAggregationProcessor {
         }
         List<String> counts = new ArrayList<>();
         if (withTotal) {
-            counts.add("COUNT(*) AS " + TOTAL_ALIAS);
+            counts.add(e.kind == ExplicitKind.GLOBAL ? "COUNT(*) FILTER (WHERE " + where + ") AS " + TOTAL_ALIAS : "COUNT(*) AS " + TOTAL_ALIAS);
         }
         for (int i = 0; i < e.buckets.size(); i++) {
             counts.add("COUNT(*) FILTER (WHERE " + e.buckets.get(i).predicate() + ") AS " + bucketCount(i));
         }
-        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + where);
+        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere() : where;
+        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + base);
     }
 
     /** The response of {@link #countsOnly} buckets from their {@link #explicitCounts} row. */
@@ -5963,7 +6145,20 @@ public class InfinoAggregationProcessor {
             // stock never runs on a row missing the key may fail on it.
             String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
-            List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+            // A terms level at min_doc_count 0 also lists the index's terms no
+            // matching row holds, each with a zero count, as a stock shard's
+            // term dictionary does (withZeroCountTerms). It reads the request's
+            // own min_doc_count: a shard of several takes the lower
+            // shard_min_doc_count as its level's, 0 by default, and stock fills
+            // zeros only for a request that asks for them.
+            boolean zeroCounts = i == 0 && level.terms && level.builder instanceof TermsAggregationBuilder requested && requested.minDocCount() == 0;
+            List<Map<String, Object>> rows;
+            if (zeroCounts && total == 0) {
+                // No row of this index matches the query: every term counts zero.
+                rows = List.of();
+            } else {
+                rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+            }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);
             }
@@ -5978,6 +6173,9 @@ public class InfinoAggregationProcessor {
                 } else {
                     rows = boundedByMaxBuckets(inner, aliases, InfinoSearch.maxBuckets());
                 }
+            }
+            if (zeroCounts) {
+                rows = withZeroCountTerms(level, rows, total == 0 ? null : inner);
             }
             rowsByLevel.add(rows);
             kept = new ArrayList<>();
@@ -6013,6 +6211,71 @@ public class InfinoAggregationProcessor {
             prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, where);
         }
         return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, where);
+    }
+
+    /**
+     * The buckets of a terms level with {@code min_doc_count} 0 at the top of
+     * its chain: its groups over the query ({@code rows}, in the level's
+     * order) and every other term of the index the request may see, each with
+     * a zero count, in the level's order and cut to its size. Stock reads those
+     * terms from the shard's term dictionary, whatever the query keeps; the
+     * grouped statement over the query cannot see them, so they are read over
+     * every row of the index, less the terms of {@code inner}, the level's
+     * groups over the query (null when the query keeps no row).
+     */
+    private List<Map<String, Object>> withZeroCountTerms(Grouped level, List<Map<String, Object>> rows, String inner) {
+        if (level.source.unmappedField()) {
+            return rows;
+        }
+        // Every zero bucket has a zero count and empty metrics, so they tie on
+        // every order but the key's, which orderClause always appends: only
+        // the first size of them by key can reach the level's cut, and the
+        // engine sorts and cuts them, so no more than size reach the heap.
+        boolean descending = false;
+        for (String term : level.orderTemplate.split(", ")) {
+            String[] parts = term.split(" ");
+            if (parts[0].equals("{key}")) {
+                descending = parts[1].equals("DESC");
+                break;
+            }
+        }
+        // Only the keys: a metric over a field of several values reads figures the plain table lacks.
+        String all = levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false);
+        String unmatched = inner == null
+            ? "SELECT k0 FROM (" + all + ") terms GROUP BY k0"
+            : "SELECT k0 FROM (" + all + ") terms EXCEPT SELECT k0 FROM (" + inner + ") matched";
+        String sql = "SELECT k0 FROM (" + unmatched + ") zero ORDER BY " + (level.keyKind == KeyKind.IP ? InfinoIp.key("k0") : "k0")
+            + (descending ? " DESC" : " ASC") + " LIMIT " + level.size;
+        // A zero bucket adds nothing to the count of the rows with a term.
+        Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
+        List<Map<String, Object>> groups = new ArrayList<>(rows);
+        boolean zeros = false;
+        for (Map<String, Object> row : InfinoNative.sqlRows(sql)) {
+            Map<String, Object> zero = new HashMap<>();
+            zero.put("k0", row.get("k0"));
+            zero.put("doc_count", 0L);
+            zero.put("keyed_total", keyedTotal);
+            groups.add(zero);
+            zeros = true;
+        }
+        if (!zeros) {
+            return rows;
+        }
+        Comparator<Map<String, Object>> order = termsOrder(level);
+        if (order == null) {
+            if (!rows.isEmpty()) {
+                // Where an empty bucket sorts under a metric order depends on
+                // the metric's empty value, which is not modelled here.
+                throw new Unsupported(
+                    "aggregation [" + level.name() + "] of type [terms] with min_doc_count 0 and an order by a metric, over an index "
+                        + "that holds terms no matching row holds, is not served"
+                );
+            }
+            // Every bucket is a zero bucket, already in the engine's key order.
+            return groups;
+        }
+        groups.sort(order);
+        return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
     }
 
     /**
@@ -6571,10 +6834,23 @@ public class InfinoAggregationProcessor {
      * several values is read per value ({@link #groupStatement}).
      */
     private static String levelInner(List<Grouped> chain, int i, String from, String where, String restriction, boolean present) {
+        return levelInner(chain, i, from, where, restriction, present, true);
+    }
+
+    /** {@link #levelInner}, with the level's metrics only when {@code withMetrics}. */
+    private static String levelInner(
+        List<Grouped> chain,
+        int i,
+        String from,
+        String where,
+        String restriction,
+        boolean present,
+        boolean withMetrics
+    ) {
         Grouped level = chain.get(i);
         List<String> keyCols = levelKeyCols(chain, i);
         List<Source> multi = levelMultiKeys(chain, i);
-        String metrics = level.metrics.isEmpty() ? "" : metricColumns(level.metrics);
+        String metrics = level.metrics.isEmpty() || !withMetrics ? "" : metricColumns(level.metrics);
         String keep = (present ? " AND " + presence(level.keyExpr, level.source) : "") + (level.within == null ? "" : " AND " + level.within);
         String having = level.minDocCount > 1 ? " HAVING COUNT(*) >= " + level.minDocCount : "";
         return groupStatement(keyCols, metrics, from, where + restriction + keep, multi, having);
