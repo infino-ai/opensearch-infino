@@ -136,11 +136,11 @@ final class InfinoQueryTranslator {
     static final String OSID = "osid";
     /** The reserved column holding each document's JSON source. */
     static final String SOURCE = "source";
-    /** The reserved column holding the routing value a default-mode document was written with, when it was. */
+    /** The reserved column holding the routing value a shard-mode document was written with, when it was. */
     static final String ROUTING = "osrouting";
     /**
      * The reserved column holding the sequence number each document was written under: the plugin's in proxy mode
-     * (see {@link InfinoDocumentVersion}), the shard's own in default mode, stamped by its writer.
+     * (see {@link InfinoDocumentVersion}), the shard's own in shard mode, stamped by its writer.
      */
     static final String SEQ = "osseq";
     /**
@@ -148,7 +148,7 @@ final class InfinoQueryTranslator {
      * {@link InfinoDocumentVersion}); null for a row written without one, which reads as version 1.
      */
     static final String VER = "osver";
-    /** The reserved column holding the sequence number of the operation that wrote each default-mode commit's newest row. */
+    /** The reserved column holding the sequence number of the operation that wrote each shard-mode commit's newest row. */
     static final String OP = "osop";
     /**
      * The reserved column naming the index whose write stamped a row's {@link #SEQ} and {@link #OP}: sequence
@@ -171,7 +171,8 @@ final class InfinoQueryTranslator {
     static final String LIST_SUFFIX = "[]";
     /**
      * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ},
-     * {@link #VER} or {@link #IGNORED} for the column holding it: no mapping names a field so.
+     * {@link #VER}, {@link #IGNORED} or {@code score} (the column the engine's search functions add to every row)
+     * for the column holding it: no mapping names a field so.
      */
     static final String OWN_COLUMN_PREFIX = ".";
     /**
@@ -2229,7 +2230,7 @@ final class InfinoQueryTranslator {
      * The rows an exists on a metadata field matches, as stock's: every
      * document has an {@code _id}, {@code _index}, {@code _seq_no} and
      * {@code _version}; {@code _routing} is the documents written with a
-     * routing value, which only a default-mode table keeps; {@code _ignored}
+     * routing value, which only a shard-mode table keeps; {@code _ignored}
      * is the documents with a field the mapper ignored. {@code _source}
      * cannot be searched, and stock says so. Null for any other field.
      */

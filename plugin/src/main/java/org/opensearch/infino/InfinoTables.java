@@ -34,7 +34,7 @@ import java.util.stream.Stream;
  * typed by the engine from the documents.
  *
  * <p>An index in proxy mode has one table whatever its shard count: nothing
- * is routed to a shard. An index in default mode is written by each
+ * is routed to a shard. An index in shard mode is written by each
  * primary's engine, and one table has one writer, so an index of several
  * shards keeps a table per shard; one of a single shard keeps proxy mode's
  * name for its one table.
@@ -66,7 +66,7 @@ public final class InfinoTables {
     private static final String DEFAULT_SIMILARITY_PREFIX = "index.similarity.default.";
     /** A similarity's setting naming its type. */
     private static final String SIMILARITY_TYPE = "type";
-    /** Mapping keys and field types the default-mode columns are declared with. */
+    /** Mapping keys and field types the shard-mode columns are declared with. */
     private static final String PROPERTIES = "properties";
     /** Where a table's mapping declares the columns its engine writes, which the bridge keeps apart from the fields. */
     private static final String ENGINE_COLUMNS = "_engine_columns";
@@ -164,7 +164,7 @@ public final class InfinoTables {
         return declare(shardTable(InfinoNative.tableFor(md.getIndex(), md.getSettings()), shard, md.getSettings()), md);
     }
 
-    /** Every table holding the index's rows, each declared as {@link #ensure(IndexMetadata, int)} declares it: one per shard in default mode, else the one. */
+    /** Every table holding the index's rows, each declared as {@link #ensure(IndexMetadata, int)} declares it: one per shard in shard mode, else the one. */
     public List<String> ensureAll(IndexMetadata md) {
         List<String> out = new ArrayList<>();
         for (String table : tablesOf(md)) {
@@ -173,7 +173,7 @@ public final class InfinoTables {
         return out;
     }
 
-    /** Every table holding an index's rows: one per shard in default mode, else the one. */
+    /** Every table holding an index's rows: one per shard in shard mode, else the one. */
     static List<String> tablesOf(IndexMetadata md) {
         return tablesOf(md.getIndex().getName(), md.getSettings());
     }
@@ -400,7 +400,7 @@ public final class InfinoTables {
 
     /** Whether an index with these settings keeps its rows in one table: in proxy mode, or of a single shard. */
     static boolean oneTable(Settings indexSettings) {
-        return !InfinoPlugin.inDefaultMode(indexSettings) || IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(indexSettings) == 1;
+        return !InfinoPlugin.inShardMode(indexSettings) || IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(indexSettings) == 1;
     }
 
     private String declare(String table, IndexMetadata md) {
@@ -444,7 +444,11 @@ public final class InfinoTables {
 
     /**
      * Refuse to declare a table for {@code md} when its mapping uses a
-     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#refusal}).
+     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#analysisRefusal}).
+     * A vector's dimension is not judged here: a table made with one the
+     * engine does not index is refused by the engine, and an index that got
+     * one later (before the requests adding it were judged) holds it as a
+     * plain column, and must still open.
      * The requests that make or change an index are judged before they run;
      * this holds for every other way an index gets its mapping and settings
      * (a snapshot restore, the registry recreating an index, a release
@@ -453,7 +457,7 @@ public final class InfinoTables {
      */
     static void refuseUnservedAnalysis(IndexMetadata md) {
         MappingMetadata mapping = md.mapping();
-        String why = mapping == null ? null : InfinoAnalyzerActionFilter.refusal(mapping.sourceAsMap(), md.getSettings());
+        String why = mapping == null ? null : InfinoAnalyzerActionFilter.analysisRefusal(mapping.sourceAsMap(), md.getSettings());
         if (why != null) {
             throw new IllegalArgumentException(why);
         }
@@ -470,7 +474,7 @@ public final class InfinoTables {
 
     /**
      * The mapping a table is declared from: the index's, and for an index in
-     * default mode the columns its engine writes beside the documents' fields
+     * shard mode the columns its engine writes beside the documents' fields
      * (a row's routing value, the operation that wrote it, and its
      * generation), declared so that every batch is converted against
      * declared columns rather than typed from its documents. They are
@@ -487,7 +491,7 @@ public final class InfinoTables {
     @SuppressWarnings("unchecked")
     static String tableMapping(IndexMetadata md) {
         MappingMetadata mapping = md.mapping();
-        boolean stamped = InfinoPlugin.inDefaultMode(md.getSettings());
+        boolean stamped = InfinoPlugin.inShardMode(md.getSettings());
         boolean edges = InfinoPlugin.INFINO_EDGES.get(md.getSettings());
         if (!stamped && !edges) {
             Map<String, Object> table = new LinkedHashMap<>(mapping == null ? Map.of() : mapping.sourceAsMap());

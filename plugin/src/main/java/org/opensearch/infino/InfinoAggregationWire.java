@@ -16,8 +16,10 @@ import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.InternalOrder;
 import org.opensearch.search.aggregations.bucket.composite.InternalComposite;
 import org.opensearch.search.aggregations.bucket.filter.InternalFilter;
+import org.opensearch.search.aggregations.bucket.global.InternalGlobal;
 import org.opensearch.search.aggregations.bucket.histogram.InternalDateHistogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
+import org.opensearch.search.aggregations.bucket.missing.InternalMissing;
 import org.opensearch.search.aggregations.bucket.missing.MissingOrder;
 import org.opensearch.search.aggregations.bucket.terms.DoubleTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantLongTerms;
@@ -56,6 +58,27 @@ final class InfinoAggregationWire {
 
     /** An {@code InternalFilter}: the one bucket of a {@code filter} aggregation, its count and its sub-aggregations. */
     static InternalFilter filter(String name, Map<String, Object> metadata, long docCount, InternalAggregations subAggregations) {
+        return singleBucket(name, metadata, docCount, subAggregations, InternalFilter::new);
+    }
+
+    /** An {@code InternalMissing}: the one bucket of a {@code missing} aggregation. */
+    static InternalMissing missing(String name, Map<String, Object> metadata, long docCount, InternalAggregations subAggregations) {
+        return singleBucket(name, metadata, docCount, subAggregations, InternalMissing::new);
+    }
+
+    /** An {@code InternalGlobal}: the one bucket of a {@code global} aggregation. */
+    static InternalGlobal global(String name, Map<String, Object> metadata, long docCount, InternalAggregations subAggregations) {
+        return singleBucket(name, metadata, docCount, subAggregations, InternalGlobal::new);
+    }
+
+    /** A single-bucket aggregation, whose constructors are not public, from its stream constructor. */
+    private static <T> T singleBucket(
+        String name,
+        Map<String, Object> metadata,
+        long docCount,
+        InternalAggregations subAggregations,
+        SingleBucketReader<T> reader
+    ) {
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             // InternalAggregation.writeTo
             out.writeString(name);
@@ -64,11 +87,16 @@ final class InfinoAggregationWire {
             out.writeVLong(docCount);
             subAggregations.writeTo(out);
             try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry())) {
-                return new InternalFilter(in);
+                return reader.read(in);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    @FunctionalInterface
+    private interface SingleBucketReader<T> {
+        T read(StreamInput in) throws IOException;
     }
 
     /**

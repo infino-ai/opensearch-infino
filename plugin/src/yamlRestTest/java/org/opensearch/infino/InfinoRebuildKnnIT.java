@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A skeleton rebuild of a default-mode index with a vector field, mapped as
+ * A skeleton rebuild of a shard-mode index with a vector field, mapped as
  * the getting-started guide maps one. The k-NN plugin writes the source of
  * each write anew before the engine sees it (its derived source), which
  * drops the mark a rebuild's creates carry: the primary knows them by their
@@ -154,7 +154,7 @@ public class InfinoRebuildKnnIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index,
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"index.infino.table\":\""
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"index.infino.table\":\""
                 + TABLE
                 + "\",\"index.infino.rebuilt\":"
                 + rebuilt

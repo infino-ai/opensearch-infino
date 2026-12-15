@@ -4,7 +4,7 @@
 # 03:00 in the hour bucket before the change, which runs 90 minutes. In
 # April they fall back from 02:00 (+11:00) to 01:30 (+10:30): the repeated
 # half hour stays in the 01:00 (+11:00) bucket. On a stock index, in proxy
-# mode and in default mode: the same buckets, alone, under a metric and
+# mode and in shard mode: the same buckets, alone, under a metric and
 # under a range query.
 
 ---
@@ -25,7 +25,7 @@ setup:
       indices.create:
         index: lh_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, n: { type: long } } }
   - do:
       bulk:
