@@ -16,6 +16,7 @@ import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.engine.EngineConfig;
 import org.opensearch.index.engine.EngineTestCase;
 import org.opensearch.index.mapper.ParsedDocument;
+import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.Translog;
@@ -29,6 +30,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * A default-mode primary cuts off the primary it replaced: as it takes the
@@ -139,6 +143,39 @@ public class InfinoEngineFenceTests extends EngineTestCase {
             assertFalse("read or wrote the table before taking it over: " + lib.calls, TABLE_CALLS.contains(call));
         }
         write("b");
+        assertEquals(Set.of("a", "b"), InfinoNative.existingOsidsLatest(table, List.of("a", "b")));
+    }
+
+    /**
+     * A primary that moved here takes the table's writes over at its
+     * primary term before its first commit, and before it writes into the
+     * table the history the primary it took over from may have left out:
+     * past the takeover no commit of that primary lands. Its writes from
+     * then on land.
+     */
+    public void testACopyThatMovedHereTakesTheTableOverBeforeItsFirstCommit() throws Exception {
+        write("a");
+        infino.close();
+        InfinoEngine.copyOf(
+            shardId,
+            TestShardRouting.newShardRouting(shardId, "other", "node", true, ShardRoutingState.RELOCATING).getTargetRelocatingShard()
+        );
+        // The copy takes the shard's writes: its checkpoints are in primary mode, and it has not handed the shard off.
+        ReplicationTracker tracker = mock(ReplicationTracker.class);
+        when(tracker.isPrimaryMode()).thenReturn(true);
+        when(tracker.isRelocated()).thenReturn(false);
+        when(tracker.getAsLong()).thenReturn(Long.MAX_VALUE);
+        lib.calls.clear();
+        EngineConfig config = config(defaultSettings, store, translog, NoMergePolicy.INSTANCE, null, null, tracker);
+        infino = new InfinoEngine(config);
+        infino.translogManager().recoverFromTranslog(createTranslogHandler(defaultSettings, infino), infino.getProcessedLocalCheckpoint(), Long.MAX_VALUE);
+        write("b");
+        String takeOver = "infino_take_over " + table + " " + InfinoFence.scope(shardId) + " " + primaryTerm.get();
+        int at = lib.calls.indexOf(takeOver);
+        assertTrue("took the table over: " + lib.calls, at >= 0);
+        for (String call : lib.calls.subList(0, at)) {
+            assertFalse("read or wrote the table before taking it over: " + lib.calls, TABLE_CALLS.contains(call));
+        }
         assertEquals(Set.of("a", "b"), InfinoNative.existingOsidsLatest(table, List.of("a", "b")));
     }
 

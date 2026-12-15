@@ -10914,6 +10914,7 @@ mod tests {
             usize::MAX,
         );
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert_eq!(failed.len(), 1, "the document is reported: {failed:?}");
         // The document is reported untried with 503, which a client sends
         // again to the new writer; it is never blamed with a 400.
         assert!(
@@ -10934,6 +10935,11 @@ mod tests {
         });
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
         assert_eq!(calls.get(), 1, "not split");
+        assert_eq!(
+            failed.len(),
+            rows.len(),
+            "every document is reported: {failed:?}"
+        );
         assert!(
             failed
                 .iter()
