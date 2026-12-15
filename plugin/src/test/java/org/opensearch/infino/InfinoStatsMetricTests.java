@@ -272,8 +272,40 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("has an order the table cannot sort by"));
     }
 
+    /**
+     * A bucket whose documents give no value has stock's empty stats, and a
+     * terms order reads those values: a sum of 0 and a max of -Infinity. With
+     * a size cut, the bucket stock keeps is the one returned.
+     */
+    public void testATermsLevelOrderedByAnEmptyStatsSumOrMax() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\"}"));
+        assertEquals(List.of("c", "b"), keys(BucketOrder.aggregation("s.sum", true), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.sum", false), 2));
+        assertEquals(List.of("c", "b"), keys(BucketOrder.aggregation("s.max", true), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.max", false), 2));
+    }
+
     private static List<String> keys(BucketOrder order) {
         Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").order(order).subAggregation(AggregationBuilders.stats("s").field("l")));
+        return keys(t);
+    }
+
+    private static List<String> keys(BucketOrder order, int size) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .aggregation(
+                // The shard's own cut is the requested one, so an order SQL gets
+                // wrong loses a bucket before the reduce can sort it.
+                AggregationBuilders.terms("t")
+                    .field("g")
+                    .size(size)
+                    .shardSize(size)
+                    .order(order)
+                    .subAggregation(AggregationBuilders.stats("s").field("l"))
+            );
+        return keys((Terms) search(source, TABLE).response().getAggregations().get("t"));
+    }
+
+    private static List<String> keys(Terms t) {
         List<String> keys = new ArrayList<>();
         for (Terms.Bucket b : t.getBuckets()) {
             keys.add(b.getKeyAsString());
