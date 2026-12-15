@@ -9,7 +9,7 @@
 # its item with 400, as stock does. A delete creates no data stream.
 
 ---
-"Default mode: the first write to a missing data stream creates it":
+"Shard mode: the first write to a missing data stream creates it":
   - do:
       indices.put_index_template:
         name: dsa-def-template

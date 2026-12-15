@@ -320,7 +320,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
      */
     @SuppressWarnings("unchecked")
     public void testAGetThroughTheOtherNodeFindsADocumentCreatedMomentsBefore() throws IOException {
-        for (String mode : new String[] { "default", "proxy" }) {
+        for (String mode : new String[] { "shard", "proxy" }) {
             String index = "multi_fresh_get_" + mode;
             createIndex(index, ",\"index.infino.mode\":\"" + mode + "\"");
             int writer = primaryNode(index);
@@ -358,7 +358,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
      */
     @SuppressWarnings("unchecked")
     public void testAGetUnderADocumentRuleOrNotRealtimeThroughTheOtherNodeFindsTheLatestEdit() throws IOException {
-        for (String mode : new String[] { "default", "proxy" }) {
+        for (String mode : new String[] { "shard", "proxy" }) {
             String index = "sec_multi_rule_get_" + mode;
             createIndex(index, ",\"index.infino.mode\":\"" + mode + "\"");
             int writer = primaryNode(index);

@@ -8,6 +8,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
 import org.opensearch.infino.InfinoNative.Column;
+import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -191,6 +193,17 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     private static double median(String... tables) {
         return ((InternalTDigestPercentiles) over(AggregationBuilders.percentiles("p").field("latency").percentiles(MEDIAN), tables).get("p"))
             .percentile(MEDIAN);
+    }
+
+    /** A terms script over several tables reads only the columns it names, not every column of every table. */
+    public void testAScriptReadsOnlyTheColumnsItNames() {
+        AggregationBuilder agg = AggregationBuilders.terms("t")
+            .script(new Script("doc['user'].value + ':'"))
+            .subAggregation(AggregationBuilders.cardinality("c").field("user"));
+        Set<String> read = InfinoAggregationProcessor.columnsRead(List.of(agg), InfinoNative.columns(WITH), System.currentTimeMillis());
+        assertNotNull(read);
+        assertTrue(read.contains("user"));
+        assertFalse(read.contains("latency"));
     }
 
     public void testAFieldTheFirstIndexDoesNotMapIsReadFromTheOthers() {

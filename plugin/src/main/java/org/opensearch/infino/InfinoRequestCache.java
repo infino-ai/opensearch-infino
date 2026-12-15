@@ -179,7 +179,7 @@ final class InfinoRequestCache {
     }
 
     /**
-     * Clear the shard request cache of every default-mode shard on this
+     * Clear the shard request cache of every shard of a shard-mode index on this
      * node: its answers were read over the connection that was just
      * replaced (an account taken into use or forgotten), and the cache
      * keys on the shard's reader, which the switch does not change. A
@@ -193,7 +193,7 @@ final class InfinoRequestCache {
             return;
         }
         for (IndexService index : indices) {
-            if (InfinoPlugin.inDefaultMode(index.getIndexSettings().getSettings()) == false) {
+            if (InfinoPlugin.inShardMode(index.getIndexSettings().getSettings()) == false) {
                 continue;
             }
             for (int shard : index.shardIds()) {

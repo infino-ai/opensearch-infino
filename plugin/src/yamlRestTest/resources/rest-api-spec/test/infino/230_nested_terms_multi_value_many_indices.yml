@@ -1,6 +1,6 @@
 # Terms over a field some documents give several values, under another
 # terms level, each level with a cardinality, over twenty indices read as
-# one in default mode: on a stock index and in default mode the same
+# one in shard mode: on a stock index and in shard mode the same
 # buckets and counts. A bucket's documents are read once per value and
 # joined back for the cardinality, so the statement names the indices
 # twice, and each index carries the query's sixteen ranges: written out
@@ -133,121 +133,121 @@ setup:
       indices.create:
         index: nu_def_0
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_1
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_3
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_4
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_5
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_6
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_7
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_8
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_9
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_10
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_11
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_12
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_13
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_14
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_15
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_16
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_17
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_18
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: nu_def_19
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { a: { type: keyword }, f: { type: keyword }, n: { type: long } } }
   - do:
       bulk:

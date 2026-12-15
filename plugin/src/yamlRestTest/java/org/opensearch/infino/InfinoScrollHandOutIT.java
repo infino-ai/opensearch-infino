@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * A default-mode scroll hands each document out once, as stock's does,
+ * A shard-mode scroll hands each document out once, as stock's does,
  * while documents it handed out already are updated between its pages, their
  * sort value kept or moved forward: an update writes the document again as a
  * new row, which a later page must not hand out again. Each page is read once
@@ -94,7 +94,7 @@ public class InfinoScrollHandOutIT extends OpenSearchRestTestCase {
             String index = indices.get(i);
             Request create = new Request("PUT", "/" + index);
             create.setJsonEntity(
-                "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"number_of_shards\":"
+                "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"number_of_shards\":"
                     + (twoShards ? 2 : 1)
                     + ",\"number_of_replicas\":0},\"mappings\":{\"properties\":{\"t\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"}}}}"
             );

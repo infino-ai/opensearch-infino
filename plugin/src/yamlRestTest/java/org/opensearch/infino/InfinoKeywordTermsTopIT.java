@@ -14,9 +14,9 @@ import java.util.Map;
 /**
  * An unfiltered terms aggregation in the default order over a keyword field
  * of more than 1,001 values answers as a Lucene index of the same documents
- * does, on one shard and on three, in proxy and default mode: the buckets,
+ * does, on one shard and on three, in proxy and shard mode: the buckets,
  * {@code sum_other_doc_count}, {@code doc_count_error_upper_bound} and the
- * total. On three shards a default-mode index answers as a Lucene index of
+ * total. On three shards a shard-mode index answers as a Lucene index of
  * three shards: each shard picks its effective {@code shard_size} (more than
  * {@code size}) and the reduce adds up the shards' answers, so the error
  * bounds come from each shard's own last bucket. A proxy index keeps one

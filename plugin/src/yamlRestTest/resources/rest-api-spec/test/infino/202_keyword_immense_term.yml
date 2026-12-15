@@ -1,6 +1,6 @@
 # A keyword value whose UTF-8 encoding is longer than the 32,766 bytes one
 # Lucene term holds (issue #295), on a Lucene index, in proxy mode and in
-# default mode. Stock refuses the document with Lucene's own reason, an
+# shard mode. Stock refuses the document with Lucene's own reason, an
 # illegal_argument_exception, at write time: alone, in an array, of
 # two-byte characters, in a keyword with doc values only, lowercased by the
 # lowercase normalizer, through a keyword multi-field (a text field's
@@ -44,7 +44,7 @@
       indices.create:
         index: kt_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               w: { type: keyword }
@@ -343,7 +343,7 @@
       indices.create:
         index: kt_im_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, index.mapping.ignore_malformed: true, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, index.mapping.ignore_malformed: true, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { w: { type: keyword }, t: { type: text, fields: { keyword: { type: keyword } } } } }
   - do:
       catch: bad_request

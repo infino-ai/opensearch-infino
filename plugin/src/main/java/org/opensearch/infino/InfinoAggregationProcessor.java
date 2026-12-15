@@ -37,6 +37,7 @@ import org.opensearch.infino.InfinoSearch.Plan;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.infino.InfinoSearch.SortSpec;
+import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -91,6 +92,7 @@ import org.opensearch.search.aggregations.metrics.InternalHDRPercentileRanks;
 import org.opensearch.search.aggregations.metrics.InternalHDRPercentiles;
 import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.aggregations.metrics.InternalMin;
+import org.opensearch.search.aggregations.metrics.InternalStats;
 import org.opensearch.search.aggregations.metrics.InternalSum;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentileRanks;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
@@ -101,6 +103,7 @@ import org.opensearch.search.aggregations.metrics.MinAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentileRanksAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentilesAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
+import org.opensearch.search.aggregations.metrics.StatsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
@@ -271,6 +274,13 @@ public class InfinoAggregationProcessor {
     private static final String FIGURE_COUNT = "count";
     private static final String FIGURE_MIN = "min";
     private static final String FIGURE_MAX = "max";
+    /** The values of a stats metric, by the names a terms order's path reads each by ({@code name.avg}), as stock's {@code InternalStats} names them. */
+    private static final String STAT_COUNT = "count";
+    private static final String STAT_MIN = "min";
+    private static final String STAT_MAX = "max";
+    private static final String STAT_AVG = "avg";
+    private static final String STAT_SUM = "sum";
+    private static final List<String> STATS_VALUES = List.of(STAT_COUNT, STAT_MIN, STAT_MAX, STAT_AVG, STAT_SUM);
     /**
      * The aliases of the relations a statement over several values reads:
      * each layer of values ({@link #valuesRelation}), the rows it ends in,
@@ -537,7 +547,7 @@ public class InfinoAggregationProcessor {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
-        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols));
+        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
             shardTables.add(p.table());
@@ -914,27 +924,30 @@ public class InfinoAggregationProcessor {
      * The columns of {@link #unionOf} that {@code builders} read, at any
      * depth, planned against {@code cols}: each field's column and, where some
      * document gives the field several values, its list column, with the id
-     * column a metric over such a field joins on. Null when an aggregation
-     * reads what is not told apart here (a script, a query of its own such as
-     * a filter or a significant_terms background, several sources): the union
-     * then carries every column. Over many indices of many fields the union is
-     * otherwise a statement of indices times fields columns to parse and plan.
+     * column a metric over such a field joins on, and the columns a script
+     * names once it is translated at {@code nowMillis}. Null when an
+     * aggregation reads what is not told apart here (a script the table
+     * cannot read, a query of its own such as a filter or a significant_terms
+     * background, several sources): the union then carries every column. Over
+     * many indices of many fields the union is otherwise a statement of
+     * indices times fields columns to parse and plan: a hundred session
+     * indices made it some 8 MB, which took about a minute to plan.
      */
-    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols) {
+    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis) {
         Set<String> read = new HashSet<>();
         read.add(InfinoQueryTranslator.OSID);
-        return columnsRead(builders, cols, read) ? read : null;
+        return columnsRead(builders, cols, nowMillis, read) ? read : null;
     }
 
     /** Adds to {@code read} the columns {@code builders} read; false when one reads what is not told apart. */
-    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, Set<String> read) {
+    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis, Set<String> read) {
         for (AggregationBuilder b : builders) {
             List<String> fields = new ArrayList<>();
             if (b instanceof SignificantTermsAggregationBuilder st && st.backgroundFilter() != null) {
                 return false;
             }
             if (b instanceof ValuesSourceAggregationBuilder<?> v) {
-                if (v.script() != null) {
+                if (v.script() != null && !scriptColumns(v.script(), v.field(), cols, nowMillis, read)) {
                     return false;
                 }
                 if (v.field() != null) {
@@ -942,7 +955,7 @@ public class InfinoAggregationProcessor {
                 }
             } else if (b instanceof CompositeAggregationBuilder c) {
                 for (CompositeValuesSourceBuilder<?> source : c.sources()) {
-                    if (source.script() != null) {
+                    if (source.script() != null && !scriptColumns(source.script(), source.field(), cols, nowMillis, read)) {
                         return false;
                     }
                     if (source.field() != null) {
@@ -979,11 +992,33 @@ public class InfinoAggregationProcessor {
                     read.add(list.name());
                 }
             }
-            if (!columnsRead(b.getSubAggregations(), cols, read)) {
+            if (!columnsRead(b.getSubAggregations(), cols, nowMillis, read)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Adds to {@code read} the columns {@code script} reads, beside
+     * {@code field} when it is a value script: those its translation names.
+     * False when the table cannot read the script (planning the aggregation
+     * then refuses it with its own reason) or the translation names anything
+     * that is not a column of {@code cols}.
+     */
+    private static boolean scriptColumns(Script script, String field, Map<String, Column> cols, long nowMillis, Set<String> read) {
+        Column valueColumn = field == null ? null : InfinoSearch.columnFor(cols, field);
+        String expr;
+        try {
+            expr = InfinoScriptTranslator.translateValues(script, InfinoAccess.scriptColumns(cols), valueColumn, nowMillis).expr();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        Set<String> names = new HashSet<>();
+        for (Column c : cols.values()) {
+            names.add(c.name());
+        }
+        return namedColumns(expr, names, read);
     }
 
     /**
@@ -1358,6 +1393,12 @@ public class InfinoAggregationProcessor {
         InfinoQueryTranslator.GEN,
         InfinoQueryTranslator.IGNORED
     );
+    /**
+     * A correlated subquery's keyword, outside quotes: it reads each row of
+     * the relation around it, so the values layer it stands in reads every
+     * column ({@link #readColumns}).
+     */
+    private static final Pattern CORRELATED = Pattern.compile("\\bEXISTS\\b", Pattern.CASE_INSENSITIVE);
     /** A quoted identifier: its name, with a doubled quote standing for one. */
     private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"]|\"\")*)\"");
 
@@ -1387,10 +1428,27 @@ public class InfinoAggregationProcessor {
      * value sources name, and the document's id. A session table holds
      * hundreds of columns, and reading every one of them to unnest one
      * cost about 0.4 s a table where the columns named cost a few
-     * milliseconds. Null, for the layer to read every column as before,
-     * when {@code from} is not one table with known {@code columns}, when a
-     * source is a script's or a range field's, when any part reads a
-     * subquery, or when it names anything that is not a column of the table.
+     * milliseconds. A range field's values are read from the ends of its
+     * ranges ({@link InfinoRangeField.Samples#columns}), and the layer writes
+     * them under the field's name, which the keys then read: that name is no
+     * column of the table. A subquery in the condition (one matching a
+     * field's list, say) reads the table again under its own alias, apart
+     * from the layer: the columns it names are read too, and the table's own
+     * name may stand in it. This rests on a rule every condition the
+     * translator writes keeps: a subquery refers to the outer row only by
+     * quoted column names or the bare metadata words of
+     * {@link #BARE_COLUMNS}, so every column the outer row gives it is read.
+     * A subquery naming an outer column unquoted would find no such column
+     * in the narrowed layer, or bind to its own. A correlated
+     * {@code EXISTS} (a terms query on a range field with
+     * more than 16 values) is the one kind that reads
+     * the outer row by design, so it reads every column, whatever it names.
+     * Null, for the layer to read every column as before, when {@code from}
+     * is not one table with known {@code columns}, when a source is a
+     * script's, when the condition holds an {@code EXISTS}, or when any part
+     * quotes a name that is not a column of the table, the table itself or
+     * a range field's values (another table a subquery reads by a quoted
+     * name, say; one it reads unquoted is not seen).
      */
     static List<String> readColumns(String from, List<String> keyCols, String where, Collection<Source> multi, Set<String> columns) {
         if (columns == null || !from.startsWith("\"") || isUnion(from)) {
@@ -1398,37 +1456,129 @@ public class InfinoAggregationProcessor {
         }
         List<String> parts = new ArrayList<>(keyCols);
         parts.add(where);
+        // The names the layer itself writes: a range field's values.
+        Set<String> written = new HashSet<>();
+        // The table's own name, which a subquery in the condition may read it by.
+        String table = from.substring(1, from.length() - 1).replace("\"\"", "\"");
         for (Source s : multi) {
-            if (s.values().samples() != null || s.values().derived()) {
+            if (s.values().derived()) {
                 return null;
             }
-            parts.add(s.values().each(s.expr()));
+            InfinoRangeField.Samples samples = s.values().samples();
+            if (samples == null) {
+                parts.add(s.values().each(s.expr()));
+                continue;
+            }
+            Matcher name = QUOTED.matcher(s.expr());
+            if (!name.matches()) {
+                return null;
+            }
+            written.add(name.group(1).replace("\"\"", "\""));
+            for (String c : samples.columns()) {
+                parts.add(quoteIdent(c));
+            }
         }
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
         for (String part : parts) {
-            if (part.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            StringBuilder outside = new StringBuilder();
+            List<String> names = identifiers(part, outside);
+            String bare = outside.toString();
+            if (names == null || CORRELATED.matcher(bare).find()) {
                 return null;
             }
-            Matcher m = QUOTED.matcher(part);
-            while (m.find()) {
-                String name = m.group(1).replace("\"\"", "\"");
-                if (!columns.contains(name)) {
+            for (String name : names) {
+                // A column is read even when its name is the table's or a range field's.
+                if (columns.contains(name)) {
+                    read.add(name);
+                } else if (!written.contains(name) && !name.equals(table)) {
                     return null;
                 }
-                read.add(name);
             }
-            String bare = QUOTED.matcher(part).replaceAll(" ");
-            for (String word : BARE_COLUMNS) {
-                if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
-                    read.add(word);
-                }
-            }
+            bareColumns(bare, columns, read);
         }
         if (!columns.contains(InfinoQueryTranslator.OSID)) {
             return null;
         }
         return new ArrayList<>(read);
+    }
+
+    /**
+     * Adds to {@code read} the columns the SQL text {@code sql} names: each
+     * quoted identifier, and each metadata column the translator writes bare.
+     * False when it reads a subquery, leaves a quote open, or names anything
+     * that is not one of {@code columns}.
+     */
+    private static boolean namedColumns(String sql, Set<String> columns, Set<String> read) {
+        StringBuilder outside = new StringBuilder();
+        List<String> names = identifiers(sql, outside);
+        String bare = outside.toString();
+        if (names == null || bare.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            return false;
+        }
+        for (String name : names) {
+            if (!columns.contains(name)) {
+                return false;
+            }
+            read.add(name);
+        }
+        bareColumns(bare, columns, read);
+        return true;
+    }
+
+    /** Adds to {@code read} each metadata column of {@code columns} the translator writes bare in {@code bare}. */
+    private static void bareColumns(String bare, Set<String> columns, Set<String> read) {
+        for (String word : BARE_COLUMNS) {
+            if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
+                read.add(word);
+            }
+        }
+    }
+
+    /**
+     * The quoted identifiers of {@code sql}, each unquoted, in order, with the
+     * text outside them and outside its string literals added to
+     * {@code bare}. It is read from the left, so a double quote inside a
+     * literal (a timestamp type's {@code Some("UTC")}) is no identifier, and
+     * a doubled quote inside either stands for one. Null when a quote is left
+     * open.
+     */
+    static List<String> identifiers(String sql, StringBuilder bare) {
+        List<String> names = new ArrayList<>();
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (c != '\'' && c != '"') {
+                bare.append(c);
+                i++;
+                continue;
+            }
+            StringBuilder quoted = new StringBuilder();
+            int j = i + 1;
+            boolean closed = false;
+            while (j < sql.length()) {
+                char d = sql.charAt(j);
+                if (d == c && j + 1 < sql.length() && sql.charAt(j + 1) == c) {
+                    quoted.append(c);
+                    j += 2;
+                } else if (d == c) {
+                    closed = true;
+                    break;
+                } else {
+                    quoted.append(d);
+                    j++;
+                }
+            }
+            if (!closed) {
+                return null;
+            }
+            if (c == '"') {
+                names.add(quoted.toString());
+            }
+            bare.append(' ');
+            i = j + 1;
+        }
+        return names;
     }
 
     /** The table {@code from} read as only {@code read}, under its own name. */
@@ -1962,6 +2112,13 @@ public class InfinoAggregationProcessor {
         AVG,
         MIN,
         MAX,
+        /**
+         * Count, least, greatest, sum and average at once, as stock's
+         * {@code stats} answers them: the columns of a value_count, a sum, a
+         * min and a max beside each other, the average read from the sum and
+         * the count as an avg reads it.
+         */
+        STATS,
         CARDINALITY,
         PERCENTILES,
         PERCENTILE_RANKS,
@@ -2086,6 +2243,7 @@ public class InfinoAggregationProcessor {
                 || b instanceof AvgAggregationBuilder
                 || b instanceof MinAggregationBuilder
                 || b instanceof MaxAggregationBuilder
+                || b instanceof StatsAggregationBuilder
                 || b instanceof CardinalityAggregationBuilder
                 || b instanceof PercentilesAggregationBuilder
                 || b instanceof PercentileRanksAggregationBuilder;
@@ -2112,7 +2270,8 @@ public class InfinoAggregationProcessor {
                 || b instanceof SumAggregationBuilder
                 || b instanceof AvgAggregationBuilder
                 || b instanceof MinAggregationBuilder
-                || b instanceof MaxAggregationBuilder;
+                || b instanceof MaxAggregationBuilder
+                || b instanceof StatsAggregationBuilder;
             // Percentiles and percentile ranks read the values themselves, each one
             // (readValues): a field's own list, not a range's or a script's, and not
             // under a filter, whose predicate the values' statement does not carry.
@@ -2134,11 +2293,14 @@ public class InfinoAggregationProcessor {
             if (!numeric) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a numeric or date value, " + c.label() + " is " + c.typeName());
             }
-            if (b instanceof SumAggregationBuilder || b instanceof AvgAggregationBuilder) {
+            if (b instanceof SumAggregationBuilder || b instanceof AvgAggregationBuilder || b instanceof StatsAggregationBuilder) {
                 if (c.isTimestamp()) {
                     throw new Unsupported("aggregation [" + b.getName() + "] cannot sum a date field");
                 }
-                return new Metric(b, c, alias, b instanceof SumAggregationBuilder ? MetricKind.SUM : MetricKind.AVG, null, false, 0);
+                MetricKind kind = b instanceof SumAggregationBuilder ? MetricKind.SUM
+                    : b instanceof AvgAggregationBuilder ? MetricKind.AVG
+                    : MetricKind.STATS;
+                return new Metric(b, c, alias, kind, null, false, 0);
             }
             if (b instanceof MinAggregationBuilder) {
                 return new Metric(b, c, alias, MetricKind.MIN, null, false, 0);
@@ -2264,6 +2426,8 @@ public class InfinoAggregationProcessor {
                     case AVG -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     case MIN -> "MIN(" + figure(FIGURE_MIN) + ") AS " + alias + "_v";
                     case MAX -> "MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_v";
+                    case STATS -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c, MIN("
+                        + figure(FIGURE_MIN) + ") AS " + alias + "_mn, MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_mx";
                     // Read by readValues, which counts the values again with the rest.
                     case PERCENTILES, PERCENTILE_RANKS -> "SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     default -> throw new IllegalStateException("a " + kind + " metric is not read from figures");
@@ -2281,6 +2445,9 @@ public class InfinoAggregationProcessor {
                 case AVG -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c";
                 case MIN -> "MIN(" + f + ") AS " + alias + "_v";
                 case MAX -> "MAX(" + f + ") AS " + alias + "_v";
+                // An avg's columns and a min's and a max's, the bounds named apart as a percentiles' are.
+                case STATS -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c, MIN(" + f + ") AS " + alias + "_mn, MAX(" + f
+                    + ") AS " + alias + "_mx";
                 case CARDINALITY -> "COUNT(DISTINCT " + f + ") AS " + alias + "_d";
                 case PERCENTILES -> {
                     List<String> cols = new ArrayList<>();
@@ -2330,7 +2497,11 @@ public class InfinoAggregationProcessor {
          * What a terms order by this metric sorts on, over the grouped row's
          * columns, or null when the metric is no single value of them. An
          * average is its sum over its count, null for a bucket with no values,
-         * which sorts as stock's NaN does: last ascending, first descending.
+         * which must sort last in either direction, as stock's NaN does
+         * ({@link #sortsNaNLast}).
+         * A stats is several values, each sorted on by its own path
+         * ({@link #statOrderExpr}), so none stands for it alone, as stock
+         * refuses an order by its name alone.
          */
         String orderExpr() {
             return switch (kind) {
@@ -2338,9 +2509,49 @@ public class InfinoAggregationProcessor {
                 case SUM -> alias + "_s";
                 case MIN, MAX -> alias + "_v";
                 case CARDINALITY -> alias + "_d";
-                case AVG -> "(CAST(" + alias + "_s AS DOUBLE) / NULLIF(" + alias + "_c, 0))";
-                case PERCENTILES, PERCENTILE_RANKS, FILTER -> null;
+                case AVG -> average();
+                case STATS, PERCENTILES, PERCENTILE_RANKS, FILTER -> null;
             };
+        }
+
+        /**
+         * What a terms order by the value {@code stat} of this stats metric
+         * sorts on (the order's path is the metric's name, a dot, and one of
+         * {@link #STATS_VALUES}), read from the same columns as the value
+         * count's, sum's, min's, max's and avg's own; null for any other
+         * metric or value. A bucket with no values has null columns: its sum
+         * is stock's 0 and its max stock's -Infinity, both coalesced here so
+         * either direction sorts it where stock does.
+         */
+        String statOrderExpr(String stat) {
+            if (kind != MetricKind.STATS) {
+                return null;
+            }
+            return switch (stat) {
+                case STAT_COUNT -> alias + "_c";
+                case STAT_SUM -> "COALESCE(" + alias + "_s, 0)";
+                case STAT_MIN -> alias + "_mn";
+                case STAT_MAX -> "COALESCE(" + alias + "_mx, CAST('-inf' AS DOUBLE))";
+                case STAT_AVG -> average();
+                default -> null;
+            };
+        }
+
+        /**
+         * Whether the value sorted on by the path {@code stat} (null: the
+         * metric's own name) is an average, which stock sorts by
+         * {@code Comparators.compareDiscardNaN}: a bucket with no values, NaN
+         * there and SQL NULL here, comes last ascending and descending alike.
+         * SQL's default puts a NULL first descending, so the term says NULLS
+         * LAST.
+         */
+        boolean sortsNaNLast(String stat) {
+            return stat == null ? kind == MetricKind.AVG : kind == MetricKind.STATS && STAT_AVG.equals(stat);
+        }
+
+        /** The average over the grouped row's sum and count columns: null for a bucket with no values, as an avg's order reads it. */
+        private String average() {
+            return "(CAST(" + alias + "_s AS DOUBLE) / NULLIF(" + alias + "_c, 0))";
         }
 
         InternalAggregation build(Map<String, Object> row) {
@@ -2352,6 +2563,16 @@ public class InfinoAggregationProcessor {
                 case AVG -> new InternalAvg(name, asDouble(row.get(alias + "_s"), 0.0), asLong(row.get(alias + "_c")), DocValueFormat.RAW, meta);
                 case MIN -> new InternalMin(name, asDouble(row.get(alias + "_v"), Double.POSITIVE_INFINITY), DocValueFormat.RAW, meta);
                 case MAX -> new InternalMax(name, asDouble(row.get(alias + "_v"), Double.NEGATIVE_INFINITY), DocValueFormat.RAW, meta);
+                // A bucket with no values has a count and sum of 0 and stock's empty bounds, which read back as null.
+                case STATS -> new InternalStats(
+                    name,
+                    asLong(row.get(alias + "_c")),
+                    asDouble(row.get(alias + "_s"), 0.0),
+                    asDouble(row.get(alias + "_mn"), Double.POSITIVE_INFINITY),
+                    asDouble(row.get(alias + "_mx"), Double.NEGATIVE_INFINITY),
+                    DocValueFormat.RAW,
+                    meta
+                );
                 case CARDINALITY -> InfinoAggregationWire.cardinality(name, meta, asLong(row.get(alias + "_d")));
                 case PERCENTILES -> hdr()
                     ? new InternalHDRPercentiles(name, percents, histogramOf(row), keyed, DocValueFormat.RAW, meta)
@@ -4731,17 +4952,37 @@ public class InfinoAggregationProcessor {
             return "{key} DESC";
         }
         for (Metric m : metrics) {
-            String expr = m.orderExpr();
-            if (expr == null) {
-                continue;
-            }
             String name = m.builder.getName();
-            if (order.equals(BucketOrder.aggregation(name, true))) {
-                return expr + " ASC";
+            String term = sortedBy(order, name, m.orderExpr(), m.sortsNaNLast(null));
+            if (term != null) {
+                return term;
             }
-            if (order.equals(BucketOrder.aggregation(name, false))) {
-                return expr + " DESC";
+            for (String stat : STATS_VALUES) {
+                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
+                if (term != null) {
+                    return term;
+                }
             }
+        }
+        return null;
+    }
+
+    /**
+     * {@code expr} as a sort term in {@code order}'s direction when
+     * {@code order} sorts by the aggregation path {@code path}, else null;
+     * null too when there is no {@code expr} to sort on. With
+     * {@code nullsLast}, a NULL sorts last in both directions.
+     */
+    private static String sortedBy(BucketOrder order, String path, String expr, boolean nullsLast) {
+        if (expr == null) {
+            return null;
+        }
+        String nulls = nullsLast ? " NULLS LAST" : "";
+        if (order.equals(BucketOrder.aggregation(path, true))) {
+            return expr + " ASC" + nulls;
+        }
+        if (order.equals(BucketOrder.aggregation(path, false))) {
+            return expr + " DESC" + nulls;
         }
         return null;
     }

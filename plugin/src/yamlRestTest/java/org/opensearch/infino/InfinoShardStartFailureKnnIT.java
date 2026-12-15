@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A default-mode index whose shard cannot start, though index creation
+ * A shard-mode index whose shard cannot start, though index creation
  * takes it: its table cannot be declared, so the engine fails to start.
  * (A vector field of fewer dimensions than the engine takes was the cause
  * before; index creation now refuses that field.) It runs on the cluster
@@ -87,7 +87,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index + "?wait_for_active_shards=0",
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\","
                 + "\"index.infino.table\":\""
                 + TABLE_PREFIX
                 + owner
@@ -109,7 +109,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + earlier,
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\","
                 + table
                 + "\"number_of_shards\":1,\"number_of_replicas\":0},"
                 + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"long\"}}}}"
@@ -118,7 +118,7 @@ public class InfinoShardStartFailureKnnIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index + "?wait_for_active_shards=0",
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\","
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\","
                 + table
                 + "\"number_of_shards\":1,\"number_of_replicas\":0},"
                 + "\"mappings\":{\"properties\":{\"v\":{\"type\":\"keyword\"}}}}"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare a core YAML suite run with plugin/src/yamlRestTest/core-denylist.txt.
 
-    scripts/core-denylist.py default|proxy|lucene [results-dir]
+    scripts/core-denylist.py shard|proxy|lucene [results-dir]
 
 Reads the JUnit XML the task wrote (plugin/build/test-results/<task>/ by
 default) and prints:
@@ -32,11 +32,11 @@ import xml.etree.ElementTree as ET
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DENYLIST = os.path.join(ROOT, "plugin", "src", "yamlRestTest", "core-denylist.txt")
 TASKS = {
-    "default": "coreYamlRestTest",
+    "shard": "coreYamlRestTest",
     "proxy": "coreYamlRestTestProxy",
     "lucene": "coreYamlRestTestLucene",
 }
-LINE = re.compile(r"^(.+?)\s+#\s*\[(gap|by-design|bug|cluster)(?::(default|proxy))?\]\s*\S.*$")
+LINE = re.compile(r"^(.+?)\s+#\s*\[(gap|by-design|bug|cluster)(?::(shard|proxy))?\]\s*\S.*$")
 NAME = re.compile(r"\{yaml=(.*)\}$")
 
 

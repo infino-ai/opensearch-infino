@@ -64,7 +64,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
- * Rebuilds the Lucene skeleton of a default-mode shard whose primary started
+ * Rebuilds the Lucene skeleton of a shard of a shard-mode index whose primary started
  * empty over a table that holds rows: an index the registry recreated
  * ({@link InfinoPlugin#INFINO_REBUILT}), or a primary allocated empty after
  * its copies were lost. A search hit names a document of the skeleton, so
