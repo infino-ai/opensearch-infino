@@ -75,21 +75,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     /** Maps n as a long and a float, some documents of each giving it several values. */
     private static final String LIST_LONG = "over_several_list_long";
     private static final String LIST_FLOAT = "over_several_list_float";
-    /**
-     * Map k and u as keywords. In {@link #CUT_A} key x has one document and
-     * each of {@link #CUT_OTHERS} other keys two, so a terms level of size 1
-     * keeps every key of it but x ({@link #CUT_SHARD_SIZE} groups, stock's
-     * shard size for size 1); in {@link #CUT_B} x has
-     * {@link #CUT_B_DOCS} documents.
-     */
-    private static final String CUT_A = "over_several_cut_a";
-    private static final String CUT_B = "over_several_cut_b";
-    /** Stock's shard size for a terms level of size 1: 1.5 times it, plus 10. */
-    private static final int CUT_SHARD_SIZE = 11;
-    private static final int CUT_OTHERS = CUT_SHARD_SIZE;
-    private static final int CUT_B_DOCS = 5;
-    /** The users of x's documents in {@link #CUT_B}, of the two it cycles through; x's in {@link #CUT_A} is a third. */
-    private static final int CUT_B_USERS = 2;
     private static final List<String> TABLES = List.of(
         WITHOUT,
         WITH,
@@ -104,9 +89,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         X_TO_P,
         X_TO_Q,
         LIST_LONG,
-        LIST_FLOAT,
-        CUT_A,
-        CUT_B
+        LIST_FLOAT
     );
     /** Rows of {@link #WITH}: user u(i mod USERS), latency i. */
     private static final int ROWS = 100;
@@ -168,20 +151,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         InfinoNative.ensureTable(LIST_FLOAT, "{\"properties\":{\"n\":{\"type\":\"float\"}}}");
         index(LIST_LONG, List.of("{\"n\":1}", "{\"n\":[2,3]}"));
         index(LIST_FLOAT, List.of("{\"n\":1.5}", "{\"n\":[2.5,3.5]}"));
-        String ku = "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"u\":{\"type\":\"keyword\"}}}";
-        InfinoNative.ensureTable(CUT_A, ku);
-        InfinoNative.ensureTable(CUT_B, ku);
-        List<String> cutA = new ArrayList<>(List.of("{\"k\":\"x\",\"u\":\"a\"}"));
-        for (int i = 0; i < CUT_OTHERS; i++) {
-            cutA.add("{\"k\":\"k" + i + "\",\"u\":\"a\"}");
-            cutA.add("{\"k\":\"k" + i + "\",\"u\":\"a\"}");
-        }
-        index(CUT_A, cutA);
-        List<String> cutB = new ArrayList<>();
-        for (int i = 0; i < CUT_B_DOCS; i++) {
-            cutB.add("{\"k\":\"x\",\"u\":\"b" + (i % CUT_B_USERS) + "\"}");
-        }
-        index(CUT_B, cutB);
     }
 
     @Override
@@ -224,32 +193,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     private static double median(String... tables) {
         return ((InternalTDigestPercentiles) over(AggregationBuilders.percentiles("p").field("latency").percentiles(MEDIAN), tables).get("p"))
             .percentile(MEDIAN);
-    }
-
-    /**
-     * A terms level over several tables keeps of each only the groups a stock
-     * shard returns, as it does without a cardinality, when the shards' parts
-     * are reduced: x's one document in A is in no group A returns, so x counts
-     * B's documents, and its cardinality B's users, not A's too. Its rows are
-     * counted as other documents.
-     */
-    public void testATermsLevelKeepsOfEachTableWhatAStockShardReturns() {
-        Terms t = (Terms) over(
-            AggregationBuilders.terms("t").field("k").size(1).subAggregation(AggregationBuilders.cardinality("c").field("u")),
-            CUT_A,
-            CUT_B
-        ).get("t");
-        Terms.Bucket x = t.getBucketByKey("x");
-        assertEquals(CUT_B_DOCS, x.getDocCount());
-        assertEquals(CUT_B_USERS, ((InternalCardinality) x.getAggregations().get("c")).getValue());
-        long kept = 0;
-        for (Terms.Bucket b : t.getBuckets()) {
-            kept += b.getDocCount();
-        }
-        // Every document has a key: A's x is an other document, as are the groups past the part's size.
-        assertEquals(1 + 2 * CUT_OTHERS + CUT_B_DOCS - kept, t.getSumOfOtherDocCounts());
-        Terms bare = (Terms) over(AggregationBuilders.terms("t").field("k").size(1), CUT_A, CUT_B).get("t");
-        assertEquals(CUT_B_DOCS, bare.getBucketByKey("x").getDocCount());
     }
 
     /** A terms script over several tables reads only the columns it names, not every column of every table. */

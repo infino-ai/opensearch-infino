@@ -1,0 +1,164 @@
+# A terms script with a cardinality under it, over several indices, as an
+# application's test suite asks it (an ip:port column with each value's
+# unique source counts): the same buckets on a Lucene twin and in default and
+# proxy mode. Over several default-mode indices the cardinality is answered
+# once over every index's rows read as one, and a script made that read carry
+# every column of every index: over a hundred session indices a statement of
+# some 8 MB that took about a minute to plan. It now carries only the columns
+# the script names.
+
+---
+"A terms script with a cardinality over several indices, on a Lucene twin":
+  - do:
+      indices.create:
+        index: tso_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_a_luc
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: x }
+          - index: {}
+          - { h: a, p: 1, u: u2, unused: x }
+          - index: {}
+          - { h: b, p: 2, u: u1, unused: x }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_b_luc
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: y }
+          - index: {}
+          - { h: c, p: 3, u: u3, unused: y }
+  - do:
+      search:
+        index: "tso_a_luc,tso_b_luc"
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { script: { lang: painless, source: "doc['h'].value + ':' + doc['p'].value" } }
+              aggs: { c: { cardinality: { field: u } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "a:1" }
+  - match: { aggregations.t.buckets.0.doc_count: 3 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.buckets.1.key: "b:2" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.key: "c:3" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+
+---
+"A terms script with a cardinality over several indices, in default mode":
+  - do:
+      indices.create:
+        index: tso_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_a_def
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: x }
+          - index: {}
+          - { h: a, p: 1, u: u2, unused: x }
+          - index: {}
+          - { h: b, p: 2, u: u1, unused: x }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_b_def
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: y }
+          - index: {}
+          - { h: c, p: 3, u: u3, unused: y }
+  - do:
+      search:
+        index: "tso_a_def,tso_b_def"
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { script: { lang: painless, source: "doc['h'].value + ':' + doc['p'].value" } }
+              aggs: { c: { cardinality: { field: u } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "a:1" }
+  - match: { aggregations.t.buckets.0.doc_count: 3 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.buckets.1.key: "b:2" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.key: "c:3" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+
+---
+"A terms script with a cardinality over several indices, in proxy mode":
+  - do:
+      indices.create:
+        index: tso_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { h: { type: keyword }, p: { type: long }, u: { type: keyword }, unused: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_a_prx
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: x }
+          - index: {}
+          - { h: a, p: 1, u: u2, unused: x }
+          - index: {}
+          - { h: b, p: 2, u: u1, unused: x }
+  - do:
+      bulk:
+        refresh: true
+        index: tso_b_prx
+        body:
+          - index: {}
+          - { h: a, p: 1, u: u1, unused: y }
+          - index: {}
+          - { h: c, p: 3, u: u3, unused: y }
+  - do:
+      search:
+        index: "tso_a_prx,tso_b_prx"
+        body:
+          size: 0
+          aggs:
+            t:
+              terms: { script: { lang: painless, source: "doc['h'].value + ':' + doc['p'].value" } }
+              aggs: { c: { cardinality: { field: u } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "a:1" }
+  - match: { aggregations.t.buckets.0.doc_count: 3 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.buckets.1.key: "b:2" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.key: "c:3" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
