@@ -91,6 +91,7 @@ import org.opensearch.search.aggregations.metrics.InternalHDRPercentileRanks;
 import org.opensearch.search.aggregations.metrics.InternalHDRPercentiles;
 import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.aggregations.metrics.InternalMin;
+import org.opensearch.search.aggregations.metrics.InternalStats;
 import org.opensearch.search.aggregations.metrics.InternalSum;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentileRanks;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
@@ -101,6 +102,7 @@ import org.opensearch.search.aggregations.metrics.MinAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentileRanksAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentilesAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
+import org.opensearch.search.aggregations.metrics.StatsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
@@ -271,6 +273,13 @@ public class InfinoAggregationProcessor {
     private static final String FIGURE_COUNT = "count";
     private static final String FIGURE_MIN = "min";
     private static final String FIGURE_MAX = "max";
+    /** The values of a stats metric, by the names a terms order's path reads each by ({@code name.avg}), as stock's {@code InternalStats} names them. */
+    private static final String STAT_COUNT = "count";
+    private static final String STAT_MIN = "min";
+    private static final String STAT_MAX = "max";
+    private static final String STAT_AVG = "avg";
+    private static final String STAT_SUM = "sum";
+    private static final List<String> STATS_VALUES = List.of(STAT_COUNT, STAT_MIN, STAT_MAX, STAT_AVG, STAT_SUM);
     /**
      * The aliases of the relations a statement over several values reads:
      * each layer of values ({@link #valuesRelation}), the rows it ends in,
@@ -1962,6 +1971,13 @@ public class InfinoAggregationProcessor {
         AVG,
         MIN,
         MAX,
+        /**
+         * Count, least, greatest, sum and average at once, as stock's
+         * {@code stats} answers them: the columns of a value_count, a sum, a
+         * min and a max beside each other, the average read from the sum and
+         * the count as an avg reads it.
+         */
+        STATS,
         CARDINALITY,
         PERCENTILES,
         PERCENTILE_RANKS,
@@ -2086,6 +2102,7 @@ public class InfinoAggregationProcessor {
                 || b instanceof AvgAggregationBuilder
                 || b instanceof MinAggregationBuilder
                 || b instanceof MaxAggregationBuilder
+                || b instanceof StatsAggregationBuilder
                 || b instanceof CardinalityAggregationBuilder
                 || b instanceof PercentilesAggregationBuilder
                 || b instanceof PercentileRanksAggregationBuilder;
@@ -2112,7 +2129,8 @@ public class InfinoAggregationProcessor {
                 || b instanceof SumAggregationBuilder
                 || b instanceof AvgAggregationBuilder
                 || b instanceof MinAggregationBuilder
-                || b instanceof MaxAggregationBuilder;
+                || b instanceof MaxAggregationBuilder
+                || b instanceof StatsAggregationBuilder;
             // Percentiles and percentile ranks read the values themselves, each one
             // (readValues): a field's own list, not a range's or a script's, and not
             // under a filter, whose predicate the values' statement does not carry.
@@ -2134,11 +2152,14 @@ public class InfinoAggregationProcessor {
             if (!numeric) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a numeric or date value, " + c.label() + " is " + c.typeName());
             }
-            if (b instanceof SumAggregationBuilder || b instanceof AvgAggregationBuilder) {
+            if (b instanceof SumAggregationBuilder || b instanceof AvgAggregationBuilder || b instanceof StatsAggregationBuilder) {
                 if (c.isTimestamp()) {
                     throw new Unsupported("aggregation [" + b.getName() + "] cannot sum a date field");
                 }
-                return new Metric(b, c, alias, b instanceof SumAggregationBuilder ? MetricKind.SUM : MetricKind.AVG, null, false, 0);
+                MetricKind kind = b instanceof SumAggregationBuilder ? MetricKind.SUM
+                    : b instanceof AvgAggregationBuilder ? MetricKind.AVG
+                    : MetricKind.STATS;
+                return new Metric(b, c, alias, kind, null, false, 0);
             }
             if (b instanceof MinAggregationBuilder) {
                 return new Metric(b, c, alias, MetricKind.MIN, null, false, 0);
@@ -2264,6 +2285,8 @@ public class InfinoAggregationProcessor {
                     case AVG -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     case MIN -> "MIN(" + figure(FIGURE_MIN) + ") AS " + alias + "_v";
                     case MAX -> "MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_v";
+                    case STATS -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c, MIN("
+                        + figure(FIGURE_MIN) + ") AS " + alias + "_mn, MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_mx";
                     // Read by readValues, which counts the values again with the rest.
                     case PERCENTILES, PERCENTILE_RANKS -> "SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     default -> throw new IllegalStateException("a " + kind + " metric is not read from figures");
@@ -2281,6 +2304,9 @@ public class InfinoAggregationProcessor {
                 case AVG -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c";
                 case MIN -> "MIN(" + f + ") AS " + alias + "_v";
                 case MAX -> "MAX(" + f + ") AS " + alias + "_v";
+                // An avg's columns and a min's and a max's, the bounds named apart as a percentiles' are.
+                case STATS -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c, MIN(" + f + ") AS " + alias + "_mn, MAX(" + f
+                    + ") AS " + alias + "_mx";
                 case CARDINALITY -> "COUNT(DISTINCT " + f + ") AS " + alias + "_d";
                 case PERCENTILES -> {
                     List<String> cols = new ArrayList<>();
@@ -2330,7 +2356,11 @@ public class InfinoAggregationProcessor {
          * What a terms order by this metric sorts on, over the grouped row's
          * columns, or null when the metric is no single value of them. An
          * average is its sum over its count, null for a bucket with no values,
-         * which sorts as stock's NaN does: last ascending, first descending.
+         * which must sort last in either direction, as stock's NaN does
+         * ({@link #sortsNaNLast}).
+         * A stats is several values, each sorted on by its own path
+         * ({@link #statOrderExpr}), so none stands for it alone, as stock
+         * refuses an order by its name alone.
          */
         String orderExpr() {
             return switch (kind) {
@@ -2338,9 +2368,49 @@ public class InfinoAggregationProcessor {
                 case SUM -> alias + "_s";
                 case MIN, MAX -> alias + "_v";
                 case CARDINALITY -> alias + "_d";
-                case AVG -> "(CAST(" + alias + "_s AS DOUBLE) / NULLIF(" + alias + "_c, 0))";
-                case PERCENTILES, PERCENTILE_RANKS, FILTER -> null;
+                case AVG -> average();
+                case STATS, PERCENTILES, PERCENTILE_RANKS, FILTER -> null;
             };
+        }
+
+        /**
+         * What a terms order by the value {@code stat} of this stats metric
+         * sorts on (the order's path is the metric's name, a dot, and one of
+         * {@link #STATS_VALUES}), read from the same columns as the value
+         * count's, sum's, min's, max's and avg's own; null for any other
+         * metric or value. A bucket with no values has null columns: its sum
+         * is stock's 0 and its max stock's -Infinity, both coalesced here so
+         * either direction sorts it where stock does.
+         */
+        String statOrderExpr(String stat) {
+            if (kind != MetricKind.STATS) {
+                return null;
+            }
+            return switch (stat) {
+                case STAT_COUNT -> alias + "_c";
+                case STAT_SUM -> "COALESCE(" + alias + "_s, 0)";
+                case STAT_MIN -> alias + "_mn";
+                case STAT_MAX -> "COALESCE(" + alias + "_mx, CAST('-inf' AS DOUBLE))";
+                case STAT_AVG -> average();
+                default -> null;
+            };
+        }
+
+        /**
+         * Whether the value sorted on by the path {@code stat} (null: the
+         * metric's own name) is an average, which stock sorts by
+         * {@code Comparators.compareDiscardNaN}: a bucket with no values, NaN
+         * there and SQL NULL here, comes last ascending and descending alike.
+         * SQL's default puts a NULL first descending, so the term says NULLS
+         * LAST.
+         */
+        boolean sortsNaNLast(String stat) {
+            return stat == null ? kind == MetricKind.AVG : kind == MetricKind.STATS && STAT_AVG.equals(stat);
+        }
+
+        /** The average over the grouped row's sum and count columns: null for a bucket with no values, as an avg's order reads it. */
+        private String average() {
+            return "(CAST(" + alias + "_s AS DOUBLE) / NULLIF(" + alias + "_c, 0))";
         }
 
         InternalAggregation build(Map<String, Object> row) {
@@ -2352,6 +2422,16 @@ public class InfinoAggregationProcessor {
                 case AVG -> new InternalAvg(name, asDouble(row.get(alias + "_s"), 0.0), asLong(row.get(alias + "_c")), DocValueFormat.RAW, meta);
                 case MIN -> new InternalMin(name, asDouble(row.get(alias + "_v"), Double.POSITIVE_INFINITY), DocValueFormat.RAW, meta);
                 case MAX -> new InternalMax(name, asDouble(row.get(alias + "_v"), Double.NEGATIVE_INFINITY), DocValueFormat.RAW, meta);
+                // A bucket with no values has a count and sum of 0 and stock's empty bounds, which read back as null.
+                case STATS -> new InternalStats(
+                    name,
+                    asLong(row.get(alias + "_c")),
+                    asDouble(row.get(alias + "_s"), 0.0),
+                    asDouble(row.get(alias + "_mn"), Double.POSITIVE_INFINITY),
+                    asDouble(row.get(alias + "_mx"), Double.NEGATIVE_INFINITY),
+                    DocValueFormat.RAW,
+                    meta
+                );
                 case CARDINALITY -> InfinoAggregationWire.cardinality(name, meta, asLong(row.get(alias + "_d")));
                 case PERCENTILES -> hdr()
                     ? new InternalHDRPercentiles(name, percents, histogramOf(row), keyed, DocValueFormat.RAW, meta)
@@ -4731,17 +4811,37 @@ public class InfinoAggregationProcessor {
             return "{key} DESC";
         }
         for (Metric m : metrics) {
-            String expr = m.orderExpr();
-            if (expr == null) {
-                continue;
-            }
             String name = m.builder.getName();
-            if (order.equals(BucketOrder.aggregation(name, true))) {
-                return expr + " ASC";
+            String term = sortedBy(order, name, m.orderExpr(), m.sortsNaNLast(null));
+            if (term != null) {
+                return term;
             }
-            if (order.equals(BucketOrder.aggregation(name, false))) {
-                return expr + " DESC";
+            for (String stat : STATS_VALUES) {
+                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
+                if (term != null) {
+                    return term;
+                }
             }
+        }
+        return null;
+    }
+
+    /**
+     * {@code expr} as a sort term in {@code order}'s direction when
+     * {@code order} sorts by the aggregation path {@code path}, else null;
+     * null too when there is no {@code expr} to sort on. With
+     * {@code nullsLast}, a NULL sorts last in both directions.
+     */
+    private static String sortedBy(BucketOrder order, String path, String expr, boolean nullsLast) {
+        if (expr == null) {
+            return null;
+        }
+        String nulls = nullsLast ? " NULLS LAST" : "";
+        if (order.equals(BucketOrder.aggregation(path, true))) {
+            return expr + " ASC" + nulls;
+        }
+        if (order.equals(BucketOrder.aggregation(path, false))) {
+            return expr + " DESC" + nulls;
         }
         return null;
     }
