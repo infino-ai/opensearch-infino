@@ -32,6 +32,7 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -47,6 +48,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
@@ -155,6 +157,31 @@ public final class InfinoNative {
     /** When each table was last written on the hosted service ({@link System#nanoTime}), until a wait sees the window pass. */
     private static final Map<String, Long> WRITTEN = new ConcurrentHashMap<>();
     private static final Map<String, Map<String, Column>> COLUMNS = new ConcurrentHashMap<>();
+    /** How many times any table's {@link #COLUMNS} were forgotten ({@link #forgetColumns}); it only grows. */
+    private static final AtomicLong COLUMNS_FORGETS = new AtomicLong();
+    /**
+     * {@link #COLUMNS_FORGETS} at each table's last forget. A lookup that read
+     * a table while its columns were forgotten does not keep what it read,
+     * which may predate the change that forgot them: a lookup that read the
+     * old mapping, then cached its columns after a new mapping was declared,
+     * would hide the new mapping's keyword multi-fields until the next write.
+     */
+    private static final Map<String, Long> COLUMNS_FORGOTTEN = new ConcurrentHashMap<>();
+    /**
+     * {@link #COLUMNS_FORGOTTEN} of the last table dropped, which a dropped
+     * table's entry leaves behind: a table with no entry counts as forgotten
+     * then. A lookup that read a table before it was dropped and recreated so
+     * does not keep the dropped table's columns, while a node that creates
+     * and drops tables all day keeps one count, not one per table.
+     */
+    private static final AtomicLong DROPPED_FORGOTTEN = new AtomicLong();
+    /**
+     * Run inside a lookup's keep of its columns, once it has decided whether
+     * to keep them and before the decision is seen; for tests, which pause a
+     * lookup there. It runs holding the table's slot in {@link #COLUMNS}, so
+     * it must not change {@link #COLUMNS} or wait for anything that does.
+     */
+    private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
@@ -186,6 +213,8 @@ public final class InfinoNative {
     /** A mapping's keys for its fields, a field's type, an alias's target, a date's format, and a range field's locale and coerce. */
     private static final String PROPERTIES = "properties";
     private static final String TYPE = "type";
+    /** The mapping key naming a text field's index analyzer. */
+    private static final String ANALYZER = "analyzer";
     private static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
@@ -1195,7 +1224,7 @@ public final class InfinoNative {
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
-        COLUMNS.remove(name);
+        forgetColumns(name);
         InfinoRequestCache.changed(name);
         try {
             takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson));
@@ -1221,7 +1250,16 @@ public final class InfinoNative {
         }
         PATTERNS.put(name, Set.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
-        COLUMNS.remove(name);
+        forgetColumns(name);
+    }
+
+    /**
+     * The index analyzer field {@code field} of {@code table} names in its
+     * mapping; null when it names none, or no mapping has been declared yet.
+     */
+    static String analyzer(String table, String field) {
+        Mapping mapping = table == null ? null : MAPPINGS.get(table);
+        return mapping == null || field == null ? null : mapping.analyzers().get(field);
     }
 
     /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
@@ -1271,7 +1309,9 @@ public final class InfinoNative {
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
      * each typed field reads a value the fields option takes from the source
-     * ({@link InfinoSourceRule}), by its path.
+     * ({@link InfinoSourceRule}), by its path. {@code analyzers} are the
+     * index analyzer each field names ({@code analyzer}), by its path, for
+     * the fields that name one.
      */
     record Mapping(
         Set<String> paths,
@@ -1290,6 +1330,7 @@ public final class InfinoNative {
         Map<String, String> types,
         Set<String> noValueGap,
         Map<String, InfinoSourceRule> sourceRules,
+        Map<String, String> analyzers,
         boolean defaultBm25
     ) {
         /** {@link #of(String, boolean)} under the default BM25 similarity. */
@@ -1327,6 +1368,7 @@ public final class InfinoNative {
                 new LinkedHashMap<>(),
                 new HashSet<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1363,6 +1405,9 @@ public final class InfinoNative {
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
                     sourceRules.put(path, InfinoSourceRule.of(field));
+                }
+                if (field.get(ANALYZER) instanceof String analyzer) {
+                    analyzers.put(path, analyzer);
                 }
                 if (field.get(POSITION_INCREMENT_GAP) != null && "0".equals(String.valueOf(field.get(POSITION_INCREMENT_GAP)))) {
                     noValueGap.add(path);
@@ -1701,6 +1746,11 @@ public final class InfinoNative {
         return mapping == null ? Set.of() : mapping.intFields();
     }
 
+    /** The columns {@link #columns} last read for {@code name}, without reading them; null when it has not. */
+    static Map<String, Column> cachedColumns(String name) {
+        return COLUMNS.get(name);
+    }
+
     /**
      * Column name → description; empty if the table does not exist yet. A
      * field alias is a name of its target's column, as a keyword multi-field
@@ -1713,6 +1763,7 @@ public final class InfinoNative {
         if (cached != null) {
             return cached;
         }
+        long seen = COLUMNS_FORGETS.get();
         String json = take(lib.infino_columns(conn, name));
         // A table that could not be read lists no columns here, as one that does not exist.
         if (json == null || json.isEmpty() || json.startsWith("{\"error\"")) {
@@ -1773,9 +1824,67 @@ public final class InfinoNative {
                 out.putIfAbsent(sub.getKey(), scored);
             }
         }
-        Map<String, Column> view = Collections.unmodifiableMap(out);
-        COLUMNS.put(name, view);
+        Map<String, Column> view = new ColumnView(out);
+        // Forgotten while this read the table: the view may be from before the change, so it is
+        // not kept. The check and the keep are one step, as a forget's removal waits for it, so
+        // no lookup ever finds a view a forget that is done has outdated.
+        COLUMNS.compute(name, (key, kept) -> {
+            Map<String, Column> keep = lastForgotten(name) > seen ? kept : view;
+            columnsKept.run();
+            return keep;
+        });
         return view;
+    }
+
+    /**
+     * A table's columns by key, read-only, with the keys among them that name
+     * a column by an alias ({@link #isAlias}), found once when the table's
+     * columns are read: a table has hundreds of columns and few aliases, and
+     * every field of every hit looks its aliases up.
+     */
+    static final class ColumnView extends AbstractMap<String, Column> {
+        private final Map<String, Column> all;
+        private final List<Map.Entry<String, Column>> aliases;
+
+        ColumnView(Map<String, Column> columns) {
+            this.all = Collections.unmodifiableMap(columns);
+            this.aliases = List.copyOf(aliasesIn(all));
+        }
+
+        @Override
+        public Set<Map.Entry<String, Column>> entrySet() {
+            return all.entrySet();
+        }
+
+        @Override
+        public Column get(Object key) {
+            return all.get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return all.containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return all.size();
+        }
+    }
+
+    /** The entries of {@code cols} whose key names its column by an alias ({@link #isAlias}). */
+    static List<Map.Entry<String, Column>> aliases(Map<String, Column> cols) {
+        return cols instanceof ColumnView view ? view.aliases : aliasesIn(cols);
+    }
+
+    private static List<Map.Entry<String, Column>> aliasesIn(Map<String, Column> cols) {
+        List<Map.Entry<String, Column>> out = new ArrayList<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (isAlias(e.getKey(), e.getValue())) {
+                out.add(Map.entry(e.getKey(), e.getValue()));
+            }
+        }
+        return out;
     }
 
     /**
@@ -1801,8 +1910,35 @@ public final class InfinoNative {
         return !key.equals(InfinoQueryTranslator.keyOf(column.name()));
     }
 
+    /**
+     * Forget the columns {@link #columns} keeps of table {@code name}, so the
+     * next lookup reads them from the table, and a lookup that was reading
+     * them meanwhile does not keep what it read. A call that changes the
+     * table's columns or mapping forgets them once the change is made.
+     */
     public static void forgetColumns(String name) {
+        COLUMNS_FORGOTTEN.merge(name, COLUMNS_FORGETS.incrementAndGet(), Math::max);
         COLUMNS.remove(name);
+    }
+
+    /** {@link #COLUMNS_FORGETS} at table {@code name}'s last forget, or at the last drop's for a table with none. */
+    private static long lastForgotten(String name) {
+        Long at = COLUMNS_FORGOTTEN.get(name);
+        return at != null ? at : DROPPED_FORGOTTEN.get();
+    }
+
+    /** Run {@code hook} inside each lookup's keep of its columns ({@link #columnsKept}); for tests. */
+    static void onColumnsKept(Runnable hook) {
+        columnsKept = hook;
+    }
+
+    /**
+     * The columns {@link #columns} keeps of table {@code name}, or null; for
+     * tests. It only reads what is kept, so it never waits on a lookup that
+     * is keeping its columns, as a lookup that finds none kept would.
+     */
+    static Map<String, Column> keptColumns(String name) {
+        return COLUMNS.get(name);
     }
 
     /** Forget what {@link #keepMapping} kept of table {@code name}. */
@@ -1812,7 +1948,7 @@ public final class InfinoNative {
 
     public static int dropTable(String name) {
         init();
-        COLUMNS.remove(name);
+        forgetColumns(name);
         InfinoRequestCache.changed(name);
         boolean gone = false;
         try {
@@ -1822,7 +1958,7 @@ public final class InfinoNative {
         } finally {
             WRITTEN.remove(name); // nothing of it is left to see
             InfinoReadWindow.dropped(name);
-            COLUMNS.remove(name);
+            forgetColumns(name);
             if (gone) {
                 // Nothing of the table is kept past its drop: a node that creates and drops
                 // indices all day would otherwise keep every mapping it ever declared. Only
@@ -1830,6 +1966,11 @@ public final class InfinoNative {
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
                 forgetMapping(name);
+                // Its count is left behind for a lookup still reading it (DROPPED_FORGOTTEN).
+                COLUMNS_FORGOTTEN.computeIfPresent(name, (key, at) -> {
+                    DROPPED_FORGOTTEN.accumulateAndGet(at, Math::max);
+                    return null;
+                });
                 InfinoWriter writer = InfinoServices.writer();
                 if (writer != null) {
                     writer.forget(name);
@@ -1843,6 +1984,39 @@ public final class InfinoNative {
     /** Whether a mapping is kept for {@code table} ({@link #keepMapping}); for tests. */
     static boolean keepsMapping(String table) {
         return MAPPINGS.containsKey(table);
+    }
+
+    /**
+     * Whether this node declared {@code table} ({@link #ensureTable}) and has
+     * not dropped it since: the declaration keeps the table's mapping, and
+     * only the drop lets it go.
+     */
+    static boolean declaredHere(String table) {
+        return keepsMapping(table);
+    }
+
+    /** A planner's answer that it knows no table of the name it quotes, qualified by catalog and schema or not. */
+    private static final Pattern TABLE_NOT_FOUND = Pattern.compile("table '([^']+)' not found");
+
+    /**
+     * Whether {@code e} is the engine answering that table {@code name} does
+     * not exist: "table 'datafusion.public.{@code name}' not found", as the
+     * hosted service's planner words it, or the table's name unqualified.
+     */
+    static boolean tableNotFound(InfinoException e, String name) {
+        String message = e.getMessage();
+        if (message == null || name == null) {
+            return false;
+        }
+        Matcher m = TABLE_NOT_FOUND.matcher(message);
+        while (m.find()) {
+            String named = m.group(1);
+            String last = named.substring(named.lastIndexOf('.') + 1).replace("\"", "");
+            if (last.equals(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2157,7 +2331,7 @@ public final class InfinoNative {
     @SuppressWarnings("unchecked")
     public static PreparedResult appendPrepared(String name, List<Pointer> prepared, Collection<String> replaced, long[] seqs, long[] versions) {
         init();
-        COLUMNS.remove(name); // the batch may have added paths to the schema
+        forgetColumns(name); // the batch may add paths to the schema
         String[] ids = replaced.toArray(new String[0]);
         int seqCount = seqs == null ? 0 : seqs.length;
         InfinoRequestCache.changed(name);
@@ -2168,6 +2342,7 @@ public final class InfinoNative {
             );
         } finally {
             InfinoRequestCache.changed(name);
+            forgetColumns(name); // and the paths it added, once they are there
             wrote(name);
         }
         List<PreparedFailure> failed = new ArrayList<>();
@@ -2221,7 +2396,7 @@ public final class InfinoNative {
     @SuppressWarnings("unchecked")
     public static BatchResult indexBatch(String name, String[] osids, String[] sources, int n) {
         init();
-        COLUMNS.remove(name); // the batch may have added paths to the schema
+        forgetColumns(name); // the batch may add paths to the schema
         Packed p = Packed.of(List.of(osids).subList(0, n), List.of(sources).subList(0, n), null);
         InfinoRequestCache.changed(name);
         Map<String, Object> out;
@@ -2229,6 +2404,7 @@ public final class InfinoNative {
             out = object(takeOrThrow(lib.infino_index_batch_buf(conn, name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
         } finally {
             InfinoRequestCache.changed(name);
+            forgetColumns(name); // and the paths it added, once they are there
             wrote(name);
         }
         List<Failure> failed = new ArrayList<>();
