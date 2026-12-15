@@ -69,7 +69,10 @@ import java.util.function.BiConsumer;
  *
  * <p>The manager records an index whenever its metadata moves (created, a
  * field mapped, an alias added); the node that deletes an index deletes its
- * row. The security plugin's configuration index and Dashboards' saved
+ * row. That delete runs after the index delete is acknowledged, and can fail
+ * or be cut short by a stop: so a row records its index's UUID, and a restore
+ * never brings back an index the cluster's own graveyard says it deleted
+ * ({@link Outcome#DELETED}). The security plugin's configuration index and Dashboards' saved
  * objects come back the same way, so a fresh node needs neither
  * {@code securityadmin} nor a saved-objects migration.
  *
@@ -107,6 +110,12 @@ final class InfinoRegistry {
     private static final String VERSION = "version";
     /** The version of a row that records none (a loader's may not). */
     private static final long UNVERSIONED = -1L;
+    /**
+     * The key of a row that records the UUID of the index it was written for
+     * (a loader's may not). A restore matches it against the cluster's index
+     * graveyard, so it never recreates that very index once it was deleted.
+     */
+    private static final String INDEX_UUID = "uuid";
 
     /** The metadata version of each index as last recorded, so a state that moved nothing writes nothing. */
     private static final Map<String, Long> recorded = new ConcurrentHashMap<>();
@@ -345,6 +354,10 @@ final class InfinoRegistry {
      * empty is asked only under that lock. Only the elected manager writes; a
      * failure is logged, not thrown, so the stop goes on.
      *
+     * <p>Any node also tries once more to delete the row of each deleted
+     * index whose delete failed: its retry is a delayed task too, and is
+     * dropped with the others.
+     *
      * <p>The stop waits at most {@link #STOP_WAIT} for all of this. What is not
      * written by then is logged and left to the drain, which goes on writing
      * after the stop returns; the next manager writes every index it holds
@@ -352,25 +365,44 @@ final class InfinoRegistry {
      * comes up without those rows.
      */
     static void drainOnStop() {
-        if (!electedManager()) {
+        boolean manager = electedManager();
+        if (!manager && unremoved.isEmpty()) {
             return;
         }
-        if (!drainedWithin(stopWait)) {
+        if (!drainedWithin(stopWait, manager)) {
             return;
         }
-        if (!pending.isEmpty()) {
+        if (manager && !pending.isEmpty()) {
             log.warn("[infino] {} registry rows were not written before the node stopped: {}", pending.size(), pending.keySet());
+        }
+        if (!unremoved.isEmpty()) {
+            log.warn(
+                "[infino] {} deleted indices were not removed from the registry before the node stopped: {}",
+                unremoved.size(),
+                new TreeSet<>(unremoved.keySet())
+            );
         }
     }
 
     /**
-     * Run the stop's drain and wait for it at most {@code wait}; whether it
-     * finished. If it did not, the rows not yet written are logged. With no
+     * Run the stop's drain (the retried row deletes, then the writes, on the
+     * elected {@code manager} only) and wait for it at most {@code wait};
+     * whether it finished. If it did not, the rows not yet written are logged. With no
      * pool to run it on (no node, or a pool shutting down), it runs on this
      * thread, unbounded.
      */
-    private static boolean drainedWithin(TimeValue wait) {
+    private static boolean drainedWithin(TimeValue wait, boolean manager) {
         Runnable stopDrain = () -> {
+            for (String name : new ArrayList<>(unremoved.keySet())) {
+                try {
+                    removeAgain(name);
+                } catch (RuntimeException e) {
+                    log.warn("[infino] index {} could not be removed from the registry before the node stopped", name, e);
+                }
+            }
+            if (!manager) {
+                return;
+            }
             try {
                 drain(true);
             } catch (RuntimeException e) {
@@ -844,8 +876,13 @@ final class InfinoRegistry {
         /** The cluster already has an index or an alias of that name. */
         PRESENT,
         /** Its row could not be read as a create request, or the create failed. */
-        FAILED
+        FAILED,
+        /** The cluster deleted that very index after its row was written: the row is removed, and the index is not created. */
+        DELETED
     }
+
+    /** Why a restore leaves out an index the cluster deleted ({@link Outcome#DELETED}). */
+    static final String DELETED_REASON = "this cluster deleted the index after its registry row was written";
 
     /** One registered index, what became of it, and why when it failed. */
     record Restored(String name, Outcome outcome, String reason) {}
@@ -1033,6 +1070,14 @@ final class InfinoRegistry {
                 restored.add(new Restored(name, Outcome.PRESENT, null));
                 continue;
             }
+            if (deletedHere(state.metadata(), name, row)) {
+                // Its row outlived the delete (the row's delete failed, or the node stopped first).
+                log.info("[infino] index {} was deleted; its registry row is removed and the index is not recreated", name);
+                unrestored.remove(name);
+                forget(name);
+                restored.add(new Restored(name, Outcome.DELETED, DELETED_REASON));
+                continue;
+            }
             try {
                 List<String> leftOut = new ArrayList<>();
                 missing.add(new Pending(requestOf(name, row, InfinoServices.indexScopedSettings(), leftOut), leftOut));
@@ -1073,6 +1118,17 @@ final class InfinoRegistry {
                 unrestored.put(name, reason);
             }
         }
+    }
+
+    /**
+     * Whether this cluster deleted the very index {@code row} was written
+     * for: its index graveyard, which the cluster commits with the delete
+     * before the delete is acknowledged, holds a tombstone of the row's
+     * index UUID. A row with no UUID (a loader's, or one written before rows
+     * carried one) is never taken as deleted.
+     */
+    private static boolean deletedHere(Metadata metadata, String name, Map<String, Object> row) {
+        return row.get(INDEX_UUID) instanceof String uuid && metadata.indexGraveyard().containsIndex(new Index(name, uuid));
     }
 
     /** {@code request}'s index is created or failed: its names are no longer held back as about to be created. */
@@ -1208,13 +1264,14 @@ final class InfinoRegistry {
         settled.set(false);
     }
 
-    /** One row: the index as a create request would describe it, plus its table and the metadata version it was recorded at. */
+    /** One row: the index as a create request would describe it, plus its table, its UUID and the metadata version it was recorded at. */
     static String rowOf(IndexMetadata md) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {
             b.startObject();
             b.field("name", md.getIndex().getName());
             b.field("table", InfinoNative.tableFor(md.getIndex(), md.getSettings()));
             b.field(VERSION, md.getVersion());
+            b.field(INDEX_UUID, md.getIndexUUID());
             Settings.Builder settings = Settings.builder().put(md.getSettings());
             for (String owned : CLUSTER_OWNED_SETTINGS) {
                 settings.remove(owned);

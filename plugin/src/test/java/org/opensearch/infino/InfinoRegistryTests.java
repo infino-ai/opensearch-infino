@@ -411,6 +411,32 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * The delete of a deleted index's row is turned away (the node's memory
+     * budget, say), and its retry is a delayed task the stop drops: the stop
+     * tries the delete once more, so the row does not bring the index back
+     * at the next boot.
+     */
+    public void testAStopRemovesTheRowOfADeletedIndexWhoseRemovalFailed() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            // No pool for the registry: no retry runs on its own, as on a node stopping.
+            bind(clusterService, null, bridge);
+            bridge.deleteRc = InfinoNative.DELETE_RATE_LIMITED;
+            InfinoRegistry.forget("cut_short");
+            bridge.deleteRc = 0;
+            InfinoRegistry.drainOnStop();
+            assertEquals(List.of(List.of("cut_short"), List.of("cut_short")), bridge.deletedIds);
+            // Removed: a second stop deletes nothing.
+            InfinoRegistry.drainOnStop();
+            assertEquals(2, bridge.deletedIds.size());
+        } finally {
+            unbind(clusterService, threadPool);
+        }
+    }
+
     public void testAStopWaitsForADrainAlreadyWriting() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);

@@ -12,8 +12,10 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexGraveyard;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
@@ -25,6 +27,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
@@ -38,6 +41,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -85,6 +89,11 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
     private static final String DATED_PATTERN = DATED_PREFIX + "*";
     /** The security plugin's index, a system index. */
     private static final String SECURITY_INDEX = ".opendistro_security";
+    /** The UUID of the index the cluster deleted, and of a later index of the same name. */
+    private static final String DELETED_UUID = "deleted-uuid";
+    private static final String LATER_UUID = "later-uuid";
+    /** A second registered index, in the test of rows the graveyard does not name. */
+    private static final String SECOND = "rb_two";
     /** Longer than the registry's first retry delay, so a retry scheduled before it has run. */
     private static final long PAST_FIRST_RETRY_MILLIS = InfinoRegistry.FIRST_RETRY_DELAY.millis() * 2;
 
@@ -441,6 +450,46 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         assertTrue(create(new CreateIndexRequest(ALIAS)).proceeded);
     }
 
+    /**
+     * A delete's row removal failed, or the node stopped before it ran: the
+     * row outlives the index. The cluster's graveyard holds the deleted
+     * index's tombstone, so the restore removes the row and does not bring
+     * the index back; the name is then free to create.
+     */
+    public void testAnIndexTheClusterDeletedIsNotRestoredAndItsRowIsRemoved() throws Exception {
+        bridge.rows.put(INDEX, InfinoRegistry.rowOf(enabled(INDEX, DELETED_UUID)));
+        ClusterServiceUtils.setState(clusterService, withTombstone(clusterService.state(), new Index(INDEX, DELETED_UUID)));
+        PlainActionFuture<List<InfinoRegistry.Restored>> restored = new PlainActionFuture<>();
+        InfinoRegistry.restore(clusterService.state(), null, restored);
+        assertEquals(
+            List.of(new InfinoRegistry.Restored(INDEX, InfinoRegistry.Outcome.DELETED, InfinoRegistry.DELETED_REASON)),
+            restored.actionGet(BUSY_SECONDS, TimeUnit.SECONDS)
+        );
+        assertTrue(restoreCreates.isEmpty());
+        assertEquals(List.of(INDEX), bridge.deleted);
+        assertTrue(create(new CreateIndexRequest(INDEX)).proceeded);
+    }
+
+    /**
+     * A tombstone takes out only the index it names: a row with no UUID (a
+     * loader's, or one written before rows carried one), and the row of a
+     * later index under a deleted one's name, are restored as before.
+     */
+    public void testARowTheGraveyardDoesNotNameIsRestored() throws Exception {
+        bridge.rows.put(INDEX, registeredRow());
+        bridge.rows.put(SECOND, InfinoRegistry.rowOf(enabled(SECOND, LATER_UUID)));
+        ClusterState state = withTombstone(clusterService.state(), new Index(INDEX, DELETED_UUID));
+        ClusterServiceUtils.setState(clusterService, withTombstone(state, new Index(SECOND, DELETED_UUID)));
+        InfinoRegistry.rebuild(clusterService.state());
+        // The restore creates one index at a time: each create is answered before the next is asked.
+        assertBusy(() -> assertEquals(1, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        restoreCreates.get(0).getValue().onResponse(null);
+        assertBusy(() -> assertEquals(2, restoreCreates.size()), BUSY_SECONDS, TimeUnit.SECONDS);
+        restoreCreates.get(1).getValue().onResponse(null);
+        assertEquals(Set.of(INDEX, SECOND), Set.of(restoreCreates.get(0).getKey().index(), restoreCreates.get(1).getKey().index()));
+        assertTrue(bridge.deleted.isEmpty());
+    }
+
     public void testANodeThatKeptItsIndicesRestoresNothingAndHoldsNothingBack() throws Exception {
         bridge.rows.put(INDEX, registeredRow());
         ClusterServiceUtils.setState(clusterService, withIndex(clusterService.state(), INDEX));
@@ -564,9 +613,29 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
         return ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(md, false)).build();
     }
 
-    /** A bridge whose registry table holds {@link #rows} (source by id), and fails every read while {@link #failing}. */
+    /** {@code state} with {@code deleted} in its index graveyard, as the cluster leaves an index it deleted. */
+    private static ClusterState withTombstone(ClusterState state, Index deleted) {
+        IndexGraveyard graveyard = IndexGraveyard.builder(state.metadata().indexGraveyard()).addTombstone(deleted).build();
+        return ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).indexGraveyard(graveyard)).build();
+    }
+
+    /** An Infino-backed index {@code name} with the UUID {@code uuid}. */
+    private static IndexMetadata enabled(String name, String uuid) {
+        return IndexMetadata.builder(name)
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, uuid).put(InfinoPlugin.INFINO_ENABLED.getKey(), true))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+    }
+
+    /**
+     * A bridge whose registry table holds {@link #rows} (source by id), and fails every read while {@link #failing}.
+     * A delete removes the rows it names and notes their ids in {@link #deleted}.
+     */
     private static final class StubRegistry implements InvocationHandler {
         final Map<String, String> rows = new ConcurrentHashMap<>();
+        /** The id of every row deleted, in order. */
+        final List<String> deleted = new CopyOnWriteArrayList<>();
         volatile boolean failing;
         /** While set, every read of the registry waits for it, as a slow read does. */
         volatile CountDownLatch held;
@@ -612,6 +681,12 @@ public class InfinoRestoreGateActionFilterTests extends OpenSearchTestCase {
                     }
                     return string(out.append(']').toString());
                 }
+                case "infino_delete_osids":
+                    for (String id : List.of((String[]) args[2]).subList(0, (int) args[3])) {
+                        deleted.add(id);
+                        rows.remove(id);
+                    }
+                    return 0;
                 default:
                     return null; // the frees
             }
