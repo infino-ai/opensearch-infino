@@ -8967,6 +8967,16 @@ pub unsafe extern "C" fn infino_may_match(
         if conn.is_attached(name) {
             return possible();
         }
+        // Describe the table first, as infino_count_from_index does: over
+        // storage, that checks the open handle against the table's latest
+        // commit (within the connection's read window), so rows another
+        // connection wrote are seen and never ruled out. A false here skips a
+        // statement, so it must come from the snapshot that statement would
+        // read, not an older one. A hosted connection answers from the
+        // document it keeps, and its tables rule nothing out.
+        if let Err(e) = conn.table_schema(name) {
+            return query_err_json(&e);
+        }
         let table = match conn.table(name) {
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
@@ -10819,7 +10829,49 @@ mod tests {
         assert!(may(
             r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
         ));
+        // A full-text clause, which the statistics are not handed: the
+        // predicate parser knows no text_match, so every row stays possible.
+        assert!(may(r#"text_match("message", 'nothing', 'or')"#));
+        assert!(may(
+            r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
+        ));
         close(h);
+    }
+
+    /// Rows another connection writes are not ruled out once the reader's
+    /// read window has passed, as its statements see them then.
+    #[test]
+    fn may_match_sees_another_connections_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-may-match-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        let may = |h: *mut Bridge, predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let high = r#""status" > 600"#;
+        index(writer, &[("a", r#"{"status":200}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!may(reader, high), "only a 200 is written");
+        index(writer, &[("b", r#"{"status":700}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(may(reader, high), "the writer's 700 is ruled out");
+        let counted = sql(
+            reader,
+            &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {high}"#),
+        );
+        assert_eq!(counted[0]["c"], json!(1));
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A table's size is the bytes its committed data takes on storage,
