@@ -141,7 +141,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: gzt_a_luc,gzt_b_luc,gzt_a_prx,gzt_b_prx,gzt_a_def,gzt_b_def
+        index: gzt_a_luc,gzt_b_luc,gzt_a_prx,gzt_b_prx,gzt_a_def,gzt_b_def,gzt_two_luc,gzt_two_def,gzt_cut_luc,gzt_cut_def
         ignore_unavailable: true
 
 ---
@@ -516,3 +516,295 @@ teardown:
             t: { terms: { field: tag, min_doc_count: 0, size: 2, order: { _key: desc } } }
   - match: { aggregations: $keydesc }
   - match: { hits.total.value: $keydesc_total }
+
+---
+"Terms without min_doc_count 0 on a shard of several list only matched terms":
+  # A shard of several reads its level at shard_min_doc_count, 0 by default;
+  # only the request's own min_doc_count 0 adds the terms no matching row holds.
+  # Thirty other hosts sort before zz1, more than the shard's cut.
+  - do:
+      indices.create:
+        index: gzt_two_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 2, number_of_replicas: 0 }
+          mappings:
+            properties:
+              host: { type: keyword }
+              bytes: { type: long }
+  - do:
+      indices.create:
+        index: gzt_two_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 2, number_of_replicas: 0 }
+          mappings:
+            properties:
+              host: { type: keyword }
+              bytes: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_two_luc
+        body:
+          - { index: {} }
+          - { host: h00, bytes: 0 }
+          - { index: {} }
+          - { host: h01, bytes: 1 }
+          - { index: {} }
+          - { host: h02, bytes: 2 }
+          - { index: {} }
+          - { host: h03, bytes: 3 }
+          - { index: {} }
+          - { host: h04, bytes: 4 }
+          - { index: {} }
+          - { host: h05, bytes: 5 }
+          - { index: {} }
+          - { host: h06, bytes: 6 }
+          - { index: {} }
+          - { host: h07, bytes: 7 }
+          - { index: {} }
+          - { host: h08, bytes: 8 }
+          - { index: {} }
+          - { host: h09, bytes: 9 }
+          - { index: {} }
+          - { host: h10, bytes: 10 }
+          - { index: {} }
+          - { host: h11, bytes: 11 }
+          - { index: {} }
+          - { host: h12, bytes: 12 }
+          - { index: {} }
+          - { host: h13, bytes: 13 }
+          - { index: {} }
+          - { host: h14, bytes: 14 }
+          - { index: {} }
+          - { host: h15, bytes: 15 }
+          - { index: {} }
+          - { host: h16, bytes: 16 }
+          - { index: {} }
+          - { host: h17, bytes: 17 }
+          - { index: {} }
+          - { host: h18, bytes: 18 }
+          - { index: {} }
+          - { host: h19, bytes: 19 }
+          - { index: {} }
+          - { host: h20, bytes: 20 }
+          - { index: {} }
+          - { host: h21, bytes: 21 }
+          - { index: {} }
+          - { host: h22, bytes: 22 }
+          - { index: {} }
+          - { host: h23, bytes: 23 }
+          - { index: {} }
+          - { host: h24, bytes: 24 }
+          - { index: {} }
+          - { host: h25, bytes: 25 }
+          - { index: {} }
+          - { host: h26, bytes: 26 }
+          - { index: {} }
+          - { host: h27, bytes: 27 }
+          - { index: {} }
+          - { host: h28, bytes: 28 }
+          - { index: {} }
+          - { host: h29, bytes: 29 }
+          - { index: {} }
+          - { host: zz1, bytes: 100 }
+  - do:
+      bulk:
+        refresh: true
+        index: gzt_two_def
+        body:
+          - { index: {} }
+          - { host: h00, bytes: 0 }
+          - { index: {} }
+          - { host: h01, bytes: 1 }
+          - { index: {} }
+          - { host: h02, bytes: 2 }
+          - { index: {} }
+          - { host: h03, bytes: 3 }
+          - { index: {} }
+          - { host: h04, bytes: 4 }
+          - { index: {} }
+          - { host: h05, bytes: 5 }
+          - { index: {} }
+          - { host: h06, bytes: 6 }
+          - { index: {} }
+          - { host: h07, bytes: 7 }
+          - { index: {} }
+          - { host: h08, bytes: 8 }
+          - { index: {} }
+          - { host: h09, bytes: 9 }
+          - { index: {} }
+          - { host: h10, bytes: 10 }
+          - { index: {} }
+          - { host: h11, bytes: 11 }
+          - { index: {} }
+          - { host: h12, bytes: 12 }
+          - { index: {} }
+          - { host: h13, bytes: 13 }
+          - { index: {} }
+          - { host: h14, bytes: 14 }
+          - { index: {} }
+          - { host: h15, bytes: 15 }
+          - { index: {} }
+          - { host: h16, bytes: 16 }
+          - { index: {} }
+          - { host: h17, bytes: 17 }
+          - { index: {} }
+          - { host: h18, bytes: 18 }
+          - { index: {} }
+          - { host: h19, bytes: 19 }
+          - { index: {} }
+          - { host: h20, bytes: 20 }
+          - { index: {} }
+          - { host: h21, bytes: 21 }
+          - { index: {} }
+          - { host: h22, bytes: 22 }
+          - { index: {} }
+          - { host: h23, bytes: 23 }
+          - { index: {} }
+          - { host: h24, bytes: 24 }
+          - { index: {} }
+          - { host: h25, bytes: 25 }
+          - { index: {} }
+          - { host: h26, bytes: 26 }
+          - { index: {} }
+          - { host: h27, bytes: 27 }
+          - { index: {} }
+          - { host: h28, bytes: 28 }
+          - { index: {} }
+          - { host: h29, bytes: 29 }
+          - { index: {} }
+          - { host: zz1, bytes: 100 }
+  - do:
+      search:
+        index: gzt_two_luc
+        body:
+          size: 0
+          query: { term: { host: zz1 } }
+          aggs:
+            k: { terms: { field: host, order: { _key: asc } } }
+            c: { terms: { field: host, order: { _count: asc } } }
+            d: { terms: { field: host } }
+            m:
+              terms: { field: host, order: { mx: desc } }
+              aggs:
+                mx: { max: { field: bytes } }
+  - set: { aggregations: two_shards, hits.total.value: two_shards_total }
+  - match: { hits.total.value: 1 }
+  - length: { aggregations.k.buckets: 1 }
+  - match: { aggregations.k.buckets.0: { key: zz1, doc_count: 1 } }
+  - length: { aggregations.c.buckets: 1 }
+  - length: { aggregations.d.buckets: 1 }
+  - match: { aggregations.m.buckets.0.mx.value: 100.0 }
+  - do:
+      search:
+        index: gzt_two_def
+        body:
+          size: 0
+          query: { term: { host: zz1 } }
+          aggs:
+            k: { terms: { field: host, order: { _key: asc } } }
+            c: { terms: { field: host, order: { _count: asc } } }
+            d: { terms: { field: host } }
+            m:
+              terms: { field: host, order: { mx: desc } }
+              aggs:
+                mx: { max: { field: bytes } }
+  - match: { aggregations: $two_shards }
+  - match: { hits.total.value: $two_shards_total }
+
+---
+"A global bucket and zero-count terms see only the rows the search's reader sees":
+  # A write with refresh false is in no search until a refresh: not in the
+  # hits, not in a global bucket, not among zero-count terms.
+  - do:
+      indices.create:
+        index: gzt_cut_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+  - do:
+      indices.create:
+        index: gzt_cut_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0, refresh_interval: -1 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+  - do: { bulk: { refresh: true, index: gzt_cut_luc, body: [ { index: { _id: "1" } }, { tag: x }, { index: { _id: "2" } }, { tag: y } ] } }
+  - do: { bulk: { refresh: true, index: gzt_cut_def, body: [ { index: { _id: "1" } }, { tag: x }, { index: { _id: "2" } }, { tag: y } ] } }
+  - do: { index: { index: gzt_cut_luc, id: "3", body: { tag: late } } }
+  - do: { index: { index: gzt_cut_def, id: "3", body: { tag: late } } }
+  - do:
+      search:
+        index: gzt_cut_luc
+        body:
+          size: 0
+          query: { match_all: {} }
+          aggs:
+            g: { global: {} }
+  - set: { aggregations: cut_all, hits.total.value: cut_all_total }
+  - match: { hits.total.value: 2 }
+  - match: { aggregations.g.doc_count: 2 }
+  - do:
+      search:
+        index: gzt_cut_def
+        body:
+          size: 0
+          query: { match_all: {} }
+          aggs:
+            g: { global: {} }
+  - match: { aggregations: $cut_all }
+  - match: { hits.total.value: $cut_all_total }
+  - do:
+      search:
+        index: gzt_cut_luc
+        body:
+          size: 0
+          query: { term: { tag: x } }
+          aggs:
+            g: { global: {} }
+            t: { terms: { field: tag, min_doc_count: 0, order: { _key: asc } } }
+  - set: { aggregations: cut_x, hits.total.value: cut_x_total }
+  - match: { hits.total.value: 1 }
+  - match: { aggregations.g.doc_count: 2 }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: x, doc_count: 1 } }
+  - match: { aggregations.t.buckets.1: { key: y, doc_count: 0 } }
+  - do:
+      search:
+        index: gzt_cut_def
+        body:
+          size: 0
+          query: { term: { tag: x } }
+          aggs:
+            g: { global: {} }
+            t: { terms: { field: tag, min_doc_count: 0, order: { _key: asc } } }
+  - match: { aggregations: $cut_x }
+  - match: { hits.total.value: $cut_x_total }
+
+---
+"A global bucket holding a cardinality over several indices is refused":
+  - do:
+      catch: /of type \[global\] with a cardinality or percentiles under it, over several indices, is not served/
+      search:
+        index: gzt_a_prx,gzt_b_prx
+        body:
+          size: 0
+          aggs:
+            g:
+              global: {}
+              aggs:
+                u: { cardinality: { field: tag } }
+  - do:
+      catch: /of type \[global\] with a cardinality or percentiles under it, over several indices, is not served/
+      search:
+        index: gzt_a_def,gzt_b_def
+        body:
+          size: 0
+          aggs:
+            g:
+              global: {}
+              aggs:
+                u: { cardinality: { field: tag } }

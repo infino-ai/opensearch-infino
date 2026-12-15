@@ -557,13 +557,14 @@ public class InfinoAggregationProcessor {
      * count is needed.
      */
     Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
-        // A global bucket reads every row of each index, not the query's; the
-        // exact aggregation's union holds only the query's rows, so the two
-        // cannot share it.
+        // A global bucket that holds a cardinality or percentiles comes here
+        // with it (a global beside one does not): it reads every row of each
+        // index, not the query's, and the exact aggregation's union holds only
+        // the query's rows, so the two cannot share it.
         for (AggregationBuilder b : builders) {
             if (b instanceof GlobalAggregationBuilder) {
                 throw new Unsupported(
-                    "aggregation [" + b.getName() + "] of type [global] with an exact aggregation over several indices is not served"
+                    "aggregation [" + b.getName() + "] of type [global] with a cardinality or percentiles under it, over several indices, is not served"
                 );
             }
         }
@@ -842,15 +843,19 @@ public class InfinoAggregationProcessor {
     /**
      * The rows a global aggregation reads of {@code plan}'s index: the document
      * rule and filtering alias without the request's query, which a global
-     * bucket ignores.
+     * bucket ignores, and what the plan requires of every row it reads
+     * ({@link Plan#required}): a shard's reader sees no row written after it
+     * opened, the global bucket's included.
      */
     private static String visibleRows(Plan plan) {
         InfinoAccess access = plan.access();
-        if (access == null || !access.restrictsDocuments()) {
-            return InfinoQueryTranslator.ALL;
+        String rule = access == null || !access.restrictsDocuments()
+            ? null
+            : access.documentsWhere(InfinoNative.columns(plan.table()), plan.table(), plan.nowMillis());
+        if (rule == null) {
+            return plan.required() == null ? InfinoQueryTranslator.ALL : plan.required();
         }
-        String rule = access.documentsWhere(InfinoNative.columns(plan.table()), plan.table(), plan.nowMillis());
-        return rule == null ? InfinoQueryTranslator.ALL : rule;
+        return plan.required() == null ? rule : "(" + rule + ") AND (" + plan.required() + ")";
     }
 
     /** {@link #visibleRows} of the evaluated plan, read once per request. */
@@ -5901,8 +5906,11 @@ public class InfinoAggregationProcessor {
             String parents = String.join(", ", aliases.subList(0, i));
             // A terms level at min_doc_count 0 also lists the index's terms no
             // matching row holds, each with a zero count, as a stock shard's
-            // term dictionary does (withZeroCountTerms).
-            boolean zeroCounts = i == 0 && level.terms && level.minDocCount == 0;
+            // term dictionary does (withZeroCountTerms). It reads the request's
+            // own min_doc_count: a shard of several takes the lower
+            // shard_min_doc_count as its level's, 0 by default, and stock fills
+            // zeros only for a request that asks for them.
+            boolean zeroCounts = i == 0 && level.terms && level.builder instanceof TermsAggregationBuilder requested && requested.minDocCount() == 0;
             List<Map<String, Object>> rows;
             if (zeroCounts && total == 0) {
                 // No row of this index matches the query: every term counts zero.
@@ -5978,11 +5986,25 @@ public class InfinoAggregationProcessor {
         if (level.source.unmappedField()) {
             return rows;
         }
+        // Every zero bucket has a zero count and empty metrics, so they tie on
+        // every order but the key's, which orderClause always appends: only
+        // the first size of them by key can reach the level's cut, and the
+        // engine sorts and cuts them, so no more than size reach the heap.
+        boolean descending = false;
+        for (String term : level.orderTemplate.split(", ")) {
+            String[] parts = term.split(" ");
+            if (parts[0].equals("{key}")) {
+                descending = parts[1].equals("DESC");
+                break;
+            }
+        }
         // Only the keys: a metric over a field of several values reads figures the plain table lacks.
         String all = levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false);
-        String sql = inner == null
+        String unmatched = inner == null
             ? "SELECT k0 FROM (" + all + ") terms GROUP BY k0"
             : "SELECT k0 FROM (" + all + ") terms EXCEPT SELECT k0 FROM (" + inner + ") matched";
+        String sql = "SELECT k0 FROM (" + unmatched + ") zero ORDER BY " + (level.keyKind == KeyKind.IP ? InfinoIp.key("k0") : "k0")
+            + (descending ? " DESC" : " ASC") + " LIMIT " + level.size;
         // A zero bucket adds nothing to the count of the rows with a term.
         Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
         List<Map<String, Object>> groups = new ArrayList<>(rows);
@@ -6008,18 +6030,8 @@ public class InfinoAggregationProcessor {
                         + "that holds terms no matching row holds, is not served"
                 );
             }
-            // Every bucket has a zero count and empty metrics, so they tie on
-            // every order but the key's; orderClause appends it when it is absent.
-            int direction = 1;
-            for (String term : level.orderTemplate.split(", ")) {
-                String[] parts = term.split(" ");
-                if (parts[0].equals("{key}")) {
-                    direction = parts[1].equals("DESC") ? -1 : 1;
-                    break;
-                }
-            }
-            int by = direction;
-            order = (a, b) -> by * compareKeys(level.keyKind, a.get("k0"), b.get("k0"));
+            // Every bucket is a zero bucket, already in the engine's key order.
+            return groups;
         }
         groups.sort(order);
         return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
