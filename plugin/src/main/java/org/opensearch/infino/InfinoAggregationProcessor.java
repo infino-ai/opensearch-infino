@@ -1367,6 +1367,12 @@ public class InfinoAggregationProcessor {
         InfinoQueryTranslator.GEN,
         InfinoQueryTranslator.IGNORED
     );
+    /**
+     * A correlated subquery's keyword, outside quotes: it reads each row of
+     * the relation around it, so the values layer it stands in reads every
+     * column ({@link #readColumns}).
+     */
+    private static final Pattern CORRELATED = Pattern.compile("\\bEXISTS\\b", Pattern.CASE_INSENSITIVE);
     /** A quoted identifier: its name, with a doubled quote standing for one. */
     private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"]|\"\")*)\"");
 
@@ -1396,10 +1402,27 @@ public class InfinoAggregationProcessor {
      * value sources name, and the document's id. A session table holds
      * hundreds of columns, and reading every one of them to unnest one
      * cost about 0.4 s a table where the columns named cost a few
-     * milliseconds. Null, for the layer to read every column as before,
-     * when {@code from} is not one table with known {@code columns}, when a
-     * source is a script's or a range field's, when any part reads a
-     * subquery, or when it names anything that is not a column of the table.
+     * milliseconds. A range field's values are read from the ends of its
+     * ranges ({@link InfinoRangeField.Samples#columns}), and the layer writes
+     * them under the field's name, which the keys then read: that name is no
+     * column of the table. A subquery in the condition (one matching a
+     * field's list, say) reads the table again under its own alias, apart
+     * from the layer: the columns it names are read too, and the table's own
+     * name may stand in it. This rests on a rule every condition the
+     * translator writes keeps: a subquery refers to the outer row only by
+     * quoted column names or the bare metadata words of
+     * {@link #BARE_COLUMNS}, so every column the outer row gives it is read.
+     * A subquery naming an outer column unquoted would find no such column
+     * in the narrowed layer, or bind to its own. A correlated
+     * {@code EXISTS} (a terms query on a range field with
+     * more than 16 values) is the one kind that reads
+     * the outer row by design, so it reads every column, whatever it names.
+     * Null, for the layer to read every column as before, when {@code from}
+     * is not one table with known {@code columns}, when a source is a
+     * script's, when the condition holds an {@code EXISTS}, or when any part
+     * quotes a name that is not a column of the table, the table itself or
+     * a range field's values (another table a subquery reads by a quoted
+     * name, say; one it reads unquoted is not seen).
      */
     static List<String> readColumns(String from, List<String> keyCols, String where, Collection<Source> multi, Set<String> columns) {
         if (columns == null || !from.startsWith("\"") || isUnion(from)) {
@@ -1407,27 +1430,45 @@ public class InfinoAggregationProcessor {
         }
         List<String> parts = new ArrayList<>(keyCols);
         parts.add(where);
+        // The names the layer itself writes: a range field's values.
+        Set<String> written = new HashSet<>();
+        // The table's own name, which a subquery in the condition may read it by.
+        String table = from.substring(1, from.length() - 1).replace("\"\"", "\"");
         for (Source s : multi) {
-            if (s.values().samples() != null || s.values().derived()) {
+            if (s.values().derived()) {
                 return null;
             }
-            parts.add(s.values().each(s.expr()));
+            InfinoRangeField.Samples samples = s.values().samples();
+            if (samples == null) {
+                parts.add(s.values().each(s.expr()));
+                continue;
+            }
+            Matcher name = QUOTED.matcher(s.expr());
+            if (!name.matches()) {
+                return null;
+            }
+            written.add(name.group(1).replace("\"\"", "\""));
+            for (String c : samples.columns()) {
+                parts.add(quoteIdent(c));
+            }
         }
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
         for (String part : parts) {
-            if (part.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            StringBuilder outside = new StringBuilder();
+            List<String> names = identifiers(part, outside);
+            String bare = outside.toString();
+            if (names == null || CORRELATED.matcher(bare).find()) {
                 return null;
             }
-            Matcher m = QUOTED.matcher(part);
-            while (m.find()) {
-                String name = m.group(1).replace("\"\"", "\"");
-                if (!columns.contains(name)) {
+            for (String name : names) {
+                // A column is read even when its name is the table's or a range field's.
+                if (columns.contains(name)) {
+                    read.add(name);
+                } else if (!written.contains(name) && !name.equals(table)) {
                     return null;
                 }
-                read.add(name);
             }
-            String bare = QUOTED.matcher(part).replaceAll(" ");
             for (String word : BARE_COLUMNS) {
                 if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
                     read.add(word);
@@ -1438,6 +1479,52 @@ public class InfinoAggregationProcessor {
             return null;
         }
         return new ArrayList<>(read);
+    }
+
+    /**
+     * The quoted identifiers of {@code sql}, each unquoted, in order, with the
+     * text outside them and outside its string literals added to
+     * {@code bare}. It is read from the left, so a double quote inside a
+     * literal (a timestamp type's {@code Some("UTC")}) is no identifier, and
+     * a doubled quote inside either stands for one. Null when a quote is left
+     * open.
+     */
+    static List<String> identifiers(String sql, StringBuilder bare) {
+        List<String> names = new ArrayList<>();
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (c != '\'' && c != '"') {
+                bare.append(c);
+                i++;
+                continue;
+            }
+            StringBuilder quoted = new StringBuilder();
+            int j = i + 1;
+            boolean closed = false;
+            while (j < sql.length()) {
+                char d = sql.charAt(j);
+                if (d == c && j + 1 < sql.length() && sql.charAt(j + 1) == c) {
+                    quoted.append(c);
+                    j += 2;
+                } else if (d == c) {
+                    closed = true;
+                    break;
+                } else {
+                    quoted.append(d);
+                    j++;
+                }
+            }
+            if (!closed) {
+                return null;
+            }
+            if (c == '"') {
+                names.add(quoted.toString());
+            }
+            bare.append(' ');
+            i = j + 1;
+        }
+        return names;
     }
 
     /** The table {@code from} read as only {@code read}, under its own name. */
