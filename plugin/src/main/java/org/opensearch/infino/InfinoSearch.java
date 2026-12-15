@@ -3594,7 +3594,9 @@ public final class InfinoSearch {
      * clauses ({@link InfinoQueryTranslator#textCountStatement}). A condition
      * on the table's columns keeps the engine's count when the engine answers
      * it from a range index ({@link InfinoNative#countFromIndex}); under a cap,
-     * any other is counted under the same LIMIT.
+     * any other is 0 with no statement when the table's statistics rule out
+     * every row ({@link InfinoNative#mayMatch}), and is otherwise counted under
+     * the same LIMIT.
      */
     static long count(String table, Translation q, long cap) {
         if (cap != Long.MAX_VALUE && q.principal() == null) {
@@ -3608,6 +3610,12 @@ public final class InfinoSearch {
                 Long indexed = InfinoNative.countFromIndex(table, q.where());
                 if (indexed != null) {
                     return indexed;
+                }
+                // The table's statistics rule every row out, as the statement's scan would before
+                // reading a file: no statement is planned. A search over many daily indices asks this
+                // of each, and most hold no row of a narrow query.
+                if (!InfinoNative.mayMatch(table, q.where())) {
+                    return 0;
                 }
             }
             return firstCount(
