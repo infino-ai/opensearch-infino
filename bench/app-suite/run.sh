@@ -131,11 +131,12 @@ if [ "$mode" != proxy ]; then
 fi
 log "new indices are in proxy mode"
 
-# Container memory every 5 s until the suite ends.
+# Container memory every 5 s until the suite ends. It closes the lock's fd 9,
+# so its last sleep cannot hold the lock after this run exits.
 ( while true; do
     printf '%s,%s\n' "$(date -u +%s)" "$(docker stats --no-stream --format '{{.MemUsage}}' "$NODE_CONTAINER" | cut -d/ -f1 | tr -d ' ')"
     sleep 5
-  done ) > "$RESULTS/mem.csv" 2>/dev/null &
+  done ) > "$RESULTS/mem.csv" 2>/dev/null 9>&- &
 sampler=$!
 
 # --- The application ---------------------------------------------------------
@@ -183,7 +184,9 @@ if ! docker image inspect "$built_image" >/dev/null 2>&1; then
 else
   log "reusing application build $built_image"
 fi
-app_run=(docker run --rm --name "$TEST_CONTAINER" --network host -w /app -v "$RESULTS/tmp:/tmp"
+# --init so the SIGTERM from timeout stops the test command; a shell running
+# as the container's PID 1 would ignore it.
+app_run=(docker run --rm --init --name "$TEST_CONTAINER" --network host -w /app -v "$RESULTS/tmp:/tmp"
   -e APP_BUILD_OPTS="$APP_BUILD_OPTS" -e OPENSEARCH_PORT="$OPENSEARCH_PORT" "$built_image")
 
 # --- The suite ---------------------------------------------------------------
