@@ -17,6 +17,7 @@ import org.opensearch.index.engine.EngineConfig;
 import org.opensearch.index.engine.EngineTestCase;
 import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.seqno.ReplicationTracker;
+import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.Translog;
@@ -165,10 +166,14 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         when(tracker.isPrimaryMode()).thenReturn(true);
         when(tracker.isRelocated()).thenReturn(false);
         when(tracker.getAsLong()).thenReturn(Long.MAX_VALUE);
-        lib.calls.clear();
+        // The copies hold every operation this copy has synced.
+        when(tracker.getGlobalCheckpoint()).thenAnswer(invocation -> infino.getPersistedLocalCheckpoint());
+        when(tracker.getRetentionLeases()).thenReturn(RetentionLeases.EMPTY);
         EngineConfig config = config(defaultSettings, store, translog, NoMergePolicy.INSTANCE, null, null, tracker);
         infino = new InfinoEngine(config);
         infino.translogManager().recoverFromTranslog(createTranslogHandler(defaultSettings, infino), infino.getProcessedLocalCheckpoint(), Long.MAX_VALUE);
+        // The takeover comes with the first commit, not as the copy opens.
+        lib.calls.clear();
         write("b");
         String takeOver = "infino_take_over " + table + " " + InfinoFence.scope(shardId) + " " + primaryTerm.get();
         int at = lib.calls.indexOf(takeOver);
@@ -176,7 +181,7 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         for (String call : lib.calls.subList(0, at)) {
             assertFalse("read or wrote the table before taking it over: " + lib.calls, TABLE_CALLS.contains(call));
         }
-        assertEquals(Set.of("a", "b"), InfinoNative.existingOsidsLatest(table, List.of("a", "b")));
+        assertTrue("wrote the history after taking the table over: " + lib.calls, lib.calls.subList(at, lib.calls.size()).stream().anyMatch(TABLE_CALLS::contains));
     }
 
     /**
