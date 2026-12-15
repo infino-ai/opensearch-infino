@@ -306,6 +306,12 @@ public class InfinoAggregationProcessor {
     /** What a global bucket reads: the index's rows the request may see, without its query. */
     private String globalWhere = InfinoQueryTranslator.ALL;
     /**
+     * The relation a global bucket reads: the index's plain table, without the
+     * query's text-match relation, wrapped for a metric over a multi-valued
+     * field as the other aggregations' relation is. Set by {@link #evaluate}.
+     */
+    private String globalFrom = InfinoQueryTranslator.ALL;
+    /**
      * Groups of a top terms level read ahead to count the request, by the
      * statement the level would run for them; a null value marks a level
      * with more groups than are picked here (see {@link #totalFromTopTerms}).
@@ -868,6 +874,8 @@ public class InfinoAggregationProcessor {
         List<Source> figured = new ArrayList<>();
         multiMetricSources(specs, figured);
         String relation = figured.isEmpty() ? from : perDocument(from, figured);
+        String globalBase = table != null ? InfinoQueryTranslator.quoteIdent(table) : from;
+        this.globalFrom = figured.isEmpty() ? globalBase : perDocument(globalBase, figured);
         Map<String, InternalAggregation> byName = new HashMap<>();
         List<Metric> rootMetrics = new ArrayList<>();
         for (Spec spec : specs) {
@@ -5048,6 +5056,10 @@ public class InfinoAggregationProcessor {
         if (countsOnly(e)) {
             return buildExplicitCounts(e, explicitCounts(e, from, where, false));
         }
+        // A global bucket ignores the query, so it reads the plain table: for a
+        // text query {@code from} is the token_match relation, which holds only
+        // the rows the query matched.
+        String baseFrom = e.kind == ExplicitKind.GLOBAL ? globalFrom : from;
         String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
         List<Map<String, Object>> rows = new ArrayList<>();
         List<List<InternalAggregation>> topHits = new ArrayList<>();
@@ -5055,14 +5067,22 @@ public class InfinoAggregationProcessor {
         for (ExplicitBucket b : e.buckets) {
             String w = "(" + base + ") AND (" + b.predicate() + ")";
             String select = "COUNT(*) AS doc_count" + (e.metrics.isEmpty() ? "" : ", " + metricColumns(e.metrics));
-            Map<String, Object> row = oneRow("SELECT " + select + " FROM " + from + " WHERE " + w);
-            readHistograms(e.metrics, List.of(row), List.of(), from, w, List.of());
+            Map<String, Object> row = oneRow("SELECT " + select + " FROM " + baseFrom + " WHERE " + w);
+            readHistograms(e.metrics, List.of(row), List.of(), baseFrom, w, List.of());
             long docCount = asLong(row.get("doc_count"));
             rows.add(row);
-            topHits.add(bucketHits(e, from, w, docCount));
-            nested.add(evalChildren(e.child, from, w, docCount));
+            topHits.add(bucketHits(e, baseFrom, w, docCount));
+            nested.add(evalChildren(e.child, baseFrom, w, docCount));
         }
         return e.build(rows, topHits, nested);
+    }
+
+    /**
+     * The relation a global bucket's counts read: the index's plain table,
+     * without the query's text-match relation (counts need no document wrap).
+     */
+    private String globalTable(String from) {
+        return table != null ? InfinoQueryTranslator.quoteIdent(table) : from;
     }
 
     /**
@@ -5082,10 +5102,16 @@ public class InfinoAggregationProcessor {
      * {@code COUNT(*) FILTER (WHERE ...)} per bucket, which reads the relation once.
      */
     private Map<String, Object> explicitCounts(Explicit e, String from, String where, boolean withTotal) {
-        if (table != null && from.equals(InfinoQueryTranslator.quoteIdent(table))) {
+        // A global bucket ignores the query, so it reads the plain table: for a
+        // text query {@code from} is the token_match relation, which holds only
+        // the rows the query matched. The request's total is still the query's
+        // matches, so it is counted on the query's own relation.
+        String baseFrom = e.kind == ExplicitKind.GLOBAL ? globalTable(from) : from;
+        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
+        boolean separateTotal = withTotal && !baseFrom.equals(from);
+        if (table != null && baseFrom.equals(InfinoQueryTranslator.quoteIdent(table))) {
             List<String> predicates = new ArrayList<>();
-            String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
-            if (withTotal) {
+            if (withTotal && !separateTotal) {
                 predicates.add(where);
             }
             for (ExplicitBucket b : e.buckets) {
@@ -5095,7 +5121,7 @@ public class InfinoAggregationProcessor {
             Map<String, Object> row = new HashMap<>();
             int next = 0;
             if (withTotal) {
-                row.put(TOTAL_ALIAS, counted[next++]);
+                row.put(TOTAL_ALIAS, separateTotal ? countOf(from, where) : counted[next++]);
             }
             for (int i = 0; i < e.buckets.size(); i++) {
                 row.put(bucketCount(i), counted[next++]);
@@ -5103,14 +5129,24 @@ public class InfinoAggregationProcessor {
             return row;
         }
         List<String> counts = new ArrayList<>();
-        if (withTotal) {
+        if (withTotal && !separateTotal) {
             counts.add(e.kind == ExplicitKind.GLOBAL ? "COUNT(*) FILTER (WHERE " + where + ") AS " + TOTAL_ALIAS : "COUNT(*) AS " + TOTAL_ALIAS);
         }
         for (int i = 0; i < e.buckets.size(); i++) {
             counts.add("COUNT(*) FILTER (WHERE " + e.buckets.get(i).predicate() + ") AS " + bucketCount(i));
         }
-        String base = e.kind == ExplicitKind.GLOBAL ? globalWhere : where;
-        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + base);
+        Map<String, Object> row = counts.isEmpty()
+            ? new HashMap<>()
+            : new HashMap<>(oneRow("SELECT " + String.join(", ", counts) + " FROM " + baseFrom + " WHERE " + base));
+        if (separateTotal) {
+            row.put(TOTAL_ALIAS, countOf(from, where));
+        }
+        return row;
+    }
+
+    /** The number of rows {@code from WHERE where} holds. */
+    private static long countOf(String from, String where) {
+        return asLong(oneRow("SELECT COUNT(*) AS " + TOTAL_ALIAS + " FROM " + from + " WHERE " + where).get(TOTAL_ALIAS));
     }
 
     /** The response of {@link #countsOnly} buckets from their {@link #explicitCounts} row. */
