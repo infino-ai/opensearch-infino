@@ -1411,6 +1411,7 @@ public final class InfinoNative {
                 }
                 if (InfinoPatternAnalyzer.text(field.get(TYPE))) {
                     textFields.put(path, (Map<String, Object>) field);
+                }
                 if (field.get(ANALYZER) instanceof String analyzer) {
                     analyzers.put(path, analyzer);
                 }
