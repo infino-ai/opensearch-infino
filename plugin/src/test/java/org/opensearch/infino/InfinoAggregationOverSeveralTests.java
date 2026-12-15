@@ -643,6 +643,32 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * A global bucket and a terms level at {@code min_doc_count} 0 read rows
+     * the query does not keep, which the union of several indices does not
+     * hold: beside a cardinality over several indices each is refused rather
+     * than answered from the query's rows only.
+     */
+    public void testAggregationsOfRowsTheQueryDropsAreRefusedOverSeveral() {
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> over(AggregationBuilders.global("g").subAggregation(AggregationBuilders.cardinality("c").field("user")), WITH, WITHOUT)
+        );
+        assertEquals(
+            "[infino] aggregation [g] of type [global] with a cardinality or percentiles under it, over several indices, is not served",
+            e.getMessage()
+        );
+        AggregationBuilder zeroCounts = AggregationBuilders.terms("t")
+            .field("user")
+            .minDocCount(0)
+            .subAggregation(AggregationBuilders.cardinality("c").field("latency"));
+        e = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> over(zeroCounts, WITH, WITHOUT));
+        assertEquals(
+            "[infino] an aggregation that reads rows the query does not keep, with an exact aggregation over several indices, is not served",
+            e.getMessage()
+        );
+    }
+
     /** The message an aggregation on {@code field} over indices that do not map it to one field is refused with. */
     private static String notOneField(String agg, String field) {
         return "[infino] aggregation [" + agg + "] on [" + field + "] over several indices that do not map it to the same field is not served";
