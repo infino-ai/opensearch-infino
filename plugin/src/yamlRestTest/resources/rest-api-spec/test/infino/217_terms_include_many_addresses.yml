@@ -1,7 +1,7 @@
 # A terms include or exclude that lists more than a hundred ip addresses,
 # as an application sends to count every pair among its top addresses,
 # answered with stock's buckets on a stock index, in proxy mode and in
-# default mode. Stock sets no limit on the list; any spelling of an address
+# shard mode. Stock sets no limit on the list; any spelling of an address
 # keeps it.
 
 ---
@@ -22,13 +22,13 @@ setup:
       indices.create:
         index: ipmany_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
   - do:
       indices.create:
         index: ipmany_def2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
   - do:
       indices.create:
@@ -285,7 +285,7 @@ teardown:
       indices.create:
         index: ipmiss_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ip: { type: ip }, g: { type: keyword } } }
   - do:
       bulk:

@@ -63,7 +63,7 @@ import java.util.function.BiConsumer;
  * Until an index is back, no client may create it, or one of its aliases,
  * over its table ({@link InfinoRestoreGateActionFilter}).
  *
- * <p>A default-mode index comes back marked {@link InfinoPlugin#INFINO_REBUILT}:
+ * <p>A shard-mode index comes back marked {@link InfinoPlugin#INFINO_REBUILT}:
  * its Lucene skeleton lived on the old node, and the new one starts empty
  * over a table that already holds rows.
  *
@@ -1269,7 +1269,15 @@ final class InfinoRegistry {
         if (settings instanceof Map<?, ?> s) {
             request.settings(knownSettings(Settings.builder().loadFromMap((Map<String, ?>) s).build(), known, leftOut));
         }
-        if (InfinoPlugin.inDefaultMode(request.settings())) {
+        if (request.settings().getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)
+            && !request.settings().hasValue(InfinoPlugin.INFINO_MODE.getKey())) {
+            // Only a loader outside the plugin writes a row without a mode (the plugin stamps one on
+            // every index it backs), and it writes one table per index, proxy mode's layout. Named here,
+            // the mode is the one the index is created in, and the check below reads it, whatever
+            // mode the node gives new indices.
+            request.settings(Settings.builder().put(request.settings()).put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY));
+        }
+        if (InfinoPlugin.inShardMode(request.settings())) {
             // Its new Lucene skeleton starts empty over a table that holds rows.
             request.settings(Settings.builder().put(request.settings()).put(InfinoPlugin.INFINO_REBUILT.getKey(), true));
         }

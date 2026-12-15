@@ -2,7 +2,7 @@
 # mapping alone: nothing the node kept for the first index (its mapping, the
 # rules its fields were written by, its writes' state) carries over to the
 # second, whose fields change type. Each step runs on a plain Lucene twin, a
-# default-mode index and a proxy-mode index, and all must answer the same.
+# shard-mode index and a proxy-mode index, and all must answer the same.
 ---
 teardown:
   - do:
@@ -77,12 +77,12 @@ teardown:
       catch: missing
 
 ---
-"Deleted and created again with fields of other types, a default-mode index answers from the new mapping":
+"Deleted and created again with fields of other types, a shard-mode index answers from the new mapping":
   - do:
       indices.create:
         index: drd
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               tag: { type: keyword }
@@ -101,7 +101,7 @@ teardown:
       indices.create:
         index: drd
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               tag: { type: long }

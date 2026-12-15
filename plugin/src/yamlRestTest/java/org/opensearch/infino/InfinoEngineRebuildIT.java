@@ -21,7 +21,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * A default-mode index as the registry recreates it on a fresh cluster:
+ * A shard-mode index as the registry recreates it on a fresh cluster:
  * created over a table that already holds rows, and marked rebuilt. Its
  * new Lucene skeleton gets a document for each row, so its searches find
  * the rows written before; a rewrite of an existing id replaces its row, and
@@ -709,7 +709,7 @@ public class InfinoEngineRebuildIT extends InfinoRestTestCase {
         call(
             "PUT",
             "/" + index,
-            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"default\",\"index.infino.table\":\""
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"index.infino.table\":\""
                 + table
                 + "\",\"index.infino.rebuilt\":"
                 + rebuilt

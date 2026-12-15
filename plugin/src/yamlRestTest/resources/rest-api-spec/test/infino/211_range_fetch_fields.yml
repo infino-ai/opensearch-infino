@@ -4,7 +4,7 @@
 # format or the one the fields entry names, an ip_range written as a CIDR
 # block as that block. The bounds never show as fields of their own. Before,
 # any fields entry reaching a range field was refused, "*" among them. Each
-# request runs on a Lucene twin, a proxy-mode index and a default-mode index.
+# request runs on a Lucene twin, a proxy-mode index and a shard-mode index.
 setup:
   - do:
       indices.create:
@@ -44,7 +44,7 @@ setup:
       indices.create:
         index: rff_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               lr: { type: long_range }

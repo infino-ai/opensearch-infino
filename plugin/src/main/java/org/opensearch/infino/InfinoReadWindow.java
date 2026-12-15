@@ -18,7 +18,7 @@ import java.util.function.ToLongFunction;
  * ({@link InfinoPlugin#PLATFORM_READ_WINDOW}): for up to the window after a
  * commit, a read may be answered from a snapshot taken before it. A read of
  * a document the table holds must therefore not reach the table inside the
- * window of a commit that wrote that document. Default mode keeps what its
+ * window of a commit that wrote that document. Shard mode keeps what its
  * commits wrote in memory for the window, up to a bound past which a commit
  * waits the window out instead, and reads it from there
  * ({@link InfinoEngine}); proxy mode records which ids each of this node's

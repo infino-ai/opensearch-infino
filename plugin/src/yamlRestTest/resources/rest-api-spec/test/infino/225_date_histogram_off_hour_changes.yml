@@ -3,7 +3,7 @@
 # Pacific/Chatham, whose clocks move a whole hour at 02:45 local, with
 # extended_bounds that give the request a time span, as Dashboards sends.
 # On a stock index, in
-# proxy mode and in default mode: the same buckets as stock's.
+# proxy mode and in shard mode: the same buckets as stock's.
 
 ---
 setup:
@@ -23,7 +23,7 @@ setup:
       indices.create:
         index: offhr_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { ts: { type: date }, n: { type: long } } }
   - do:
       bulk:
