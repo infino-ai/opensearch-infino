@@ -525,6 +525,39 @@ teardown:
             t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
   - match: { aggregations: $terms_stock }
 
+  # A text query matches no row of an index: min_doc_count 0 still lists the
+  # terms its shard's dictionary holds, at zero.
+  - do:
+      search:
+        index: eia_a_luc
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - set: { aggregations: text_terms_stock }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: x, doc_count: 0 } }
+  - match: { aggregations.t.buckets.1: { key: y, doc_count: 0 } }
+  - do:
+      search:
+        index: eia_a_prx
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - match: { aggregations: $text_terms_stock }
+  - do:
+      search:
+        index: eia_a_def
+        body:
+          size: 0
+          query: { match: { msg: absentword } }
+          aggs:
+            t: { terms: { field: tag, min_doc_count: 0, size: 10, order: { _key: asc } } }
+  - match: { aggregations: $text_terms_stock }
+
 ---
 "Hits and aggregations over three indices, two holding no kept row, answer as stock":
   # The first and last index named hold no row the query keeps. The response

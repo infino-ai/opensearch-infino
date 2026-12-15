@@ -1635,6 +1635,9 @@ public class InfinoAggregationProcessor {
             List<BucketSpec> children = new ArrayList<>();
             int i = 0;
             for (AggregationBuilder sub : b.getSubAggregations()) {
+                if (sub instanceof GlobalAggregationBuilder) {
+                    throw new Unsupported("Aggregation [" + b.getName() + "] cannot have a global sub-aggregation [" + sub.getName() + "]");
+                }
                 Spec s = of(sub, cols, table, tables, predicates, access, i++, shardOfMany, now);
                 if (s instanceof Metric m) {
                     metrics.add(m);
@@ -5881,7 +5884,7 @@ public class InfinoAggregationProcessor {
                 // No row of this index matches the query. A terms level at
                 // min_doc_count 0 still lists the index's terms, each with a
                 // zero count, as a stock shard's term dictionary does.
-                rows = zeroCountTerms(level, from);
+                rows = zeroCountTerms(level, globalFrom);
             } else {
                 rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
             }
@@ -5940,13 +5943,15 @@ public class InfinoAggregationProcessor {
      * The buckets of a top-level terms level with {@code min_doc_count} 0
      * over an index none of whose rows the query keeps: every term the request
      * may see, each with a zero count. Stock reads them from the shard's term
-     * dictionary; the grouped statement over the query cannot see them.
+     * dictionary; the grouped statement over the query cannot see them. The
+     * relation is the index's plain table, not the query's: for a text query
+     * the query's relation holds only the rows it matched.
      */
-    private List<Map<String, Object>> zeroCountTerms(Grouped level, String from) {
+    private List<Map<String, Object>> zeroCountTerms(Grouped level, String relation) {
         if (level.source.unmappedField()) {
             return List.of();
         }
-        String inner = levelInner(List.of(level), 0, from, globalWhere, "", true);
+        String inner = levelInner(List.of(level), 0, relation, globalWhere, "", true);
         List<Map<String, Object>> groups = new ArrayList<>();
         for (Map<String, Object> row : InfinoNative.sqlRows("SELECT k0 FROM (" + inner + ") terms GROUP BY k0")) {
             Map<String, Object> zero = new HashMap<>();

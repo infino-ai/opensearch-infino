@@ -9,6 +9,7 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.List;
+import java.util.Map;
 
 /** Which aggregations an index holding no row the query keeps adds nothing to, so it is not read for them. */
 public class InfinoEmptyIndexAggregationTests extends OpenSearchTestCase {
@@ -28,6 +29,24 @@ public class InfinoEmptyIndexAggregationTests extends OpenSearchTestCase {
                 )
             )
         );
+    }
+
+    public void testAGlobalUnderAnotherAggregationIsRefused() {
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> InfinoAggregationProcessor.Spec.of(
+                AggregationBuilders.terms("t").field("f").subAggregation(AggregationBuilders.global("g")),
+                Map.of(),
+                "t",
+                List.of("t"),
+                q -> null,
+                null,
+                0,
+                false,
+                0L
+            )
+        );
+        assertEquals("[infino] Aggregation [t] cannot have a global sub-aggregation [g]", e.getMessage());
     }
 
     public void testAggregationsThatReadMoreThanTheRowsKeptAreRead() {
