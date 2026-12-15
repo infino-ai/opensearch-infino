@@ -1429,10 +1429,19 @@ public final class InfinoSearch {
             && size > 0
             && !(bareRanked(plan) && !numbered)
             && countsFirst(source, count, scoredPage(plan) || several);
+        // A page the hit statement would read, over a table whose statistics
+        // rule out every row the query keeps (InfinoNative#mayMatch): it has
+        // no hit and a total of 0, and neither is planned. A search over many
+        // daily indices reads such a page from most of them.
+        boolean ruledOut = plan.vector() == null
+            && size > 0
+            && !(bareRanked(plan) && !numbered)
+            && q.principal() == null
+            && !InfinoNative.mayMatch(plan.table(), q.where());
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
         // the total is counted on another thread while the page is read.
-        CompletableFuture<Long> beside = countsBeside(plan, exact, count, size, firstCount)
+        CompletableFuture<Long> beside = !ruledOut && countsBeside(plan, exact, count, size, firstCount)
             ? InfinoServices.beside(() -> total(plan, cap))
             : null;
         // The exact total, when it is read before the page.
@@ -1477,6 +1486,9 @@ public final class InfinoSearch {
                 // returns no sequence numbers or versions, so a request for them takes the hit statement.
                 TextClause text = q.ranked();
                 rows = InfinoNative.bm25Hits(plan.table(), text.column(), text.query(), text.mode(), fetch);
+            } else if (ruledOut) {
+                rows = List.of();
+                counted = 0L;
             } else {
                 CountedRows read = countedRows(
                     firstCount,
