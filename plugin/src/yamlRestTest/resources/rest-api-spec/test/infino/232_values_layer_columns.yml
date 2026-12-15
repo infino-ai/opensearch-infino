@@ -207,7 +207,7 @@ teardown:
   - match: { aggregations.h.buckets.2.mx.value: 4.0 }
   - match: { aggregations.h.buckets.3.key: 1451865600000.0 }
   - match: { aggregations.h.buckets.3.doc_count: 0 }
-  - match: { aggregations.h.buckets.3.mx.value: None }
+  - match: { aggregations.h.buckets.3.mx.value: null }
   - match: { aggregations.h.buckets.4.key: 1451952000000.0 }
   - match: { aggregations.h.buckets.4.doc_count: 1 }
   - match: { aggregations.h.buckets.4.mx.value: 2.0 }
@@ -225,7 +225,7 @@ teardown:
   - match: { aggregations.h.buckets.2.mx.value: 4.0 }
   - match: { aggregations.h.buckets.3.key: 1451865600000.0 }
   - match: { aggregations.h.buckets.3.doc_count: 0 }
-  - match: { aggregations.h.buckets.3.mx.value: None }
+  - match: { aggregations.h.buckets.3.mx.value: null }
   - match: { aggregations.h.buckets.4.key: 1451952000000.0 }
   - match: { aggregations.h.buckets.4.doc_count: 1 }
   - match: { aggregations.h.buckets.4.mx.value: 2.0 }
@@ -243,7 +243,7 @@ teardown:
   - match: { aggregations.h.buckets.2.mx.value: 4.0 }
   - match: { aggregations.h.buckets.3.key: 1451865600000.0 }
   - match: { aggregations.h.buckets.3.doc_count: 0 }
-  - match: { aggregations.h.buckets.3.mx.value: None }
+  - match: { aggregations.h.buckets.3.mx.value: null }
   - match: { aggregations.h.buckets.4.key: 1451952000000.0 }
   - match: { aggregations.h.buckets.4.doc_count: 1 }
   - match: { aggregations.h.buckets.4.mx.value: 2.0 }
