@@ -1,0 +1,256 @@
+# A terms script returning a list, with sums under it, over several
+# indices, as an application's address and address-and-port graphs read it:
+# the same buckets and sums on a Lucene twin, in proxy mode and in shard
+# mode. The values layer now reads only the document's id and the columns
+# the script and the query name, not every column of a wide table. Index b
+# does not map only_a (its sum is 0 there), a document with no src or no
+# port gives no value, and one whose list holds the same value twice counts
+# once in its bucket.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: slc_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_a: { type: long }, x1: { type: keyword }, x2: { type: keyword }, x3: { type: keyword }, x4: { type: keyword }, x5: { type: keyword }, x6: { type: keyword }, x7: { type: keyword }, x8: { type: keyword }, x9: { type: keyword }, x10: { type: keyword }, x11: { type: keyword }, x12: { type: keyword }, x13: { type: keyword }, x14: { type: keyword }, x15: { type: keyword }, x16: { type: keyword }, x17: { type: keyword }, x18: { type: keyword }, x19: { type: keyword }, x20: { type: keyword }, x21: { type: keyword }, x22: { type: keyword }, x23: { type: keyword }, x24: { type: keyword }, x25: { type: keyword }, x26: { type: keyword }, x27: { type: keyword }, x28: { type: keyword }, x29: { type: keyword }, x30: { type: keyword } } }
+  - do:
+      indices.create:
+        index: slc_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_b: { type: keyword } } }
+  - do:
+      indices.create:
+        index: slc_a_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_a: { type: long }, x1: { type: keyword }, x2: { type: keyword }, x3: { type: keyword }, x4: { type: keyword }, x5: { type: keyword }, x6: { type: keyword }, x7: { type: keyword }, x8: { type: keyword }, x9: { type: keyword }, x10: { type: keyword }, x11: { type: keyword }, x12: { type: keyword }, x13: { type: keyword }, x14: { type: keyword }, x15: { type: keyword }, x16: { type: keyword }, x17: { type: keyword }, x18: { type: keyword }, x19: { type: keyword }, x20: { type: keyword }, x21: { type: keyword }, x22: { type: keyword }, x23: { type: keyword }, x24: { type: keyword }, x25: { type: keyword }, x26: { type: keyword }, x27: { type: keyword }, x28: { type: keyword }, x29: { type: keyword }, x30: { type: keyword } } }
+  - do:
+      indices.create:
+        index: slc_b_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_b: { type: keyword } } }
+  - do:
+      indices.create:
+        index: slc_a_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_a: { type: long }, x1: { type: keyword }, x2: { type: keyword }, x3: { type: keyword }, x4: { type: keyword }, x5: { type: keyword }, x6: { type: keyword }, x7: { type: keyword }, x8: { type: keyword }, x9: { type: keyword }, x10: { type: keyword }, x11: { type: keyword }, x12: { type: keyword }, x13: { type: keyword }, x14: { type: keyword }, x15: { type: keyword }, x16: { type: keyword }, x17: { type: keyword }, x18: { type: keyword }, x19: { type: keyword }, x20: { type: keyword }, x21: { type: keyword }, x22: { type: keyword }, x23: { type: keyword }, x24: { type: keyword }, x25: { type: keyword }, x26: { type: keyword }, x27: { type: keyword }, x28: { type: keyword }, x29: { type: keyword }, x30: { type: keyword } } }
+  - do:
+      indices.create:
+        index: slc_b_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { src: { type: ip }, dst: { type: ip }, port: { type: long }, bytes: { type: long }, only_b: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: slc_a_luc, _id: "1" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", port: 80, bytes: 100, only_a: 5, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_luc, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.3", port: 443, bytes: 200, only_a: 7, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_luc, _id: "3" }
+          - { bytes: 50, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_luc, _id: "4" }
+          - { src: "10.0.0.2", dst: "10.0.0.2", port: 80, bytes: 10, only_a: 1, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_b_luc, _id: "1" }
+          - { src: "10.0.0.3", dst: "10.0.0.1", port: 80, bytes: 1000, only_b: y }
+          - index: { _index: slc_b_luc, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", bytes: 300, only_b: y }
+          - index: { _index: slc_a_px, _id: "1" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", port: 80, bytes: 100, only_a: 5, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_px, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.3", port: 443, bytes: 200, only_a: 7, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_px, _id: "3" }
+          - { bytes: 50, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_px, _id: "4" }
+          - { src: "10.0.0.2", dst: "10.0.0.2", port: 80, bytes: 10, only_a: 1, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_b_px, _id: "1" }
+          - { src: "10.0.0.3", dst: "10.0.0.1", port: 80, bytes: 1000, only_b: y }
+          - index: { _index: slc_b_px, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", bytes: 300, only_b: y }
+          - index: { _index: slc_a_def, _id: "1" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", port: 80, bytes: 100, only_a: 5, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_def, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.3", port: 443, bytes: 200, only_a: 7, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_def, _id: "3" }
+          - { bytes: 50, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_a_def, _id: "4" }
+          - { src: "10.0.0.2", dst: "10.0.0.2", port: 80, bytes: 10, only_a: 1, x1: v, x2: v, x3: v, x4: v, x5: v, x6: v, x7: v, x8: v, x9: v, x10: v, x11: v, x12: v, x13: v, x14: v, x15: v, x16: v, x17: v, x18: v, x19: v, x20: v, x21: v, x22: v, x23: v, x24: v, x25: v, x26: v, x27: v, x28: v, x29: v, x30: v }
+          - index: { _index: slc_b_def, _id: "1" }
+          - { src: "10.0.0.3", dst: "10.0.0.1", port: 80, bytes: 1000, only_b: y }
+          - index: { _index: slc_b_def, _id: "2" }
+          - { src: "10.0.0.1", dst: "10.0.0.2", bytes: 300, only_b: y }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: slc_*
+        ignore_unavailable: true
+
+---
+"A script returning both addresses, with sums, over two indices in every mode":
+  - do:
+      search:
+        index: slc_a_luc,slc_b_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.b.value: 410.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_px,slc_b_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.b.value: 410.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_def,slc_b_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 3 }
+  - match: { aggregations.t.buckets.1.b.value: 410.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+
+---
+"A script joining address and port, with sums, over two indices in every mode":
+  - do:
+      search:
+        index: slc_a_luc,slc_b_luc
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['dst'].value + '_' + doc['port'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.b.value: 1000.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 0.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 110.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_443 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.b.value: 200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_px,slc_b_px
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['dst'].value + '_' + doc['port'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.b.value: 1000.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 0.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 110.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_443 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.b.value: 200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_def,slc_b_def
+        body: { size: 0, aggs: { t: { terms: { script: { source: "if (doc['port'].size() == 0) { return []; } return [doc['dst'].value + '_' + doc['port'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1_80 }
+  - match: { aggregations.t.buckets.0.doc_count: 1 }
+  - match: { aggregations.t.buckets.0.b.value: 1000.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 0.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2_80 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 110.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 6.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3_443 }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.b.value: 200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+
+---
+"A script returning both addresses under a query, over two indices in every mode":
+  - do:
+      search:
+        index: slc_a_luc,slc_b_luc
+        body: { size: 0, query: { range: { bytes: { gte: 100 } } }, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 400.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_px,slc_b_px
+        body: { size: 0, query: { range: { bytes: { gte: 100 } } }, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 400.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
+  - do:
+      search:
+        index: slc_a_def,slc_b_def
+        body: { size: 0, query: { range: { bytes: { gte: 100 } } }, aggs: { t: { terms: { script: { source: "if (doc['src'].size() == 0) { return []; } return [doc['src'].value, doc['dst'].value];" }, order: { _key: asc } }, aggs: { b: { sum: { field: bytes } }, oa: { sum: { field: only_a } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: 10.0.0.1 }
+  - match: { aggregations.t.buckets.0.doc_count: 4 }
+  - match: { aggregations.t.buckets.0.b.value: 1600.0 }
+  - match: { aggregations.t.buckets.0.oa.value: 12.0 }
+  - match: { aggregations.t.buckets.1.key: 10.0.0.2 }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.b.value: 400.0 }
+  - match: { aggregations.t.buckets.1.oa.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: 10.0.0.3 }
+  - match: { aggregations.t.buckets.2.doc_count: 2 }
+  - match: { aggregations.t.buckets.2.b.value: 1200.0 }
+  - match: { aggregations.t.buckets.2.oa.value: 7.0 }
