@@ -13640,7 +13640,7 @@ mod tests {
     fn several_values_go_to_the_field_s_list_column() {
         let h = open_logs();
         let mapping = r#"{"properties":{"n":{"type":"long"},"d":{"type":"date"},"ok":{"type":"boolean"},
-            "kw":{"type":"keyword"},"items":{"properties":{"price":{"type":"double"}}}}}"#;
+            "kw":{"type":"keyword"},"message":{"type":"text"},"items":{"properties":{"price":{"type":"double"}}}}}"#;
         let out = ensure(h, mapping);
         assert!(out.contains("\"created\":false"), "{out}");
         let out = index(
@@ -13677,11 +13677,12 @@ mod tests {
         assert_eq!(elem("n[]"), Some(json!("i64")), "{cols}");
         assert_eq!(elem("d[]"), Some(json!("ts")), "{cols}");
         assert_eq!(elem("kw[]"), Some(json!("str")), "{cols}");
+        assert_eq!(elem("message[]"), Some(json!("str")), "{cols}");
         assert_eq!(elem("ok[]"), Some(json!("bool")), "{cols}");
         assert_eq!(elem("items.price[]"), Some(json!("f64")), "{cols}");
-        // A keyword field's list takes its keyword index; a list of any
-        // other type takes none. `kw[]` is made on the direct append and
-        // `ok[]` on the prepared one.
+        // A keyword field's list takes its keyword index; every
+        // non-keyword field's list takes none. `kw[]` is made on the direct
+        // append and `ok[]` on the prepared one.
         let index_of = |name: &str| {
             let bridge = unsafe { &*h };
             let schema = bridge.conn.schema("logs").unwrap();
@@ -13704,7 +13705,7 @@ mod tests {
             "kw[]: {:?}",
             index_of("kw[]")
         );
-        for name in ["n[]", "d[]", "ok[]", "items.price[]"] {
+        for name in ["n[]", "d[]", "message[]", "ok[]", "items.price[]"] {
             assert!(index_of(name).is_none(), "{name}: {:?}", index_of(name));
         }
         // The answer's JSON carries no lists; their values are read as text.

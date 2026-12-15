@@ -910,8 +910,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         Map<String, Column> cols = columns();
         cols.put("level[]", Column.list("level[]", "str"));
         String listed = unsortedHits(QueryBuilders.termQuery("level", "error"), cols);
-        assertTrue(listed, listed.contains("osid IN (SELECT list_rows.list_id FROM "));
-        assertTrue(listed, listed.endsWith(byRowId));
+        // A keyword list's membership is an index filter in the scan itself,
+        // not a subquery joined by id, so it keeps the scan's order.
+        assertEquals(
+            "SELECT osid, source FROM \"os_logs_0\" WHERE (\"level\" = 'error' OR array_has(\"level[]\", 'error')) LIMIT 10",
+            listed
+        );
         String phrase = unsortedHits(QueryBuilders.matchPhraseQuery("message", "disk full"), columns());
         assertTrue(phrase, phrase.startsWith("SELECT osid, source FROM token_match("));
         assertTrue(phrase, phrase.endsWith(byRowId));
@@ -3578,23 +3582,22 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
-     * Where documents give the term's field several values, its match is a
-     * subquery by id, which the engine plans in a filter only: the bonus
-     * reads it through a join by id, in every branch, and the bands rank
-     * the window, their bounds being no filter the ranked search takes.
+     * A keyword list's membership is answered by the list's index in the
+     * scan itself, so a term on a field some documents give several values
+     * stays in the score as a direct bonus, with no join by id.
      */
-    public void testAShouldTermOnAListIsJoinedIntoTheScore() {
+    public void testAShouldTermOnAListStaysInTheScore() {
         Map<String, Column> cols = columns();
         cols.put("level[]", Column.list("level[]", "str"));
         BoolQueryBuilder b = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.termQuery("level", "error"));
         Translation t = InfinoQueryTranslator.translate(b, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
         InfinoQueryTranslator.Bonus bonus = t.scoring().bonuses().get(0);
-        assertEquals("CASE WHEN infino_match0.infino_hit IS NOT NULL THEN 1.0 ELSE 0.0 END", bonus.expr());
-        assertTrue(bonus.join(), bonus.join().startsWith(" LEFT JOIN (SELECT osid AS infino_hit FROM \"os_logs_0\" WHERE ((\"level[]\" IS NULL AND \"level\" = 'error') OR osid IN (SELECT "));
-        assertTrue(bonus.join(), bonus.join().endsWith(") AS infino_match0 ON osid = infino_match0.infino_hit"));
+        assertEquals("CASE WHEN (\"level\" = 'error' OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END", bonus.expr());
+        assertNull(bonus.join());
         String sql = hits(t, null, 10);
-        assertEquals(2, sql.split("FROM bm25_search\\('os_logs_0', 'message', 'disk', 10000, 'or'\\) LEFT JOIN \\(SELECT osid AS infino_hit ", -1).length - 1);
-        assertTrue(sql, sql.contains("FROM \"os_logs_0\" LEFT JOIN (SELECT osid AS infino_hit "));
+        assertTrue(sql, sql.contains("CASE WHEN (\"level\" = 'error' OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END"));
+        assertFalse(sql, sql.contains("infino_match0"));
+        assertFalse(sql, sql.contains("LEFT JOIN"));
         // A term on a field no document gives several values stays in the score itself.
         assertNull(translate(b).scoring().bonuses().get(0).join());
     }
@@ -5304,7 +5307,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         cols.put("level[]", Column.list("level[]", "str"));
         String where = InfinoQueryTranslator.translate(pairs(3, i -> "n" + i), cols, TABLE, NOW).where();
         assertFalse(where, where.contains("(\"level\", \"status\") IN"));
-        assertEquals(3, where.split("\"level\\[\\]\" IS NULL", -1).length - 1);
+        assertEquals(3, where.split(Pattern.quote("array_has(\"level[]\""), -1).length - 1);
     }
 
     public void testABoolPastTheClauseLimitIsRefusedAsStockRefusesIt() {

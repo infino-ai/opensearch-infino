@@ -112,10 +112,11 @@
   - match: { hits.hits.1._id: k4 }
   - do: { search: { index: kwa_px, body: { query: { term: { tags: red } } } } }
   - match: { hits.total.value: 2 }
-  - do: { search: { index: kwa_px, body: { size: 10, sort: [ { n: asc } ], query: { terms: { tags: [ "green" ] } } } } }
-  - match: { hits.total.value: 2 }
+  - do: { search: { index: kwa_px, body: { size: 10, sort: [ { n: asc } ], query: { terms: { tags: [ "red", "green" ] } } } } }
+  - match: { hits.total.value: 3 }
   - match: { hits.hits.0._id: k2 }
-  - match: { hits.hits.1._id: k4 }
+  - match: { hits.hits.1._id: k3 }
+  - match: { hits.hits.2._id: k4 }
   # The values joined are no term of the field.
   - do: { search: { index: kwa_px, body: { query: { term: { tags: "red green" } } } } }
   - match: { hits.total.value: 0 }
@@ -154,10 +155,11 @@
   - match: { hits.hits.1._id: k4 }
   - do: { search: { index: kwa_def, body: { query: { term: { tags: red } } } } }
   - match: { hits.total.value: 2 }
-  - do: { search: { index: kwa_def, body: { size: 10, sort: [ { n: asc } ], query: { terms: { tags: [ "green" ] } } } } }
-  - match: { hits.total.value: 2 }
+  - do: { search: { index: kwa_def, body: { size: 10, sort: [ { n: asc } ], query: { terms: { tags: [ "red", "green" ] } } } } }
+  - match: { hits.total.value: 3 }
   - match: { hits.hits.0._id: k2 }
-  - match: { hits.hits.1._id: k4 }
+  - match: { hits.hits.1._id: k3 }
+  - match: { hits.hits.2._id: k4 }
   # The values joined are no term of the field.
   - do: { search: { index: kwa_def, body: { query: { term: { tags: "red green" } } } } }
   - match: { hits.total.value: 0 }
