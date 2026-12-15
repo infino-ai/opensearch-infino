@@ -1,5 +1,5 @@
 ---
-"A text query over several fields counts its total as a Lucene twin does, in proxy and default mode":
+"A text query over several fields counts its total as a Lucene twin does, in proxy and shard mode":
   # A query_string or match clauses over several text fields beside a filter
   # count their total from the token index: a document holding a word in two
   # fields counts once, an all-words clause keeps its mode, and a total past

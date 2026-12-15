@@ -60,12 +60,17 @@ final class InfinoLuceneQuery {
     sealed interface Node permits Term, Wildcard, Regex, Range, All, None, Bool {}
 
     /**
-     * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none).
+     * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none):
+     * the number after a {@code ~} as written ({@code disk~1}), or {@link #QUERY_FUZZINESS} for a {@code ~} with no number,
+     * which asks for the query's own {@code fuzziness} read against the term, as stock's parser reads it.
      * {@code run} when the term is a run of bare words with no operator between them, joined by a space, which stock's
      * parser (not splitting on whitespace) reads as one text for each field: on a field that keeps a value whole,
      * such as {@code _index}, the run is one value with spaces in it, never one of its words.
      */
     record Term(String field, String text, boolean quoted, int slop, int fuzzy, boolean run) implements Node {
+        /** {@link #fuzzy} of a {@code ~} with no number: the query's own {@code fuzziness} (AUTO unless it sets one), read against the term. */
+        static final int QUERY_FUZZINESS = -1;
+
         Term(String field, String text, boolean quoted, int slop, int fuzzy) {
             this(field, text, quoted, slop, fuzzy, false);
         }
@@ -884,13 +889,17 @@ final class InfinoLuceneQuery {
             return digits.isEmpty() ? 0 : (int) Double.parseDouble(digits);
         }
 
+        /**
+         * The edits a word's {@code ~} asks for: none without one, the number's whole part with one ({@code ~1.5} is 1,
+         * {@code ~0.5} is 0, as stock reads a fraction), and {@link Term#QUERY_FUZZINESS} with no number.
+         */
         private static int fuzzy(String suffix) {
             int tilde = suffix == null ? -1 : suffix.indexOf('~');
             if (tilde < 0) {
                 return 0;
             }
             String digits = suffix.substring(tilde + 1).split("\\^")[0];
-            return digits.isEmpty() ? 2 : (int) Double.parseDouble(digits);
+            return digits.isEmpty() ? Term.QUERY_FUZZINESS : (int) Double.parseDouble(digits);
         }
     }
 }

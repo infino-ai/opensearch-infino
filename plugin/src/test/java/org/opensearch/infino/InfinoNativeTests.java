@@ -16,6 +16,7 @@ import com.sun.jna.Pointer;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -199,6 +200,70 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertTrue(m.aliases().isEmpty());
         assertTrue(m.keywordFields().isEmpty());
         assertTrue(m.dateFormats().isEmpty());
+    }
+
+    /**
+     * A table's columns carry the aliases its mapping declares, and the
+     * cached lookup keeps returning the {@link InfinoNative.ColumnView} that
+     * holds them, rather than a plain map whose aliases are found again for
+     * every field of every hit.
+     */
+    public void testColumnsKeepsTheAliasEntriesItDeclares() {
+        String table = "columns-view-aliases";
+        String mapping = "{\"properties\":{\"message\":{\"type\":\"text\"},\"msg\":{\"type\":\"alias\",\"path\":\"message\"}}}";
+        Map<String, Supplier<Object>> bridge = Map.of(
+            "infino_ensure_table",
+            () -> cString("{\"created\":true}"),
+            "infino_columns",
+            () -> cString("[{\"name\":\"message\",\"type\":\"str\",\"fts\":true}]")
+        );
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            InfinoNative.ensureTable(table, mapping);
+            Map<String, InfinoNative.Column> columns = InfinoNative.columns(table);
+            assertTrue(columns instanceof InfinoNative.ColumnView);
+            assertSame(columns, InfinoNative.columns(table));
+            List<Map.Entry<String, InfinoNative.Column>> aliases = InfinoNative.aliases(columns);
+            assertEquals(List.of(Map.entry("msg", columns.get("message"))), aliases);
+            assertSame(aliases, InfinoNative.aliases(columns));
+        });
+    }
+
+    /**
+     * A mapping change forgets a table's kept columns, aliases and all: the
+     * next lookup keeps a new {@link InfinoNative.ColumnView} whose aliases
+     * are the new mapping's, not the ones found before the change.
+     */
+    public void testAMappingChangeFindsTheNewAliases() {
+        String table = "columns-view-new-aliases";
+        String before = "{\"properties\":{\"message\":{\"type\":\"text\"},\"msg\":{\"type\":\"alias\",\"path\":\"message\"}}}";
+        String after = "{\"properties\":{\"message\":{\"type\":\"text\"},\"msg\":{\"type\":\"alias\",\"path\":\"message\"},"
+            + "\"body\":{\"type\":\"alias\",\"path\":\"message\"}}}";
+        Map<String, Supplier<Object>> bridge = Map.of(
+            "infino_ensure_table",
+            () -> cString("{\"created\":true}"),
+            "infino_columns",
+            () -> cString("[{\"name\":\"message\",\"type\":\"str\",\"fts\":true}]")
+        );
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            InfinoNative.ensureTable(table, before);
+            Map<String, InfinoNative.Column> first = InfinoNative.columns(table);
+            assertEquals(Set.of("msg"), aliasKeys(InfinoNative.aliases(first)));
+            InfinoNative.ensureTable(table, after);
+            assertNull("a mapping change left the old columns kept", InfinoNative.keptColumns(table));
+            Map<String, InfinoNative.Column> second = InfinoNative.columns(table);
+            assertNotSame(first, second);
+            assertTrue(second instanceof InfinoNative.ColumnView);
+            assertSame(second, InfinoNative.keptColumns(table));
+            assertEquals(Set.of("msg", "body"), aliasKeys(InfinoNative.aliases(second)));
+        });
+    }
+
+    private static Set<String> aliasKeys(List<Map.Entry<String, InfinoNative.Column>> aliases) {
+        Set<String> keys = new HashSet<>();
+        for (Map.Entry<String, InfinoNative.Column> e : aliases) {
+            keys.add(e.getKey());
+        }
+        return keys;
     }
 
     /**
@@ -470,7 +535,11 @@ public class InfinoNativeTests extends OpenSearchTestCase {
                 joinThread(lookup);
                 InfinoNative.onColumnsKept(() -> {});
             }
-            assertTrue(InfinoNative.columns(COLUMNS_TABLE).containsKey(ADDED));
+            Map<String, Column> after = InfinoNative.columns(COLUMNS_TABLE);
+            assertTrue(after.containsKey(ADDED));
+            // What is kept after the race is still the view that carries the table's aliases.
+            assertTrue(after instanceof InfinoNative.ColumnView);
+            assertSame(after, InfinoNative.keptColumns(COLUMNS_TABLE));
         });
     }
 

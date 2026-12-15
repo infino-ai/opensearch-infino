@@ -1,7 +1,7 @@
 # A text field analyzed by OpenSearch's default pattern analyzer (the
 # built-in `pattern` analyzer, `type: pattern` with its defaults, or a custom
 # analyzer with the `pattern` tokenizer and only `lowercase`), on a Lucene
-# index, in proxy mode and in default mode. The table indexes it with the
+# index, in proxy mode and in shard mode. The table indexes it with the
 # engine's `pattern` analyzer, so each query gets stock's hits: match,
 # match_phrase, term, terms, query_string, simple_query_string,
 # multi_match, prefix, wildcard, regexp and _count, over host names, URLs,
@@ -28,7 +28,7 @@ setup:
       indices.create:
         index: pa_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern }, wordSplit: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern }, wordSplit: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pat }, b: { type: text, analyzer: pattern }, w: { type: text, analyzer: wordSplit }, pk: { type: text, analyzer: pat, fields: { keyword: { type: keyword } } }, s: { type: text } } }
   - do:
       bulk:
@@ -1121,7 +1121,7 @@ teardown:
       indices.create:
         index: pa_rx_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
   - do:
       bulk:
@@ -1304,7 +1304,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, pattern: "," } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: pattern, pattern: "," } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*pattern:.,.*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -1312,7 +1312,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*lowercase:.false.*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -1320,7 +1320,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, stopwords: _english_ } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: pattern, stopwords: _english_ } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*stopwords:.\\[_english_\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -1328,7 +1328,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, flags: CASE_INSENSITIVE } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: pattern, flags: CASE_INSENSITIVE } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*flags:.CASE_INSENSITIVE.*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -1336,7 +1336,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase, asciifolding] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase, asciifolding] } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lowercase,.asciifolding\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -1344,14 +1344,14 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: {} } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: {} } }
           mappings: { properties: { f: { type: text, analyzer: pattern, search_analyzer: standard } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*searched.with.\\[standard\\].*/" }
   - do:
       indices.create:
         index: pa_put_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { comma: { type: pattern, pattern: "," } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { comma: { type: pattern, pattern: "," } } } }
   - do:
       catch: bad_request
       indices.put_mapping:
@@ -1393,7 +1393,7 @@ teardown:
       indices.create:
         index: pa_ds_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] } } } }
           mappings: { properties: { f: { type: text, analyzer: pattern } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].is.indexed.with.analyzer.\\[pattern\\].and.searched.with.\\[default_search\\].*/" }
   - do:
@@ -1401,7 +1401,7 @@ teardown:
       indices.create:
         index: pa_ds_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { default_search_quoted: { type: standard } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { default_search_quoted: { type: standard } } } }
           mappings: { properties: { f: { type: text, analyzer: pattern, search_analyzer: pattern } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*searched.with.\\[pattern\\].\\(quoted:.\\[default_search_quoted\\]\\).*/" }
   # A field that names its own search analyzer is searched with it over
@@ -1411,7 +1411,7 @@ teardown:
       indices.create:
         index: pa_ds_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] }, default_search_quoted: { type: pattern } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: standard, stopwords: [example] }, default_search_quoted: { type: pattern } } } }
           mappings: { properties: { g: { type: text, analyzer: pattern, search_analyzer: pattern } } }
   - do:
       index: { index: pa_ds_default, id: "0", refresh: true, body: { g: "example.com" } }
@@ -1455,7 +1455,7 @@ teardown:
       indices.create:
         index: pa_lc_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { filter: { lowercase: { type: uppercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { filter: { lowercase: { type: uppercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lowercase\\].*only.a.\\[lowercase\\].filter.with.no.\\[language\\].*/" }
   - do:
@@ -1463,7 +1463,7 @@ teardown:
       indices.create:
         index: pa_lc_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { filter: { lower: { type: lowercase, language: turkish } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lower] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { filter: { lower: { type: lowercase, language: turkish } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lower] } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*filter:.\\[lower\\].*/" }
   # A plain lowercase filter, declared under its own name or another, is the
@@ -1472,7 +1472,7 @@ teardown:
       indices.create:
         index: pa_lc_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { filter: { lowercase: { type: lowercase }, lower: { type: lowercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] }, b: { type: custom, tokenizer: pattern, filter: [lower] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { filter: { lowercase: { type: lowercase }, lower: { type: lowercase } }, analyzer: { a: { type: custom, tokenizer: pattern, filter: [lowercase] }, b: { type: custom, tokenizer: pattern, filter: [lower] } } } }
           mappings: { properties: { f: { type: text, analyzer: a }, g: { type: text, analyzer: b } } }
   - do:
       index: { index: pa_lc_default, id: "0", refresh: true, body: { f: "Example.com", g: "Example.com" } }
@@ -1590,7 +1590,7 @@ teardown:
       indices.create:
         index: pa_al_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern }, a: { type: alias, path: p } } }
   - do:
       bulk:
@@ -1731,7 +1731,7 @@ teardown:
       indices.create:
         index: pa_rs_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, source: { type: text, analyzer: pattern } } }
   - do:
       bulk:
@@ -1855,7 +1855,7 @@ teardown:
       indices.create:
         index: pa_sc_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
   - do:
       bulk:
@@ -2036,7 +2036,7 @@ teardown:
       indices.create:
         index: pa_two_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pat }, q: { type: text, analyzer: pat } } }
   - do:
       bulk:
@@ -2412,7 +2412,7 @@ teardown:
       indices.create:
         index: pa_u_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
   - do:
       bulk:
@@ -2553,7 +2553,7 @@ teardown:
       indices.create:
         index: pa_mf_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { upper: { type: pattern, lowercase: false } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { upper: { type: pattern, lowercase: false } } } }
           mappings: { dynamic_templates: [ { hosts: { match: "h_*", mapping: { type: text, fields: { pat: { type: text, analyzer: pattern } } } } } ], properties: { n: { type: integer }, title: { type: text, fields: { pat: { type: text, analyzer: pattern }, up: { type: text, analyzer: upper } } } } }
   - do:
       bulk:
@@ -2636,7 +2636,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { tokenizer: { t: { type: pattern, group: 1 } }, analyzer: { a: { type: custom, tokenizer: t, filter: [lowercase] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { tokenizer: { t: { type: pattern, group: 1 } }, analyzer: { a: { type: custom, tokenizer: t, filter: [lowercase] } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*tokenizer.\\[t\\].with.\\[group:.1\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -2644,7 +2644,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, char_filter: [html_strip], filter: [lowercase] } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: custom, tokenizer: pattern, char_filter: [html_strip], filter: [lowercase] } } } }
           mappings: { properties: { f: { type: text, analyzer: a } } }
   - match: { error.reason: "/^\\[infino\\].field.\\[f\\].*char_filter:.\\[html_strip\\].*only.OpenSearch.s.default.pattern.analyzer.*/" }
   - do:
@@ -2652,7 +2652,7 @@ teardown:
       indices.create:
         index: pa_bad_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, analysis: { analyzer: { a: { type: pattern, lowercase: false } } } }
           mappings: { dynamic_templates: [ { strings: { match_mapping_type: string, mapping: { type: text, analyzer: a } } } ] }
   - match: { error.reason: "/^\\[infino\\].dynamic.template.\\[strings\\].*lowercase:.false.*/" }
 
@@ -2695,7 +2695,7 @@ teardown:
       indices.create:
         index: pa-ctpl-x
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default }
+          settings: { index.infino.enabled: true, index.infino.mode: shard }
   - match: { error.reason: "/^\\[infino\\].field.\\[g\\].*pattern:.,.*/" }
   # A template that turns Infino on is judged when it is put.
   - do:
@@ -2892,7 +2892,7 @@ teardown:
       indices.create:
         index: pa_im_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, p: { type: text, analyzer: pattern } } }
   - do:
       index:

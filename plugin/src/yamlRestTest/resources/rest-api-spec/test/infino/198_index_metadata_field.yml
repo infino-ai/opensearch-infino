@@ -1,6 +1,6 @@
 # The _index metadata field holds the name of the index a document is in,
 # one value for every document of an index. Queries and aggregations on it
-# answer as on a Lucene twin, in default and proxy mode: a term, terms,
+# answer as on a Lucene twin, in shard and proxy mode: a term, terms,
 # prefix, wildcard, match_phrase or query_string matches every document of
 # the index or none; value_count counts every document (what the SQL
 # plugin's COUNT(*) sends); a terms aggregation keys one bucket per index; a
@@ -136,7 +136,7 @@
       catch: bad_request
       search: { index: ixf_luc, body: { query: { range: { _index: { gte: a } } } } }
 ---
-"_index in one index, default mode":
+"_index in one index, shard mode":
   - do:
       indices.create:
         index: ixf_def
@@ -513,7 +513,7 @@
       count: { index: ixfds-luc, body: { query: { bool: { must_not: [ { terms: { _index: [ ".ds-ixfds-luc-000001" ] } } ], filter: [ { term: { service: payments } } ] } } } }
   - match: { count: 2 }
 ---
-"_index across a data stream's backing indices, default mode":
+"_index across a data stream's backing indices, shard mode":
   - do:
       indices.put_index_template:
         name: ixfds-def-template
@@ -789,7 +789,7 @@
   - do:
       catch: /\[infino\] this query on \[_index\] is not served/
       search: { index: ixf_refused_prx, body: { query: { regexp: { _index: "ixf.*" } } } }
-  # In default mode the shard's own parse refuses it first, as stock's does.
+  # In shard mode the shard's own parse refuses it first, as stock's does.
   - do:
       catch: bad_request
       search: { index: ixf_refused_def, body: { query: { regexp: { _index: "ixf.*" } } } }
@@ -901,7 +901,7 @@
   - match: { hits.hits.0._id: "1" }
 
 ---
-"_index among a text query's fields, default mode":
+"_index among a text query's fields, shard mode":
   - do:
       indices.create:
         index: ixfl_def
@@ -1149,7 +1149,7 @@
   - match: { aggregations.t.buckets.1.doc_count: 1 }
 
 ---
-"_index over indices of two shards each, default mode":
+"_index over indices of two shards each, shard mode":
   - do:
       indices.create:
         index: ixs_a_def

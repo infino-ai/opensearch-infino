@@ -1,5 +1,5 @@
 # A cardinality or percentiles over several indices counts every index's
-# rows, read as one, and answers as on Lucene twins in default and proxy
+# rows, read as one, and answers as on Lucene twins in shard and proxy
 # mode. A field one index does not map is read from the indices that map
 # it, whichever index comes first: an index without it (here aov_a_*, or a
 # dot-named index like the ones plugins keep their settings in) adds no
@@ -112,7 +112,7 @@
   - match: { aggregations.p.values.0\.0: 10.0 }
   - match: { aggregations.p.values.100\.0: 90.0 }
 ---
-"Over several indices, a field some of them do not map, default mode":
+"Over several indices, a field some of them do not map, shard mode":
   - skip:
       features: allowed_warnings
   - do:
@@ -556,7 +556,7 @@
   - match: { aggregations.t.sum_other_doc_count: 2 }
 
 ---
-"Over several indices through a filtering alias, default mode":
+"Over several indices through a filtering alias, shard mode":
   - do:
       indices.create:
         index: aofa_x_def
@@ -720,7 +720,7 @@
   - match: { aggregations.t.buckets.3.key: 30.5 }
 
 ---
-"Over several indices, a field mapped as a long in one and a float in another, default mode":
+"Over several indices, a field mapped as a long in one and a float in another, shard mode":
   - do:
       indices.create:
         index: aonm_x_def
@@ -877,7 +877,7 @@
   - match: { aggregations.t.buckets.1.s.value: 30.0 }
 
 ---
-"Over several indices, a field of several values and a filter, default mode":
+"Over several indices, a field of several values and a filter, shard mode":
   - do:
       indices.create:
         index: aomv_x_def
@@ -1091,7 +1091,7 @@
       count: { index: "aosh_a_luc,aosh_b_luc", body: { query: { script: { script: "doc['_index'].value == 'aosh_a_luc'" } } } }
   - match: { count: 6 }
 ---
-"Over two indices of two shards each, default mode":
+"Over two indices of two shards each, shard mode":
   - do:
       indices.create:
         index: aosh_a_def
@@ -1402,7 +1402,7 @@
   - match: { aggregations.u.buckets.1.mx.value: 3.0 }
 
 ---
-"Over several indices, a long some documents give several values and a float with one, a default mode":
+"Over several indices, a long some documents give several values and a float with one, in shard mode":
   # The float index sorts first, so the list column is in the second table only; both orders are asked.
   - do:
       indices.create:
@@ -1496,7 +1496,7 @@
   - match: { aggregations.u.buckets.1.mx.value: 3.0 }
 
 ---
-"Over several indices, a long some documents give several values and a float with one, a proxy mode":
+"Over several indices, a long some documents give several values and a float with one, in proxy mode":
   # The float index sorts first, so the list column is in the second table only; both orders are asked.
   - do:
       indices.create:
