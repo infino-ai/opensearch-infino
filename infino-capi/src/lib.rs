@@ -7867,7 +7867,9 @@ fn delete_code(e: &InfinoError) -> c_int {
 /// for a delete the caller tries again later, [`DELETE_FENCED`] when another
 /// node has taken over the table's writes, whatever the engine failed the
 /// delete with ([`Gate::fenced_or`]), and [`DELETE_FAILED`] for any other
-/// failure.
+/// failure. A fenced delete may have tombstoned some of the rows before the
+/// table refused it: the caller answers 503, and the client's retry on the
+/// new writer deletes the rest.
 #[no_mangle]
 pub unsafe extern "C" fn infino_delete_osids(
     h: *mut Bridge,
