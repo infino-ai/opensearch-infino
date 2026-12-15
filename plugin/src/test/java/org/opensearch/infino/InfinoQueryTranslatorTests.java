@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.common.unit.Fuzziness;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
@@ -2968,9 +2969,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"host.name\" LIKE 'n%'", translate(QueryBuilders.queryStringQuery("host.name:n*")).where());
         assertEquals(translate(QueryBuilders.regexpQuery("message", "d.sk")).where(), translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
         assertEquals("regexp_like(\"level\", '^(?:err.*)$')", translate(QueryBuilders.queryStringQuery("level:/err.*/")).where());
-        // Boosts change nothing; fuzziness and proximity are refused with the clause named; so is a bad string.
+        // Boosts change nothing; fuzziness on a keyword field and proximity are refused with the clause named; so is a bad string.
         assertEquals("token_match('os_logs_0', 'message', '+disk +cache', 'or')", translate(QueryBuilders.queryStringQuery("disk^2 AND cache").defaultField("message")).from());
-        assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~1"))).getMessage().contains("fuzziness"));
+        assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("level:eror~1"))).getMessage().contains("fuzziness"));
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("\"disk full\"~2"))).getMessage().contains("proximity"));
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("(disk"))).getMessage().contains("parenthesis"));
     }
@@ -5169,26 +5170,262 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("1=0", typedWhere(QueryBuilders.termsQuery("ip", List.of("garbage"))));
     }
 
-    /** A match asking for fuzziness is refused, naming it; a fuzziness of 0 asks for none and is served. */
-    public void testFuzzyMatchIsRefused() {
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(org.opensearch.common.unit.Fuzziness.AUTO))
+    /** The engine's search of {@code query} on the log table's message column, under {@code mode}: the FROM of a text clause read through it. */
+    private static String messageSearch(String query, String mode) {
+        return "token_match('os_logs_0', 'message', '" + query + "', '" + mode + "')";
+    }
+
+    /** The subquery a text clause other than the principal reads the message column's token index through. */
+    private static String messageSubquery(String query, String mode) {
+        return "osid IN (SELECT osid FROM " + messageSearch(query, mode) + ")";
+    }
+
+    /**
+     * A match with fuzziness reads each word within the edits stock gives it,
+     * as the engine's fuzzy term {@code word~N}: AUTO is no edit for a word of
+     * one or two characters, one for three to five and two for a longer one;
+     * {@code AUTO:low,high} moves those bounds; a number is that many edits.
+     * A word within no edits is the word itself, and a fuzziness that asks no
+     * edits of any word reads the match as it is without one.
+     */
+    public void testFuzzyMatchReadsEachWordWithinItsEdits() {
+        Translation t = translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO));
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("dsk~1", "or"), t.from());
+        assertEquals("bm25_search('os_logs_0', 'message', 'dsk~1', 10, 'or')", t.rankedFrom(10));
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.matchQuery("message", "connexion").fuzziness(Fuzziness.AUTO)).from());
+        assertEquals(
+            messageSearch("ab dsk~1 connexion~2", "or"),
+            translate(QueryBuilders.matchQuery("message", "ab dsk connexion").fuzziness(Fuzziness.AUTO)).from()
         );
-        assertEquals("[infino] match on [message] asks for fuzziness [AUTO], which is not served", e.getMessage());
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("level", "eror").fuzziness(org.opensearch.common.unit.Fuzziness.ONE)))
+        assertEquals(
+            messageSearch("x abc~1 disks~2", "or"),
+            translate(QueryBuilders.matchQuery("message", "x abc disks").fuzziness(Fuzziness.build("AUTO:2,4"))).from()
         );
-        e = expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message").fuzziness(org.opensearch.common.unit.Fuzziness.ONE))
-        );
-        assertEquals("[infino] multi_match on [message] asks for fuzziness [1], which is not served", e.getMessage());
+        assertEquals(messageSearch("disk~1", "or"), translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ONE)).from());
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.matchQuery("message", "disks").fuzziness(Fuzziness.TWO)).from());
+        // AUTO asks no edit of a word of one or two characters, and 0 of any: the words as written.
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.AUTO)).from());
         assertEquals(
             translate(QueryBuilders.matchQuery("message", "disk")).where(),
-            translate(QueryBuilders.matchQuery("message", "disk").fuzziness(org.opensearch.common.unit.Fuzziness.ZERO)).where()
+            translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ZERO)).where()
         );
+        assertEquals(translate(QueryBuilders.matchQuery("message", "disk")).from(), translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ZERO)).from());
+        // A ~ in a match's text is no fuzzy term: disk~1 is the words disk and 1, as the analyzer reads it.
+        assertEquals(messageSearch("disk 1", "or"), translate(QueryBuilders.matchQuery("message", "disk~1")).from());
+        assertFalse(InfinoQueryTranslator.plainQuery("dsk~1"));
+        assertTrue(InfinoQueryTranslator.plainQuery("disk 1"));
+        // Beside another clause it is a subquery over the token index, not a text_match.
+        String where = translate(QueryBuilders.boolQuery().must(QueryBuilders.termQuery("level", "error")).mustNot(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO))).where();
+        assertTrue(where, where.contains("NOT COALESCE((" + messageSubquery("dsk~1", "or") + "), FALSE)"));
+    }
+
+    /**
+     * Under operator and, all of several words one of which is fuzzy is no one
+     * search the engine takes (a required fuzzy term beside another clause):
+     * each word keeps its rows as a clause of its own, and a search for any of
+     * them ranks the hits, which within those rows scores the sum of the
+     * words' BM25, as stock sums them. One word alone is one search.
+     */
+    public void testFuzzyMatchUnderAndRequiresEachWord() {
+        Translation t = translate(QueryBuilders.matchQuery("message", "quick brwn").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("quick~1 brwn~1", "or"), t.from());
+        assertEquals("(" + messageSubquery("quick~1", "and") + " AND " + messageSubquery("brwn~1", "and") + ")", t.where());
+        assertNull(t.scoring().refused());
+        t = translate(QueryBuilders.matchQuery("message", "ab dsk").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("ab dsk~1", "or"), t.from());
+        assertEquals("(text_match(\"message\", 'ab', 'and') AND " + messageSubquery("dsk~1", "and") + ")", t.where());
+        t = translate(QueryBuilders.matchQuery("message", "dsk").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("dsk~1", "and"), t.from());
+        assertEquals("1=1", t.where());
+    }
+
+    /**
+     * A required match that joins the ranked one on the same column: where
+     * either holds a fuzzy term, the principal becomes a search for any of
+     * both clauses' words, which the engine takes, and each clause keeps its
+     * rows. Beside a phrase a fuzzy term is never sent in one search (the
+     * engine refuses one that expands to a word of the phrase), so the clause
+     * is read apart, and a request read by its score is refused.
+     */
+    public void testFuzzyMatchJoiningTheRankedClause() {
+        Translation t = translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "disk").operator(Operator.AND))
+                .must(QueryBuilders.matchQuery("message", "fan").operator(Operator.AND).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals(messageSearch("disk fan~1", "or"), t.from());
+        assertTrue(t.where(), t.where().contains("(text_match(\"message\", 'disk', 'and') AND " + messageSubquery("fan~1", "and") + ")"));
+        assertNull(t.scoring().refused());
+        t = translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchPhraseQuery("message", "disk full"))
+                .must(QueryBuilders.matchQuery("message", "fan").operator(Operator.AND).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals(messageSearch("\"disk full\"", "and"), t.from());
+        assertTrue(t.where(), t.where().contains(messageSubquery("fan~1", "and")));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score"));
+        // The engine's limits, as the translator reads them.
+        assertNull(InfinoQueryTranslator.unsearchable("disk dsk~1", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("+dsk~1 -disk", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("dsk~1", "and"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("+dsk~1 disk", "or"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("dsk~1 disk", "and"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("\"disk full\" dsk~1", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("\"disk~1 full\"", "or"));
+    }
+
+    /**
+     * What the engine's fuzzy terms do not read is refused, naming it: an
+     * option other than stock's default (a prefix, a cap on the expansions
+     * other than 50, no transpositions, a rewrite), and a field other than a
+     * text one, where stock finds near terms of a keyword's whole value.
+     */
+    public void testFuzzyMatchRefusesWhatTheEngineDoesNotRead() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).prefixLength(1))
+        );
+        assertEquals("[infino] match on [message] sets prefix_length [1], which is not served: the table's fuzzy terms require no common prefix", e.getMessage());
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).maxExpansions(10)));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets max_expansions [10]"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).fuzzyTranspositions(false)));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets fuzzy_transpositions [false]"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).fuzzyRewrite("constant_score")));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets fuzzy_rewrite [constant_score]"));
+        // The options change nothing where no word asks for an edit.
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.AUTO).prefixLength(1)).from());
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("level", "eror").fuzziness(Fuzziness.ONE)))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("match on [level] asks for fuzziness [1] on [level], a field that is not a text field"));
+        // A number field cannot read a fuzzy term: refused, unless the match is lenient, where it adds nothing.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE)));
+        assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE).lenient(true)).where());
+        // Stock fails it there within 0 edits too: AUTO on a one-character value, or a fuzziness of 0.
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO)));
+        assertTrue(e.getMessage(), e.getMessage().contains("a field that is not a text field"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ZERO)));
+        assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO).lenient(true)).where());
+    }
+
+    /**
+     * A word whose edits are at least half its length is refused: stock also
+     * matches, scoring 0, a term as many edits away as the shorter of the two
+     * is long ({@code dk} for {@code disk~2}), which the engine's fuzzy term
+     * leaves out. AUTO never asks that many edits.
+     */
+    public void testFuzzyTermRefusesEditsReachingUnweightedTerms() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.TWO))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("asks for fuzziness on [disk] within 2 edits, which is not served"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.ONE)));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2").defaultField("message")));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2 fan").defaultField("message")));
+        // simple_query_string's word~ is 2 edits.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.simpleQueryStringQuery("dsk~").field("message")));
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.simpleQueryStringQuery("disks~").field("message")).from());
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("dsk", 1));
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("disks", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("disk", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("ab", 1));
+    }
+
+    /** A multi_match with fuzziness reads each text field's words as a match does, any field matching; a keyword field is refused. */
+    public void testFuzzyMultiMatch() {
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.multiMatchQuery("dsk", "message").fuzziness(Fuzziness.ONE)).from());
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        Translation t = InfinoQueryTranslator.translate(
+            QueryBuilders.multiMatchQuery("dsk", "message", "title").fuzziness(Fuzziness.AUTO),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertEquals("(" + messageSubquery("dsk~1", "or") + " OR osid IN (SELECT osid FROM token_match('os_logs_0', 'title', 'dsk~1', 'or')))", t.where());
+        // One search ranks the fields by the best one, each reading the fuzzy term.
+        assertNotNull(t.scoring().across());
+        assertTrue(
+            t.scoring().across().clauses().toString(),
+            t.scoring().across().clauses().get(0).contains(new InfinoQueryTranslator.TextClause("title", "dsk~1", "or"))
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message", "level").fuzziness(Fuzziness.ONE))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("on [level], a field that is not a text field"));
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message").type(MultiMatchQueryBuilder.Type.PHRASE).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals("Fuzziness not allowed for type [phrase]", e.getMessage());
+    }
+
+    /**
+     * A query string's {@code word~N} is the engine's fuzzy term within N
+     * edits (at most 2), {@code word~} within the edits the query's own
+     * fuzziness gives it (AUTO unless it sets another), and {@code word~0}
+     * the word itself. Beside plain words it goes in one engine query.
+     */
+    public void testQueryStringFuzzyTerm() {
+        Translation t = translate(QueryBuilders.queryStringQuery("dsk~1").defaultField("message"));
+        assertEquals(messageSearch("dsk~1", "or"), t.from());
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("message:dsk~1")).from());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("dsk~").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.queryStringQuery("connexion~").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.queryStringQuery("connexion~5").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~1", "or"), translate(QueryBuilders.queryStringQuery("connexion~").defaultField("message").fuzziness(Fuzziness.ONE)).from());
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.queryStringQuery("ab~").defaultField("message")).from());
+        assertEquals(messageSearch("disk", "or"), translate(QueryBuilders.queryStringQuery("disk~0").defaultField("message")).from());
+        assertEquals(messageSearch("disk dsk~1", "or"), translate(QueryBuilders.queryStringQuery("disk dsk~1").defaultField("message")).from());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.simpleQueryStringQuery("dsk~1").field("message")).from());
+    }
+
+    /**
+     * A query string's required fuzzy term beside another clause is no one
+     * search the engine takes: its clauses are read one by one. Under AND
+     * they join the ranked clause as a match's do (a search for any of their
+     * words ranks the hits); under OR, or beside a phrase, they cannot score
+     * as stock sums them, and a request read by the score is refused.
+     */
+    public void testQueryStringFuzzyTermBesideOtherClauses() {
+        Translation t = translate(QueryBuilders.queryStringQuery("disk dsk~1").defaultField("message").defaultOperator(Operator.AND));
+        assertEquals(messageSearch("disk dsk~1", "or"), t.from());
+        assertTrue(t.where(), t.where().contains("(text_match(\"message\", 'disk', 'and') AND " + messageSubquery("dsk~1", "and") + ")"));
+        assertNull(t.scoring().refused());
+        t = translate(QueryBuilders.queryStringQuery("+disk +dsk~1").defaultField("message"));
+        assertEquals(messageSearch("disk", "or"), t.from());
+        assertTrue(t.where(), t.where().contains(messageSubquery("dsk~1", "or")));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score is not served"));
+        // Beside a phrase the fuzzy term is a search of its own, never one query with the phrase.
+        t = translate(QueryBuilders.queryStringQuery("\"disk full\" dsk~1").defaultField("message"));
+        assertTrue(t.where(), t.where().contains(messageSubquery("dsk~1", "or")));
+        assertFalse(t.from() + t.where(), (t.from() + t.where()).contains("dsk~1 \"disk full\"") || (t.from() + t.where()).contains("\"disk full\" dsk~1"));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score is not served"));
+    }
+
+    /**
+     * A query string's fuzzy term is refused where the engine cannot read it
+     * as stock does: on a keyword field among the default fields (stock finds
+     * near terms of its whole value), with an option other than stock's
+     * default, or where the analyzer splits the term (stock reads
+     * {@code disk-full~1} as one term).
+     */
+    public void testQueryStringFuzzyTermRefusals() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("dsk~1")));
+        assertTrue(e.getMessage(), e.getMessage().contains("asks for fuzziness on [dsk]") && e.getMessage().contains("a field that is not a text field"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("dsk~1").defaultField("message").fuzzyPrefixLength(1)));
+        assertEquals(
+            "[infino] query_string [dsk~1] sets fuzzy_prefix_length [1], which is not served: the table's fuzzy terms require no common prefix",
+            e.getMessage()
+        );
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk-full~1").defaultField("message")));
+        assertTrue(e.getMessage(), e.getMessage().contains("makes it more than one word"));
     }
 
     /** A should of {@code n} bools, each a filter of a term on level and a term on status. */
