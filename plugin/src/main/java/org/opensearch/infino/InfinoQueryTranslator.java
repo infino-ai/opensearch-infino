@@ -78,7 +78,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -4839,27 +4841,29 @@ final class InfinoQueryTranslator {
      * naming the field is.
      */
     private List<String> searchedFields(List<String> named, boolean byDefault) {
-        List<String> out = new ArrayList<>();
-        List<Column> seen = new ArrayList<>();
+        // Kept in order, and looked up by hash: under the index's default fields
+        // a session table's thousand-odd columns are each checked against the
+        // others, once per index a search reads.
+        Set<String> out = new LinkedHashSet<>();
+        Set<SearchedColumn> seen = new HashSet<>();
         for (String f : named) {
             if (!isPattern(f)) {
-                if (!out.contains(f)) {
-                    out.add(f);
-                }
+                out.add(f);
                 continue;
             }
             for (String key : matching(f, byDefault)) {
                 Column c = cols.get(key);
                 // An alias reads its field's column as the field does: the same field.
-                boolean again = seen.stream().anyMatch(s -> s.name().equals(c.name()) && s.fts() == c.fts());
-                if (!again && !out.contains(key)) {
-                    seen.add(c);
+                if (!out.contains(key) && seen.add(new SearchedColumn(c.name(), c.fts()))) {
                     out.add(key);
                 }
             }
         }
-        return out;
+        return new ArrayList<>(out);
     }
+
+    /** A column a full-text query searches, as {@link #searchedFields} tells a field from an alias of it. */
+    private record SearchedColumn(String name, boolean fts) {}
 
     /** Whether {@code f} is a field pattern ({@code ti*}, {@code *}) rather than a name. */
     private static boolean isPattern(String f) {
