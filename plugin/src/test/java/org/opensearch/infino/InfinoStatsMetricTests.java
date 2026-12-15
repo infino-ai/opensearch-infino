@@ -283,6 +283,17 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
     }
 
     /**
+     * A bucket with no values has a NaN average, which stock sorts last in
+     * both directions. With a size cut, the buckets stock keeps are the ones
+     * returned, not the empty one.
+     */
+    public void testATermsLevelOrderedByAnEmptyStatsAverage() {
+        index(TABLE, List.of("{\"g\":\"a\",\"l\":1}", "{\"g\":\"a\",\"l\":9}", "{\"g\":\"b\",\"l\":5}", "{\"g\":\"c\",\"l\":7}", "{\"g\":\"d\"}"));
+        assertEquals(List.of("c", "a"), keys(BucketOrder.aggregation("s.avg", false), 2));
+        assertEquals(List.of("a", "b"), keys(BucketOrder.aggregation("s.avg", true), 2));
+    }
+
+    /**
      * A bucket whose documents give no value has stock's empty stats, and a
      * terms order reads those values: a sum of 0 and a max of -Infinity. With
      * a size cut, the bucket stock keeps is the one returned.

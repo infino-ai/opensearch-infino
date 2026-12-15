@@ -95,18 +95,8 @@ search.aggregation/130_sum_metric/Filtered test  # [gap] not served: query const
 search.aggregation/130_sum_metric_unsigned/Filtered test  # [gap] not served: query constant_score
 search.aggregation/140_value_count_metric/Filtered test  # [gap] not served: query constant_score
 search.aggregation/140_value_count_metric_unsigned/Filtered test  # [gap] not served: query constant_score
-search.aggregation/150_stats_metric/Basic test  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric/Only aggs test  # [gap] not served: aggregation stats
 search.aggregation/150_stats_metric/Filtered test  # [gap] not served: query constant_score
-search.aggregation/150_stats_metric/Missing field with missing param  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric/Missing field without missing param  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric/Metadata test  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric_unsigned/Basic test  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric_unsigned/Only aggs test  # [gap] not served: aggregation stats
 search.aggregation/150_stats_metric_unsigned/Filtered test  # [gap] not served: query constant_score
-search.aggregation/150_stats_metric_unsigned/Missing field with missing param  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric_unsigned/Missing field without missing param  # [gap] not served: aggregation stats
-search.aggregation/150_stats_metric_unsigned/Metadata test  # [gap] not served: aggregation stats
 search.aggregation/160_extended_stats_metric/Basic test  # [gap] not served: aggregation extended_stats
 search.aggregation/160_extended_stats_metric/Only aggs test  # [gap] not served: aggregation extended_stats
 search.aggregation/160_extended_stats_metric/Filtered test  # [gap] not served: query constant_score
@@ -158,9 +148,7 @@ search.aggregation/40_range/IP Range avg_bucket  # [gap] not served: aggregation
 search.aggregation/410_nested_aggs/*  # [gap] not served: aggregation nested
 search.aggregation/70_adjacency_matrix/*  # [gap] not served: aggregation adjacency_matrix
 search.aggregation/80_typed_keys/Test typed keys parameter for extended_stats aggregation  # [gap] not served: aggregation extended_stats
-search.aggregation/80_typed_keys/Test typed keys parameter for stats aggregation  # [gap] not served: aggregation stats
 search.aggregation/80_typed_keys_unsigned/Test typed keys parameter for extended_stats aggregation  # [gap] not served: aggregation extended_stats
-search.aggregation/80_typed_keys_unsigned/Test typed keys parameter for stats aggregation  # [gap] not served: aggregation stats
 search.aggregation/90_sig_text/*  # [gap] not served: aggregation significant_text
 search.aggregation/90_sig_text_field_match_only_text/*  # [gap] not served: aggregation significant_text
 search/110_field_collapsing/field collapsing and inner_hits  # [gap] not served: collapse with inner_hits

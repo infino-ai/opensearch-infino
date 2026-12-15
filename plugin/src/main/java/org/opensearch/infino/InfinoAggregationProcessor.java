@@ -2356,7 +2356,8 @@ public class InfinoAggregationProcessor {
          * What a terms order by this metric sorts on, over the grouped row's
          * columns, or null when the metric is no single value of them. An
          * average is its sum over its count, null for a bucket with no values,
-         * which sorts as stock's NaN does: last ascending, first descending.
+         * which must sort last in either direction, as stock's NaN does
+         * ({@link #sortsNaNLast}).
          * A stats is several values, each sorted on by its own path
          * ({@link #statOrderExpr}), so none stands for it alone, as stock
          * refuses an order by its name alone.
@@ -2393,6 +2394,18 @@ public class InfinoAggregationProcessor {
                 case STAT_AVG -> average();
                 default -> null;
             };
+        }
+
+        /**
+         * Whether the value sorted on by the path {@code stat} (null: the
+         * metric's own name) is an average, which stock sorts by
+         * {@code Comparators.compareDiscardNaN}: a bucket with no values, NaN
+         * there and SQL NULL here, comes last ascending and descending alike.
+         * SQL's default puts a NULL first descending, so the term says NULLS
+         * LAST.
+         */
+        boolean sortsNaNLast(String stat) {
+            return stat == null ? kind == MetricKind.AVG : kind == MetricKind.STATS && STAT_AVG.equals(stat);
         }
 
         /** The average over the grouped row's sum and count columns: null for a bucket with no values, as an avg's order reads it. */
@@ -4799,12 +4812,12 @@ public class InfinoAggregationProcessor {
         }
         for (Metric m : metrics) {
             String name = m.builder.getName();
-            String term = sortedBy(order, name, m.orderExpr());
+            String term = sortedBy(order, name, m.orderExpr(), m.sortsNaNLast(null));
             if (term != null) {
                 return term;
             }
             for (String stat : STATS_VALUES) {
-                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat));
+                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
                 if (term != null) {
                     return term;
                 }
@@ -4816,17 +4829,19 @@ public class InfinoAggregationProcessor {
     /**
      * {@code expr} as a sort term in {@code order}'s direction when
      * {@code order} sorts by the aggregation path {@code path}, else null;
-     * null too when there is no {@code expr} to sort on.
+     * null too when there is no {@code expr} to sort on. With
+     * {@code nullsLast}, a NULL sorts last in both directions.
      */
-    private static String sortedBy(BucketOrder order, String path, String expr) {
+    private static String sortedBy(BucketOrder order, String path, String expr, boolean nullsLast) {
         if (expr == null) {
             return null;
         }
+        String nulls = nullsLast ? " NULLS LAST" : "";
         if (order.equals(BucketOrder.aggregation(path, true))) {
-            return expr + " ASC";
+            return expr + " ASC" + nulls;
         }
         if (order.equals(BucketOrder.aggregation(path, false))) {
-            return expr + " DESC";
+            return expr + " DESC" + nulls;
         }
         return null;
     }
