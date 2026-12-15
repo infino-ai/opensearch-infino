@@ -256,6 +256,40 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     }
 
     /**
+     * A terms level at {@code min_doc_count} 0 over no matching row lists
+     * only terms of the documents the request's document rule keeps.
+     */
+    public void testZeroCountTermsKeepTheDocumentRule() {
+        Index a = new Index("over_several_a", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u1"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(0));
+        InfinoAccess access = new InfinoAccess(List.of(QueryBuilders.termQuery("tags", "blue")), null, null);
+        InfinoSearch.Searched searched = InfinoSearch.search(
+            List.of(a),
+            tables::get,
+            index -> access,
+            source,
+            null,
+            null,
+            null,
+            true,
+            null,
+            System.nanoTime()
+        );
+        assertEquals(0, searched.response().getHits().getTotalHits().value());
+        Terms t = searched.response().getAggregations().get("t");
+        List<String> keys = new ArrayList<>();
+        for (Terms.Bucket bucket : t.getBuckets()) {
+            keys.add(bucket.getKeyAsString());
+            assertEquals(0, bucket.getDocCount());
+        }
+        keys.sort(null);
+        assertEquals(List.of("u0", "u2", "u4", "u6", "u8"), keys);
+    }
+
+    /**
      * A size-0 aggregation over several indices counts each index once: the
      * count that decides whether the index holds a row is the total the
      * aggregations take, not a capped check before it. Removing that reuse
@@ -298,6 +332,45 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(2, t.getBuckets().get(0).getDocCount());
         assertFalse(statements.sql.isEmpty());
         assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("LIMIT 1) capped")));
+    }
+
+    /**
+     * A multi-index page with no aggregation that an empty index could be
+     * skipped for keeps the short-page total it reads: a count before the hits
+     * on every multi-index page adds one statement per index here.
+     */
+    public void testAMultiIndexHitPageIsNotCountedFirst() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(10).query(QueryBuilders.termQuery("uid", "u5"));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        InfinoSearch.Searched searched;
+        try {
+            searched = InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        assertEquals(2, searched.response().getHits().getTotalHits().value());
+        assertEquals(2, searched.response().getHits().getHits().length);
+        assertFalse(statements.sql.isEmpty());
+        assertTrue(statements.sql.toString(), statements.sql.stream().noneMatch(s -> s.contains("SELECT COUNT(*) AS c")));
     }
 
     /**
