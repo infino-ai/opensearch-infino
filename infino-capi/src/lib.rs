@@ -8941,6 +8941,54 @@ pub unsafe extern "C" fn infino_count_from_index(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Whether some row of table `name` may hold `predicate` (SQL over its
+/// columns), as the table's statistics tell it with no statement planned:
+/// `false` when they prove that no row does, so a statement under that
+/// `WHERE` would return no row and the caller can skip it; `true`
+/// otherwise. The engine runs the prune a scan under the `WHERE` runs
+/// before it reads a file (`Supertable::may_match`). A predicate that does
+/// not parse as an expression of the table's columns, one with a subquery,
+/// and an attached table are `true`: the caller's statement runs as before.
+#[no_mangle]
+pub unsafe extern "C" fn infino_may_match(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let possible = || out_string(json!(true).to_string());
+        if conn.is_attached(name) {
+            return possible();
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return query_err_json(&e),
+        };
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return possible();
+        };
+        if holds_subquery(&expr) {
+            return possible();
+        }
+        match table.may_match(&expr) {
+            Ok(may) => out_string(json!(may).to_string()),
+            Err(e) => query_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Whether the engine counts `predicate` from a range index with no row
 /// read, as it counts one interval of a column: a conjunction of
 /// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
@@ -10723,6 +10771,54 @@ mod tests {
             ),
             None
         );
+        close(h);
+    }
+
+    /// A predicate the statistics rule out is `false`, and its statement
+    /// counts no row; one they cannot, or one the bridge does not hand
+    /// them, is `true`.
+    #[test]
+    fn may_match_is_false_only_for_a_predicate_the_statistics_rule_out() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+                ("c", r#"{"status":503,"level":"warn"}"#),
+            ],
+        );
+        let may = |predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let count = |predicate: &str| -> Value {
+            sql(
+                h,
+                &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {predicate}"#),
+            )[0]["c"]
+                .clone()
+        };
+        // Past every value the table holds, or none of an IN list.
+        for ruled_out in [
+            r#""status" > 600"#,
+            r#""status" < 100"#,
+            r#""status" IN (100, 150)"#,
+            r#""status" > 600 AND "level" = 'warn'"#,
+        ] {
+            assert!(!may(ruled_out), "{ruled_out}");
+            assert_eq!(count(ruled_out), json!(0), "{ruled_out}");
+        }
+        // In range, or nothing the statistics test.
+        assert!(may(r#""status" >= 400"#));
+        assert!(may(r#""level" LIKE 'w%'"#));
+        assert!(may(r#""status" % 7 = 3"#));
+        // A predicate the bridge cannot parse, and a subquery.
+        assert!(may(r#""no_such_column" = 1"#));
+        assert!(may(
+            r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
+        ));
         close(h);
     }
 
