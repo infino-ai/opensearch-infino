@@ -37,6 +37,7 @@ import org.opensearch.infino.InfinoSearch.Plan;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.infino.InfinoSearch.SortSpec;
+import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -546,7 +547,7 @@ public class InfinoAggregationProcessor {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
-        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols));
+        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
             shardTables.add(p.table());
@@ -923,27 +924,30 @@ public class InfinoAggregationProcessor {
      * The columns of {@link #unionOf} that {@code builders} read, at any
      * depth, planned against {@code cols}: each field's column and, where some
      * document gives the field several values, its list column, with the id
-     * column a metric over such a field joins on. Null when an aggregation
-     * reads what is not told apart here (a script, a query of its own such as
-     * a filter or a significant_terms background, several sources): the union
-     * then carries every column. Over many indices of many fields the union is
-     * otherwise a statement of indices times fields columns to parse and plan.
+     * column a metric over such a field joins on, and the columns a script
+     * names once it is translated at {@code nowMillis}. Null when an
+     * aggregation reads what is not told apart here (a script the table
+     * cannot read, a query of its own such as a filter or a significant_terms
+     * background, several sources): the union then carries every column. Over
+     * many indices of many fields the union is otherwise a statement of
+     * indices times fields columns to parse and plan: a hundred session
+     * indices made it some 8 MB, which took about a minute to plan.
      */
-    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols) {
+    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis) {
         Set<String> read = new HashSet<>();
         read.add(InfinoQueryTranslator.OSID);
-        return columnsRead(builders, cols, read) ? read : null;
+        return columnsRead(builders, cols, nowMillis, read) ? read : null;
     }
 
     /** Adds to {@code read} the columns {@code builders} read; false when one reads what is not told apart. */
-    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, Set<String> read) {
+    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis, Set<String> read) {
         for (AggregationBuilder b : builders) {
             List<String> fields = new ArrayList<>();
             if (b instanceof SignificantTermsAggregationBuilder st && st.backgroundFilter() != null) {
                 return false;
             }
             if (b instanceof ValuesSourceAggregationBuilder<?> v) {
-                if (v.script() != null) {
+                if (v.script() != null && !scriptColumns(v.script(), v.field(), cols, nowMillis, read)) {
                     return false;
                 }
                 if (v.field() != null) {
@@ -951,7 +955,7 @@ public class InfinoAggregationProcessor {
                 }
             } else if (b instanceof CompositeAggregationBuilder c) {
                 for (CompositeValuesSourceBuilder<?> source : c.sources()) {
-                    if (source.script() != null) {
+                    if (source.script() != null && !scriptColumns(source.script(), source.field(), cols, nowMillis, read)) {
                         return false;
                     }
                     if (source.field() != null) {
@@ -988,11 +992,33 @@ public class InfinoAggregationProcessor {
                     read.add(list.name());
                 }
             }
-            if (!columnsRead(b.getSubAggregations(), cols, read)) {
+            if (!columnsRead(b.getSubAggregations(), cols, nowMillis, read)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Adds to {@code read} the columns {@code script} reads, beside
+     * {@code field} when it is a value script: those its translation names.
+     * False when the table cannot read the script (planning the aggregation
+     * then refuses it with its own reason) or the translation names anything
+     * that is not a column of {@code cols}.
+     */
+    private static boolean scriptColumns(Script script, String field, Map<String, Column> cols, long nowMillis, Set<String> read) {
+        Column valueColumn = field == null ? null : InfinoSearch.columnFor(cols, field);
+        String expr;
+        try {
+            expr = InfinoScriptTranslator.translateValues(script, InfinoAccess.scriptColumns(cols), valueColumn, nowMillis).expr();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        Set<String> names = new HashSet<>();
+        for (Column c : cols.values()) {
+            names.add(c.name());
+        }
+        return namedColumns(expr, names, read);
     }
 
     /**
@@ -1469,16 +1495,44 @@ public class InfinoAggregationProcessor {
                     return null;
                 }
             }
-            for (String word : BARE_COLUMNS) {
-                if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
-                    read.add(word);
-                }
-            }
+            bareColumns(bare, columns, read);
         }
         if (!columns.contains(InfinoQueryTranslator.OSID)) {
             return null;
         }
         return new ArrayList<>(read);
+    }
+
+    /**
+     * Adds to {@code read} the columns the SQL text {@code sql} names: each
+     * quoted identifier, and each metadata column the translator writes bare.
+     * False when it reads a subquery, leaves a quote open, or names anything
+     * that is not one of {@code columns}.
+     */
+    private static boolean namedColumns(String sql, Set<String> columns, Set<String> read) {
+        StringBuilder outside = new StringBuilder();
+        List<String> names = identifiers(sql, outside);
+        String bare = outside.toString();
+        if (names == null || bare.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            return false;
+        }
+        for (String name : names) {
+            if (!columns.contains(name)) {
+                return false;
+            }
+            read.add(name);
+        }
+        bareColumns(bare, columns, read);
+        return true;
+    }
+
+    /** Adds to {@code read} each metadata column of {@code columns} the translator writes bare in {@code bare}. */
+    private static void bareColumns(String bare, Set<String> columns, Set<String> read) {
+        for (String word : BARE_COLUMNS) {
+            if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
+                read.add(word);
+            }
+        }
     }
 
     /**
