@@ -37,6 +37,9 @@ ES=http://127.0.0.1:9200
 NODE_CONTAINER=app-suite-opensearch
 
 RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}
+# Each run gets its own compose project so down -v removes only its own volumes.
+# Compose project names are lowercase and allow fewer characters than RUN_ID.
+COMPOSE_PROJECT=app-suite-$(printf '%s' "$RUN_ID" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')
 RESULTS=$WORK/results/$RUN_ID
 mkdir -p "$RESULTS/tmp"
 log() { echo "[app-suite $(date -u +%H:%M:%S)] $*" | tee -a "$RESULTS/summary.txt"; }
@@ -63,11 +66,15 @@ INFINO_AZURE_ACCOUNT=$INFINO_AZURE_ACCOUNT
 INFINO_DEFAULT_MODE_ENABLED=false
 OPENSEARCH_JAVA_OPTS=-Xms$HEAP -Xmx$HEAP
 EOF
-compose=(docker compose -p app-suite --project-directory "$WORK/plugin" -f "$WORK/plugin/docker-compose.yml" -f "$HERE/compose.app-suite.yml")
+compose=(docker compose -p "$COMPOSE_PROJECT" --project-directory "$WORK/plugin" -f "$WORK/plugin/docker-compose.yml" -f "$HERE/compose.app-suite.yml")
 
 log "run $RUN_ID: plugin $plugin_sha, OpenSearch $OPENSEARCH_VERSION, proxy mode, storage $uri${INFINO_AZURE_ACCOUNT:+ (account $INFINO_AZURE_ACCOUNT)}, heap $HEAP"
 
 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+# The container name is fixed across runs, so remove the previous app-suite
+# run's container before up. A developer's `opensearch-infino` container has a
+# different name and is left alone.
+docker rm -f "$NODE_CONTAINER" >/dev/null 2>&1 || true
 log "building and starting the node"
 "${compose[@]}" up --build -d --wait --wait-timeout 900
 
