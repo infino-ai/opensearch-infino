@@ -175,6 +175,8 @@ On local or bucket storage, upgrading to this version is one way for any index t
 - **No downgrade.** A plugin build whose engine predates that release cannot open these tables. Rolling back leaves them unreadable, not only slower.
 - **No mixed-version cluster while such indices are written.** During a rolling upgrade, a primary on an upgraded node can declare a column that a node still on the old build cannot read. Upgrade every node, or stop writes to Infino-backed indices until every node runs the new build.
 
+**Updates and deletes move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first update or delete under a token marks the table's manifest list at major 6, and engines without [infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590) refuse to open the table after that. They fail loudly; they never read it wrong. The same two rules hold: no downgrade past that change, and no mixed-version cluster while such indices are written.
+
 On a hosted account none of this applies: keyword fields don't take the analyzer there, so tables stay readable by older builds.
 
 Indices whose `keyword` fields were all declared before the upgrade keep their tables as they are, and terms aggregations on them run as before.
