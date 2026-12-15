@@ -1,0 +1,156 @@
+---
+# A term or terms query on a string field a document gave several values
+# matches a document by one of its values, never by the values joined. A
+# keyword field leaves its own column null beside the list, but a wildcard
+# field keeps the values there joined by a space: a document with ["a", "b"]
+# must not match a term for "a b", which only a document whose one value is
+# "a b" holds. Each mode is checked against the Lucene twin.
+setup:
+  - do:
+      indices.create:
+        index: tmv_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "w": {"type": "wildcard"}, "k": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: tmv_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "w": {"type": "wildcard"}, "k": {"type": "keyword"}}}
+  - do:
+      indices.create:
+        index: tmv_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: {"properties": {"n": {"type": "integer"}, "w": {"type": "wildcard"}, "k": {"type": "keyword"}}}
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: tmv_luc, _id: "1" }
+          - {"n": 1, "w": ["a", "b"], "k": ["a", "b"]}
+          - index: { _index: tmv_luc, _id: "2" }
+          - {"n": 2, "w": "a b", "k": "a b"}
+          - index: { _index: tmv_luc, _id: "3" }
+          - {"n": 3, "w": "a", "k": "a"}
+          - index: { _index: tmv_def, _id: "1" }
+          - {"n": 1, "w": ["a", "b"], "k": ["a", "b"]}
+          - index: { _index: tmv_def, _id: "2" }
+          - {"n": 2, "w": "a b", "k": "a b"}
+          - index: { _index: tmv_def, _id: "3" }
+          - {"n": 3, "w": "a", "k": "a"}
+          - index: { _index: tmv_prx, _id: "1" }
+          - {"n": 1, "w": ["a", "b"], "k": ["a", "b"]}
+          - index: { _index: tmv_prx, _id: "2" }
+          - {"n": 2, "w": "a b", "k": "a b"}
+          - index: { _index: tmv_prx, _id: "3" }
+          - {"n": 3, "w": "a", "k": "a"}
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: tmv_luc,tmv_def,tmv_prx
+        ignore_unavailable: true
+
+---
+"a term for the joined values matches only the document whose one value it is, on a wildcard and a keyword field, as on the Lucene twin":
+  - do:
+      search:
+        index: tmv_luc
+        body: {"query": {"term": {"w": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: tmv_def
+        body: {"query": {"term": {"w": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: tmv_prx
+        body: {"query": {"term": {"w": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: tmv_luc
+        body: {"query": {"term": {"k": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: tmv_def
+        body: {"query": {"term": {"k": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do:
+      search:
+        index: tmv_prx
+        body: {"query": {"term": {"k": "a b"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+
+---
+"a term for one value matches every document holding it, from a list or alone, as on the Lucene twin":
+  - do:
+      search:
+        index: tmv_luc
+        body: {"query": {"term": {"w": "a"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: tmv_def
+        body: {"query": {"term": {"w": "a"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: tmv_prx
+        body: {"query": {"term": {"w": "a"}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+
+---
+"terms over the joined values and one value matches each document once, as on the Lucene twin":
+  - do:
+      search:
+        index: tmv_luc
+        body: {"query": {"terms": {"w": ["a b", "b"]}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: tmv_def
+        body: {"query": {"terms": {"w": ["a b", "b"]}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: tmv_prx
+        body: {"query": {"terms": {"w": ["a b", "b"]}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: tmv_def
+        body: {"query": {"bool": {"must_not": [{"term": {"w": "a b"}}]}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
+  - do:
+      search:
+        index: tmv_luc
+        body: {"query": {"bool": {"must_not": [{"term": {"w": "a b"}}]}}, "sort": [{"n": "asc"}], "track_total_hits": true}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "3" }
