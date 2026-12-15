@@ -10927,11 +10927,18 @@ mod tests {
             .map(|i| (i, json!({ OSID: i.to_string() })))
             .collect();
         let mut failed = Vec::new();
-        let out = write_checked(&rows, &mut failed, &|_| Err(taken_over(scope, None)));
+        let calls = std::cell::Cell::new(0);
+        let out = write_checked(&rows, &mut failed, &|_| {
+            calls.set(calls.get() + 1);
+            Err(taken_over(scope, None))
+        });
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert_eq!(calls.get(), 1, "not split");
         assert!(
-            failed.is_empty(),
-            "not split, no document blamed: {failed:?}"
+            failed
+                .iter()
+                .all(|f| f["status"] == json!(SERVICE_UNAVAILABLE)),
+            "no document blamed: {failed:?}"
         );
 
         let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
