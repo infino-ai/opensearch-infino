@@ -1,5 +1,5 @@
 # A terms aggregation's include and exclude, on a stock index, in proxy mode
-# and in default mode, each answered with stock's buckets, counts and
+# and in shard mode, each answered with stock's buckets, counts and
 # sum_other_doc_count. Exact values (an array) are the key in or not in the
 # set, read as the field reads them: a keyword's text, an ip's address however
 # it is written, a number's value, a boolean's truth. A string is a Lucene
@@ -41,7 +41,7 @@
       indices.create:
         index: tie_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               service: { type: keyword }
@@ -446,7 +446,7 @@
   - do:
       indices.create:
         index: tie2_def
-        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "default", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"host": {"type": "keyword"}, "tags": {"type": "keyword"}, "n": {"type": "long"}, "flag": {"type": "boolean"}, "ts": {"type": "date"}}}}
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "shard", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"host": {"type": "keyword"}, "tags": {"type": "keyword"}, "n": {"type": "long"}, "flag": {"type": "boolean"}, "ts": {"type": "date"}}}}
   - do:
       bulk:
         refresh: true

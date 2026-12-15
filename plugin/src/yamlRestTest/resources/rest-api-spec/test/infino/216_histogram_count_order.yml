@@ -1,8 +1,9 @@
 # A histogram or date_histogram ordered by _count, or by _key descending,
 # answers with stock's buckets in stock's order on a stock index, in proxy
-# mode and in default mode: buckets of equal count by key ascending, the
+# mode and in shard mode: buckets of equal count by key ascending, the
 # empty buckets min_doc_count 0 and extended_bounds add sorted with the rest.
-# An order by a sub-aggregation is refused rather than ignored.
+# An order by a sub-aggregation sorts the buckets as stock's does, and an
+# order by a name no sub-aggregation has is refused.
 
 ---
 setup:
@@ -22,13 +23,13 @@ setup:
       indices.create:
         index: hco_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { port: { type: long }, t: { type: date } } }
   - do:
       indices.create:
         index: hco_def2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { port: { type: long }, t: { type: date } } }
   - do:
       indices.create:
@@ -981,7 +982,8 @@ teardown:
   - match: { aggregations.h.buckets.4.doc_count: 4 }
 
 ---
-"An order by a sub-aggregation is refused, not ignored":
+"An order by a sub-aggregation, as stock orders it":
+  # Each bucket's largest port: 80 in 0, 2001 in 1024, 5000 in 4096.
   - do:
       search:
         index: hco_luc
@@ -990,26 +992,41 @@ teardown:
   - match: { aggregations.h.buckets.1.key: 1024.0 }
   - match: { aggregations.h.buckets.2.key: 0.0 }
   - do:
-      catch: /has an order other than by count or key/
       search:
         index: hco_px
         body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
   - do:
-      catch: /has an order other than by count or key/
-      search:
-        index: hco_px
-        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
-  - do:
-      catch: /has an order other than by count or key/
       search:
         index: hco_def
         body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
   - do:
-      catch: /has an order other than by count or key/
       search:
-        index: hco_def
-        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
-  # A compound order is refused when any element, not only the first, is a sub-aggregation.
+        index: hco_luc,hco_luc2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - do:
+      search:
+        index: hco_px,hco_px2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 4096.0 }
+  - match: { aggregations.h.buckets.1.key: 1024.0 }
+  - match: { aggregations.h.buckets.2.key: 0.0 }
+  # A compound order: by count, then by the sub-aggregation among buckets of equal count.
   - do:
       search:
         index: hco_luc
@@ -1019,28 +1036,100 @@ teardown:
   - match: { aggregations.h.buckets.2.key: 4096.0 }
   - do:
       search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key: 1024.0 }
+  - match: { aggregations.h.buckets.1.key: 0.0 }
+  - match: { aggregations.h.buckets.2.key: 4096.0 }
+  - do:
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - do:
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - do:
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - do:
+      search:
+        index: hco_def,hco_def2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: { m: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-05T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - do:
+      search:
         index: hco_luc
         body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
   - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
   - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
   - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
   - do:
-      catch: /has an order other than by count or key/
-      search:
-        index: hco_px
-        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
-  - do:
-      catch: /has an order other than by count or key/
       search:
         index: hco_px
         body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
   - do:
-      catch: /has an order other than by count or key/
-      search:
-        index: hco_def
-        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
-  - do:
-      catch: /has an order other than by count or key/
       search:
         index: hco_def
         body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, min_doc_count: 1, order: [ { _count: desc }, { m: asc } ] }, aggs: { m: { max: { field: port } } } } } }
+  - match: { aggregations.h.buckets.0.key_as_string: "2020-01-02T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.1.key_as_string: "2020-01-01T00:00:00.000Z" }
+  - match: { aggregations.h.buckets.2.key_as_string: "2020-01-05T00:00:00.000Z" }
+
+---
+"An order by a name no sub-aggregation has is refused":
+  # Stock refuses it too, with its own message.
+  - do:
+      catch: /either does not exist/
+      search:
+        index: hco_luc
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { nope: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count, key or one of its sub-aggregations/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { nope: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count, key or one of its sub-aggregations/
+      search:
+        index: hco_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { nope: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count, key or one of its sub-aggregations/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { histogram: { field: port, interval: 1024, order: { nope: desc } }, aggs: { m: { max: { field: port } } } } } }
+  - do:
+      catch: /has an order other than by count, key or one of its sub-aggregations/
+      search:
+        index: hco_def
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, calendar_interval: day, order: { nope: desc } }, aggs: { m: { max: { field: port } } } } } }

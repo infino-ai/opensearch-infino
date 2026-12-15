@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
@@ -65,7 +66,7 @@ public class InfinoAccessTests extends OpenSearchTestCase {
      * refused the read and stopped every scheduled job.
      */
     public void testARequestWithAUserIsUnrestrictedWhileTheSecurityPluginDoesNotRun() {
-        ThreadPool pool = new TestThreadPool(getTestName());
+        ThreadPool pool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         try {
             InfinoServices.bind(null, pool);
             InfinoAccess.securityRuns(false);

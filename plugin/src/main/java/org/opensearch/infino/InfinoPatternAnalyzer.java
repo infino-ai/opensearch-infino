@@ -223,6 +223,19 @@ final class InfinoPatternAnalyzer {
         return new String[] { index, search, quoted };
     }
 
+    /**
+     * Whether a text field naming the index analyzer {@code named} (null for
+     * none) is indexed with the built-in {@code standard} analyzer under
+     * {@code settings}, the index's: the one it names, or the index's
+     * {@code default} when it names none, is {@code standard} and the index
+     * does not declare an analyzer of that name. Any other analyzer, one the
+     * index declares included, is not.
+     */
+    static boolean standardIndexed(String named, Settings settings) {
+        String name = named != null ? named : defined(settings, DEFAULT) ? DEFAULT : STANDARD;
+        return STANDARD.equals(name) && !defined(settings, STANDARD);
+    }
+
     /** Whether a text field is served with the engine's pattern analyzer: all three of its analyzers are the default pattern analyzer. */
     private static boolean served(Map<String, Object> field, Settings settings) {
         for (String a : analyzers(field, settings)) {

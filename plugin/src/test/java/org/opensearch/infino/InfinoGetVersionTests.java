@@ -17,6 +17,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.common.lucene.uid.Versions;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
@@ -50,7 +51,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
 /**
- * A default-mode get reports the version, sequence number and primary term
+ * A shard-mode get reports the version, sequence number and primary term
  * the shard's skeleton holds for the document, as a stock get does, with the
  * row those numbers belong to: never the sequence number the table stored
  * beside the row, which a replace leaves at the first write's. It waits for
@@ -396,7 +397,7 @@ public class InfinoGetVersionTests extends OpenSearchTestCase {
     }
 
     /**
-     * A default-mode read is served where the shard's primary is: here, on
+     * A shard-mode read is served where the shard's primary is: here, on
      * the node holding it, or sent on to that node; a shard with no active
      * primary answers 503.
      */
@@ -426,7 +427,7 @@ public class InfinoGetVersionTests extends OpenSearchTestCase {
      * nodes for as long as their cluster states disagree.
      */
     public void testAForwardedReadWhosePrimaryMovedIsUnavailable() {
-        ThreadPool pool = new TestThreadPool(getTestName());
+        ThreadPool pool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         try {
             InfinoServices.bind(null, pool);
             ClusterState elsewhere = stateWithPrimary(false, ShardRoutingState.STARTED);

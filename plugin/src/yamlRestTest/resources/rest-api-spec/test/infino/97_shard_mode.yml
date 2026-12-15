@@ -1,12 +1,12 @@
 ---
-"Default mode: writes through the shard's engine, reads from the table":
+"Shard mode: writes through the shard's engine, reads from the table":
   - do:
       indices.create:
         index: em
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -160,14 +160,14 @@
   - match: { count: 2 }
 
 ---
-"Default mode: a scroll, and the requests built on it":
+"Shard mode: a scroll, and the requests built on it":
   - do:
       indices.create:
         index: ems
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -255,14 +255,14 @@
         scroll_id: $scroll
 
 ---
-"Default mode: a scroll sorted on a field no document holds pages on past its first batch":
+"Shard mode: a scroll sorted on a field no document holds pages on past its first batch":
   - do:
       indices.create:
         index: emn
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -307,7 +307,810 @@
         scroll_id: $scroll
 
 ---
-"Default mode: terms over two shards ranks from more than each shard's top":
+"Shard mode: a scroll hands a document out once when an update writes it again":
+  # An update writes the document again as a new row, after the others: a
+  # scroll sorted by a field reaches it again when its value ties with the
+  # cursor's or moved past it. Stock's scroll reads its point in time and
+  # hands it out once.
+  - do:
+      indices.create:
+        index: emu
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: shard
+            number_of_shards: 1
+            number_of_replicas: 0
+          mappings:
+            properties:
+              t: { type: long }
+              tag: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: emu, _id: "a" }
+          - { t: 1 }
+          - index: { _index: emu, _id: "b" }
+          - { t: 1 }
+          - index: { _index: emu, _id: "c" }
+          - { t: 1 }
+  - match: { errors: false }
+
+  # Sort values tied: the first hit is tagged after its page.
+  - do:
+      search:
+        index: emu
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - length: { hits.hits: 1 }
+  - set: { _scroll_id: scroll }
+  - set: { hits.hits.0._id: first }
+  - do:
+      update:
+        index: emu
+        id: $first
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+  # The sort value moved past the cursor.
+  - do:
+      search:
+        index: emu
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - length: { hits.hits: 1 }
+  - set: { _scroll_id: scroll }
+  - set: { hits.hits.0._id: first }
+  - do:
+      update:
+        index: emu
+        id: $first
+        refresh: true
+        body:
+          doc: { t: 9 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 1 }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+---
+"Shard mode: a scroll over two shards still hands out what a shard read but was not handed out":
+  # Each shard reads a page per round; the coordinating node hands out only
+  # the best of them, and a shard's other hits come in a later round. The
+  # shard of r1 hands out nothing for three rounds in a row, so it still
+  # holds the last document it handed out three rounds before. Each
+  # document is updated after it is handed out, as a hunt tags what it is
+  # handed.
+  - do:
+      indices.create:
+        index: emu2
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: shard
+            number_of_shards: 2
+            number_of_replicas: 0
+          mappings:
+            properties:
+              t: { type: long }
+              tag: { type: keyword }
+  # r1 and r6 route to different shards of two.
+  - do:
+      search_shards:
+        index: emu2
+        routing: r1
+  - match: { shards.0.0.shard: 1 }
+  - do:
+      search_shards:
+        index: emu2
+        routing: r6
+  - match: { shards.0.0.shard: 0 }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: emu2, _id: "a", routing: r1 }
+          - { t: 1 }
+          - index: { _index: emu2, _id: "b", routing: r6 }
+          - { t: 2 }
+          - index: { _index: emu2, _id: "c", routing: r6 }
+          - { t: 3 }
+          - index: { _index: emu2, _id: "d", routing: r6 }
+          - { t: 4 }
+          - index: { _index: emu2, _id: "e", routing: r1 }
+          - { t: 5 }
+          - index: { _index: emu2, _id: "f", routing: r1 }
+          - { t: 6 }
+  - match: { errors: false }
+  - do:
+      search:
+        index: emu2
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - match: { hits.hits.0._id: a }
+  - set: { _scroll_id: scroll }
+  - do:
+      update:
+        index: emu2
+        id: a
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: b }
+  - do:
+      update:
+        index: emu2
+        id: b
+        routing: r6
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: c }
+  - do:
+      update:
+        index: emu2
+        id: c
+        routing: r6
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: d }
+  - do:
+      update:
+        index: emu2
+        id: d
+        routing: r6
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: e }
+  - do:
+      update:
+        index: emu2
+        id: e
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - match: { hits.hits.0._id: f }
+  - do:
+      update:
+        index: emu2
+        id: f
+        routing: r1
+        refresh: true
+        body:
+          doc: { tag: hunted }
+  - do:
+      scroll:
+        scroll_id: $scroll
+        scroll: 1m
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+---
+"Shard mode: a scroll pages past many handed-out documents an update moved just past the cursor":
+  # A later round skips the rows the scroll handed out already. When updates
+  # move more than a round's page bound of them just past the cursor, the
+  # round still reads past them to the row behind, as stock hands it out.
+  - do:
+      indices.create:
+        index: emu3
+        body:
+          settings:
+            index.infino.enabled: true
+            index.infino.mode: shard
+            number_of_shards: 1
+            number_of_replicas: 0
+          mappings:
+            properties:
+              t: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: emu3, _id: "h001" } }
+          - { t: 1 }
+          - { index: { _index: emu3, _id: "h002" } }
+          - { t: 2 }
+          - { index: { _index: emu3, _id: "h003" } }
+          - { t: 3 }
+          - { index: { _index: emu3, _id: "h004" } }
+          - { t: 4 }
+          - { index: { _index: emu3, _id: "h005" } }
+          - { t: 5 }
+          - { index: { _index: emu3, _id: "h006" } }
+          - { t: 6 }
+          - { index: { _index: emu3, _id: "h007" } }
+          - { t: 7 }
+          - { index: { _index: emu3, _id: "h008" } }
+          - { t: 8 }
+          - { index: { _index: emu3, _id: "h009" } }
+          - { t: 9 }
+          - { index: { _index: emu3, _id: "h010" } }
+          - { t: 10 }
+          - { index: { _index: emu3, _id: "h011" } }
+          - { t: 11 }
+          - { index: { _index: emu3, _id: "h012" } }
+          - { t: 12 }
+          - { index: { _index: emu3, _id: "h013" } }
+          - { t: 13 }
+          - { index: { _index: emu3, _id: "h014" } }
+          - { t: 14 }
+          - { index: { _index: emu3, _id: "h015" } }
+          - { t: 15 }
+          - { index: { _index: emu3, _id: "h016" } }
+          - { t: 16 }
+          - { index: { _index: emu3, _id: "h017" } }
+          - { t: 17 }
+          - { index: { _index: emu3, _id: "h018" } }
+          - { t: 18 }
+          - { index: { _index: emu3, _id: "h019" } }
+          - { t: 19 }
+          - { index: { _index: emu3, _id: "h020" } }
+          - { t: 20 }
+          - { index: { _index: emu3, _id: "h021" } }
+          - { t: 21 }
+          - { index: { _index: emu3, _id: "h022" } }
+          - { t: 22 }
+          - { index: { _index: emu3, _id: "h023" } }
+          - { t: 23 }
+          - { index: { _index: emu3, _id: "h024" } }
+          - { t: 24 }
+          - { index: { _index: emu3, _id: "h025" } }
+          - { t: 25 }
+          - { index: { _index: emu3, _id: "h026" } }
+          - { t: 26 }
+          - { index: { _index: emu3, _id: "h027" } }
+          - { t: 27 }
+          - { index: { _index: emu3, _id: "h028" } }
+          - { t: 28 }
+          - { index: { _index: emu3, _id: "h029" } }
+          - { t: 29 }
+          - { index: { _index: emu3, _id: "h030" } }
+          - { t: 30 }
+          - { index: { _index: emu3, _id: "h031" } }
+          - { t: 31 }
+          - { index: { _index: emu3, _id: "h032" } }
+          - { t: 32 }
+          - { index: { _index: emu3, _id: "h033" } }
+          - { t: 33 }
+          - { index: { _index: emu3, _id: "h034" } }
+          - { t: 34 }
+          - { index: { _index: emu3, _id: "h035" } }
+          - { t: 35 }
+          - { index: { _index: emu3, _id: "h036" } }
+          - { t: 36 }
+          - { index: { _index: emu3, _id: "h037" } }
+          - { t: 37 }
+          - { index: { _index: emu3, _id: "h038" } }
+          - { t: 38 }
+          - { index: { _index: emu3, _id: "h039" } }
+          - { t: 39 }
+          - { index: { _index: emu3, _id: "h040" } }
+          - { t: 40 }
+          - { index: { _index: emu3, _id: "h041" } }
+          - { t: 41 }
+          - { index: { _index: emu3, _id: "h042" } }
+          - { t: 42 }
+          - { index: { _index: emu3, _id: "h043" } }
+          - { t: 43 }
+          - { index: { _index: emu3, _id: "h044" } }
+          - { t: 44 }
+          - { index: { _index: emu3, _id: "h045" } }
+          - { t: 45 }
+          - { index: { _index: emu3, _id: "h046" } }
+          - { t: 46 }
+          - { index: { _index: emu3, _id: "h047" } }
+          - { t: 47 }
+          - { index: { _index: emu3, _id: "h048" } }
+          - { t: 48 }
+          - { index: { _index: emu3, _id: "h049" } }
+          - { t: 49 }
+          - { index: { _index: emu3, _id: "h050" } }
+          - { t: 50 }
+          - { index: { _index: emu3, _id: "h051" } }
+          - { t: 51 }
+          - { index: { _index: emu3, _id: "h052" } }
+          - { t: 52 }
+          - { index: { _index: emu3, _id: "h053" } }
+          - { t: 53 }
+          - { index: { _index: emu3, _id: "h054" } }
+          - { t: 54 }
+          - { index: { _index: emu3, _id: "h055" } }
+          - { t: 55 }
+          - { index: { _index: emu3, _id: "h056" } }
+          - { t: 56 }
+          - { index: { _index: emu3, _id: "h057" } }
+          - { t: 57 }
+          - { index: { _index: emu3, _id: "h058" } }
+          - { t: 58 }
+          - { index: { _index: emu3, _id: "h059" } }
+          - { t: 59 }
+          - { index: { _index: emu3, _id: "h060" } }
+          - { t: 60 }
+          - { index: { _index: emu3, _id: "h061" } }
+          - { t: 61 }
+          - { index: { _index: emu3, _id: "h062" } }
+          - { t: 62 }
+          - { index: { _index: emu3, _id: "h063" } }
+          - { t: 63 }
+          - { index: { _index: emu3, _id: "h064" } }
+          - { t: 64 }
+          - { index: { _index: emu3, _id: "h065" } }
+          - { t: 65 }
+          - { index: { _index: emu3, _id: "h066" } }
+          - { t: 66 }
+          - { index: { _index: emu3, _id: "h067" } }
+          - { t: 67 }
+          - { index: { _index: emu3, _id: "h068" } }
+          - { t: 68 }
+          - { index: { _index: emu3, _id: "h069" } }
+          - { t: 69 }
+          - { index: { _index: emu3, _id: "h070" } }
+          - { t: 70 }
+          - { index: { _index: emu3, _id: "h071" } }
+          - { t: 71 }
+          - { index: { _index: emu3, _id: "h072" } }
+          - { t: 72 }
+          - { index: { _index: emu3, _id: "h073" } }
+          - { t: 73 }
+          - { index: { _index: emu3, _id: "h074" } }
+          - { t: 74 }
+          - { index: { _index: emu3, _id: "h075" } }
+          - { t: 75 }
+          - { index: { _index: emu3, _id: "h076" } }
+          - { t: 76 }
+          - { index: { _index: emu3, _id: "h077" } }
+          - { t: 77 }
+          - { index: { _index: emu3, _id: "h078" } }
+          - { t: 78 }
+          - { index: { _index: emu3, _id: "h079" } }
+          - { t: 79 }
+          - { index: { _index: emu3, _id: "h080" } }
+          - { t: 80 }
+          - { index: { _index: emu3, _id: "h081" } }
+          - { t: 81 }
+          - { index: { _index: emu3, _id: "h082" } }
+          - { t: 82 }
+          - { index: { _index: emu3, _id: "h083" } }
+          - { t: 83 }
+          - { index: { _index: emu3, _id: "h084" } }
+          - { t: 84 }
+          - { index: { _index: emu3, _id: "h085" } }
+          - { t: 85 }
+          - { index: { _index: emu3, _id: "h086" } }
+          - { t: 86 }
+          - { index: { _index: emu3, _id: "h087" } }
+          - { t: 87 }
+          - { index: { _index: emu3, _id: "h088" } }
+          - { t: 88 }
+          - { index: { _index: emu3, _id: "h089" } }
+          - { t: 89 }
+          - { index: { _index: emu3, _id: "h090" } }
+          - { t: 90 }
+          - { index: { _index: emu3, _id: "h091" } }
+          - { t: 91 }
+          - { index: { _index: emu3, _id: "h092" } }
+          - { t: 92 }
+          - { index: { _index: emu3, _id: "h093" } }
+          - { t: 93 }
+          - { index: { _index: emu3, _id: "h094" } }
+          - { t: 94 }
+          - { index: { _index: emu3, _id: "h095" } }
+          - { t: 95 }
+          - { index: { _index: emu3, _id: "h096" } }
+          - { t: 96 }
+          - { index: { _index: emu3, _id: "h097" } }
+          - { t: 97 }
+          - { index: { _index: emu3, _id: "h098" } }
+          - { t: 98 }
+          - { index: { _index: emu3, _id: "h099" } }
+          - { t: 99 }
+          - { index: { _index: emu3, _id: "h100" } }
+          - { t: 100 }
+          - { index: { _index: emu3, _id: "h101" } }
+          - { t: 101 }
+          - { index: { _index: emu3, _id: "h102" } }
+          - { t: 102 }
+          - { index: { _index: emu3, _id: "z" } }
+          - { t: 1000 }
+  - match: { errors: false }
+  - do:
+      search:
+        index: emu3
+        scroll: 1m
+        body:
+          size: 1
+          sort: [ { t: asc } ]
+  - match: { hits.hits.0._id: h001 }
+  - set: { _scroll_id: scroll }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - match: { hits.hits.0._id: h102 }
+  # Every document handed out moves past the cursor, ahead of z.
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { update: { _index: emu3, _id: "h001" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h002" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h003" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h004" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h005" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h006" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h007" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h008" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h009" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h010" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h011" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h012" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h013" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h014" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h015" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h016" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h017" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h018" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h019" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h020" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h021" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h022" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h023" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h024" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h025" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h026" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h027" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h028" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h029" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h030" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h031" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h032" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h033" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h034" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h035" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h036" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h037" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h038" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h039" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h040" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h041" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h042" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h043" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h044" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h045" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h046" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h047" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h048" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h049" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h050" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h051" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h052" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h053" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h054" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h055" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h056" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h057" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h058" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h059" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h060" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h061" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h062" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h063" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h064" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h065" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h066" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h067" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h068" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h069" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h070" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h071" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h072" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h073" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h074" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h075" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h076" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h077" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h078" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h079" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h080" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h081" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h082" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h083" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h084" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h085" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h086" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h087" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h088" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h089" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h090" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h091" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h092" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h093" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h094" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h095" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h096" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h097" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h098" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h099" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h100" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h101" } }
+          - { doc: { t: 500 } }
+          - { update: { _index: emu3, _id: "h102" } }
+          - { doc: { t: 500 } }
+  - match: { errors: false }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: z }
+  - do: { scroll: { scroll_id: $scroll, scroll: 1m } }
+  - length: { hits.hits: 0 }
+  - do:
+      clear_scroll:
+        scroll_id: $scroll
+
+---
+"Shard mode: terms over two shards ranks from more than each shard's top":
   # Routed so the overall top term is neither shard's top: shard 0 holds
   # a x3 and b x2, shard 1 holds c x3 and b x2, so b leads with 4. A shard
   # that returned only its own top for size 1 would leave b out.
@@ -317,7 +1120,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -387,7 +1190,7 @@
   - match: { aggregations.kinds.sum_other_doc_count: 6 }
 
 ---
-"Default mode: a search sees what the skeleton's reader sees, a get every acknowledged write":
+"Shard mode: a search sees what the skeleton's reader sees, a get every acknowledged write":
   # With refresh off, each write is in the table once acknowledged, which a
   # get reads; a search sees it after the refresh that follows, as on a stock
   # index, and its hits, total and aggregations agree before and after.
@@ -397,7 +1200,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             index.refresh_interval: -1
             number_of_shards: 1
             number_of_replicas: 0
@@ -461,7 +1264,7 @@
   - match: { count: 2 }
 
 ---
-"Default mode: cardinality and percentiles over two shards are the whole index's":
+"Shard mode: cardinality and percentiles over two shards are the whole index's":
   # Each shard's table holds five users, two of them in both: the index holds
   # eight. A shard that answered from its own table alone would report five,
   # and the coordinating node could not merge two exact counts into eight.
@@ -471,7 +1274,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -535,7 +1338,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -585,7 +1388,7 @@
   - match: { aggregations.users.value: 5 }
 
 ---
-"Default mode: cardinality and percentiles over two indices are both indices' together":
+"Shard mode: cardinality and percentiles over two indices are both indices' together":
   # Each index holds four users, one of them in both: the two hold seven. Two
   # exact counts of four cannot be merged into seven, so the coordinating node
   # answers over both indices' tables at once.
@@ -593,13 +1396,13 @@
       indices.create:
         index: emx1
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { user: { type: keyword }, n: { type: long } } }
   - do:
       indices.create:
         index: emx2
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { user: { type: keyword }, n: { type: long } } }
   - do:
       bulk:
@@ -640,7 +1443,7 @@
       indices.create:
         index: emx3
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: long } } }
   - do:
       bulk:
@@ -679,7 +1482,7 @@
   - match: { aggregations.users.value: 4 }
 
 ---
-"Default mode: delete by query scrolls the tables and deletes through the shards":
+"Shard mode: delete by query scrolls the tables and deletes through the shards":
   # The reindex module is in the test distributions from 3.6.
   - skip:
       version: " - 3.5.99"
@@ -690,7 +1493,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 2
             number_of_replicas: 0
           mappings:
@@ -722,7 +1525,7 @@
   - match: { count: 2 }
 
 ---
-"Default mode under the security plugin's document and masking rules":
+"Shard mode under the security plugin's document and masking rules":
   - skip:
       features: headers
   - do:
@@ -731,7 +1534,7 @@
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
           mappings:
@@ -783,12 +1586,12 @@
       hits.hits.0._source.ip: /^[0-9a-f]{64}$/
 
 ---
-"Default mode: a repeated search is answered from the shard request cache, and a write is seen by the next one":
+"Shard mode: a repeated search is answered from the shard request cache, and a write is seen by the next one":
   - do:
       indices.create:
         index: rc_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { tag: { type: keyword }, n: { type: long }, at: { type: date } } }
   - do:
       bulk:
@@ -909,14 +1712,14 @@
         index: rc_default
 
 ---
-"Default mode: a malformed value its field ignores is left out of the row, a document the table cannot hold is refused as its own item, and the writes after both land":
+"Shard mode: a malformed value its field ignores is left out of the row, a document the table cannot hold is refused as its own item, and the writes after both land":
   - do:
       indices.create:
         index: ep
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -984,7 +1787,7 @@
         index: ep
 
 ---
-"Default mode: a write of an id the table already holds replaces its row":
+"Shard mode: a write of an id the table already holds replaces its row":
   # An index named onto a table that outlived another holds rows its new
   # skeleton does not know. Its primary rebuilds the skeleton from the table,
   # and until that is done a write looks its id up in the table, so the first
@@ -995,7 +1798,7 @@
       indices.create:
         index: dup_old
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       index: { index: dup_old, id: x, refresh: true, body: { n: 1 } }
   - do:
@@ -1004,7 +1807,7 @@
       indices.create:
         index: dup
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, index.infino.table: os_dup_rows, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       index: { index: dup, id: x, refresh: true, body: { n: 2 } }
   - do:
@@ -1039,14 +1842,14 @@
       indices.delete: { index: dup }
 
 ---
-"Default mode: a document the table cannot hold is refused when it is written, never acknowledged and lost":
+"Shard mode: a document the table cannot hold is refused when it is written, never acknowledged and lost":
   - do:
       indices.create:
         index: er
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1106,14 +1909,14 @@
         index: er
 
 ---
-"Default mode: an array of arrays in a flat_object is refused when it is written, and several points of a geo_point land":
+"Shard mode: an array of arrays in a flat_object is refused when it is written, and several points of a geo_point land":
   - do:
       indices.create:
         index: aa
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1179,14 +1982,14 @@
         index: aa
 
 ---
-"Default mode: a field mapped since the shard opened is checked by its column when it is written":
+"Shard mode: a field mapped since the shard opened is checked by its column when it is written":
   - do:
       indices.create:
         index: lm
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1276,14 +2079,14 @@
         index: lm
 
 ---
-"Default mode: a geo_shape whose coordinates are an array of arrays lands, kept whole":
+"Shard mode: a geo_shape whose coordinates are an array of arrays lands, kept whole":
   - do:
       indices.create:
         index: gs
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1334,14 +2137,14 @@
         index: gs
 
 ---
-"Default mode: an update writes on the document's sequence number, as stock does":
+"Shard mode: an update writes on the document's sequence number, as stock does":
   - do:
       indices.create:
         index: eu
         body:
           settings:
             index.infino.enabled: true
-            index.infino.mode: default
+            index.infino.mode: shard
             number_of_shards: 1
             number_of_replicas: 0
             refresh_interval: -1
@@ -1478,3 +2281,32 @@
   - do:
       indices.delete:
         index: eu
+
+---
+"Shard mode under its former name: an index created with index.infino.mode: default is in shard mode":
+  - do:
+      indices.create:
+        index: em_former_name
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      index:
+        index: em_former_name
+        id: a
+        routing: r1
+        refresh: true
+        body: { level: info }
+  # Only shard mode keeps a document's routing; a proxy-mode get answers without it.
+  - do:
+      get:
+        index: em_former_name
+        id: a
+        routing: r1
+  - match: { _routing: r1 }
+  - match: { _source.level: info }
+  # The index keeps the value it was created with.
+  - do:
+      indices.get_settings:
+        index: em_former_name
+        name: index.infino.mode
+  - match: { em_former_name.settings.index.infino.mode: default }

@@ -9,6 +9,7 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** A mapping's {@code properties} as the search checks read them: once per mapping, and read only. */
 public class InfinoSearchChecksTests extends OpenSearchTestCase {
@@ -37,6 +38,23 @@ public class InfinoSearchChecksTests extends OpenSearchTestCase {
     public void testAMappingWithoutPropertiesHasNone() {
         assertEquals(Map.of(), InfinoSearchChecks.properties(null));
         assertEquals(Map.of(), InfinoSearchChecks.properties(new MappingMetadata("_doc", Map.of("dynamic", "strict"))));
+    }
+
+    public void testNestedPathsAreReadAtAnyDepth() {
+        MappingMetadata m = mapping(
+            Map.of(
+                "cert",
+                Map.of("type", "nested", "properties", Map.of("notAfter", Map.of("type", "date"))),
+                "obj",
+                Map.of("properties", Map.of("inner", Map.of("type", "nested", "properties", Map.of("x", Map.of("type", "keyword"))))),
+                "plain",
+                Map.of("properties", Map.of("leaf", Map.of("type", "keyword")))
+            )
+        );
+        assertEquals(Set.of("cert", "obj.inner"), InfinoSearchChecks.nestedPaths(m));
+        assertSame("found once per mapping", InfinoSearchChecks.nestedPaths(m), InfinoSearchChecks.nestedPaths(m));
+        assertEquals(Set.of(), InfinoSearchChecks.nestedPaths(null));
+        assertEquals(Set.of(), InfinoSearchChecks.nestedPaths(mapping(Map.of("tag", Map.of("type", "keyword")))));
     }
 
     @SuppressWarnings("unchecked")

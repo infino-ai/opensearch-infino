@@ -1,4 +1,4 @@
-# copy_to on a Lucene index, in proxy mode and in default mode. Each value a
+# copy_to on a Lucene index, in proxy mode and in shard mode. Each value a
 # field gives is copied into the fields its copy_to names, read there by the
 # target's own mapping (its type, analyzer and multi-fields), and never copied
 # on. Several sources fill one target, which a query, an aggregation and a
@@ -27,7 +27,7 @@ setup:
       indices.create:
         index: ct_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, a: { type: text, copy_to: all }, b: { type: text, copy_to: all }, all: { type: text }, g1: { type: text, copy_to: allg }, g2: { type: text, copy_to: allg }, allg: { type: text, position_increment_gap: 0 }, k1: { type: keyword, copy_to: kall }, k2: { type: keyword, copy_to: kall }, s: { type: keyword, copy_to: [ kall, nall ] }, kall: { type: keyword }, nall: { type: long }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis" }, addr: { type: keyword, copy_to: ipall }, ipall: { type: ip }, x: { type: text, copy_to: chain }, chain: { type: text, copy_to: end }, end: { type: text }, c: { type: text, copy_to: obj.inner }, obj: { properties: { inner: { type: text } } }, t2: { type: keyword, copy_to: tm }, tm: { type: text, fields: { raw: { type: keyword } } }, k3: { type: keyword, copy_to: std }, std: { type: text }, host: { type: keyword, copy_to: hosts }, url: { type: keyword, copy_to: hosts }, hosts: { type: text, analyzer: pattern } } }
   - do:
       bulk:
@@ -640,7 +640,7 @@ teardown:
       indices.create:
         index: ctt_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { s: { type: keyword, copy_to: [ nall, kall ] }, m: { type: long, copy_to: kall }, b: { type: keyword, copy_to: ball }, l: { type: keyword, copy_to: lall }, nall: { type: long }, kall: { type: keyword }, ball: { type: boolean }, lall: { type: long } } }
   - do:
       bulk:
@@ -693,7 +693,7 @@ teardown:
       indices.create:
         index: ctr_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { o: { properties: { a: { type: keyword, copy_to: oall } } }, oall: { type: keyword }, s: { type: keyword, copy_to: [ lm, ka ] }, lm: { type: long, ignore_malformed: true }, ka: { type: keyword, ignore_above: 2 }, addr: { type: keyword, copy_to: ipt }, ipt: { type: ip } } }
   - do:
       bulk:
@@ -745,7 +745,7 @@ teardown:
       indices.create:
         index: ctd_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis", ignore_malformed: true }, s: { type: keyword, copy_to: iall }, iall: { type: integer, ignore_malformed: true } } }
   - do:
       bulk:
@@ -826,7 +826,7 @@ teardown:
       indices.create:
         index: ctm_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, a: { type: keyword }, t: { type: keyword } } }
   - do: { index: { index: ctm_luc, id: "1", refresh: true, body: {"n": 1, "a": "x"} } }
   - do: { indices.put_mapping: { index: ctm_luc, body: { properties: { a: { type: keyword, copy_to: t } } } } }
@@ -884,7 +884,7 @@ teardown:
       indices.create:
         index: ctu_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: "false", properties: { a: { type: keyword, copy_to: target } } }
   - do:
       bulk:
@@ -927,7 +927,7 @@ teardown:
       indices.create:
         index: cto_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, o: { type: object, enabled: false, properties: { a: { type: keyword, copy_to: target } } }, b: { type: keyword, copy_to: target }, target: { type: keyword } } }
   - do:
       bulk:
@@ -1134,7 +1134,7 @@ teardown:
       indices.create:
         index: ctd_true_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: "true", properties: { a: { type: keyword, copy_to: newf } } }
   - do:
       bulk:
@@ -1156,7 +1156,7 @@ teardown:
       indices.create:
         index: ctd_false_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: "false", properties: { a: { type: keyword, copy_to: newf } } }
   - do:
       bulk:
@@ -1174,7 +1174,7 @@ teardown:
       indices.create:
         index: ctd_strict_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: "strict", properties: { a: { type: keyword, copy_to: newf } } }
   - do:
       bulk:
@@ -1243,14 +1243,14 @@ teardown:
       indices.create:
         index: ctr_geo_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { g: { type: keyword, copy_to: gg }, gg: { type: geo_point } } }
   - do:
       catch: /copy_to of field \[r\] to \[k\] is not served. \[r\] is a field of type \[integer_range\]/
       indices.create:
         index: ctr_range_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { r: { type: integer_range, copy_to: k }, k: { type: keyword } } }
   - do:
       indices.put_mapping:
@@ -1418,7 +1418,7 @@ teardown:
       indices.create:
         index: cf_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, sk: { type: keyword, copy_to: kt }, kt: { type: keyword, ignore_above: 5 }, si: { type: keyword, copy_to: it }, it: { type: integer, ignore_malformed: true }, sb: { type: keyword, copy_to: bt }, bt: { type: boolean }, sp: { type: keyword, copy_to: ipt }, ipt: { type: ip }, sf: { type: keyword, copy_to: ft }, ft: { type: float }, sn: { type: long, copy_to: tt }, tt: { type: text } } }
   - do:
       bulk:
@@ -1515,7 +1515,7 @@ teardown:
       indices.create:
         index: cu_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, day: { type: keyword, copy_to: dall }, dall: { type: date, format: "yyyy-MM-dd||epoch_millis", ignore_malformed: true } } }
   - do: { index: { index: cu_luc, id: "1", refresh: true, body: {"n": 1, "day": "2024-05-07"} } }
   - do: { update: { index: cu_luc, id: "1", refresh: true, body: {"doc": {"dall": "garbage", "day": "2024-05-06"}} } }
@@ -1561,7 +1561,7 @@ teardown:
       indices.create:
         index: cd_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { n: { type: integer }, a: { type: keyword, copy_to: t }, b: { type: keyword, copy_to: t }, t: { type: keyword } } }
   - do: { index: { index: cd_luc, id: "1", refresh: true, body: {"n": 1, "a": "x", "b": "y"} } }
   - do: { indices.put_mapping: { index: cd_luc, body: { properties: { a: { type: keyword } } } } }
