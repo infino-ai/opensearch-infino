@@ -2427,7 +2427,10 @@ public final class InfinoNative {
     static final int DELETE_UNAVAILABLE = -4;
     /** What {@link #deleteOsids} returns for a delete the engine had no room for in the node's memory budget. */
     static final int DELETE_OVER_BUDGET = -5;
-    /** What {@link #deleteOsids} returns for a delete the table refused because another node took over its writes. */
+    /**
+     * What {@link #deleteOsids} returns for a delete the table refused because another node took over its writes. It may
+     * have removed some of the rows first; the 503 it is answered with has the client send it again to the new writer.
+     */
     static final int DELETE_FENCED = -6;
 
     /**
