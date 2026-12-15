@@ -55,9 +55,11 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -126,19 +128,31 @@ public final class InfinoWriter {
 
     private static final Logger log = InfinoLog.getLogger(InfinoWriter.class);
     /** Documents a batch may hold while an append runs; past this, arriving bulks are refused with 429 until the append takes them. */
-    private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 50_000);
-    /** Source bytes a batch may hold while an append runs. */
-    private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", 64L << 20);
+    private static final int MAX_BATCH_DOCS = Integer.getInteger("infino.batch.docs", 1_000_000);
+    /** Source bytes the node's batches may hold together while appends run; an eighth of the heap by default. */
+    private static final long MAX_BATCH_BYTES = Long.getLong("infino.batch.bytes", Runtime.getRuntime().maxMemory() / 8);
     /** The version of a row written without one. */
     private static final long VERSION = InfinoDocumentVersion.VERSION;
     /** Deleted ids a batch remembers before it forgets those past {@code index.gc_deletes} ({@link Batch#deletedVersions}). */
     private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
-    /** Appends to one table that may run at once; 0 or less means half the append pool ({@link InfinoPlugin#APPEND_POOL}). */
+    /** Appends to one table that may run at once; 0 or less means {@link #defaultAppends}. */
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
     private static final long UNREAD = -1L;
+    /**
+     * How long an append waits before each read again of a table this node
+     * declared that the backend answered it does not hold
+     * ({@link #onceSeen}): about 9 s in all, over 9 reads.
+     */
+    static final long[] UNSEEN_TABLE_DELAYS_MS = { 100, 200, 400, 800, 1_600, 2_000, 2_000, 2_000 };
+
+    /** A wait between reads, {@link Thread#sleep} but in tests. */
+    @FunctionalInterface
+    interface Pause {
+        void pause(long millis) throws InterruptedException;
+    }
 
     /**
      * One write a bulk item asks for: the source to append (null for a
@@ -269,7 +283,6 @@ public final class InfinoWriter {
         final Lock lock = new ReentrantLock();
         final List<Staged> staged = new ArrayList<>();
         int docs = 0;
-        long bytes = 0;
         /** Appends running for the table. */
         int running = 0;
         /** The UUID of the index the running appends write, while {@link #running} is above 0 ({@link InfinoWriter#take}). */
@@ -374,6 +387,13 @@ public final class InfinoWriter {
     }
 
     /**
+     * What an append reads the table under once its batch's sequence number
+     * is settled: whether its reads see the latest commit, and the setting
+     * ({@link Batch#readLatestSet}) that says so.
+     */
+    private record ReadSetting(boolean latest, long set) {}
+
+    /**
      * A table's next sequence number once the copy writing it, or the index
      * it backs, has changed: {@code read} is one past the highest the table
      * holds. Numbers this node gave to appends of the same index still
@@ -386,11 +406,158 @@ public final class InfinoWriter {
         return current == UNREAD || !sameIndex ? read : Math.max(read, current);
     }
 
+    /**
+     * Settle the batch's sequence number and the reads an append starts
+     * under. When the copy writing the table or the index changed, this node
+     * first takes the writes over ({@link InfinoNative#takeOver}), then the
+     * table's highest sequence number is read under {@link Batch#seqLock}.
+     * Past the takeover no commit of the node before it lands, so that read
+     * sees all it committed, and its appends still running are refused. A
+     * table this node has just declared may not be in the backend yet
+     * ({@link #onceSeen}), and that wait runs after the lock is let go, so a
+     * shard close or a drop, which takes the same lock, never waits behind
+     * it.
+     */
+    private ReadSetting readSeq(Batch batch, String table, String index, Writer writer, ShardId shard) {
+        String allocation = writer.allocation();
+        boolean heldForRead = false;
+        boolean tookOver = false;
+        for (int tries = 1;; tries++) {
+            InfinoNative.InfinoException failure = null;
+            synchronized (batch.seqLock) {
+                if (!writer.here()) {
+                    // The copy that writes the table is on another node now: a bulk
+                    // staged here before the cluster state moved, as on a node that
+                    // was paused, writes nothing here and takes nothing over.
+                    throw movedAway(shard);
+                }
+                if (allocation != null && allocation.equals(batch.fencedOut)) {
+                    throw fencedOut(table);
+                }
+                boolean newIndex = index != null && !index.equals(batch.seqIndex);
+                if (batch.nextSeq == UNREAD || newIndex || !Objects.equals(allocation, batch.reads.allocation())) {
+                    // Taken over once per settling: a try that reads again after
+                    // the table was not found yet keeps the takeover it made.
+                    if (!tookOver && writer.epoch() != InfinoFence.NONE) {
+                        try {
+                            InfinoNative.takeOver(table, InfinoFence.scope(shard.getIndex()), writer.epoch());
+                            tookOver = true;
+                        } catch (InfinoNative.InfinoException e) {
+                            if (e.fenced()) {
+                                batch.fencedOut = allocation;
+                                throw e;
+                            }
+                            failure = e;
+                        }
+                    }
+                    if (failure == null) {
+                        batch.epoch = writer.epoch();
+                        batch.fencedOut = null;
+                        // Held from here, so the read below and the batch's lookups go
+                        // through one connection; and no realtime read takes this node
+                        // as caught up while the allocation changes. Every try of one
+                        // read shares the hold and its setting: take them again only if
+                        // a commit or a close let the reads go between tries.
+                        if (!heldForRead || !batch.reads.latest()) {
+                            batch.readLatest();
+                            heldForRead = true;
+                        }
+                        batch.deletedVersions.clear();
+                        try {
+                            batch.nextSeq = nextSeq(batch.nextSeq, InfinoNative.maxSeq(table) + 1, !newIndex);
+                        } catch (InfinoNative.InfinoException e) {
+                            failure = e;
+                        }
+                    }
+                    if (failure == null) {
+                        batch.reads = new Reads(allocation, true);
+                        if (index != null) {
+                            batch.seqIndex = index;
+                        }
+                    }
+                }
+                if (failure == null) {
+                    return new ReadSetting(batch.reads.latest(), batch.readLatestSet);
+                }
+            }
+            pauseBeforeReadingAgain(table, tries, UNSEEN_TABLE_DELAYS_MS, pause, failure);
+        }
+    }
+
+    /**
+     * {@code read} of {@code table}, the read an append makes before it
+     * writes, read again after each of {@code delaysMs} while the backend
+     * answers that it holds no such table although this node declared it
+     * ({@link InfinoNative#declaredHere}). A node's first write to a table
+     * it had just declared once failed so, its first read made a second
+     * after the declaration; a bulk a client sends once at start, as the
+     * security plugin sends its default users and roles, was then lost.
+     * Nothing of the append is written before these reads, so reading again
+     * writes nothing twice. Any other failure, or a table this node did not
+     * declare, is thrown at once. When the table is still unseen after the
+     * last delay, or the wait is interrupted, the append fails with 503, so
+     * a client sends its writes again: none of them was written.
+     */
+    static <T> T onceSeen(String table, Supplier<T> read, long[] delaysMs, Pause pause) {
+        for (int tries = 1;; tries++) {
+            try {
+                return read.get();
+            } catch (InfinoNative.InfinoException e) {
+                pauseBeforeReadingAgain(table, tries, delaysMs, pause, e);
+            }
+        }
+    }
+
+    /**
+     * Wait before a read of {@code table} is made again after {@code failure},
+     * or throw it: only a backend answer that a table this node declared is
+     * not found is read again ({@link #onceSeen}), after each of
+     * {@code delaysMs} in turn; once they are spent, or the wait is
+     * interrupted, the append fails with 503. A caller that holds a lock
+     * while reading calls this after letting the lock go.
+     */
+    private static void pauseBeforeReadingAgain(
+        String table,
+        int tries,
+        long[] delaysMs,
+        Pause pause,
+        InfinoNative.InfinoException failure
+    ) {
+        if (!InfinoNative.tableNotFound(failure, table) || !InfinoNative.declaredHere(table)) {
+            throw failure;
+        }
+        if (tries > delaysMs.length) {
+            log.warn("[infino] table {} this node declared is still not found after {} reads; nothing was written", table, tries);
+            throw unseen(table, tries, failure);
+        }
+        long delay = delaysMs[tries - 1];
+        log.info("[infino] table {} this node declared is not found yet; reading it again in {} ms ({} of {} reads)", table, delay, tries, delaysMs.length + 1);
+        try {
+            pause.pause(delay);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw unseen(table, tries, failure);
+        }
+    }
+
+    /** The failure of an append whose table this node declared but {@code tries} reads did not find ({@link #onceSeen}): 503, nothing written. */
+    static InfinoNative.InfinoException unseen(String table, int tries, InfinoNative.InfinoException last) {
+        return new InfinoNative.InfinoException(
+            "table " + table + " was declared but " + tries + " reads did not find it; nothing was written: " + last.getMessage(),
+            RestStatus.SERVICE_UNAVAILABLE,
+            true
+        );
+    }
+
     /** Where a table's appends run: the plugin's append pool ({@link InfinoPlugin#APPEND_POOL}), never the {@code write} pool. */
     private final Supplier<Executor> flushes;
     private final int maxBatchDocs;
     private final long maxBatchBytes;
-    private final int maxAppends;
+    private final IntSupplier maxAppends;
+    /** Source bytes staged in every table's batch, held against {@link #maxBatchBytes}. */
+    private final AtomicLong stagedBytes = new AtomicLong();
+    /** The wait between reads of a table this node declared that the backend does not hold yet; {@link Thread#sleep} but in tests. */
+    private final Pause pause;
     private final Map<String, Batch> batches = new ConcurrentHashMap<>();
 
     public InfinoWriter(ThreadPool threadPool) {
@@ -398,8 +565,28 @@ public final class InfinoWriter {
             () -> threadPool.executor(InfinoPlugin.APPEND_POOL),
             MAX_BATCH_DOCS,
             MAX_BATCH_BYTES,
-            MAX_CONCURRENT_APPENDS > 0 ? MAX_CONCURRENT_APPENDS : Math.max(1, threadPool.info(InfinoPlugin.APPEND_POOL).getMax() / 2)
+            appendsOn(threadPool.info(InfinoPlugin.APPEND_POOL).getMax())
         );
+    }
+
+    /** The set appends per table, or the default read when an append starts, so an account set or forgotten later applies. */
+    private static IntSupplier appendsOn(int appendPoolSize) {
+        if (MAX_CONCURRENT_APPENDS > 0) {
+            return () -> MAX_CONCURRENT_APPENDS;
+        }
+        return () -> defaultAppends(InfinoNative.hosted(), appendPoolSize);
+    }
+
+    /**
+     * How many appends to one table run at once unless set: half the append
+     * pool, and on the node's own storage at most two. Two let one batch
+     * build while the other publishes; more split the bulks into smaller
+     * commits, which load slower. A hosted append is a round trip to the
+     * service, so there more appends overlap.
+     */
+    static int defaultAppends(boolean hosted, int appendPoolSize) {
+        int half = Math.max(1, appendPoolSize / 2);
+        return hosted ? half : Math.min(2, half);
     }
 
     InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes) {
@@ -409,7 +596,7 @@ public final class InfinoWriter {
     /**
      * {@code maxAppends} appends to one table run at once. They run on the
      * append pool, apart from the write pool the bulks that feed them are
-     * prepared on, and are kept under its size, half of it by default, so
+     * prepared on, and are kept under its size ({@link #defaultAppends}), so
      * one table's stalled appends leave threads for another's. That holds
      * for one stalled table only: two stalled tables fill the pool, and a
      * healthy table's appends then queue behind theirs (on a node with two
@@ -419,10 +606,33 @@ public final class InfinoWriter {
      * other tables' appends.
      */
     InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, int maxAppends) {
+        this(flushes, maxBatchDocs, maxBatchBytes, () -> maxAppends, Thread::sleep);
+    }
+
+    InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, IntSupplier maxAppends) {
+        this(flushes, maxBatchDocs, maxBatchBytes, maxAppends, Thread::sleep);
+    }
+
+    /**
+     * As {@link #InfinoWriter(Supplier, int, long, int)}, with {@code pause}
+     * between the reads of a table this node declared that the backend does
+     * not hold yet ({@link #onceSeen}).
+     */
+    InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, int maxAppends, Pause pause) {
+        this(flushes, maxBatchDocs, maxBatchBytes, () -> maxAppends, pause);
+    }
+
+    InfinoWriter(Supplier<Executor> flushes, int maxBatchDocs, long maxBatchBytes, IntSupplier maxAppends, Pause pause) {
         this.flushes = flushes;
         this.maxBatchDocs = maxBatchDocs;
         this.maxBatchBytes = maxBatchBytes;
-        this.maxAppends = Math.max(1, maxAppends);
+        this.maxAppends = maxAppends;
+        this.pause = pause;
+    }
+
+    /** Appends to one table that may run at once now. */
+    int maxAppends() {
+        return Math.max(1, maxAppends.getAsInt());
     }
 
     /** The rows of one bulk's writes, prepared in its order; null when it carries none, or the table is unknown. */
@@ -553,21 +763,23 @@ public final class InfinoWriter {
         boolean admitted;
         List<List<Staged>> starts = new ArrayList<>();
         int pending;
+        long held;
         try {
             // A batch past its bound refuses more until a running append
             // takes it. It never waits here: this is a write-pool thread, and
             // an append can wait on the hosted service for minutes; threads
             // waiting on it would hold the pool every write on the node needs.
             pending = batch.docs;
-            admitted = !refuse(batch.running > 0, batch.docs, batch.bytes);
+            held = stagedBytes.get();
+            admitted = !refuse(batch.running > 0, batch.docs, held);
             if (admitted) {
                 batch.forgotten = false;
                 Staged staged = new Staged(waiter, prepared, ids, docs, bytes, named, ++batch.tickets);
                 batch.unanswered.add(staged.ticket());
                 batch.staged.add(staged);
                 batch.docs += staged.docs();
-                batch.bytes += bytes;
-                while (batch.running < maxAppends) {
+                stagedBytes.addAndGet(bytes);
+                while (batch.running < maxAppends()) {
                     List<Staged> next = take(batch);
                     if (next.isEmpty()) {
                         break;
@@ -586,11 +798,17 @@ public final class InfinoWriter {
             waiter.listener()
                 .onFailure(
                     new OpenSearchRejectedExecutionException(
-                        "[infino] "
-                            + pending
-                            + " writes to table "
-                            + table
-                            + " are waiting for the running appends; the bulk is refused until an append takes them"
+                        pending >= maxBatchDocs
+                            ? "[infino] "
+                                + pending
+                                + " writes to table "
+                                + table
+                                + " are waiting for the running appends; the bulk is refused until an append takes them"
+                            : "[infino] the node's batches hold "
+                                + held
+                                + " bytes waiting for running appends; the bulk to table "
+                                + table
+                                + " is refused until an append takes them"
                     )
                 );
             return;
@@ -659,7 +877,7 @@ public final class InfinoWriter {
                 release(batch, next);
                 settled = answered(batch, next);
                 batch.running--;
-                while (batch.running < maxAppends) {
+                while (batch.running < maxAppends()) {
                     List<Staged> more = take(batch);
                     if (more.isEmpty()) {
                         break;
@@ -678,7 +896,7 @@ public final class InfinoWriter {
         }
     }
 
-    /** Whether a bulk arriving now is refused: an append is running and the batch behind it is past its bound. */
+    /** Whether a bulk arriving now is refused: an append is running, and the batch behind it or the node's staged bytes are past their bound. */
     private boolean refuse(boolean running, int docs, long bytes) {
         return running && (docs >= maxBatchDocs || bytes >= maxBatchBytes);
     }
@@ -698,7 +916,7 @@ public final class InfinoWriter {
      * staged behind writes to the old one, and they wait until the old
      * one's appends end.
      */
-    private static List<Staged> take(Batch batch) {
+    private List<Staged> take(Batch batch) {
         List<Staged> taken = new ArrayList<>();
         String index = batch.running > 0 ? batch.runningIndex : null;
         for (Staged s : batch.staged) {
@@ -726,7 +944,7 @@ public final class InfinoWriter {
         batch.runningIndex = index;
         for (Staged s : taken) {
             batch.docs -= s.docs();
-            batch.bytes -= s.bytes();
+            stagedBytes.addAndGet(-s.bytes());
             for (String id : s.named()) {
                 batch.busy.merge(id, 1, Integer::sum);
             }
@@ -874,7 +1092,7 @@ public final class InfinoWriter {
                     batch.running++;
                 }
                 // Releasing these ids may have unblocked bulks for slots another append left free.
-                while (batch.running < maxAppends) {
+                while (batch.running < maxAppends()) {
                     List<Staged> next = take(batch);
                     if (next.isEmpty()) {
                         break;
@@ -974,7 +1192,7 @@ public final class InfinoWriter {
      * this fails before either, on the reads of the table that come first.
      * Releasing one twice corrupts the native heap.
      */
-    private static Applied apply(String table, Batch batch, List<Staged> staged) {
+    private Applied apply(String table, Batch batch, List<Staged> staged) {
         Set<String> lookups = new HashSet<>();
         for (Staged s : staged) {
             for (Outcome o : s.waiter().outcomes()) {
@@ -991,55 +1209,17 @@ public final class InfinoWriter {
         long latestSet;
         try {
             Writer writer = writer(staged);
-            String allocation = writer.allocation();
             // The appends running at once write one index ({@link #take}).
             String index = staged.isEmpty() ? null : staged.get(0).waiter().shardId().getIndex().getUUID();
-            synchronized (batch.seqLock) {
-                if (!writer.here()) {
-                    // The copy that writes the table is on another node now: a bulk
-                    // staged here before the cluster state moved, as on a node that
-                    // was paused, writes nothing here and takes nothing over.
-                    throw movedAway(staged.get(0).waiter().shardId());
-                }
-                if (allocation != null && allocation.equals(batch.fencedOut)) {
-                    throw fencedOut(table);
-                }
-                boolean newIndex = index != null && !index.equals(batch.seqIndex);
-                if (batch.nextSeq == UNREAD || newIndex || !Objects.equals(allocation, batch.reads.allocation())) {
-                    // This node starts writing the table: it takes the writes over
-                    // before it reads anything. Past the takeover no commit of the
-                    // node before it lands, so the reads below see all it committed,
-                    // and its appends still running are refused.
-                    if (writer.epoch() != InfinoFence.NONE) {
-                        try {
-                            InfinoNative.takeOver(table, InfinoFence.scope(staged.get(0).waiter().shardId().getIndex()), writer.epoch());
-                        } catch (InfinoNative.InfinoException e) {
-                            if (e.fenced()) {
-                                batch.fencedOut = allocation;
-                            }
-                            throw e;
-                        }
-                    }
-                    batch.epoch = writer.epoch();
-                    batch.fencedOut = null;
-                    // Held from here, so the read below and the batch's lookups go
-                    // through one connection; and no realtime read takes this node
-                    // as caught up while the allocation changes.
-                    batch.readLatest();
-                    batch.deletedVersions.clear();
-                    batch.nextSeq = nextSeq(batch.nextSeq, InfinoNative.maxSeq(table) + 1, !newIndex);
-                    batch.reads = new Reads(allocation, true);
-                    if (index != null) {
-                        batch.seqIndex = index;
-                    }
-                }
-                latest = batch.reads.latest();
-                latestSet = batch.readLatestSet;
-            }
+            ShardId shard = staged.isEmpty() ? null : staged.get(0).waiter().shardId();
+            ReadSetting read = readSeq(batch, table, index, writer, shard);
+            latest = read.latest();
+            latestSet = read.set();
             // Which ids the table holds, with the sequence number (a conditioned write
             // is checked against it) and version (each write counts on from it) of
             // each, in one probe.
-            stored = InfinoNative.stored(table, lookups, latest);
+            final boolean readLatest = latest;
+            stored = onceSeen(table, () -> InfinoNative.stored(table, lookups, readLatest), UNSEEN_TABLE_DELAYS_MS, pause);
             existed = stored.keySet();
             List<Write> writes = new ArrayList<>();
             for (Staged s : staged) {
@@ -1049,8 +1229,7 @@ public final class InfinoWriter {
                     }
                 }
             }
-            final boolean readLatest = latest;
-            bases = updateBases(writes, existed, ids -> InfinoNative.docsOf(table, ids, readLatest));
+            bases = updateBases(writes, existed, ids -> onceSeen(table, () -> InfinoNative.docsOf(table, ids, readLatest), UNSEEN_TABLE_DELAYS_MS, pause));
         } catch (RuntimeException e) {
             // The handles never reached the engine: released here, once.
             for (Staged s : staged) {
@@ -1402,6 +1581,12 @@ public final class InfinoWriter {
     /** Whether a batch is kept for {@code table}; for tests. */
     boolean keeps(String table) {
         return batches.containsKey(table);
+    }
+
+    /** For tests: whether the calling thread holds {@code table}'s sequence lock. */
+    boolean holdsSeqLock(String table) {
+        Batch batch = batches.get(table);
+        return batch != null && Thread.holdsLock(batch.seqLock);
     }
 
     private void stopReadingLatestOf(String table) {

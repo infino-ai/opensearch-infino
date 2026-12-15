@@ -17,6 +17,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.common.lucene.uid.Versions;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
@@ -426,7 +427,7 @@ public class InfinoGetVersionTests extends OpenSearchTestCase {
      * nodes for as long as their cluster states disagree.
      */
     public void testAForwardedReadWhosePrimaryMovedIsUnavailable() {
-        ThreadPool pool = new TestThreadPool(getTestName());
+        ThreadPool pool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
         try {
             InfinoServices.bind(null, pool);
             ClusterState elsewhere = stateWithPrimary(false, ShardRoutingState.STARTED);
