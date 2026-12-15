@@ -1442,6 +1442,7 @@ public final class InfinoSearch {
             && size > 0
             && !(bareRanked(plan) && !numbered)
             && q.principal() == null
+            && !InfinoQueryTranslator.ALL.equals(q.where())
             && !InfinoNative.mayMatch(plan.table(), q.where());
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
@@ -3747,7 +3748,7 @@ public final class InfinoSearch {
                 // The table's statistics rule every row out, as the statement's scan would before
                 // reading a file: no statement is planned. A search over many daily indices asks this
                 // of each, and most hold no row of a narrow query.
-                if (!InfinoNative.mayMatch(table, q.where())) {
+                if (!InfinoQueryTranslator.ALL.equals(q.where()) && !InfinoNative.mayMatch(table, q.where())) {
                     return 0;
                 }
             }
