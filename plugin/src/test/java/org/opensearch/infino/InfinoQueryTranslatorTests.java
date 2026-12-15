@@ -3600,6 +3600,22 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(sql, sql.contains("LEFT JOIN"));
         // A term on a field no document gives several values stays in the score itself.
         assertNull(translate(b).scoring().bonuses().get(0).join());
+        // A list of another type has no index to test membership with: its
+        // match stays a subquery by id, which the bonus reads through a join.
+        cols.put("status[]", Column.list("status[]", "i64"));
+        BoolQueryBuilder numeric = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.termQuery("status", 500));
+        InfinoQueryTranslator.Bonus joined = InfinoQueryTranslator.translate(numeric, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches)
+            .scoring()
+            .bonuses()
+            .get(0);
+        assertEquals("CASE WHEN infino_match0.infino_hit IS NOT NULL THEN 1.0 ELSE 0.0 END", joined.expr());
+        assertTrue(
+            joined.join(),
+            joined.join()
+                .startsWith(
+                    " LEFT JOIN (SELECT osid AS infino_hit FROM \"os_logs_0\" WHERE ((\"status[]\" IS NULL AND \"status\" = 500) OR osid IN (SELECT "
+                )
+        );
     }
 
     /** A term in must adds its boost to every hit alike: the ranked search is the match's, as before, and the score shifts. */
