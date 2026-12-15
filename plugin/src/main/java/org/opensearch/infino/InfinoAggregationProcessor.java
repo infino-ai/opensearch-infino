@@ -1286,10 +1286,14 @@ public class InfinoAggregationProcessor {
      * value sources name, and the document's id. A session table holds
      * hundreds of columns, and reading every one of them to unnest one
      * cost about 0.4 s a table where the columns named cost a few
-     * milliseconds. Null, for the layer to read every column as before,
-     * when {@code from} is not one table with known {@code columns}, when a
-     * source is a script's or a range field's, when any part reads a
-     * subquery, or when it names anything that is not a column of the table.
+     * milliseconds. A range field's values are read from the ends of its
+     * ranges ({@link InfinoRangeField.Samples#columns}), and the layer writes
+     * them under the field's name, which the keys then read: that name is no
+     * column of the table. Null, for the layer to read every column as
+     * before, when {@code from} is not one table with known {@code columns},
+     * when a source is a script's, when any part reads a subquery, or when it
+     * names anything that is not a column of the table or a range field's
+     * values.
      */
     static List<String> readColumns(String from, List<String> keyCols, String where, Collection<Source> multi, Set<String> columns) {
         if (columns == null || !from.startsWith("\"") || isUnion(from)) {
@@ -1297,11 +1301,25 @@ public class InfinoAggregationProcessor {
         }
         List<String> parts = new ArrayList<>(keyCols);
         parts.add(where);
+        // The names the layer itself writes: a range field's values.
+        Set<String> written = new HashSet<>();
         for (Source s : multi) {
-            if (s.values().samples() != null || s.values().derived()) {
+            if (s.values().derived()) {
                 return null;
             }
-            parts.add(s.values().each(s.expr()));
+            InfinoRangeField.Samples samples = s.values().samples();
+            if (samples == null) {
+                parts.add(s.values().each(s.expr()));
+                continue;
+            }
+            Matcher name = QUOTED.matcher(s.expr());
+            if (!name.matches()) {
+                return null;
+            }
+            written.add(name.group(1).replace("\"\"", "\""));
+            for (String c : samples.columns()) {
+                parts.add(quoteIdent(c));
+            }
         }
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
@@ -1312,6 +1330,9 @@ public class InfinoAggregationProcessor {
             Matcher m = QUOTED.matcher(part);
             while (m.find()) {
                 String name = m.group(1).replace("\"\"", "\"");
+                if (written.contains(name)) {
+                    continue;
+                }
                 if (!columns.contains(name)) {
                     return null;
                 }
