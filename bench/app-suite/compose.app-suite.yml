@@ -1,6 +1,8 @@
 # Overlay on docker-compose.yml for an application's test suite. The application
-# under test talks to http://127.0.0.1:9200 with no credentials, so the node runs
-# with the security plugin off and serves plain HTTP.
+# under test talks to http://127.0.0.1:${OPENSEARCH_PORT} with no credentials, so
+# the node runs with the security plugin off and serves plain HTTP. With
+# security off, the port is published on 127.0.0.1 only, never on every
+# interface.
 services:
   opensearch:
     container_name: app-suite-opensearch
@@ -8,5 +10,7 @@ services:
     environment:
       DISABLE_SECURITY_PLUGIN: "true"
       DISABLE_INSTALL_DEMO_CONFIG: "true"
+    ports: !override
+      - "127.0.0.1:${OPENSEARCH_PORT:-9200}:9200"
     healthcheck:
       test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
