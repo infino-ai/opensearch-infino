@@ -111,8 +111,13 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         List<String> keys = List.of(g.keyExpr + " AS k0");
         // A name that is no column of the table.
         assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, "\"_id\" > 3", List.of(g.source), names()));
-        // A subquery.
+        // A subquery over another table.
         assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, "osid IN (SELECT osid FROM \"other\")", List.of(g.source), names()));
+        // A correlated subquery, though every name it quotes is a column: it reads the outer row.
+        String exists = "EXISTS (SELECT 1 FROM (VALUES (1, 2)) AS terms(lo, hi) WHERE \"node\" <= terms.hi)";
+        assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, exists, List.of(g.source), names()));
+        // The keyword inside a literal or a quoted name is no subquery.
+        assertNotNull(InfinoAggregationProcessor.readColumns(FROM, keys, "\"node\" = 'exists'", List.of(g.source), names()));
         // Columns not known.
         assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, "1=1", List.of(g.source), null));
         String sql = InfinoAggregationProcessor.groupStatement(keys, "", FROM, "1=1", List.of(g.source), "", null);

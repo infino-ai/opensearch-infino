@@ -1358,6 +1358,12 @@ public class InfinoAggregationProcessor {
         InfinoQueryTranslator.GEN,
         InfinoQueryTranslator.IGNORED
     );
+    /**
+     * A correlated subquery's keyword, outside quotes: it reads each row of
+     * the relation around it, so the values layer it stands in reads every
+     * column ({@link #readColumns}).
+     */
+    private static final Pattern CORRELATED = Pattern.compile("\\bEXISTS\\b", Pattern.CASE_INSENSITIVE);
     /** A quoted identifier: its name, with a doubled quote standing for one. */
     private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"]|\"\")*)\"");
 
@@ -1393,11 +1399,21 @@ public class InfinoAggregationProcessor {
      * column of the table. A subquery in the condition (one matching a
      * field's list, say) reads the table again under its own alias, apart
      * from the layer: the columns it names are read too, and the table's own
-     * name may stand in it. Null, for the layer to read every column as
-     * before, when {@code from} is not one table with known {@code columns},
-     * when a source is a script's, or when any part names anything that is
-     * not a column of the table, the table itself or a range field's values,
-     * such as another table a subquery reads.
+     * name may stand in it. This rests on a rule every condition the
+     * translator writes keeps: a subquery refers to the outer row only by
+     * quoted column names or the bare metadata words of
+     * {@link #BARE_COLUMNS}, so every column the outer row gives it is read.
+     * A subquery naming an outer column unquoted would find no such column
+     * in the narrowed layer, or bind to its own. A correlated
+     * {@code EXISTS} (a terms query on a range field with
+     * more than 16 values) is the one kind that reads
+     * the outer row by design, so it reads every column, whatever it names.
+     * Null, for the layer to read every column as before, when {@code from}
+     * is not one table with known {@code columns}, when a source is a
+     * script's, when the condition holds an {@code EXISTS}, or when any part
+     * quotes a name that is not a column of the table, the table itself or
+     * a range field's values (another table a subquery reads by a quoted
+     * name, say; one it reads unquoted is not seen).
      */
     static List<String> readColumns(String from, List<String> keyCols, String where, Collection<Source> multi, Set<String> columns) {
         if (columns == null || !from.startsWith("\"") || isUnion(from)) {
@@ -1433,7 +1449,7 @@ public class InfinoAggregationProcessor {
             StringBuilder outside = new StringBuilder();
             List<String> names = identifiers(part, outside);
             String bare = outside.toString();
-            if (names == null) {
+            if (names == null || CORRELATED.matcher(bare).find()) {
                 return null;
             }
             for (String name : names) {

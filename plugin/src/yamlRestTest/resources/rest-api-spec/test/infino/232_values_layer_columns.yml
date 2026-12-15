@@ -2,7 +2,9 @@
 # them per value in a layer that carries only the columns the statement
 # names. A range field's values are sampled from its ends, a date_range
 # key casts to a zoned timestamp type whose literal quotes the zone, and a
-# condition on a field's list reads the table again in a subquery. Each
+# condition on a field's list reads the table again in a subquery. A terms
+# query with more than 16 values on a range field tests each row in a
+# correlated subquery, and a date range filter reads a date_range field. Each
 # request runs on a Lucene twin, a proxy-mode index and a default-mode
 # index, with sub-aggregations that read other columns.
 setup:
@@ -334,3 +336,120 @@ teardown:
   - match: { aggregations.h.buckets.2.key: 200.0 }
   - match: { aggregations.h.buckets.2.doc_count: 1 }
   - match: { aggregations.h.buckets.2.mx.value: 5.0 }
+
+---
+"A terms aggregation on a multi-valued field under a terms query with more than 16 values on a range field, read through a correlated subquery":
+  - do:
+      search: { index: vlc_luc, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: "gamma" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.mx.value: 2.0 }
+  - do:
+      search: { index: vlc_prx, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: "gamma" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.mx.value: 2.0 }
+  - do:
+      search: { index: vlc_def, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 3 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 2 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
+  - match: { aggregations.t.buckets.2.key: "gamma" }
+  - match: { aggregations.t.buckets.2.doc_count: 1 }
+  - match: { aggregations.t.buckets.2.mx.value: 2.0 }
+
+---
+"A histogram on a long_range field under a terms query with more than 16 values on it":
+  - do:
+      search: { index: vlc_luc, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { h: { histogram: { field: r, interval: 100 }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.0.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.1.key: 100.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.mx.value: 9.0 }
+  - match: { aggregations.h.buckets.2.key: 200.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.3.key: 300.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.mx.value: 2.0 }
+  - do:
+      search: { index: vlc_prx, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { h: { histogram: { field: r, interval: 100 }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.0.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.1.key: 100.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.mx.value: 9.0 }
+  - match: { aggregations.h.buckets.2.key: 200.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.3.key: 300.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.mx.value: 2.0 }
+  - do:
+      search: { index: vlc_def, body: { size: 0, query: { terms: { r: [ 115, 305, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014 ] } }, aggs: { h: { histogram: { field: r, interval: 100 }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 0.0 }
+  - match: { aggregations.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.h.buckets.0.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.1.key: 100.0 }
+  - match: { aggregations.h.buckets.1.doc_count: 2 }
+  - match: { aggregations.h.buckets.1.mx.value: 9.0 }
+  - match: { aggregations.h.buckets.2.key: 200.0 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.mx.value: 5.0 }
+  - match: { aggregations.h.buckets.3.key: 300.0 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.mx.value: 2.0 }
+
+---
+"A terms aggregation on a multi-valued field under a date range filter on a date_range field":
+  - do:
+      search: { index: vlc_luc, body: { size: 0, query: { range: { span: { gte: "2016-01-02T06:00:00", lte: "2016-01-03T06:00:00" } } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
+  - do:
+      search: { index: vlc_prx, body: { size: 0, query: { range: { span: { gte: "2016-01-02T06:00:00", lte: "2016-01-03T06:00:00" } } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
+  - do:
+      search: { index: vlc_def, body: { size: 0, query: { range: { span: { gte: "2016-01-02T06:00:00", lte: "2016-01-03T06:00:00" } } }, aggs: { t: { terms: { field: tag }, aggs: { mx: { max: { field: n } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: "alpha" }
+  - match: { aggregations.t.buckets.0.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.mx.value: 9.0 }
+  - match: { aggregations.t.buckets.1.key: "beta" }
+  - match: { aggregations.t.buckets.1.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.mx.value: 5.0 }
