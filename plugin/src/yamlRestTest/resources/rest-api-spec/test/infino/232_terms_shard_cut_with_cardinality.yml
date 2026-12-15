@@ -1,0 +1,334 @@
+# A terms level over several indices with a cardinality under it, as an
+# application's test suite asks it (each value's unique source and
+# destination counts), counts as stock and as the same request without the
+# cardinality. Index A holds key x once and eleven other keys twice each, so
+# a level of size 1 keeps eleven groups of A (stock's shard size: 1.5 times
+# the size, plus 10) and x is not one of them; index B holds x five times.
+# Stock's x counts B's five documents, its cardinality B's two users, and A's
+# x is an other document. A cardinality over several indices in default mode
+# is answered once over every index's rows read as one, which read every
+# group of every index: x counted six and its cardinality three.
+
+---
+"A terms level counts each index's kept groups, with or without a cardinality, on a Lucene twin":
+  - do:
+      indices.create:
+        index: tsc_a_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsc_b_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_a_luc
+        body:
+          - index: {}
+          - { g: all, k: x, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_b_luc
+        body:
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+  - do:
+      search:
+        index: "tsc_a_luc,tsc_b_luc"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_luc,tsc_b_luc"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_luc,tsc_b_luc"
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { c: { cardinality: { field: u } }, t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } } } }
+  - match: { aggregations.g.buckets.0.key: all }
+  - match: { aggregations.g.buckets.0.doc_count: 28 }
+  - match: { aggregations.g.buckets.0.c.value: 3 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.c.value: 2 }
+  - match: { aggregations.g.buckets.0.t.sum_other_doc_count: 23 }
+
+---
+"A terms level counts each index's kept groups, with or without a cardinality, in default mode":
+  - do:
+      indices.create:
+        index: tsc_a_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsc_b_def
+        body:
+          settings: { index.infino.enabled: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_a_def
+        body:
+          - index: {}
+          - { g: all, k: x, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_b_def
+        body:
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+  - do:
+      search:
+        index: "tsc_a_def,tsc_b_def"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_def,tsc_b_def"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_def,tsc_b_def"
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { c: { cardinality: { field: u } }, t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } } } }
+  - match: { aggregations.g.buckets.0.key: all }
+  - match: { aggregations.g.buckets.0.doc_count: 28 }
+  - match: { aggregations.g.buckets.0.c.value: 3 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.c.value: 2 }
+  - match: { aggregations.g.buckets.0.t.sum_other_doc_count: 23 }
+
+---
+"A terms level counts each index's kept groups, with or without a cardinality, in proxy mode":
+  - do:
+      indices.create:
+        index: tsc_a_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsc_b_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { g: { type: keyword }, k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_a_prx
+        body:
+          - index: {}
+          - { g: all, k: x, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k0, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k1, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k2, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k3, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k4, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k5, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k6, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k7, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k8, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k9, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+          - index: {}
+          - { g: all, k: k10, u: a }
+  - do:
+      bulk:
+        refresh: true
+        index: tsc_b_prx
+        body:
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+          - index: {}
+          - { g: all, k: x, u: b1 }
+          - index: {}
+          - { g: all, k: x, u: b0 }
+  - do:
+      search:
+        index: "tsc_a_prx,tsc_b_prx"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } }
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.buckets.0.c.value: 2 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_prx,tsc_b_prx"
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 1 } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.t.sum_other_doc_count: 23 }
+  - do:
+      search:
+        index: "tsc_a_prx,tsc_b_prx"
+        body: { size: 0, aggs: { g: { terms: { field: g }, aggs: { c: { cardinality: { field: u } }, t: { terms: { field: k, size: 1 }, aggs: { c: { cardinality: { field: u } } } } } } } }
+  - match: { aggregations.g.buckets.0.key: all }
+  - match: { aggregations.g.buckets.0.doc_count: 28 }
+  - match: { aggregations.g.buckets.0.c.value: 3 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.t.buckets.0.doc_count: 5 }
+  - match: { aggregations.g.buckets.0.t.buckets.0.c.value: 2 }
+  - match: { aggregations.g.buckets.0.t.sum_other_doc_count: 23 }

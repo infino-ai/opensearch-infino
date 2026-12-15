@@ -37,6 +37,7 @@ import org.opensearch.infino.InfinoSearch.Plan;
 import org.opensearch.infino.InfinoScriptTranslator.Sql;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.infino.InfinoSearch.SortSpec;
+import org.opensearch.script.Script;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
@@ -205,6 +206,16 @@ public class InfinoAggregationProcessor {
     private static final String TOTAL_ALIAS = "request_total";
     /** Parent buckets a nested grouped level is restricted to; past this the key list is not worth a predicate. */
     private static final int MAX_PARENT_TUPLES = 1_000;
+    /**
+     * Groups the shards keep, of the shards that cut any, that a terms level
+     * over several shards' tables names to read only those
+     * ({@link #shardCut}): a hundred shards keep 17 each for a size of 5.
+     * Past this the predicate is not worth its text, and the level reads
+     * every row, counting the groups exactly rather than as the shards would.
+     */
+    private static final int MAX_SHARD_CUT_TUPLES = 100_000;
+    /** A terms order template of counts and the key only: {@code doc_count DESC, {key} ASC} and the like. */
+    private static final Pattern ORDER_BY_COUNT_OR_KEY = Pattern.compile("(?:(?:doc_count|\\{key\\}) (?:ASC|DESC)(?:, )?)+");
     /** Terms a significant_terms background reads in one IN list. */
     private static final int MAX_PREFETCHED_ROWS = MAX_TERMS_SIZE;
     /**
@@ -537,7 +548,7 @@ public class InfinoAggregationProcessor {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
-        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols));
+        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
             shardTables.add(p.table());
@@ -914,27 +925,30 @@ public class InfinoAggregationProcessor {
      * The columns of {@link #unionOf} that {@code builders} read, at any
      * depth, planned against {@code cols}: each field's column and, where some
      * document gives the field several values, its list column, with the id
-     * column a metric over such a field joins on. Null when an aggregation
-     * reads what is not told apart here (a script, a query of its own such as
-     * a filter or a significant_terms background, several sources): the union
-     * then carries every column. Over many indices of many fields the union is
-     * otherwise a statement of indices times fields columns to parse and plan.
+     * column a metric over such a field joins on, and the columns a script
+     * names once it is translated at {@code nowMillis}. Null when an
+     * aggregation reads what is not told apart here (a script the table
+     * cannot read, a query of its own such as a filter or a significant_terms
+     * background, several sources): the union then carries every column. Over
+     * many indices of many fields the union is otherwise a statement of
+     * indices times fields columns to parse and plan: a hundred session
+     * indices made it some 8 MB, which took about a minute to plan.
      */
-    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols) {
+    static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis) {
         Set<String> read = new HashSet<>();
         read.add(InfinoQueryTranslator.OSID);
-        return columnsRead(builders, cols, read) ? read : null;
+        return columnsRead(builders, cols, nowMillis, read) ? read : null;
     }
 
     /** Adds to {@code read} the columns {@code builders} read; false when one reads what is not told apart. */
-    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, Set<String> read) {
+    private static boolean columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis, Set<String> read) {
         for (AggregationBuilder b : builders) {
             List<String> fields = new ArrayList<>();
             if (b instanceof SignificantTermsAggregationBuilder st && st.backgroundFilter() != null) {
                 return false;
             }
             if (b instanceof ValuesSourceAggregationBuilder<?> v) {
-                if (v.script() != null) {
+                if (v.script() != null && !scriptColumns(v.script(), v.field(), cols, nowMillis, read)) {
                     return false;
                 }
                 if (v.field() != null) {
@@ -942,7 +956,7 @@ public class InfinoAggregationProcessor {
                 }
             } else if (b instanceof CompositeAggregationBuilder c) {
                 for (CompositeValuesSourceBuilder<?> source : c.sources()) {
-                    if (source.script() != null) {
+                    if (source.script() != null && !scriptColumns(source.script(), source.field(), cols, nowMillis, read)) {
                         return false;
                     }
                     if (source.field() != null) {
@@ -979,11 +993,33 @@ public class InfinoAggregationProcessor {
                     read.add(list.name());
                 }
             }
-            if (!columnsRead(b.getSubAggregations(), cols, read)) {
+            if (!columnsRead(b.getSubAggregations(), cols, nowMillis, read)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Adds to {@code read} the columns {@code script} reads, beside
+     * {@code field} when it is a value script: those its translation names.
+     * False when the table cannot read the script (planning the aggregation
+     * then refuses it with its own reason) or the translation names anything
+     * that is not a column of {@code cols}.
+     */
+    private static boolean scriptColumns(Script script, String field, Map<String, Column> cols, long nowMillis, Set<String> read) {
+        Column valueColumn = field == null ? null : InfinoSearch.columnFor(cols, field);
+        String expr;
+        try {
+            expr = InfinoScriptTranslator.translateValues(script, InfinoAccess.scriptColumns(cols), valueColumn, nowMillis).expr();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        Set<String> names = new HashSet<>();
+        for (Column c : cols.values()) {
+            names.add(c.name());
+        }
+        return namedColumns(expr, names, read);
     }
 
     /**
@@ -1407,28 +1443,41 @@ public class InfinoAggregationProcessor {
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
         for (String part : parts) {
-            if (part.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            if (!namedColumns(part, columns, read)) {
                 return null;
-            }
-            Matcher m = QUOTED.matcher(part);
-            while (m.find()) {
-                String name = m.group(1).replace("\"\"", "\"");
-                if (!columns.contains(name)) {
-                    return null;
-                }
-                read.add(name);
-            }
-            String bare = QUOTED.matcher(part).replaceAll(" ");
-            for (String word : BARE_COLUMNS) {
-                if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
-                    read.add(word);
-                }
             }
         }
         if (!columns.contains(InfinoQueryTranslator.OSID)) {
             return null;
         }
         return new ArrayList<>(read);
+    }
+
+    /**
+     * Adds to {@code read} the columns the SQL text {@code sql} names: each
+     * quoted identifier, and each metadata column the translator writes bare.
+     * False when it reads a subquery or names anything that is not one of
+     * {@code columns}.
+     */
+    private static boolean namedColumns(String sql, Set<String> columns, Set<String> read) {
+        if (sql.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            return false;
+        }
+        Matcher m = QUOTED.matcher(sql);
+        while (m.find()) {
+            String name = m.group(1).replace("\"\"", "\"");
+            if (!columns.contains(name)) {
+                return false;
+            }
+            read.add(name);
+        }
+        String bare = QUOTED.matcher(sql).replaceAll(" ");
+        for (String word : BARE_COLUMNS) {
+            if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
+                read.add(word);
+            }
+        }
+        return true;
     }
 
     /** The table {@code from} read as only {@code read}, under its own name. */
@@ -5688,7 +5737,9 @@ public class InfinoAggregationProcessor {
      * fold the rows into nested buckets. A level's top hits are one window
      * statement per top_hits, partitioned by the level's keys. An explicit,
      * significant or composite level under the chain's leaf is evaluated per
-     * leaf bucket.
+     * leaf bucket. Over several shards' tables read as one, a terms level
+     * keeps of each shard only what a stock shard returns ({@link #shardCut}),
+     * and every level under it reads only those rows.
      */
     private InternalAggregation evalChain(Grouped root, String from, String where, long total) {
         List<Grouped> chain = new ArrayList<>();
@@ -5708,6 +5759,10 @@ public class InfinoAggregationProcessor {
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
         List<List<Object>> kept = null;
+        // The rows the levels read: the request's, less the groups each level
+        // above cut from a shard's part (see shardCut), as each shard's own
+        // levels read only the buckets it returns.
+        String levelsWhere = where;
         for (int i = 0; i < chain.size(); i++) {
             Grouped level = chain.get(i);
             List<String> aliases = new ArrayList<>();
@@ -5716,11 +5771,15 @@ public class InfinoAggregationProcessor {
             }
             // Over a value per row, a parent's bucket is the row's value in it.
             String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
+            ShardCut cut = shardCut(chain, i, from, levelsWhere, restriction);
+            if (cut != null) {
+                levelsWhere = "(" + levelsWhere + ") AND " + cut.predicate();
+            }
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
             // A histogram's metrics are read only over rows in a bucket: a script
             // stock never runs on a row missing the key may fail on it.
-            String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
+            String inner = levelInner(chain, i, from, levelsWhere, restriction, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
             List<Map<String, Object>> rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
@@ -5738,6 +5797,17 @@ public class InfinoAggregationProcessor {
                     rows = boundedByMaxBuckets(inner, aliases, InfinoSearch.maxBuckets());
                 }
             }
+            if (cut != null) {
+                // The groups a shard cut were read by no shard's level, yet stock
+                // counts their rows as other documents: each parent's keyed rows
+                // are those before the cut.
+                for (Map<String, Object> row : rows) {
+                    Long keyed = cut.keyedTotals().get(parentKeys(row, i));
+                    if (keyed != null) {
+                        row.put("keyed_total", keyed);
+                    }
+                }
+            }
             rowsByLevel.add(rows);
             kept = new ArrayList<>();
             for (Map<String, Object> row : rows) {
@@ -5747,7 +5817,7 @@ public class InfinoAggregationProcessor {
                 }
                 kept.add(tuple);
             }
-            hitsByLevel.add(levelHits(chain, i, kept, from, where));
+            hitsByLevel.add(levelHits(chain, i, kept, from, levelsWhere));
             // The histograms of the level's HDR metrics, for its own buckets when
             // they are few enough to name, else under the parents' it was read under
             // and over the rows with the level's key: a metric script stock never
@@ -5755,7 +5825,7 @@ public class InfinoAggregationProcessor {
             String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
                 ? " AND " + tupleRestriction(chain, kept, i + 1, true, null, null)
                 : restriction + " AND " + presence(level.keyExpr, level.source);
-            readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + histogramsOf, levelMultiKeys(chain, i));
+            readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, levelsWhere + histogramsOf, levelMultiKeys(chain, i));
             if (rows.isEmpty()) {
                 break;
             }
@@ -5769,9 +5839,111 @@ public class InfinoAggregationProcessor {
         }
         // One bucket reads its own foreground, unless it was read with the parent level's groups.
         if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
-            prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, where);
+            prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, levelsWhere);
         }
-        return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, where);
+        return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, levelsWhere);
+    }
+
+    /**
+     * What level {@code i} of {@code chain}, a terms level over several
+     * shards' tables read as one ({@link #unionOf}), keeps of each shard's
+     * rows, as a stock shard returns only its shard size of groups, in the
+     * level's order, under each parent bucket, and the reduce sums those: a
+     * group a shard cut adds none of that shard's rows to its bucket, nor to
+     * the bucket's metrics or the levels under it. {@code predicate} keeps
+     * the rows in a shard's kept groups, and every row of a shard and parent
+     * with no more groups than that; {@code keyedTotals} holds, by parent
+     * keys, the rows with a value before the cut, which stock counts as the
+     * level's documents, those cut included as other ones. Null when no shard
+     * holds more groups than it keeps, when the relation is one table, or
+     * when a level's bucket is not its key itself, a key is missing or a
+     * fraction (not told apart by an equal literal), or a key reads a field
+     * some document gives several values: the level then reads every row,
+     * as one table's search does.
+     */
+    private static ShardCut shardCut(List<Grouped> chain, int i, String from, String where, String restriction) {
+        Grouped level = chain.get(i);
+        if (!level.terms || !isUnion(from)) {
+            return null;
+        }
+        // The predicate is read over documents too (a leaf's nested levels), so each key is one per document.
+        for (int j = 0; j <= i; j++) {
+            if (!chain.get(j).keyedByEquality(false)) {
+                return null;
+            }
+        }
+        // The shard is the last key, so it is named k(i+1) whether or not the
+        // keys are read per value (groupStatement names keys by position).
+        String shardKey = "k" + (i + 1);
+        // A shard ranks its groups by the level's order, so a metric order reads the metrics.
+        String metrics = level.metrics.isEmpty() || ordersByCountOrKey(level.orderTemplate) ? "" : metricColumns(level.metrics);
+        // No minimum count here: a shard ranks every group, and the reduce applies the minimum to the sums.
+        String inner = levelInner(chain, i, List.of(quoteIdent(SHARD_COLUMN) + " AS " + shardKey), metrics, from, where, restriction, true, "");
+        List<String> parents = new ArrayList<>();
+        for (int j = 0; j < i; j++) {
+            parents.add("k" + j);
+        }
+        // The parents lead the shard's partition, as they lead the parent's: the
+        // engine's planner refuses two windows whose partitions start apart.
+        String byShard = "PARTITION BY " + (parents.isEmpty() ? "" : String.join(", ", parents) + ", ") + shardKey;
+        String byParent = parents.isEmpty() ? "" : "PARTITION BY " + String.join(", ", parents);
+        List<Map<String, Object>> rows = sqlRows(
+            "SELECT * FROM (SELECT t.*, ROW_NUMBER() OVER (" + byShard + " ORDER BY " + level.order("k" + i) + ") AS rn, COUNT(*) OVER (" + byShard
+                + ") AS shard_groups, SUM(doc_count) OVER (" + byParent + ") AS keyed_total FROM (" + inner + ") t) WHERE rn <= " + level.size
+        );
+        Map<List<Object>, Long> keyedTotals = new HashMap<>();
+        Set<String> cutParts = new LinkedHashSet<>();
+        Set<String> keptTuples = new LinkedHashSet<>();
+        for (Map<String, Object> row : rows) {
+            keyedTotals.put(parentKeys(row, i), asLong(row.get("keyed_total")));
+            if (asLong(row.get("shard_groups")) <= level.size) {
+                continue;
+            }
+            List<String> part = new ArrayList<>();
+            part.add(Long.toString(asLong(row.get(shardKey))));
+            for (int j = 0; j <= i; j++) {
+                Object key = row.get("k" + j);
+                if (key == null) {
+                    return null;
+                }
+                if (j < i) {
+                    part.add(Grouped.keyLiteral(chain.get(j).keyKind, key));
+                }
+            }
+            cutParts.add(part.size() == 1 ? part.get(0) : "(" + String.join(", ", part) + ")");
+            part.add(Grouped.keyLiteral(level.keyKind, row.get("k" + i)));
+            keptTuples.add("(" + String.join(", ", part) + ")");
+        }
+        if (keptTuples.isEmpty() || keptTuples.size() > MAX_SHARD_CUT_TUPLES) {
+            return null;
+        }
+        // The shard leads each row value: the engine's planner reads a row value by its first element, a column here.
+        List<String> keyExprs = new ArrayList<>();
+        keyExprs.add(quoteIdent(SHARD_COLUMN));
+        for (int j = 0; j <= i; j++) {
+            keyExprs.add(chain.get(j).keyExpr);
+        }
+        String partExprs = i == 0 ? keyExprs.get(0) : "(" + String.join(", ", keyExprs.subList(0, i + 1)) + ")";
+        String predicate = "((" + String.join(", ", keyExprs) + ") IN (" + String.join(", ", keptTuples) + ") OR NOT (" + partExprs + " IN ("
+            + String.join(", ", cutParts) + ")))";
+        return new ShardCut(predicate, keyedTotals);
+    }
+
+    /** What {@link #shardCut} keeps of each shard: the rows' predicate, and each parent's keyed rows before the cut. */
+    private record ShardCut(String predicate, Map<List<Object>, Long> keyedTotals) {}
+
+    /** The keys of the parent buckets of level {@code i}'s row {@code row}: {@code k0} to {@code k(i-1)}. */
+    private static List<Object> parentKeys(Map<String, Object> row, int i) {
+        List<Object> keys = new ArrayList<>(i);
+        for (int j = 0; j < i; j++) {
+            keys.add(row.get("k" + j));
+        }
+        return keys;
+    }
+
+    /** Whether a terms level's order template sorts by its count and key only, no metric. */
+    static boolean ordersByCountOrKey(String orderTemplate) {
+        return ORDER_BY_COUNT_OR_KEY.matcher(orderTemplate).matches();
     }
 
     /**
@@ -6331,12 +6503,31 @@ public class InfinoAggregationProcessor {
      */
     private static String levelInner(List<Grouped> chain, int i, String from, String where, String restriction, boolean present) {
         Grouped level = chain.get(i);
-        List<String> keyCols = levelKeyCols(chain, i);
-        List<Source> multi = levelMultiKeys(chain, i);
         String metrics = level.metrics.isEmpty() ? "" : metricColumns(level.metrics);
-        String keep = (present ? " AND " + presence(level.keyExpr, level.source) : "") + (level.within == null ? "" : " AND " + level.within);
         String having = level.minDocCount > 1 ? " HAVING COUNT(*) >= " + level.minDocCount : "";
-        return groupStatement(keyCols, metrics, from, where + restriction + keep, multi, having);
+        return levelInner(chain, i, List.of(), metrics, from, where, restriction, present, having);
+    }
+
+    /**
+     * {@link #levelInner} grouping by {@code extraKeys} too, after the
+     * levels' keys, with {@code metrics} and {@code having} as given.
+     */
+    private static String levelInner(
+        List<Grouped> chain,
+        int i,
+        List<String> extraKeys,
+        String metrics,
+        String from,
+        String where,
+        String restriction,
+        boolean present,
+        String having
+    ) {
+        Grouped level = chain.get(i);
+        List<String> keyCols = new ArrayList<>(levelKeyCols(chain, i));
+        keyCols.addAll(extraKeys);
+        String keep = (present ? " AND " + presence(level.keyExpr, level.source) : "") + (level.within == null ? "" : " AND " + level.within);
+        return groupStatement(keyCols, metrics, from, where + restriction + keep, levelMultiKeys(chain, i), having);
     }
 
     /** The keys of level {@code i} of {@code chain} and every parent's, as its GROUP BY selects them: {@code expression AS kN}. */
