@@ -592,3 +592,201 @@
       search:
         index: ff_luc
         body: { docvalue_fields: [ count_without_dv ] }
+
+---
+"docvalue_fields hand out a list in doc-value order, fields in source order, in each mode and on a Lucene twin":
+  - do:
+      indices.create:
+        index: dvo_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              protocol: { type: keyword }
+              port: { type: long }
+              big: { type: long }
+              addr: { type: ip }
+  - do:
+      index:
+        index: dvo_def
+        id: "1"
+        refresh: true
+        body: { protocol: [ tcp, http ], port: [ 443, 80, 443 ], big: [ 9007199254740993, 9007199254740992 ], addr: [ "10.0.0.2", "::ffff:10.0.0.1", "10.0.0.1" ] }
+  - do:
+      indices.create:
+        index: dvo_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              protocol: { type: keyword }
+              port: { type: long }
+              big: { type: long }
+              addr: { type: ip }
+  - do:
+      index:
+        index: dvo_px
+        id: "1"
+        refresh: true
+        body: { protocol: [ tcp, http ], port: [ 443, 80, 443 ], big: [ 9007199254740993, 9007199254740992 ], addr: [ "10.0.0.2", "::ffff:10.0.0.1", "10.0.0.1" ] }
+  - do:
+      indices.create:
+        index: dvo_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              protocol: { type: keyword }
+              port: { type: long }
+              big: { type: long }
+              addr: { type: ip }
+  - do:
+      index:
+        index: dvo_luc
+        id: "1"
+        refresh: true
+        body: { protocol: [ tcp, http ], port: [ 443, 80, 443 ], big: [ 9007199254740993, 9007199254740992 ], addr: [ "10.0.0.2", "::ffff:10.0.0.1", "10.0.0.1" ] }
+
+  # dvo_def: keywords and addresses sorted and each once, numbers sorted with repeats kept.
+  - do:
+      search:
+        index: dvo_def
+        body: { _source: false, docvalue_fields: [ protocol, port, big, addr ] }
+  - match: { hits.hits.0.fields.protocol: [ http, tcp ] }
+  - match: { hits.hits.0.fields.port: [ 80, 443, 443 ] }
+  - match: { hits.hits.0.fields.big: [ 9007199254740992, 9007199254740993 ] }
+  - match: { hits.hits.0.fields.addr: [ "10.0.0.1", "10.0.0.2" ] }
+  - do:
+      search:
+        index: dvo_def
+        body: { _source: false, fields: [ protocol, port ] }
+  - match: { hits.hits.0.fields.protocol: [ tcp, http ] }
+  - match: { hits.hits.0.fields.port: [ 443, 80, 443 ] }
+
+  # dvo_px: keywords and addresses sorted and each once, numbers sorted with repeats kept.
+  - do:
+      search:
+        index: dvo_px
+        body: { _source: false, docvalue_fields: [ protocol, port, big, addr ] }
+  - match: { hits.hits.0.fields.protocol: [ http, tcp ] }
+  - match: { hits.hits.0.fields.port: [ 80, 443, 443 ] }
+  - match: { hits.hits.0.fields.big: [ 9007199254740992, 9007199254740993 ] }
+  - match: { hits.hits.0.fields.addr: [ "10.0.0.1", "10.0.0.2" ] }
+  - do:
+      search:
+        index: dvo_px
+        body: { _source: false, fields: [ protocol, port ] }
+  - match: { hits.hits.0.fields.protocol: [ tcp, http ] }
+  - match: { hits.hits.0.fields.port: [ 443, 80, 443 ] }
+
+  # dvo_luc: keywords and addresses sorted and each once, numbers sorted with repeats kept.
+  - do:
+      search:
+        index: dvo_luc
+        body: { _source: false, docvalue_fields: [ protocol, port, big, addr ] }
+  - match: { hits.hits.0.fields.protocol: [ http, tcp ] }
+  - match: { hits.hits.0.fields.port: [ 80, 443, 443 ] }
+  - match: { hits.hits.0.fields.big: [ 9007199254740992, 9007199254740993 ] }
+  - match: { hits.hits.0.fields.addr: [ "10.0.0.1", "10.0.0.2" ] }
+  - do:
+      search:
+        index: dvo_luc
+        body: { _source: false, fields: [ protocol, port ] }
+  - match: { hits.hits.0.fields.protocol: [ tcp, http ] }
+  - match: { hits.hits.0.fields.port: [ 443, 80, 443 ] }
+
+---
+"A field under an array of objects carries every object's values, in each mode and on a Lucene twin":
+  - do:
+      indices.create:
+        index: foa_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_def
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+  - do:
+      indices.create:
+        index: foa_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_px
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+  - do:
+      indices.create:
+        index: foa_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              cert:
+                properties:
+                  issuer: { type: keyword }
+                  days: { type: long }
+  - do:
+      index:
+        index: foa_luc
+        id: "1"
+        refresh: true
+        body: { cert: [ { issuer: a, days: 1 }, { issuer: b, days: 2 } ] }
+
+  # foa_def
+  - do:
+      search:
+        index: foa_def
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_def
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+
+  # foa_px
+  - do:
+      search:
+        index: foa_px
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_px
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+
+  # foa_luc
+  - do:
+      search:
+        index: foa_luc
+        body: { _source: false, docvalue_fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }
+  - do:
+      search:
+        index: foa_luc
+        body: { _source: false, fields: [ cert.issuer, cert.days ] }
+  - match: { hits.hits.0.fields.cert\.issuer: [ a, b ] }
+  - match: { hits.hits.0.fields.cert\.days: [ 1, 2 ] }

@@ -4,13 +4,16 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.common.unit.Fuzziness;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
 import org.opensearch.index.query.Operator;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.index.query.QueryStringQueryBuilder;
+import org.opensearch.index.query.RegexpFlag;
 import org.opensearch.index.query.SimpleQueryStringBuilder;
 import org.opensearch.index.query.SimpleQueryStringFlag;
 import org.opensearch.index.search.MatchQuery.ZeroTermsQuery;
@@ -24,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** The SQL a query-DSL tree translates to, over a log table's columns. */
@@ -211,9 +215,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testAMatchsTextIsAskedForAsPlainWords() {
         assertEquals("token_match('os_logs_0', 'message', 'error timeout', 'or')", translate(QueryBuilders.matchQuery("message", "-error timeout")).from());
         assertEquals("token_match('os_logs_0', 'message', 'a b c', 'or')", translate(QueryBuilders.matchQuery("message", "+a \"b c")).from());
-        String where = translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("message", "-error"))).where();
+        String where = translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "-error").operator(Operator.AND))).where();
         assertTrue(where, where.contains("text_match(\"message\", 'error', 'and')"));
         assertFalse(where, where.contains("-error"));
+        // A term is not analyzed: -error is no term of the field, so it matches nothing, as on stock.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "-error")).where());
         // Text with no term matches nothing rather than reaching the engine empty.
         String none = translate(QueryBuilders.boolQuery().filter(QueryBuilders.matchQuery("message", "--"))).where();
         assertTrue(none, none.contains("1=0"));
@@ -1425,6 +1431,49 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A bool whose should clauses are plain matches, one of which must match,
+     * ranks by the sum of their BM25 where each matches, as stock sums them:
+     * alone, under a filter with minimum_should_match 1, and across columns.
+     * Where the should clauses are optional beside a filter, two must match,
+     * or a clause scores otherwise than plain BM25 (a boost), the hits are
+     * still left unranked.
+     */
+    public void testRequiredShouldMatchesRankBySummedBm25() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        BoolQueryBuilder two = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full"));
+        Translation alone = InfinoQueryTranslator.translate(two, cols, TABLE, NOW);
+        InfinoQueryTranslator.Across across = alone.scoring().across();
+        assertNotNull(across);
+        assertFalse(alone.scoring().unrankable());
+        // Clauses on one column are one search of their words, which scores the same sum.
+        assertEquals(List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk full", "or"))), across.clauses());
+        assertEquals("or", across.mode());
+        assertTrue(alone.where() + " / " + across.match(), alone.where().contains(across.match()));
+
+        org.opensearch.index.query.QueryBuilder level = QueryBuilders.termQuery("level", "error");
+        Translation filtered = InfinoQueryTranslator.translate(
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("title", "full")).minimumShouldMatch(1).filter(level),
+            cols,
+            TABLE,
+            NOW
+        );
+        assertNotNull(filtered.scoring().across());
+        assertEquals(2, filtered.scoring().across().clauses().size());
+        assertTrue(filtered.where().contains(filtered.scoring().across().match()));
+
+        for (org.opensearch.index.query.QueryBuilder q : List.<org.opensearch.index.query.QueryBuilder>of(
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full")).filter(level),
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full")).minimumShouldMatch(2),
+            QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk").boost(2f)).should(QueryBuilders.matchQuery("message", "full"))
+        )) {
+            Translation t = InfinoQueryTranslator.translate(q, cols, TABLE, NOW);
+            assertNull(q.toString(), t.scoring().across());
+            assertTrue(q.toString(), t.scoring().unrankable());
+        }
+    }
+
+    /**
      * A field weighing 0 adds 0 to stock's dis_max: the other fields rank
      * the hits, and a hit only it matches scores 0, after every ranked one.
      * One text column beside it ranks too, rather than being the principal.
@@ -2016,6 +2065,35 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(\"level\" = 'error' AND (\"status\" = 500))", translate(b).where());
     }
 
+    public void testBoolMinimumShouldMatchAsStockResolvesIt() {
+        // No must or filter clause: one should clause must match even when
+        // minimum_should_match resolves to none, as a Lucene boolean query
+        // with no required clause matches only where a should clause does.
+        for (String none : new String[] { "0", "-0", "50%", "-100%" }) {
+            BoolQueryBuilder b = QueryBuilders.boolQuery()
+                .should(QueryBuilders.termQuery("level", "error"))
+                .mustNot(QueryBuilders.termQuery("status", 500))
+                .minimumShouldMatch(none);
+            assertEquals(none, "((\"level\" = 'error') AND NOT COALESCE((\"status\" = 500), FALSE))", translate(b).where());
+        }
+        // More should clauses asked for than there are: nothing matches, beside a must too.
+        BoolQueryBuilder over = QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch(2);
+        assertEquals("(1=0)", translate(over).where());
+        over.must(QueryBuilders.termQuery("status", 500));
+        assertEquals("(\"status\" = 500 AND 1=0)", translate(over).where());
+        // A combination is read as stock reads it: below three clauses all are needed, from three on 90%.
+        BoolQueryBuilder combo = QueryBuilders.boolQuery()
+            .should(QueryBuilders.termQuery("level", "error"))
+            .should(QueryBuilders.termQuery("status", 500))
+            .minimumShouldMatch("2<90%");
+        assertTrue(translate(combo).where(), translate(combo).where().contains(">= 2)"));
+        // A malformed form fails the query, as stock fails to build it.
+        expectThrows(
+            QueryShardException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "error")).minimumShouldMatch("two"))
+        );
+    }
+
     public void testQueryStringReadsMinimumShouldMatch() {
         // Two of three optional words: the engine query still ranks, and a count narrows it.
         Translation ranked = translate(QueryBuilders.queryStringQuery("alpha beta gamma").defaultField("message").minimumShouldMatch("2"));
@@ -2327,7 +2405,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         assertEquals("regexp_like(\"host.name\", '^(?:n.*)$')", translate(QueryBuilders.queryStringQuery("/n.*/").field("host.name")).where());
         assertEquals(
-            "(\"level\" LIKE 'n%' OR regexp_like(\"message\", '\\bn[^\\s]*', 'i') OR \"host.name\" LIKE 'n%')",
+            "(\"level\" LIKE 'n%' OR " + translate(QueryBuilders.wildcardQuery("message", "n*")).where() + " OR \"host.name\" LIKE 'n%')",
             translate(QueryBuilders.queryStringQuery("n*")).where()
         );
         IllegalArgumentException number = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("5*").field("status")));
@@ -2886,14 +2964,14 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(NOT COALESCE((\"level\" = 'info'), FALSE))", translate(QueryBuilders.queryStringQuery("-level:info")).where());
         assertEquals("(\"status\" >= -10 AND \"status\" <= 3)", translate(QueryBuilders.queryStringQuery("status:[-10 TO 3]")).where());
         // Wildcards and regular expressions: a term of a text column, the whole value of an exact one.
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("message:dis*")).where());
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("dis*").defaultField("message")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(QueryBuilders.queryStringQuery("message:dis*")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(QueryBuilders.queryStringQuery("dis*").defaultField("message")).where());
         assertEquals("\"host.name\" LIKE 'n%'", translate(QueryBuilders.queryStringQuery("host.name:n*")).where());
-        assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
+        assertEquals(translate(QueryBuilders.regexpQuery("message", "d.sk")).where(), translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
         assertEquals("regexp_like(\"level\", '^(?:err.*)$')", translate(QueryBuilders.queryStringQuery("level:/err.*/")).where());
-        // Boosts change nothing; fuzziness and proximity are refused with the clause named; so is a bad string.
+        // Boosts change nothing; fuzziness on a keyword field and proximity are refused with the clause named; so is a bad string.
         assertEquals("token_match('os_logs_0', 'message', '+disk +cache', 'or')", translate(QueryBuilders.queryStringQuery("disk^2 AND cache").defaultField("message")).from());
-        assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~1"))).getMessage().contains("fuzziness"));
+        assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("level:eror~1"))).getMessage().contains("fuzziness"));
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("\"disk full\"~2"))).getMessage().contains("proximity"));
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("(disk"))).getMessage().contains("parenthesis"));
     }
@@ -2930,9 +3008,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     public void testPatternsOnTextColumnsMatchTerms() {
-        assertEquals("regexp_like(\"message\", '\\bdis', 'i')", translate(QueryBuilders.prefixQuery("message", "dis")).where());
-        assertEquals("regexp_like(\"message\", '\\bd[^\\s]sk\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?sk")).where());
-        assertEquals("regexp_like(\"message\", '\\b(?:d.sk)\\b', 'i')", translate(QueryBuilders.regexpQuery("message", "d.sk")).where());
+        assertWords(QueryBuilders.prefixQuery("message", "dis"), "a Disk full", true);
+        assertWords(QueryBuilders.prefixQuery("message", "dis"), "undisk", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?sk"), "the desk", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?sk"), "disks", false);
+        assertWords(QueryBuilders.regexpQuery("message", "d.sk"), "the disk", true);
+        assertWords(QueryBuilders.regexpQuery("message", "d.sk"), "d-sk", false);
         assertEquals("\"level\" LIKE 'err%'", translate(QueryBuilders.prefixQuery("level", "err")).where());
     }
 
@@ -2945,15 +3026,183 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testPatternsOnTextColumnsKeepCase() {
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "Dis")).where());
         assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "d?SK")).where());
-        assertEquals("regexp_like(\"message\", '\\bDis', 'i')", translate(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true)).where());
-        assertEquals("regexp_like(\"message\", '\\bd[^\\s]SK\\b', 'i')", translate(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true)).where());
-        assertEquals("regexp_like(\"message\", '\\bDis[^\\s]*', 'i')", translate(QueryBuilders.queryStringQuery("Dis*").defaultField("message")).where());
+        assertWords(QueryBuilders.prefixQuery("message", "Dis").caseInsensitive(true), "display", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "d?SK").caseInsensitive(true), "the DISK", true);
+        assertWords(QueryBuilders.queryStringQuery("Dis*").defaultField("message"), "display", true);
         // A prefix is literal, so its * and ? are characters no word holds: stock finds nothing.
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis?")).where());
         assertEquals("1=0", translate(QueryBuilders.prefixQuery("message", "dis*")).where());
         // A wildcard whose own characters hold one no word has matches nothing, as on stock.
         assertEquals("1=0", translate(QueryBuilders.wildcardQuery("message", "#ab*")).where());
-        assertEquals("regexp_like(\"message\", '\\bab[^\\s]*', 'i')", translate(QueryBuilders.wildcardQuery("message", "ab*")).where());
+        assertWords(QueryBuilders.wildcardQuery("message", "ab*"), "x abc", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "ab*"), "xab", false);
+    }
+
+    /** The value a text column's pattern predicate reads, as in {@code regexp_like("message", '...', 'i')}. */
+    private static final Pattern TEXT_PATTERN = Pattern.compile("regexp_like\\((lower\\()?\"message\"\\)?, '((?:[^']|'')*)'(, 'i')?\\)");
+
+    /**
+     * Whether the pattern predicate {@code where} on the message column holds
+     * for a document whose message is {@code text}, read with Java's regex
+     * engine, which reads the engine's expressions alike here.
+     */
+    private static boolean textMatches(String where, String text) {
+        // The predicate is one or more pattern matches under AND.
+        Matcher m = TEXT_PATTERN.matcher(where);
+        boolean any = false;
+        boolean all = true;
+        while (m.find()) {
+            any = true;
+            int flags = Pattern.UNICODE_CHARACTER_CLASS | (m.group(3) != null ? Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE : 0);
+            String value = m.group(1) != null ? text.toLowerCase(Locale.ROOT) : text;
+            // Java names the engine's Alphabetic property IsAlphabetic.
+            String regex = m.group(2).replace("''", "'").replace("\\p{Alphabetic}", "\\p{IsAlphabetic}");
+            all &= Pattern.compile(regex, flags).matcher(value).find();
+        }
+        if (!any) {
+            assertEquals(where, "1=0", where);
+            return false;
+        }
+        assertFalse(where, where.contains(" OR "));
+        return all;
+    }
+
+    private void assertWords(QueryBuilder q, String text, boolean expected) {
+        String where = translate(q).where();
+        assertEquals(q + " on [" + text + "]: " + where, expected, textMatches(where, text));
+    }
+
+    /**
+     * term, prefix, wildcard and regexp on a text column match one word of
+     * the text, as stock matches them against its indexed terms (#320):
+     * {@code web-03} is the words web and 03, {@code example.com} one word,
+     * {@code baz:qux} one word, {@code 1,000.5} one word. A pattern whose
+     * first and last characters are plain letters or digits starts and ends
+     * where a word does.
+     */
+    public void testTermLevelQueriesOnTextMatchOneWord() {
+        String host = "web-03 served /api/orders";
+        String url = "web-01.example.com up";
+        // term: the value is one term, unanalyzed.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "Web")).where());
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "alice smith")).where());
+        assertTrue(translate(QueryBuilders.termQuery("message", "example.com")).where().contains("'example.com'"));
+        assertTrue(translate(QueryBuilders.termQuery("message", "WEB03").caseInsensitive(true)).where().contains("'WEB03'"));
+        // terms: each value is one term.
+        assertEquals("1=0", translate(QueryBuilders.termsQuery("message", "web-03", "Web")).where());
+        assertTrue(translate(QueryBuilders.termsQuery("message", "web", "web-03")).where().contains("'web'"));
+        // prefix
+        assertWords(QueryBuilders.prefixQuery("message", "web-0"), host, false);
+        assertWords(QueryBuilders.prefixQuery("message", "web"), host, true);
+        assertWords(QueryBuilders.prefixQuery("message", "com"), url, false);
+        assertWords(QueryBuilders.prefixQuery("message", "example.c"), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "example."), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "example."), "the example.", false);
+        assertWords(QueryBuilders.prefixQuery("message", "01.ex"), url, false);
+        assertWords(QueryBuilders.prefixQuery("message", "01"), url, true);
+        assertWords(QueryBuilders.prefixQuery("message", "qux"), "baz:qux", false);
+        assertWords(QueryBuilders.prefixQuery("message", "baz:q"), "baz:qux", true);
+        assertWords(QueryBuilders.prefixQuery("message", "000"), "1,000.5", false);
+        assertWords(QueryBuilders.prefixQuery("message", "1,0"), "1,000.5", true);
+        assertWords(QueryBuilders.prefixQuery("message", "bar"), "foo_bar", false);
+        assertWords(QueryBuilders.prefixQuery("message", "alice s"), "alice smith", false);
+        // wildcard
+        assertWords(QueryBuilders.wildcardQuery("message", "web*3"), host, false);
+        assertWords(QueryBuilders.wildcardQuery("message", "web*3"), "WEB03 node", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*com"), url, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*.com"), url, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "*.com"), ".com", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "goo*"), "www.google.com", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "w?b"), host, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "end?"), "the end.", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "*"), "--", false);
+        assertWords(QueryBuilders.wildcardQuery("message", "*"), "a", true);
+        // regexp: the whole word, case kept unless asked.
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), host, false);
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), "web.03", false);
+        assertWords(QueryBuilders.regexpQuery("message", "web.0[1-3]"), "web_03", true);
+        assertWords(QueryBuilders.regexpQuery("message", "a.c"), "a,c", false);
+        assertWords(QueryBuilders.regexpQuery("message", "a.c"), "a.c", true);
+        assertWords(QueryBuilders.regexpQuery("message", "a,b"), "a,b", false);
+        assertWords(QueryBuilders.regexpQuery("message", "1,000"), "1,000", true);
+        assertWords(QueryBuilders.regexpQuery("message", "google"), "www.google.com", false);
+        assertWords(QueryBuilders.regexpQuery("message", "ex.*com"), url, true);
+        assertWords(QueryBuilders.regexpQuery("message", "01"), url, true);
+        assertWords(QueryBuilders.regexpQuery("message", "com"), url, false);
+        assertWords(QueryBuilders.regexpQuery("message", "end."), "the end.", false);
+        assertWords(QueryBuilders.regexpQuery("message", "[a-z]+:[a-z]+"), "baz:qux", true);
+        assertWords(QueryBuilders.regexpQuery("message", "WEB03"), "WEB03 node", false);
+        assertWords(QueryBuilders.regexpQuery("message", "WEB03").caseInsensitive(true), "WEB03 node", true);
+        assertWords(QueryBuilders.regexpQuery("message", "web03"), "WEB03 node", true);
+        // query_string reads its patterns the same way.
+        assertWords(QueryBuilders.queryStringQuery("message:goo*"), "www.google.com", false);
+        assertWords(QueryBuilders.queryStringQuery("message:/web.0[1-3]/"), host, false);
+    }
+
+    /**
+     * A pattern on a text column whose first or last character is not known
+     * (an alternation, a class, a group, or a wildcard) reads each of
+     * {@code . ' : , ;} at that end as a split. Whether one joins two words
+     * depends on the characters on both sides, and the bound cannot see the
+     * pattern's own, so it may find a word stock does not, but never misses
+     * one stock finds. Each of these is a hit on stock.
+     */
+    public void testATextPatternWithAnUnknownEdgeSplitsAtJoiningCharacters() {
+        String kv = "user=bob,role=admin";
+        assertWords(QueryBuilders.regexpQuery("message", "(bob|alice)"), kv, true);
+        assertWords(QueryBuilders.wildcardQuery("message", "bo?"), kv, true);
+        assertWords(QueryBuilders.queryStringQuery("message:/(bob|alice)/"), kv, true);
+        assertWords(QueryBuilders.regexpQuery("message", "[0-9]+"), "status:ok,code:200", true);
+        assertWords(QueryBuilders.regexpQuery("message", "err(or)?"), "error,timeout", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "?imeout"), "error,timeout", true);
+        assertWords(QueryBuilders.regexpQuery("message", "b|c"), "a:b;c", true);
+        assertWords(QueryBuilders.regexpQuery("message", "[a-z]+"), "step1.done", true);
+        assertWords(QueryBuilders.wildcardQuery("message", "?eta"), "v2.beta", true);
+        // A known edge still keeps a joined word whole.
+        assertWords(QueryBuilders.regexpQuery("message", "com"), "web-01.example.com", false);
+    }
+
+    /**
+     * A regexp's optional operators are operators only when its flags turn
+     * them on, as Lucene reads them: with {@code flags: NONE} each is a
+     * literal character, which no word of a text column holds, so the query
+     * matches nothing rather than failing. {@code ~} is an operator only
+     * under {@code COMPLEMENT}, which the default flags leave off.
+     */
+    public void testARegexpOnTextReadsAnOperatorItsFlagsTurnOffAsALiteral() {
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "we@")));
+        assertWords(QueryBuilders.regexpQuery("message", "we@").flags(RegexpFlag.NONE), "we@ home", false);
+        assertWords(QueryBuilders.regexpQuery("message", "0<0-5>").flags(RegexpFlag.NONE), "0<0-5> 03", false);
+        assertWords(QueryBuilders.regexpQuery("message", "we|#").flags(RegexpFlag.NONE), "we", true);
+        assertWords(QueryBuilders.regexpQuery("message", "foo~bar"), "foo~bar", false);
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "foo~bar").flags(RegexpFlag.COMPLEMENT)));
+        // A quote is always an operator.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.regexpQuery("message", "\"we\"").flags(RegexpFlag.NONE)));
+    }
+
+    /**
+     * On a text field whose analyzer is not {@code standard} the term-level
+     * queries read the raw text, as they did before they read the standard
+     * analyzer's words: {@code web-03} is one word to {@code whitespace}.
+     */
+    public void testTermLevelQueriesOnANonStandardTextFieldReadTheRawText() {
+        String table = "os_whitespace_text_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"message\":{\"type\":\"text\",\"analyzer\":\"whitespace\"}}}", true);
+        try {
+            String term = InfinoQueryTranslator.translate(QueryBuilders.termQuery("message", "web-03"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
+            assertNotEquals("1=0", term);
+            String regexp = InfinoQueryTranslator.translate(QueryBuilders.regexpQuery("message", "web-03"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches)
+                .where();
+            assertTrue(regexp, textMatches(regexp, "web-03 served"));
+            String wildcard = InfinoQueryTranslator.translate(QueryBuilders.wildcardQuery("message", "web*3"), columns(), table, NOW, InfinoQueryTranslatorTests::aRowMatches)
+                .where();
+            assertTrue(wildcard, textMatches(wildcard, "web-03 served"));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+        // The standard field reads words: web-03 is two of them.
+        assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
     }
 
     /**
@@ -3093,7 +3342,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a?b")).where(), translate(onLevel("a?b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a*b")).where(), translate(onLevel("a\\*b*")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "a\\b")).where(), translate(onLevel("a\\\\b*")).where());
-        assertEquals("regexp_like(\"message\", '\\bdis[^\\s]*', 'i')", translate(simple("dis*")).where());
+        assertEquals(translate(QueryBuilders.wildcardQuery("message", "dis*")).where(), translate(simple("dis*")).where());
         // A refusal names the prefix as the query wrote it.
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
@@ -3124,7 +3373,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * {@code ag}.
      */
     public void testAnalyzedPrefixOnATextFieldIsSplitIntoWords() {
-        String ab = "regexp_like(\"message\", '\\bab[^\\s]*', 'i')";
+        String ab = translate(QueryBuilders.wildcardQuery("message", "ab*")).where();
         assertEquals(ab, translate(QueryBuilders.queryStringQuery("message:#ab*").analyzeWildcard(true)).where());
         assertEquals(ab, translate(simple("#ab*").analyzeWildcard(true)).where());
         for (org.opensearch.index.query.QueryBuilder qb : List.of(
@@ -3132,7 +3381,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             simple("user-ag*").analyzeWildcard(true)
         )) {
             String where = translate(qb).where();
-            assertTrue(where, where.contains("\\bag[^\\s]*"));
+            assertTrue(where, where.contains(translate(QueryBuilders.wildcardQuery("message", "ag*")).where()));
             assertTrue(where, where.contains("user"));
             assertFalse(where, where.contains("user-ag") || where.contains("user\\-ag"));
         }
@@ -3145,9 +3394,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertEquals(q, "1=0", translate(simple(q)).where());
         }
         assertEquals("1=0", translate(QueryBuilders.queryStringQuery("#ab*").defaultField("message")).where());
-        assertEquals("regexp_like(\"message\", '\\ba\\.b[^\\s]*', 'i')", translate(simple("a.b*")).where());
-        assertEquals("regexp_like(\"message\", '\\bit''s[^\\s]*', 'i')", translate(simple("it's*")).where());
-        assertEquals("regexp_like(\"message\", '\\ba_b[^\\s]*', 'i')", translate(simple("a_b*")).where());
+        assertWords(simple("a.b*"), "an a.bc", true);
+        assertWords(simple("it's*"), "it's here", true);
+        assertWords(simple("a_b*"), "an a_bc", true);
         // Over a keyword and a text field, only the keyword field's value can match it.
         String both = translate(QueryBuilders.simpleQueryStringQuery("dis\\?*").field("level").field("message")).where();
         assertTrue(both, both.contains(translate(QueryBuilders.prefixQuery("level", "dis?")).where()));
@@ -3195,10 +3444,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo\\Wbar")).matcher("foo.bar").matches());
         assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("bass").matches());
         assertTrue(Pattern.compile(InfinoQueryTranslator.tokenRegex("\\d+|ba[r-t]{1,2}")).matcher("443").matches());
-        for (String operator : List.of("foo~bar", "foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
+        for (String operator : List.of("foo&bar", "<1-5>", "foo@", "#", "\"foo\"", "(?i)foo", "[ab", "foo\\")) {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoQueryTranslator.tokenRegex(operator));
             assertTrue(e.getMessage(), e.getMessage().contains("on a pattern field is not served"));
         }
+        // ~ is an operator only under the COMPLEMENT flag, which the default flags leave off: a literal no token holds.
+        assertFalse(Pattern.compile(InfinoQueryTranslator.tokenRegex("foo~bar")).matcher("foo~bar").matches());
     }
 
     /**
@@ -4919,26 +5170,262 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("1=0", typedWhere(QueryBuilders.termsQuery("ip", List.of("garbage"))));
     }
 
-    /** A match asking for fuzziness is refused, naming it; a fuzziness of 0 asks for none and is served. */
-    public void testFuzzyMatchIsRefused() {
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(org.opensearch.common.unit.Fuzziness.AUTO))
+    /** The engine's search of {@code query} on the log table's message column, under {@code mode}: the FROM of a text clause read through it. */
+    private static String messageSearch(String query, String mode) {
+        return "token_match('os_logs_0', 'message', '" + query + "', '" + mode + "')";
+    }
+
+    /** The subquery a text clause other than the principal reads the message column's token index through. */
+    private static String messageSubquery(String query, String mode) {
+        return "osid IN (SELECT osid FROM " + messageSearch(query, mode) + ")";
+    }
+
+    /**
+     * A match with fuzziness reads each word within the edits stock gives it,
+     * as the engine's fuzzy term {@code word~N}: AUTO is no edit for a word of
+     * one or two characters, one for three to five and two for a longer one;
+     * {@code AUTO:low,high} moves those bounds; a number is that many edits.
+     * A word within no edits is the word itself, and a fuzziness that asks no
+     * edits of any word reads the match as it is without one.
+     */
+    public void testFuzzyMatchReadsEachWordWithinItsEdits() {
+        Translation t = translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO));
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("dsk~1", "or"), t.from());
+        assertEquals("bm25_search('os_logs_0', 'message', 'dsk~1', 10, 'or')", t.rankedFrom(10));
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.matchQuery("message", "connexion").fuzziness(Fuzziness.AUTO)).from());
+        assertEquals(
+            messageSearch("ab dsk~1 connexion~2", "or"),
+            translate(QueryBuilders.matchQuery("message", "ab dsk connexion").fuzziness(Fuzziness.AUTO)).from()
         );
-        assertEquals("[infino] match on [message] asks for fuzziness [AUTO], which is not served", e.getMessage());
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("level", "eror").fuzziness(org.opensearch.common.unit.Fuzziness.ONE)))
+        assertEquals(
+            messageSearch("x abc~1 disks~2", "or"),
+            translate(QueryBuilders.matchQuery("message", "x abc disks").fuzziness(Fuzziness.build("AUTO:2,4"))).from()
         );
-        e = expectThrows(
-            IllegalArgumentException.class,
-            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message").fuzziness(org.opensearch.common.unit.Fuzziness.ONE))
-        );
-        assertEquals("[infino] multi_match on [message] asks for fuzziness [1], which is not served", e.getMessage());
+        assertEquals(messageSearch("disk~1", "or"), translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ONE)).from());
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.matchQuery("message", "disks").fuzziness(Fuzziness.TWO)).from());
+        // AUTO asks no edit of a word of one or two characters, and 0 of any: the words as written.
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.AUTO)).from());
         assertEquals(
             translate(QueryBuilders.matchQuery("message", "disk")).where(),
-            translate(QueryBuilders.matchQuery("message", "disk").fuzziness(org.opensearch.common.unit.Fuzziness.ZERO)).where()
+            translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ZERO)).where()
         );
+        assertEquals(translate(QueryBuilders.matchQuery("message", "disk")).from(), translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ZERO)).from());
+        // A ~ in a match's text is no fuzzy term: disk~1 is the words disk and 1, as the analyzer reads it.
+        assertEquals(messageSearch("disk 1", "or"), translate(QueryBuilders.matchQuery("message", "disk~1")).from());
+        assertFalse(InfinoQueryTranslator.plainQuery("dsk~1"));
+        assertTrue(InfinoQueryTranslator.plainQuery("disk 1"));
+        // Beside another clause it is a subquery over the token index, not a text_match.
+        String where = translate(QueryBuilders.boolQuery().must(QueryBuilders.termQuery("level", "error")).mustNot(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO))).where();
+        assertTrue(where, where.contains("NOT COALESCE((" + messageSubquery("dsk~1", "or") + "), FALSE)"));
+    }
+
+    /**
+     * Under operator and, all of several words one of which is fuzzy is no one
+     * search the engine takes (a required fuzzy term beside another clause):
+     * each word keeps its rows as a clause of its own, and a search for any of
+     * them ranks the hits, which within those rows scores the sum of the
+     * words' BM25, as stock sums them. One word alone is one search.
+     */
+    public void testFuzzyMatchUnderAndRequiresEachWord() {
+        Translation t = translate(QueryBuilders.matchQuery("message", "quick brwn").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("quick~1 brwn~1", "or"), t.from());
+        assertEquals("(" + messageSubquery("quick~1", "and") + " AND " + messageSubquery("brwn~1", "and") + ")", t.where());
+        assertNull(t.scoring().refused());
+        t = translate(QueryBuilders.matchQuery("message", "ab dsk").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("ab dsk~1", "or"), t.from());
+        assertEquals("(text_match(\"message\", 'ab', 'and') AND " + messageSubquery("dsk~1", "and") + ")", t.where());
+        t = translate(QueryBuilders.matchQuery("message", "dsk").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        assertEquals(messageSearch("dsk~1", "and"), t.from());
+        assertEquals("1=1", t.where());
+    }
+
+    /**
+     * A required match that joins the ranked one on the same column: where
+     * either holds a fuzzy term, the principal becomes a search for any of
+     * both clauses' words, which the engine takes, and each clause keeps its
+     * rows. Beside a phrase a fuzzy term is never sent in one search (the
+     * engine refuses one that expands to a word of the phrase), so the clause
+     * is read apart, and a request read by its score is refused.
+     */
+    public void testFuzzyMatchJoiningTheRankedClause() {
+        Translation t = translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "disk").operator(Operator.AND))
+                .must(QueryBuilders.matchQuery("message", "fan").operator(Operator.AND).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals(messageSearch("disk fan~1", "or"), t.from());
+        assertTrue(t.where(), t.where().contains("(text_match(\"message\", 'disk', 'and') AND " + messageSubquery("fan~1", "and") + ")"));
+        assertNull(t.scoring().refused());
+        t = translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchPhraseQuery("message", "disk full"))
+                .must(QueryBuilders.matchQuery("message", "fan").operator(Operator.AND).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals(messageSearch("\"disk full\"", "and"), t.from());
+        assertTrue(t.where(), t.where().contains(messageSubquery("fan~1", "and")));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score"));
+        // The engine's limits, as the translator reads them.
+        assertNull(InfinoQueryTranslator.unsearchable("disk dsk~1", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("+dsk~1 -disk", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("dsk~1", "and"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("+dsk~1 disk", "or"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("dsk~1 disk", "and"));
+        assertNotNull(InfinoQueryTranslator.unsearchable("\"disk full\" dsk~1", "or"));
+        assertNull(InfinoQueryTranslator.unsearchable("\"disk~1 full\"", "or"));
+    }
+
+    /**
+     * What the engine's fuzzy terms do not read is refused, naming it: an
+     * option other than stock's default (a prefix, a cap on the expansions
+     * other than 50, no transpositions, a rewrite), and a field other than a
+     * text one, where stock finds near terms of a keyword's whole value.
+     */
+    public void testFuzzyMatchRefusesWhatTheEngineDoesNotRead() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).prefixLength(1))
+        );
+        assertEquals("[infino] match on [message] sets prefix_length [1], which is not served: the table's fuzzy terms require no common prefix", e.getMessage());
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).maxExpansions(10)));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets max_expansions [10]"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).fuzzyTranspositions(false)));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets fuzzy_transpositions [false]"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO).fuzzyRewrite("constant_score")));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets fuzzy_rewrite [constant_score]"));
+        // The options change nothing where no word asks for an edit.
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.AUTO).prefixLength(1)).from());
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("level", "eror").fuzziness(Fuzziness.ONE)))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("match on [level] asks for fuzziness [1] on [level], a field that is not a text field"));
+        // A number field cannot read a fuzzy term: refused, unless the match is lenient, where it adds nothing.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE)));
+        assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE).lenient(true)).where());
+        // Stock fails it there within 0 edits too: AUTO on a one-character value, or a fuzziness of 0.
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO)));
+        assertTrue(e.getMessage(), e.getMessage().contains("a field that is not a text field"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ZERO)));
+        assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO).lenient(true)).where());
+    }
+
+    /**
+     * A word whose edits are at least half its length is refused: stock also
+     * matches, scoring 0, a term as many edits away as the shorter of the two
+     * is long ({@code dk} for {@code disk~2}), which the engine's fuzzy term
+     * leaves out. AUTO never asks that many edits.
+     */
+    public void testFuzzyTermRefusesEditsReachingUnweightedTerms() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.TWO))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("asks for fuzziness on [disk] within 2 edits, which is not served"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.ONE)));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2").defaultField("message")));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2 fan").defaultField("message")));
+        // simple_query_string's word~ is 2 edits.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.simpleQueryStringQuery("dsk~").field("message")));
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.simpleQueryStringQuery("disks~").field("message")).from());
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("dsk", 1));
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("disks", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("disk", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("ab", 1));
+    }
+
+    /** A multi_match with fuzziness reads each text field's words as a match does, any field matching; a keyword field is refused. */
+    public void testFuzzyMultiMatch() {
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.multiMatchQuery("dsk", "message").fuzziness(Fuzziness.ONE)).from());
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        Translation t = InfinoQueryTranslator.translate(
+            QueryBuilders.multiMatchQuery("dsk", "message", "title").fuzziness(Fuzziness.AUTO),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertEquals("(" + messageSubquery("dsk~1", "or") + " OR osid IN (SELECT osid FROM token_match('os_logs_0', 'title', 'dsk~1', 'or')))", t.where());
+        // One search ranks the fields by the best one, each reading the fuzzy term.
+        assertNotNull(t.scoring().across());
+        assertTrue(
+            t.scoring().across().clauses().toString(),
+            t.scoring().across().clauses().get(0).contains(new InfinoQueryTranslator.TextClause("title", "dsk~1", "or"))
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message", "level").fuzziness(Fuzziness.ONE))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("on [level], a field that is not a text field"));
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.multiMatchQuery("dsk", "message").type(MultiMatchQueryBuilder.Type.PHRASE).fuzziness(Fuzziness.ONE))
+        );
+        assertEquals("Fuzziness not allowed for type [phrase]", e.getMessage());
+    }
+
+    /**
+     * A query string's {@code word~N} is the engine's fuzzy term within N
+     * edits (at most 2), {@code word~} within the edits the query's own
+     * fuzziness gives it (AUTO unless it sets another), and {@code word~0}
+     * the word itself. Beside plain words it goes in one engine query.
+     */
+    public void testQueryStringFuzzyTerm() {
+        Translation t = translate(QueryBuilders.queryStringQuery("dsk~1").defaultField("message"));
+        assertEquals(messageSearch("dsk~1", "or"), t.from());
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("message:dsk~1")).from());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("dsk~").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.queryStringQuery("connexion~").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.queryStringQuery("connexion~5").defaultField("message")).from());
+        assertEquals(messageSearch("connexion~1", "or"), translate(QueryBuilders.queryStringQuery("connexion~").defaultField("message").fuzziness(Fuzziness.ONE)).from());
+        assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.queryStringQuery("ab~").defaultField("message")).from());
+        assertEquals(messageSearch("disk", "or"), translate(QueryBuilders.queryStringQuery("disk~0").defaultField("message")).from());
+        assertEquals(messageSearch("disk dsk~1", "or"), translate(QueryBuilders.queryStringQuery("disk dsk~1").defaultField("message")).from());
+        assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.simpleQueryStringQuery("dsk~1").field("message")).from());
+    }
+
+    /**
+     * A query string's required fuzzy term beside another clause is no one
+     * search the engine takes: its clauses are read one by one. Under AND
+     * they join the ranked clause as a match's do (a search for any of their
+     * words ranks the hits); under OR, or beside a phrase, they cannot score
+     * as stock sums them, and a request read by the score is refused.
+     */
+    public void testQueryStringFuzzyTermBesideOtherClauses() {
+        Translation t = translate(QueryBuilders.queryStringQuery("disk dsk~1").defaultField("message").defaultOperator(Operator.AND));
+        assertEquals(messageSearch("disk dsk~1", "or"), t.from());
+        assertTrue(t.where(), t.where().contains("(text_match(\"message\", 'disk', 'and') AND " + messageSubquery("dsk~1", "and") + ")"));
+        assertNull(t.scoring().refused());
+        t = translate(QueryBuilders.queryStringQuery("+disk +dsk~1").defaultField("message"));
+        assertEquals(messageSearch("disk", "or"), t.from());
+        assertTrue(t.where(), t.where().contains(messageSubquery("dsk~1", "or")));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score is not served"));
+        // Beside a phrase the fuzzy term is a search of its own, never one query with the phrase.
+        t = translate(QueryBuilders.queryStringQuery("\"disk full\" dsk~1").defaultField("message"));
+        assertTrue(t.where(), t.where().contains(messageSubquery("dsk~1", "or")));
+        assertFalse(t.from() + t.where(), (t.from() + t.where()).contains("dsk~1 \"disk full\"") || (t.from() + t.where()).contains("\"disk full\" dsk~1"));
+        assertTrue(t.scoring().refused(), t.scoring().refused().contains("read by its score is not served"));
+    }
+
+    /**
+     * A query string's fuzzy term is refused where the engine cannot read it
+     * as stock does: on a keyword field among the default fields (stock finds
+     * near terms of its whole value), with an option other than stock's
+     * default, or where the analyzer splits the term (stock reads
+     * {@code disk-full~1} as one term).
+     */
+    public void testQueryStringFuzzyTermRefusals() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("dsk~1")));
+        assertTrue(e.getMessage(), e.getMessage().contains("asks for fuzziness on [dsk]") && e.getMessage().contains("a field that is not a text field"));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("dsk~1").defaultField("message").fuzzyPrefixLength(1)));
+        assertEquals(
+            "[infino] query_string [dsk~1] sets fuzzy_prefix_length [1], which is not served: the table's fuzzy terms require no common prefix",
+            e.getMessage()
+        );
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk-full~1").defaultField("message")));
+        assertTrue(e.getMessage(), e.getMessage().contains("makes it more than one word"));
     }
 
     /** A should of {@code n} bools, each a filter of a term on level and a term on status. */
@@ -4976,6 +5463,40 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "a")).filter(QueryBuilders.termQuery("status", 1)))
             .should(QueryBuilders.boolQuery().must(QueryBuilders.termQuery("status", 2)).must(QueryBuilders.termQuery("level", "b")));
         assertEquals("((\"level\", \"status\") IN (('a', 1), ('b', 2)))", translate(b).where());
+    }
+
+    /**
+     * A bool of one should clause under a should is read as its clause, so
+     * pairs each wrapped that way (as a multi-cluster viewer writes a
+     * file expression) are still one IN list of tuples, with no connective.
+     */
+    public void testShouldPairsEachWrappedInOneShouldAreOneTupleList() {
+        BoolQueryBuilder b = QueryBuilders.boolQuery();
+        for (int i = 0; i < 8; i++) {
+            b.should(
+                QueryBuilders.boolQuery()
+                    .should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "test")).filter(QueryBuilders.termQuery("status", i)))
+            );
+        }
+        String where = translate(b).where();
+        assertEquals(where, 1, connectives(where));
+        assertTrue(where, where.contains("\"level\" = 'test' AND \"status\" IN (0, 1, 2, 3, 4, 5, 6, 7)"));
+        // A wrap that asks for more than its one clause can match is not read through.
+        BoolQueryBuilder two = QueryBuilders.boolQuery()
+            .should(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("level", "a")).minimumShouldMatch(2))
+            .should(QueryBuilders.termQuery("level", "b"));
+        assertFalse(translate(two).where(), translate(two).where().contains(" IN ("));
+        // Nor is a wrap with a clause beside its should: reading through would
+        // lose that clause, which a filter or must requires and must_not excludes.
+        String readThrough = translate(QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1))).where();
+        for (BoolQueryBuilder wrap : List.of(
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).filter(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).must(QueryBuilders.termQuery("level", "a")),
+            QueryBuilders.boolQuery().should(QueryBuilders.termQuery("status", 1)).mustNot(QueryBuilders.termQuery("level", "a")))) {
+            String withClause = translate(QueryBuilders.boolQuery().should(wrap)).where();
+            assertNotEquals(readThrough, withClause);
+            assertTrue(withClause, withClause.contains("\"level\" = 'a'"));
+        }
     }
 
     public void testShouldTermsOnOneFieldAreOneInList() {

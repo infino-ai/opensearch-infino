@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
@@ -19,6 +21,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.MapperParsingException;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.TestThreadPool;
@@ -224,6 +227,163 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         } finally {
             InfinoNative.useLib(null);
             terminate(threadPool);
+        }
+    }
+
+    /** On the node's own storage at most two appends run per table; with the hosted service, half the append pool. */
+    public void testAppendsRunTwoAtATimeUnlessHosted() {
+        assertEquals(2, InfinoWriter.defaultAppends(false, 32));
+        assertEquals("a two-thread pool keeps a thread for another table", 1, InfinoWriter.defaultAppends(false, 2));
+        assertEquals(16, InfinoWriter.defaultAppends(true, 32));
+        assertEquals("a one-thread pool still runs an append", 1, InfinoWriter.defaultAppends(true, 1));
+    }
+
+    /** A node's writer reads the account when an append starts: one set or forgotten after boot changes how many run. */
+    public void testTheAppendLimitFollowsTheAccount() {
+        ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.appendPool(Settings.EMPTY));
+        try {
+            int pool = threadPool.info(InfinoPlugin.APPEND_POOL).getMax();
+            InfinoWriter writer = new InfinoWriter(threadPool);
+            assertEquals(InfinoWriter.defaultAppends(false, pool), writer.maxAppends());
+            InfinoNative.configure(InfinoNative.Target.hosted("https://service.example", "logs", "ik_x"));
+            assertEquals(InfinoWriter.defaultAppends(true, pool), writer.maxAppends());
+            InfinoNative.configure(InfinoNative.Target.node());
+            assertEquals(InfinoWriter.defaultAppends(false, pool), writer.maxAppends());
+        } finally {
+            InfinoNative.configure(InfinoNative.Target.node());
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * The byte bound holds for the node's batches together: a table whose own
+     * batch is empty is refused while another table's staged bytes fill it,
+     * so tables loading at once cannot stage a bound each.
+     */
+    public void testTheByteBoundIsSharedByEveryTable() {
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]");
+            default -> null;
+        }));
+        try {
+            AtomicInteger appendsStarted = new AtomicInteger();
+            long oneRow = "{\"a\":1}".length();
+            InfinoWriter writer = new InfinoWriter(() -> task -> appendsStarted.incrementAndGet(), 100, oneRow, 1);
+            writer.submit("t", rows(pending(), "a"));
+            writer.submit("u", rows(pending(), "b"));
+            assertEquals("each table's first bulk starts its append", 2, appendsStarted.get());
+
+            writer.submit("t", rows(ActionListener.wrap(r -> {}, e -> fail(e.toString())), "c"));
+            AtomicReference<Exception> refused = new AtomicReference<>();
+            writer.submit("u", rows(ActionListener.wrap(r -> fail("a refused bulk answered"), refused::set), "d"));
+
+            Exception e = refused.get();
+            assertNotNull("table u staged past the node's bound", e);
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(e));
+            assertTrue(e.getMessage(), e.getMessage().contains("node's batches hold " + oneRow + " bytes"));
+            assertEquals(2, appendsStarted.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** With nothing admitted to a table, what waits for its admitted writes runs at once. */
+    public void testAfterAdmittedRunsAtOnceWhenNothingIsPending() {
+        InfinoWriter writer = new InfinoWriter(() -> task -> fail("nothing should append"), 10, Long.MAX_VALUE);
+        AtomicInteger ran = new AtomicInteger();
+        writer.afterAdmitted("t", ran::incrementAndGet);
+        assertEquals(1, ran.get());
+    }
+
+    /**
+     * What waits for a table's admitted writes runs only once each bulk
+     * admitted before it is answered, and a bulk admitted after it does not
+     * hold it back. A refresh waits on this, so a search after it sees every
+     * write accepted before the refresh.
+     */
+    public void testAfterAdmittedWaitsForTheBulksAdmittedBeforeIt() {
+        // A bridge that opens and answers nothing else: the appends have no rows to write.
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> "infino_open_with".equals(method.getName()) ? new Memory(1) : null
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 2);
+            AtomicInteger firstAnswered = new AtomicInteger();
+            AtomicInteger secondAnswered = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> firstAnswered.incrementAndGet(), e -> firstAnswered.incrementAndGet())));
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> secondAnswered.incrementAndGet(), e -> secondAnswered.incrementAndGet())));
+            assertEquals("two appends started", 2, appends.size());
+
+            AtomicInteger ran = new AtomicInteger();
+            writer.afterAdmitted("t", () -> {
+                assertEquals("it ran before the first bulk was answered", 1, firstAnswered.get());
+                assertEquals("it ran before the second bulk was answered", 1, secondAnswered.get());
+                ran.incrementAndGet();
+            });
+            // Admitted after the wait began: it must not hold the wait back.
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> {}, e -> {})));
+
+            appends.get(1).run();
+            assertEquals("one of two bulks answered: it still waits", 0, ran.get());
+            appends.get(0).run();
+            assertEquals("both answered: it ran", 1, ran.get());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** A bulk that indexes these ids, one small row each. */
+    private static InfinoWriter.Waiter rows(ActionListener<BulkResponse> listener, String... ids) {
+        List<InfinoWriter.Outcome> outcomes = new ArrayList<>();
+        for (int slot = 0; slot < ids.length; slot++) {
+            outcomes.add(new InfinoWriter.Outcome(slot, new IndexRequest("i").id(ids[slot]), new InfinoWriter.Write(ids[slot], "{\"a\":1}", true, false), null));
+        }
+        return new InfinoWriter.Waiter(new ShardId("i", "_na_", 0), "i", outcomes, new BulkItemResponse[ids.length], System.nanoTime(), listener);
+    }
+
+    /**
+     * A callback run once its bulks are answered may throw (a refresh whose
+     * index was deleted). It must not strand the appends already counted in
+     * the batch: the next bulk still starts and is answered, and the
+     * callbacks behind it still run.
+     */
+    public void testAThrowingSettleDoesNotStopTheAppendsBehindIt() {
+        InfinoNative.useLib(
+            (InfinoLib) Proxy.newProxyInstance(
+                InfinoLib.class.getClassLoader(),
+                new Class<?>[] { InfinoLib.class },
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+                    case "infino_sql", "infino_sql_latest" -> nativeString("[]"); // the table is empty
+                    default -> null;
+                }
+            )
+        );
+        try {
+            List<Runnable> appends = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> appends::add, 10, Long.MAX_VALUE, 1);
+            AtomicInteger answered = new AtomicInteger();
+            AtomicInteger ran = new AtomicInteger();
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            writer.afterAdmitted("t", () -> {
+                throw new IllegalStateException("the index was deleted");
+            });
+            writer.afterAdmitted("t", ran::incrementAndGet);
+            writer.submit("t", emptyBulk(ActionListener.wrap(r -> answered.incrementAndGet(), e -> answered.incrementAndGet())));
+            assertEquals("the second bulk waits for the running append", 1, appends.size());
+
+            appends.remove(0).run();
+
+            assertEquals("the callback behind the throwing one ran", 1, ran.get());
+            assertEquals("both bulks were answered", 2, answered.get());
+        } finally {
+            InfinoNative.useLib(null);
         }
     }
 
@@ -963,6 +1123,248 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 assertEquals("[infino] " + InfinoWriter.heldBack("x"), held.getMessage());
                 assertEquals(RestStatus.TOO_MANY_REQUESTS, items[slot].status());
             }
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** The hosted service's answer to a read of a table its planner does not know, as the bridge gives it. */
+    private static String notFound(String table) {
+        return "{\"error\":\"backend: query_sql: server returned 400: query error: Error during planning: table 'datafusion.public."
+            + table
+            + "' not found\",\"status\":400}";
+    }
+
+    /** {@link #notFound} as the exception the bridge's answer is thrown as. */
+    private static InfinoNative.InfinoException notFoundError(String table) {
+        return new InfinoNative.InfinoException(
+            "backend: query_sql: server returned 400: query error: Error during planning: table 'datafusion.public." + table + "' not found",
+            RestStatus.BAD_REQUEST
+        );
+    }
+
+    /** A mapping for a table the tests declare ({@link InfinoNative#keepMapping}), as a declaration keeps it. */
+    private static final String DECLARED_MAPPING = "{\"properties\":{\"n\":{\"type\":\"long\"}}}";
+
+    /** The planner's "not found" names the table, qualified or not; another table's, or another error, is not it. */
+    public void testTableNotFoundNamesTheTable() {
+        assertTrue(InfinoNative.tableNotFound(notFoundError("os__opendistro_security"), "os__opendistro_security"));
+        assertTrue(InfinoNative.tableNotFound(new InfinoNative.InfinoException("table 't1' not found"), "t1"));
+        assertFalse("another table", InfinoNative.tableNotFound(notFoundError("os__other"), "os__opendistro_security"));
+        assertFalse("a table whose name ends with it", InfinoNative.tableNotFound(notFoundError("xt1"), "t1"));
+        assertFalse("another error", InfinoNative.tableNotFound(new InfinoNative.InfinoException("server returned 500: t1"), "t1"));
+    }
+
+    /**
+     * A read of a table this node declared that the backend answers it does
+     * not hold is read again after each delay until it is found: the read's
+     * answer is returned, after one pause per "not found".
+     */
+    public void testAReadOfADeclaredTableNotFoundYetIsReadAgain() {
+        String table = "declared_found_on_third_read";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger reads = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        long answer = InfinoWriter.onceSeen(table, () -> {
+            if (reads.incrementAndGet() < 3) {
+                throw notFoundError(table);
+            }
+            return 41L;
+        }, new long[] { 10, 20, 40 }, pauses::add);
+        assertEquals(41L, answer);
+        assertEquals(3, reads.get());
+        assertEquals(List.of(10L, 20L), pauses);
+    }
+
+    /**
+     * A declared table still not found after the last delay fails the append
+     * with 503, so a client sends its writes again, after one read more than
+     * there are delays; an interrupted wait fails it the same way and keeps
+     * the interrupt.
+     */
+    public void testADeclaredTableNeverFoundFailsWith503() throws Exception {
+        String table = "declared_never_found";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger reads = new AtomicInteger();
+        List<Long> pauses = new ArrayList<>();
+        InfinoNative.InfinoException e;
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(InfinoWriter.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "the last failed read warns",
+                    InfinoWriter.class.getName(),
+                    Level.WARN,
+                    "*table " + table + " this node declared is still not found after 3 reads; nothing was written*"
+                )
+            );
+            e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
+                reads.incrementAndGet();
+                throw notFoundError(table);
+            }, new long[] { 10, 20 }, pauses::add));
+            appender.assertAllExpectationsMatched();
+        }
+        assertEquals(3, reads.get());
+        assertEquals(List.of(10L, 20L), pauses);
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, e.retryStatus());
+        assertTrue(e.getMessage(), e.getMessage().contains("nothing was written"));
+        assertTrue(e.getMessage(), e.getMessage().contains("not found"));
+
+        reads.set(0);
+        try {
+            InfinoNative.InfinoException cut = expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(table, () -> {
+                reads.incrementAndGet();
+                throw notFoundError(table);
+            }, new long[] { 10, 20 }, millis -> { throw new InterruptedException(); }));
+            assertEquals(1, reads.get());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, cut.retryStatus());
+            assertTrue("the interrupt is kept", Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /**
+     * A "not found" of a table this node did not declare, and any other
+     * failure of a declared one, is thrown at once, unread again.
+     */
+    public void testOnlyANotFoundOfADeclaredTableIsReadAgain() {
+        String declared = "declared_other_failure";
+        InfinoNative.keepMapping(declared, DECLARED_MAPPING, true);
+        String undeclared = "never_declared_here";
+        assertFalse(InfinoNative.declaredHere(undeclared));
+        List<Long> pauses = new ArrayList<>();
+        long[] delays = { 10, 20 };
+
+        InfinoNative.InfinoException notOurs = notFoundError(undeclared);
+        assertSame(notOurs, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(undeclared, () -> {
+            throw notOurs;
+        }, delays, pauses::add)));
+
+        InfinoNative.InfinoException other = new InfinoNative.InfinoException("server returned 500: boom");
+        assertSame(other, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(declared, () -> {
+            throw other;
+        }, delays, pauses::add)));
+
+        InfinoNative.InfinoException anotherTable = notFoundError("some_other_table");
+        assertSame(anotherTable, expectThrows(InfinoNative.InfinoException.class, () -> InfinoWriter.onceSeen(declared, () -> {
+            throw anotherTable;
+        }, delays, pauses::add)));
+        assertEquals("nothing was read again", List.of(), pauses);
+    }
+
+    /**
+     * The first append to a table this node just declared, whose first reads
+     * the backend answers with "table not found", reads the table again and
+     * writes the bulk: each document is answered 201, in one append. Before,
+     * the bulk failed whole, and a client that sends it once, as the
+     * security plugin sends its default users and roles, never wrote it.
+     */
+    public void testTheFirstAppendToADeclaredTableNotFoundYetIsWritten() {
+        String table = "declared_then_unseen";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        AtomicInteger appends = new AtomicInteger();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            // The first two reads of the table's highest sequence number find no table; the third finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() <= 2 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> {
+                appends.incrementAndGet();
+                yield nativeString("{\"ok\":2,\"failed\":[]}");
+            }
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            for (BulkItemResponse item : answered.get().getItems()) {
+                assertEquals(RestStatus.CREATED, item.status());
+            }
+            assertEquals("one append, after the table was found", 1, appends.get());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * An append waits for a table this node has just declared without
+     * holding its batch's sequence lock: a shard close, which takes that
+     * lock, is not held up by the wait.
+     */
+    public void testTheWaitForAJustDeclaredTableIsNotUnderTheSequenceLock() {
+        String table = "declared_wait_outside_seq_lock";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        List<Boolean> heldDuringWait = new ArrayList<>();
+        AtomicReference<InfinoWriter> writer = new AtomicReference<>();
+        InfinoWriter w = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE, 1, millis -> {
+            assertTrue("the table's batch exists while it waits", writer.get().keeps(table));
+            heldDuringWait.add(writer.get().holdsSeqLock(table));
+        });
+        writer.set(w);
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            // The first read of the table's highest sequence number finds no table; the next finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() == 1 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> nativeString("{\"ok\":2,\"failed\":[]}");
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            w.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+            assertEquals("one wait, between the reads", 1, heldDuringWait.size());
+            assertFalse("the wait ran with the batch's sequence lock let go", heldDuringWait.get(0));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * An append that reads a just-declared table again holds the latest-read
+     * connection once for all its reads, not once per try.
+     */
+    public void testARetryOfAJustDeclaredTableHoldsLatestOnce() {
+        String table = "declared_one_latest_hold";
+        InfinoNative.keepMapping(table, DECLARED_MAPPING, true);
+        AtomicInteger latestReads = new AtomicInteger();
+        AtomicInteger holds = new AtomicInteger();
+        InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE, 1, millis -> {});
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]"); // every row converts
+            case "infino_hold_latest" -> {
+                holds.incrementAndGet();
+                yield null;
+            }
+            // The first two reads of the table's highest sequence number find no table; the third finds it empty.
+            case "infino_sql_latest" -> nativeString(latestReads.incrementAndGet() <= 2 ? notFound(table) : "[]");
+            case "infino_append_prepared" -> nativeString("{\"ok\":2,\"failed\":[]}");
+            default -> null; // the latest release and the frees
+        }));
+        try {
+            List<InfinoWriter.Outcome> outcomes = List.of(generated(0, "g1"), generated(1, "g2"));
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit(table, new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("the table was read again until found: " + latestReads.get(), latestReads.get() >= 3);
+            assertEquals("one latest-read hold across the retries", 1, holds.get());
+            // readingLatestAs makes one more setting; the append's retries must have made one, not one each.
+            assertEquals("one latest-read setting across the retries", 2, writer.readingLatestAs(table, "after"));
         } finally {
             InfinoNative.useLib(null);
         }
