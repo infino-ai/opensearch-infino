@@ -2130,7 +2130,7 @@ dependencies = [
 [[package]]
 name = "infino"
 version = "0.13.7"
-source = "git+https://github.com/ekechinwokah/infino?rev=50b400b18ca4ec87905f7cd38c8f7f85c82bda1e#825cc262a54bde703f562ff41cd0b4301d619c95"
+source = "git+https://github.com/ekechinwokah/infino?rev=50b400b18ca4ec87905f7cd38c8f7f85c82bda1e#50b400b18ca4ec87905f7cd38c8f7f85c82bda1e"
 dependencies = [
  "apache-avro",
  "arc-swap",
