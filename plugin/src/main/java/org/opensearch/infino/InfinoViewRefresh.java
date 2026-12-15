@@ -18,6 +18,7 @@ import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.ReceiveTimeoutTransportException;
 import org.opensearch.transport.TransportException;
 import org.opensearch.transport.TransportRequest;
 import org.opensearch.transport.TransportRequestOptions;
@@ -29,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -62,7 +64,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p>A node that does not answer within {@link #TIMEOUT}, or has left, does
  * not hold the refresh back past it: the refresh is acknowledged, and that
  * node's searches may miss its writes for up to the staleness window, as
- * before this. A warning names the node the first time.
+ * before this. A warning names the node the first time. A node whose answer
+ * timed out is not asked again for {@link #SKIP_AFTER_TIMEOUT}: an engine's
+ * refresh waits for the answers on the thread that refreshed, so a node that
+ * hangs while the cluster still lists it would otherwise hold every refresh of
+ * every table it holds a copy of for the whole timeout, and the refresh
+ * threads, shared with the node's other indices, would run out.
  */
 final class InfinoViewRefresh {
 
@@ -78,6 +85,15 @@ final class InfinoViewRefresh {
     static final TimeValue TIMEOUT = TimeValue.timeValueSeconds(10);
     /** What the blocking wait adds to {@link #TIMEOUT}, for the answers' own timeouts to fire first. */
     private static final long AWAIT_SLACK_MILLIS = 1000;
+    /**
+     * How long a node whose answer timed out is not asked: about as long as
+     * the cluster takes to remove a node that stopped answering, so a node
+     * that hangs holds back one round of refreshes in that time, not each one.
+     */
+    static final TimeValue SKIP_AFTER_TIMEOUT = TimeValue.timeValueSeconds(30);
+
+    /** The nodes, by ephemeral id, whose answer timed out, with the {@link System#nanoTime} they may be asked again from. */
+    private static final Map<String, Long> SKIPPED = new ConcurrentHashMap<>();
 
     /** The nodes, by ephemeral id, a failed answer has been logged for as a warning; later ones are logged at debug. */
     private static final Set<String> WARNED = ConcurrentHashMap.newKeySet();
@@ -212,7 +228,7 @@ final class InfinoViewRefresh {
         TransportService transport = InfinoServices.transportService();
         ThreadContext context = InfinoServices.threadContext();
         List<String> named = List.copyOf(tables);
-        List<DiscoveryNode> to = transport == null || context == null || named.isEmpty() ? List.of() : List.copyOf(nodes);
+        List<DiscoveryNode> to = transport == null || context == null || named.isEmpty() ? List.of() : answering(nodes, System.nanoTime());
         Runnable resume = context == null ? then : context.preserveContext(then);
         AtomicInteger pending = new AtomicInteger(to.size() + (withLocal ? 1 : 0));
         Runnable oneDone = () -> {
@@ -242,40 +258,79 @@ final class InfinoViewRefresh {
         // Sent as the node itself, whatever request this thread serves.
         try (ThreadContext.StoredContext ignored = context.stashContext()) {
             for (DiscoveryNode node : to) {
-                transport.sendRequest(node, ACTION, request, options, new TransportResponseHandler<TransportResponse.Empty>() {
-                    @Override
-                    public TransportResponse.Empty read(StreamInput in) {
-                        return TransportResponse.Empty.INSTANCE;
-                    }
-
-                    @Override
-                    public void handleResponse(TransportResponse.Empty response) {
-                        oneDone.run();
-                    }
-
-                    @Override
-                    public void handleException(TransportException e) {
-                        if (WARNED.add(node.getEphemeralId())) {
-                            log.warn(
-                                "[infino] node {} did not move its view of {} to the latest commit; its searches may miss the refreshed writes for up to the read staleness window",
-                                node.getName(),
-                                named,
-                                e
-                            );
-                        } else {
-                            log.debug("[infino] node {} did not move its view of {}", node.getName(), named, e);
-                        }
-                        oneDone.run();
-                    }
-
-                    @Override
-                    public String executor() {
-                        // What runs next may be a refresh or a write's answer: off the transport thread.
-                        return ThreadPool.Names.GENERIC;
-                    }
-                });
+                transport.sendRequest(node, ACTION, request, options, answer(node, named, oneDone));
             }
         }
+    }
+
+    /**
+     * What handles {@code node}'s answer to a request to move its views of
+     * {@code named}: {@code oneDone} runs whether it answered or failed, and
+     * a timed-out answer leaves the node out of the next refreshes
+     * ({@link #timedOut}).
+     */
+    static TransportResponseHandler<TransportResponse.Empty> answer(DiscoveryNode node, List<String> named, Runnable oneDone) {
+        return new TransportResponseHandler<>() {
+            @Override
+            public TransportResponse.Empty read(StreamInput in) {
+                return TransportResponse.Empty.INSTANCE;
+            }
+
+            @Override
+            public void handleResponse(TransportResponse.Empty response) {
+                oneDone.run();
+            }
+
+            @Override
+            public void handleException(TransportException e) {
+                if (e instanceof ReceiveTimeoutTransportException) {
+                    timedOut(node, System.nanoTime());
+                }
+                if (WARNED.add(node.getEphemeralId())) {
+                    log.warn(
+                        "[infino] node {} did not move its view of {} to the latest commit; its searches may miss the refreshed writes for up to the read staleness window",
+                        node.getName(),
+                        named,
+                        e
+                    );
+                } else {
+                    log.debug("[infino] node {} did not move its view of {}", node.getName(), named, e);
+                }
+                oneDone.run();
+            }
+
+            @Override
+            public String executor() {
+                // What runs next may be a refresh or a write's answer: off the transport thread.
+                return ThreadPool.Names.GENERIC;
+            }
+        };
+    }
+
+    /**
+     * {@code nodes} less those whose answer timed out within
+     * {@link #SKIP_AFTER_TIMEOUT} of {@code now} ({@link System#nanoTime}).
+     */
+    static List<DiscoveryNode> answering(Collection<DiscoveryNode> nodes, long now) {
+        List<DiscoveryNode> out = new ArrayList<>(nodes.size());
+        for (DiscoveryNode node : nodes) {
+            Long from = SKIPPED.get(node.getEphemeralId());
+            if (from != null) {
+                if (now - from < 0) {
+                    log.debug("[infino] not asking node {} to move its views: its last answer timed out", node.getName());
+                    continue;
+                }
+                SKIPPED.remove(node.getEphemeralId(), from);
+            }
+            out.add(node);
+        }
+        return out;
+    }
+
+    /** Note that {@code node}'s answer timed out at {@code now} ({@link System#nanoTime}), forgetting nodes whose skip has passed. */
+    static void timedOut(DiscoveryNode node, long now) {
+        SKIPPED.values().removeIf(from -> now - from >= 0);
+        SKIPPED.put(node.getEphemeralId(), now + SKIP_AFTER_TIMEOUT.nanos());
     }
 
     /** A request to move this node's view of some tables. */

@@ -6,8 +6,13 @@ package org.opensearch.infino;
 
 import com.sun.jna.Memory;
 
+import org.opensearch.Version;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.io.stream.BytesStreamOutput;
+import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.transport.NodeNotConnectedException;
+import org.opensearch.transport.ReceiveTimeoutTransportException;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
@@ -18,6 +23,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class InfinoViewRefreshTests extends OpenSearchTestCase {
 
@@ -62,6 +68,43 @@ public class InfinoViewRefreshTests extends OpenSearchTestCase {
         } finally {
             InfinoNative.useLib(null);
         }
+    }
+
+    /**
+     * A node whose answer timed out is left out until its skip has passed,
+     * then asked again; the other nodes are asked throughout.
+     */
+    public void testANodeWhoseAnswerTimedOutIsLeftOutUntilItsSkipPasses() {
+        DiscoveryNode slow = new DiscoveryNode("slow", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode quick = new DiscoveryNode("quick", buildNewFakeTransportAddress(), Version.CURRENT);
+        long now = System.nanoTime();
+        InfinoViewRefresh.timedOut(slow, now);
+        assertEquals(List.of(quick), InfinoViewRefresh.answering(List.of(slow, quick), now));
+        long skip = InfinoViewRefresh.SKIP_AFTER_TIMEOUT.nanos();
+        assertEquals(List.of(quick), InfinoViewRefresh.answering(List.of(slow, quick), now + skip - 1));
+        assertEquals(List.of(slow, quick), InfinoViewRefresh.answering(List.of(slow, quick), now + skip));
+        assertEquals("asked again once its skip has passed", List.of(slow, quick), InfinoViewRefresh.answering(List.of(slow, quick), now));
+    }
+
+    /**
+     * A node that hangs holds back one refresh, not the next: a timed-out
+     * answer goes on with the refresh and leaves the node out of the next
+     * ones; a node that answers, or fails another way, stays in.
+     */
+    public void testATimedOutAnswerLeavesTheNodeOutOfTheNextRefreshes() {
+        DiscoveryNode hung = new DiscoveryNode("hung", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode gone = new DiscoveryNode("gone", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode quick = new DiscoveryNode("quick", buildNewFakeTransportAddress(), Version.CURRENT);
+        AtomicInteger done = new AtomicInteger();
+        List<String> tables = List.of("os_hung");
+
+        InfinoViewRefresh.answer(hung, tables, done::incrementAndGet)
+            .handleException(new ReceiveTimeoutTransportException(hung, InfinoViewRefresh.ACTION, "timed out"));
+        InfinoViewRefresh.answer(gone, tables, done::incrementAndGet).handleException(new NodeNotConnectedException(gone, "left"));
+        InfinoViewRefresh.answer(quick, tables, done::incrementAndGet).handleResponse(TransportResponse.Empty.INSTANCE);
+
+        assertEquals("each answer goes on with the refresh", 3, done.get());
+        assertEquals(List.of(gone, quick), InfinoViewRefresh.answering(List.of(hung, gone, quick), System.nanoTime()));
     }
 
     /** With no node to ask and this one left out, the refresh goes on at once. */
