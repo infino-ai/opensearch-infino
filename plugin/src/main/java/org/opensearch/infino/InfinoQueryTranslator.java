@@ -7599,11 +7599,14 @@ final class InfinoQueryTranslator {
 
     /**
      * The rows where any value of field {@code c} equals one of {@code lits}.
-     * A keyword field that a document gave several values holds them in its
-     * list column alone, its own column null: membership is read as
-     * {@code array_has} on that list, row by row, rather than by joining the
-     * list's values back by id ({@link #anyValue(Column, Function)}). Any
-     * other field goes there.
+     * A document that gave a field several values holds them in its list
+     * column: membership is read as {@code array_has} on that list, row by
+     * row, rather than by joining the list's values back by id
+     * ({@link #anyValue(Column, Function)}). The own column is compared only
+     * where the list is null: a keyword field leaves it null beside a list,
+     * but a {@code wildcard}, {@code version} or {@code constant_keyword}
+     * field keeps the values there joined by a space, which no single value
+     * equals. Any other field goes to {@link #anyValue(Column, Function)}.
      */
     private String anyEqual(Column c, List<String> lits) {
         String in = lits.size() == 1 ? " = " + lits.get(0) : " IN (" + String.join(", ", lits) + ")";
@@ -7615,7 +7618,9 @@ final class InfinoQueryTranslator {
         String has = lits.size() == 1
             ? "array_has(" + list + ", " + lits.get(0) + ")"
             : "array_has_any(" + list + ", make_array(" + String.join(", ", lits) + "))";
-        return c.isList() ? has : "(" + quoteIdent(c.name()) + in + " OR " + has + ")";
+        return c.isList()
+            ? has
+            : "((" + list + " IS NULL AND " + quoteIdent(c.name()) + in + ") OR " + has + ")";
     }
 
     /**

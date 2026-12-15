@@ -914,7 +914,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // A keyword list's membership is an index filter in the scan itself,
         // not a subquery joined by id, so it keeps the scan's order.
         assertEquals(
-            "SELECT osid, source FROM \"os_logs_0\" WHERE (\"level\" = 'error' OR array_has(\"level[]\", 'error')) LIMIT 10",
+            "SELECT osid, source FROM \"os_logs_0\" WHERE ((\"level[]\" IS NULL AND \"level\" = 'error') OR array_has(\"level[]\", 'error')) LIMIT 10",
             listed
         );
         String phrase = unsortedHits(QueryBuilders.matchPhraseQuery("message", "disk full"), columns());
@@ -3593,10 +3593,10 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         BoolQueryBuilder b = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.termQuery("level", "error"));
         Translation t = InfinoQueryTranslator.translate(b, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
         InfinoQueryTranslator.Bonus bonus = t.scoring().bonuses().get(0);
-        assertEquals("CASE WHEN (\"level\" = 'error' OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END", bonus.expr());
+        assertEquals("CASE WHEN ((\"level[]\" IS NULL AND \"level\" = 'error') OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END", bonus.expr());
         assertNull(bonus.join());
         String sql = hits(t, null, 10);
-        assertTrue(sql, sql.contains("CASE WHEN (\"level\" = 'error' OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END"));
+        assertTrue(sql, sql.contains("CASE WHEN ((\"level[]\" IS NULL AND \"level\" = 'error') OR array_has(\"level[]\", 'error')) THEN 1.0 ELSE 0.0 END"));
         assertFalse(sql, sql.contains("infino_match0"));
         assertFalse(sql, sql.contains("LEFT JOIN"));
         // A term on a field no document gives several values stays in the score itself.
@@ -4167,9 +4167,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(
             "SELECT osid, source FROM \"os_kibana_0\" WHERE ((\"references.name\" IS NOT NULL OR \"references.type\" IS NOT NULL OR \"references.id\" IS NOT NULL"
                 + " OR \"references.weight\" IS NOT NULL OR \"references.note\" IS NOT NULL OR \"references.name[]\" IS NOT NULL OR \"references.type[]\" IS NOT NULL"
-                + " OR \"references.id[]\" IS NOT NULL OR \"references.weight[]\" IS NOT NULL) AND ((\"references.id\" = 'mig-header'"
+                + " OR \"references.id[]\" IS NOT NULL OR \"references.weight[]\" IS NOT NULL) AND (((\"references.id[]\" IS NULL AND \"references.id\" = 'mig-header')"
                 + " OR array_has(\"references.id[]\", 'mig-header'))"
-                + " AND (\"references.type\" = 'visualization' OR array_has(\"references.type[]\", 'visualization')))) LIMIT "
+                + " AND ((\"references.type[]\" IS NULL AND \"references.type\" = 'visualization') OR array_has(\"references.type[]\", 'visualization')))) LIMIT "
                 + (InfinoQueryTranslator.NESTED_CANDIDATES_MAX + 1),
             rows.statements.get(0)
         );
