@@ -7594,7 +7594,28 @@ final class InfinoQueryTranslator {
             return span == null ? null : anyValue(c, span);
         }
         String lit = scalar(c.element(), value, false);
-        return lit == null ? null : anyValue(c, v -> v + " = " + lit);
+        return lit == null ? null : anyEqual(c, List.of(lit));
+    }
+
+    /**
+     * The rows where any value of field {@code c} equals one of {@code lits}.
+     * A keyword field that a document gave several values holds them in its
+     * list column alone, its own column null: membership is read as
+     * {@code array_has} on that list, row by row, rather than by joining the
+     * list's values back by id ({@link #anyValue(Column, Function)}). Any
+     * other field goes there.
+     */
+    private String anyEqual(Column c, List<String> lits) {
+        String in = lits.size() == 1 ? " = " + lits.get(0) : " IN (" + String.join(", ", lits) + ")";
+        Column values = c.isList() ? c : listOf(cols, c);
+        if (values == null || columnValuesOnly || c.fts() || !keyword(c.element())) {
+            return anyValue(c, v -> v + in);
+        }
+        String list = quoteIdent(values.name());
+        String has = lits.size() == 1
+            ? "array_has(" + list + ", " + lits.get(0) + ")"
+            : "array_has_any(" + list + ", make_array(" + String.join(", ", lits) + "))";
+        return c.isList() ? has : "(" + quoteIdent(c.name()) + in + " OR " + has + ")";
     }
 
     /**
@@ -7702,8 +7723,7 @@ final class InfinoQueryTranslator {
             }
             lits.add(lit);
         }
-        String in = " IN (" + String.join(", ", lits) + ")";
-        return anyValue(c, v -> v + in);
+        return anyEqual(c, lits);
     }
 
     /**
