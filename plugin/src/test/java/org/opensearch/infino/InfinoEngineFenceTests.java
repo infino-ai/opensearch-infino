@@ -63,6 +63,9 @@ public class InfinoEngineFenceTests extends EngineTestCase {
     /** The primary term the shard starts at. */
     private static final long FIRST_TERM = 1L;
 
+    /** The sequence number through which the copies hold the moved copy's two writes ("a" at 0, "b" at 1). */
+    private static final long MOVED_COPY_HELD_THROUGH = 1L;
+
     private Recording lib;
     private Store store;
     private Path translog;
@@ -166,14 +169,15 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         when(tracker.isPrimaryMode()).thenReturn(true);
         when(tracker.isRelocated()).thenReturn(false);
         when(tracker.getAsLong()).thenReturn(Long.MAX_VALUE);
-        // The copies hold every operation this copy has synced.
-        when(tracker.getGlobalCheckpoint()).thenAnswer(invocation -> infino.getPersistedLocalCheckpoint());
+        when(tracker.getGlobalCheckpoint()).thenReturn(MOVED_COPY_HELD_THROUGH);
         when(tracker.getRetentionLeases()).thenReturn(RetentionLeases.EMPTY);
+        // The copy's first commit may be the one that replays its history as it opens: the record starts
+        // before it. Only that commit takes the table over here (no promotion runs), so a takeover recorded
+        // is the hand-off's.
+        lib.calls.clear();
         EngineConfig config = config(defaultSettings, store, translog, NoMergePolicy.INSTANCE, null, null, tracker);
         infino = new InfinoEngine(config);
         infino.translogManager().recoverFromTranslog(createTranslogHandler(defaultSettings, infino), infino.getProcessedLocalCheckpoint(), Long.MAX_VALUE);
-        // The takeover comes with the first commit, not as the copy opens.
-        lib.calls.clear();
         write("b");
         String takeOver = "infino_take_over " + table + " " + InfinoFence.scope(shardId) + " " + primaryTerm.get();
         int at = lib.calls.indexOf(takeOver);
@@ -181,7 +185,7 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         for (String call : lib.calls.subList(0, at)) {
             assertFalse("read or wrote the table before taking it over: " + lib.calls, TABLE_CALLS.contains(call));
         }
-        assertTrue("wrote the history after taking the table over: " + lib.calls, lib.calls.subList(at, lib.calls.size()).stream().anyMatch(TABLE_CALLS::contains));
+        assertEquals(Set.of("a", "b"), InfinoNative.existingOsidsLatest(table, List.of("a", "b")));
     }
 
     /**
