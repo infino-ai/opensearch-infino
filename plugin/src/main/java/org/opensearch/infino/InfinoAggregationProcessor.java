@@ -1437,13 +1437,12 @@ public class InfinoAggregationProcessor {
                 return null;
             }
             for (String name : names) {
-                if (written.contains(name) || name.equals(table)) {
-                    continue;
-                }
-                if (!columns.contains(name)) {
+                // A column is read even when its name is the table's or a range field's.
+                if (columns.contains(name)) {
+                    read.add(name);
+                } else if (!written.contains(name) && !name.equals(table)) {
                     return null;
                 }
-                read.add(name);
             }
             for (String word : BARE_COLUMNS) {
                 if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {

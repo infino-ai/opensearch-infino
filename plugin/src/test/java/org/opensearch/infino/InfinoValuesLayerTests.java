@@ -10,6 +10,7 @@ import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +91,18 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
             + " list_source WHERE list_source.\"tags[]\" IS NOT NULL) list_rows WHERE list_rows.list_value LIKE 'a%'))";
         List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), where, List.of(g.source), names());
         assertEquals(Set.of("osid", "node", "tags", "tags[]"), Set.copyOf(read));
+    }
+
+    /**
+     * A column named like the table is still read: the name stands for the
+     * table only where the table has no such column.
+     */
+    public void testAColumnNamedLikeTheTableIsRead() {
+        Grouped g = tags();
+        Set<String> names = new HashSet<>(names());
+        names.add(TABLE);
+        List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), FROM + " = 'x'", List.of(g.source), names);
+        assertEquals(Set.of("osid", TABLE, "tags", "tags[]"), Set.copyOf(read));
     }
 
     /** Anything the layer cannot be sure of reads every column, as before. */
