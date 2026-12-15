@@ -110,7 +110,7 @@
       search: { index: w56mx_prx, body: { query: { bool: { must_not: { exists: { field: _id } } } } } }
   - match: { hits.total.value: 0 }
 
-  # _routing: the documents written with a routing value. A default-mode table
+  # _routing: the documents written with a routing value. A shard-mode table
   # keeps each row's; a proxy-mode one keeps none, so it refuses.
   - do:
       search: { index: w56mx_luc, body: { query: { exists: { field: _routing } } } }

@@ -47,7 +47,7 @@ import java.util.Map;
  * of what the source holds there; the source itself is kept whole.
  *
  * <p>Reading them costs a document a pass through the mapper in proxy mode
- * (default mode has the parsed document at hand), so only a document the
+ * (shard mode has the parsed document at hand), so only a document the
  * bridge refuses without them is given them, and one whose ignored field
  * keeps some of its values ({@link #ofIgnored}), read from the parse that
  * found that field ignored.

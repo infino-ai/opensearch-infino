@@ -43,7 +43,7 @@
         refresh: true
         body: { script: { lang: painless, source: "ctx._source.remove('gone'); ctx._source.owner = ['name': params.name, 'team': 'x']", params: { name: ann } } }
   - match: { result: updated }
-  # From the write's answer: a default-mode get does not yet report the number an update took.
+  # From the write's answer: a shard-mode get does not yet report the number an update took.
   - set: { _seq_no: before_noop }
   - do: { get: { index: su_luc, id: "1" } }
   - is_false: _source.gone
@@ -193,14 +193,14 @@
   - match: { hits.total.value: 1 }
 
 ---
-"Scripted _update on a default-mode index":
+"Scripted _update on a shard-mode index":
   # The same requests and the same expected answers on all three indices, so
   # a scripted update on an Infino-backed index answers as on a Lucene one.
   - do:
       indices.create:
         index: su_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { tags: { type: keyword }, n: { type: long }, gone: { type: keyword }, count: { type: long }, owner: { properties: { name: { type: keyword }, team: { type: keyword } } } } }
   - do:
       index: { index: su_def, id: "1", refresh: true, body: { tags: [ a ], n: 1, gone: x, owner: { name: bob } } }
@@ -237,7 +237,7 @@
         refresh: true
         body: { script: { lang: painless, source: "ctx._source.remove('gone'); ctx._source.owner = ['name': params.name, 'team': 'x']", params: { name: ann } } }
   - match: { result: updated }
-  # From the write's answer: a default-mode get does not yet report the number an update took.
+  # From the write's answer: a shard-mode get does not yet report the number an update took.
   - set: { _seq_no: before_noop }
   - do: { get: { index: su_def, id: "1" } }
   - is_false: _source.gone
@@ -431,7 +431,7 @@
         refresh: true
         body: { script: { lang: painless, source: "ctx._source.remove('gone'); ctx._source.owner = ['name': params.name, 'team': 'x']", params: { name: ann } } }
   - match: { result: updated }
-  # From the write's answer: a default-mode get does not yet report the number an update took.
+  # From the write's answer: a shard-mode get does not yet report the number an update took.
   - set: { _seq_no: before_noop }
   - do: { get: { index: su_prx, id: "1" } }
   - is_false: _source.gone

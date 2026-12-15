@@ -10,7 +10,7 @@ reporting: open the **Security** tab on
 vulnerability**.
 
 Please include enough detail to reproduce the issue: the plugin commit, the
-OpenSearch release, the mode (default or proxy) and storage in use, the steps,
+OpenSearch release, the mode (shard or proxy) and storage in use, the steps,
 and the impact. We aim to acknowledge reports within a few business days and
 will keep you updated on remediation. Coordinated disclosure is appreciated,
 and we will credit reporters who wish to be named.

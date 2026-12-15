@@ -2,7 +2,7 @@
 "Every match clause of a bool adds its BM25 to the score, as a Lucene twin scores it":
   # Stock sums the scores of a bool's must and should clauses, so each
   # match clause adds its own BM25 where it matches, on one field or on
-  # several, and a clause given twice adds twice. Proxy and default mode
+  # several, and a clause given twice adds twice. Proxy and shard mode
   # rank the same way. Every document is under 16 tokens, so the engine
   # keeps the same lengths as Lucene and the scores agree.
   - do:

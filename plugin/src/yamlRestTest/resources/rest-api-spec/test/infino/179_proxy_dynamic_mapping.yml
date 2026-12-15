@@ -2,7 +2,7 @@
 # proxy mode answers a bulk before any shard sees it, so before this the
 # mapping never got the field and its column no text index, and match and
 # query_string missed the hits a Lucene twin returns. Each case runs the same
-# documents into a Lucene twin, a proxy-mode index and a default-mode index.
+# documents into a Lucene twin, a proxy-mode index and a shard-mode index.
 ---
 "A string dynamic mapping adds is text with a keyword subfield in proxy mode, as on a Lucene twin":
   - do:
@@ -21,7 +21,7 @@
       indices.create:
         index: dm_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { "@timestamp": { type: date }, message: { type: text } } }
   - do: { bulk: { refresh: true, index: dm_luc, body: [ {"index": {"_id": "d1"}}, {"@timestamp": "2023-01-01T00:10:00Z", "message": "monkey", "host": {"name": "web one"}, "data_stream": {"dataset": "logs"}}, {"index": {"_id": "d2"}}, {"@timestamp": "2023-01-01T00:20:00Z", "message": "quiet", "host": {"name": "jackal den"}, "data_stream": {"dataset": "metrics"}}, {"index": {"_id": "d3"}}, {"@timestamp": "2023-01-01T00:30:00Z", "message": "still", "data_stream": {"dataset": "bear tracks"}}, {"index": {"_id": "d4"}}, {"@timestamp": "2023-01-01T00:40:00Z", "message": "nothing", "host": {"name": "red fox"}}, {"index": {"_id": "d5"}}, {"@timestamp": "2023-01-01T05:00:00Z", "message": "monkey", "host": {"name": "jackal"}}, {"index": {"_id": "d6"}}, {"@timestamp": "2023-01-01T00:50:00Z", "message": "bear"} ] } }
   - match: { errors: false }
@@ -150,7 +150,7 @@
       indices.create:
         index: dr_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { date_detection: true, numeric_detection: true, dynamic_templates: [ { codes: { match: "*_code", match_mapping_type: string, mapping: { type: keyword } } } ], properties: { fixed: { type: object, dynamic: strict, properties: { a: { type: keyword } } }, loose: { type: object, dynamic: false, properties: { a: { type: keyword } } } } }
   - do: { bulk: { refresh: true, index: dr_luc, body: [ {"index": {"_id": "r1"}}, {"when": "2023-02-03T04:05:06Z", "count": 7, "ratio": 1.5, "flag": true, "num_text": "42", "zip_code": "ab-12", "fixed": {"a": "x"}, "loose": {"a": "y", "b": "ignored words"}} ] } }
   - match: { errors: false }
@@ -241,7 +241,7 @@
       indices.create:
         index: dc_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { k: { type: keyword } } }
   - do: { bulk: { refresh: true, index: dc_luc, body: [ {"index": {"_id": "c1"}}, {"k": "c1", "v": 5}, {"index": {"_id": "c2"}}, {"k": "c2", "v": "words here"}, {"index": {"_id": "c3"}}, {"k": "c3", "w": "grey wolf"} ] } }
   - match: { errors: true }
@@ -302,7 +302,7 @@
       indices.create:
         index: dh_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { dynamic: false, properties: { k: { type: keyword } } }
   - do: { bulk: { refresh: true, index: dh_luc, body: [ {"index": {"_id": "h1"}}, {"k": "h1", "note": "old words"} ] } }
   - match: { errors: false }

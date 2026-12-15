@@ -32,6 +32,7 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -1823,7 +1824,7 @@ public final class InfinoNative {
                 out.putIfAbsent(sub.getKey(), scored);
             }
         }
-        Map<String, Column> view = Collections.unmodifiableMap(out);
+        Map<String, Column> view = new ColumnView(out);
         // Forgotten while this read the table: the view may be from before the change, so it is
         // not kept. The check and the keep are one step, as a forget's removal waits for it, so
         // no lookup ever finds a view a forget that is done has outdated.
@@ -1833,6 +1834,57 @@ public final class InfinoNative {
             return keep;
         });
         return view;
+    }
+
+    /**
+     * A table's columns by key, read-only, with the keys among them that name
+     * a column by an alias ({@link #isAlias}), found once when the table's
+     * columns are read: a table has hundreds of columns and few aliases, and
+     * every field of every hit looks its aliases up.
+     */
+    static final class ColumnView extends AbstractMap<String, Column> {
+        private final Map<String, Column> all;
+        private final List<Map.Entry<String, Column>> aliases;
+
+        ColumnView(Map<String, Column> columns) {
+            this.all = Collections.unmodifiableMap(columns);
+            this.aliases = List.copyOf(aliasesIn(all));
+        }
+
+        @Override
+        public Set<Map.Entry<String, Column>> entrySet() {
+            return all.entrySet();
+        }
+
+        @Override
+        public Column get(Object key) {
+            return all.get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return all.containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return all.size();
+        }
+    }
+
+    /** The entries of {@code cols} whose key names its column by an alias ({@link #isAlias}). */
+    static List<Map.Entry<String, Column>> aliases(Map<String, Column> cols) {
+        return cols instanceof ColumnView view ? view.aliases : aliasesIn(cols);
+    }
+
+    private static List<Map.Entry<String, Column>> aliasesIn(Map<String, Column> cols) {
+        List<Map.Entry<String, Column>> out = new ArrayList<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (isAlias(e.getKey(), e.getValue())) {
+                out.add(Map.entry(e.getKey(), e.getValue()));
+            }
+        }
+        return out;
     }
 
     /**
