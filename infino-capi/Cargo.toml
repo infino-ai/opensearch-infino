@@ -34,7 +34,7 @@ crate-type = ["cdylib", "rlib"]
 # merges. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read.
-infino = { git = "https://github.com/ekechinwokah/infino", rev = "bc819687a111de3f9389791780c04f0235f0a955", features = ["remote", "graph-index", "metering"] }
+infino = { git = "https://github.com/ekechinwokah/infino", rev = "825cc262a54bde703f562ff41cd0b4301d619c95", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"
