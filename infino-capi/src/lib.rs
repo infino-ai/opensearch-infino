@@ -10914,7 +10914,14 @@ mod tests {
             usize::MAX,
         );
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
-        assert!(failed.is_empty(), "no document is blamed: {failed:?}");
+        // The document is reported untried with 503, which a client sends
+        // again to the new writer; it is never blamed with a 400.
+        assert!(
+            failed
+                .iter()
+                .all(|f| f["status"] == json!(SERVICE_UNAVAILABLE)),
+            "no document is blamed: {failed:?}"
+        );
 
         let rows: Vec<(usize, Value)> = (0..4)
             .map(|i| (i, json!({ OSID: i.to_string() })))
