@@ -1425,12 +1425,13 @@ public class InfinoAggregationProcessor {
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
         for (String part : parts) {
-            if (part.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            StringBuilder outside = new StringBuilder();
+            List<String> names = identifiers(part, outside);
+            String bare = outside.toString();
+            if (names == null || bare.toUpperCase(Locale.ROOT).contains("SELECT")) {
                 return null;
             }
-            Matcher m = QUOTED.matcher(part);
-            while (m.find()) {
-                String name = m.group(1).replace("\"\"", "\"");
+            for (String name : names) {
                 if (written.contains(name)) {
                     continue;
                 }
@@ -1439,7 +1440,6 @@ public class InfinoAggregationProcessor {
                 }
                 read.add(name);
             }
-            String bare = QUOTED.matcher(part).replaceAll(" ");
             for (String word : BARE_COLUMNS) {
                 if (columns.contains(word) && Pattern.compile("\\b" + word + "\\b").matcher(bare).find()) {
                     read.add(word);
@@ -1450,6 +1450,52 @@ public class InfinoAggregationProcessor {
             return null;
         }
         return new ArrayList<>(read);
+    }
+
+    /**
+     * The quoted identifiers of {@code sql}, each unquoted, in order, with the
+     * text outside them and outside its string literals added to
+     * {@code bare}. It is read from the left, so a double quote inside a
+     * literal (a timestamp type's {@code Some("UTC")}) is no identifier, and
+     * a doubled quote inside either stands for one. Null when a quote is left
+     * open.
+     */
+    static List<String> identifiers(String sql, StringBuilder bare) {
+        List<String> names = new ArrayList<>();
+        int i = 0;
+        while (i < sql.length()) {
+            char c = sql.charAt(i);
+            if (c != '\'' && c != '"') {
+                bare.append(c);
+                i++;
+                continue;
+            }
+            StringBuilder quoted = new StringBuilder();
+            int j = i + 1;
+            boolean closed = false;
+            while (j < sql.length()) {
+                char d = sql.charAt(j);
+                if (d == c && j + 1 < sql.length() && sql.charAt(j + 1) == c) {
+                    quoted.append(c);
+                    j += 2;
+                } else if (d == c) {
+                    closed = true;
+                    break;
+                } else {
+                    quoted.append(d);
+                    j++;
+                }
+            }
+            if (!closed) {
+                return null;
+            }
+            if (c == '"') {
+                names.add(quoted.toString());
+            }
+            bare.append(' ');
+            i = j + 1;
+        }
+        return names;
     }
 
     /** The table {@code from} read as only {@code read}, under its own name. */

@@ -245,6 +245,19 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         String sql = InfinoAggregationProcessor.groupStatement(keys, "", from, "\"n\" = 3", List.of(g.source), "", names);
         assertTrue(sql, sql.contains("\"r.from\", \"r.to\" FROM " + from + ")"));
         assertFalse(sql, sql.contains("\"d.from\""));
+        // A date range's key casts to a timestamp type whose literal quotes its zone: no column is named there.
+        HistogramAggregationBuilder days = new HistogramAggregationBuilder("d").field("span").interval(86400000);
+        Grouped dates = Grouped.histogram(days, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        assertTrue(dates.keyExpr, dates.keyExpr.contains("\"UTC\""));
+        assertEquals(
+            Set.of("osid", "n", "span.from", "span.to"),
+            Set.copyOf(InfinoAggregationProcessor.readColumns(from, List.of(dates.keyExpr + " AS k0"), "\"n\" = 3", List.of(dates.source), names))
+        );
+        // A double quote inside a string literal names no column either.
+        assertEquals(
+            Set.of("osid", "n", "r.from", "r.to"),
+            Set.copyOf(InfinoAggregationProcessor.readColumns(from, keys, "\"n\" = 'a \"b\" c'", List.of(g.source), names))
+        );
         // A document with several ranges keeps them in lists, which are read too.
         Grouped multi = Grouped.histogram(h, columns(true), MULTI_TABLE, List.of(MULTI_TABLE), Leaves.NONE, null, NOW);
         assertEquals(
