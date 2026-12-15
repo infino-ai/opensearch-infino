@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.apache.lucene.search.join.ScoreMode;
 import org.opensearch.common.unit.Fuzziness;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
@@ -1147,7 +1148,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // negation, a pattern, a null check, a list, a disjunction, date math,
         // ids) is evaluated by the engine before it ranks, so each asks for the
         // page; InfinoRankedFilterIT checks the engine does so.
-        java.util.List<QueryBuilder> filters = java.util.List.of(
+        List<QueryBuilder> filters = List.of(
             QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("level", "info")),
             QueryBuilders.regexpQuery("level", "err.*"),
             QueryBuilders.wildcardQuery("level", "e*r"),
@@ -3721,7 +3722,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * empty bool scores.
      */
     public void testABoolOfFilterAndMustNotClausesScoresZero() {
-        for (QueryBuilder zero : java.util.List.of(
+        for (QueryBuilder zero : List.of(
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")),
             QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("level", "error")),
             QueryBuilders.boolQuery().filter(QueryBuilders.matchQuery("message", "disk")).mustNot(QueryBuilders.termQuery("level", "info")),
@@ -3737,7 +3738,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertSame(zero.toString(), InfinoQueryTranslator.Scoring.ZERO, t.unscored().scoring());
             assertTrue(zero.toString(), t.ascending().scoring().zero());
         }
-        for (QueryBuilder scores : java.util.List.of(
+        for (QueryBuilder scores : List.of(
             QueryBuilders.boolQuery(),
             QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("level", "error")).should(QueryBuilders.termQuery("level", "fatal")),
             QueryBuilders.boolQuery().must(QueryBuilders.matchAllQuery()).filter(QueryBuilders.termQuery("level", "error")),
@@ -3914,7 +3915,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /** Answers the count a BM25 term's score reads: {@code docs} holding the field, {@code hits} matching the term. */
-    private static Function<String, java.util.List<Map<String, Object>>> counts(
+    private static Function<String, List<Map<String, Object>>> counts(
         java.util.List<String> statements,
         long docs,
         long hits
@@ -3935,7 +3936,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * {@code idf / 2.2}, 0.245 for 3 of 5 documents, not its boost.
      */
     public void testATermLuceneScoresByBm25ScoresItsIdf() {
-        for (QueryBuilder term : java.util.List.<QueryBuilder>of(
+        for (QueryBuilder term : List.<QueryBuilder>of(
             QueryBuilders.termQuery("flag", true),
             QueryBuilders.matchQuery("flag", "true"),
             QueryBuilders.termQuery("tag", "x")
@@ -3979,7 +3980,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         Map<String, Column> cols = columns();
         cols.put("flag", new Column("flag", "bool", false, false).scoredByOtherSimilarity());
         cols.put("tag", new Column("tag", "str", false, false).scoredBySimilarity().scoredByOtherSimilarity());
-        for (QueryBuilder term : java.util.List.<QueryBuilder>of(
+        for (QueryBuilder term : List.<QueryBuilder>of(
             QueryBuilders.termQuery("flag", true),
             QueryBuilders.termQuery("tag", "x").boost(2)
         )) {
@@ -4174,7 +4175,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * Reads the candidates a nested query asks for: every saved object with a reference, whatever
      * else the narrowing asks, so the entry check alone decides; {@code whole}, every one given.
      */
-    private static final class Rows implements Function<String, java.util.List<Map<String, Object>>> {
+    private static final class Rows implements Function<String, List<Map<String, Object>>> {
         final java.util.List<String> statements = new ArrayList<>();
         final Map<String, String> docs;
         final boolean whole;
@@ -4391,7 +4392,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * on an item the outer clause does not hold on (o3).
      */
     public void testNestedUnderNestedMatchesOneEntryAtEachLevel() {
-        QueryBuilder q = QueryBuilders.nestedQuery("items", redSizeTag(), org.apache.lucene.search.join.ScoreMode.None);
+        QueryBuilder q = QueryBuilders.nestedQuery("items", redSizeTag(), ScoreMode.None);
         assertEquals("osid IN ('o1', 'o3')", InfinoQueryTranslator.translate(q, orderColumns(), "os_orders_0", NOW, new Rows(orders(), true)).where());
         q = QueryBuilders.nestedQuery(
             "items",
@@ -4477,7 +4478,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
                 .should(QueryBuilders.termQuery("references.type", "visualization"))
                 .should(QueryBuilders.termQuery("references.name", "panel_0"))
                 .minimumShouldMatch("3"),
-            org.apache.lucene.search.join.ScoreMode.Total
+            ScoreMode.Total
         );
         assertEquals("1=0", translateSaved(over, new Rows(SAVED_OBJECTS)).where());
         // With no must or filter clause, one should clause is still needed when the value resolves to none.
@@ -4486,7 +4487,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.boolQuery()
                 .should(QueryBuilders.termQuery("references.id", "mig-header"))
                 .minimumShouldMatch("0"),
-            org.apache.lucene.search.join.ScoreMode.Total
+            ScoreMode.Total
         );
         assertEquals("osid IN ('s1', 's2', 's3', 's4')", translateSaved(zero, new Rows(SAVED_OBJECTS)).where());
     }
