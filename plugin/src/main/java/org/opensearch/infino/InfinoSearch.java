@@ -1080,14 +1080,13 @@ public final class InfinoSearch {
     record CountedRows(List<Map<String, Object>> rows, Long total) {}
 
     /**
-     * Whether a page's exact total is counted before its rows: {@code needed}
-     * for a scored page ({@link #scoredPage}), the costliest statement to
-     * plan, or for an index a multi-index search may skip when no row of it
-     * matches, when the request counts an exact total anyway ({@code count}
-     * and its {@code track_total_hits}).
+     * Whether a page's exact total is counted before its rows: a scored page
+     * ({@link #scoredPage}), the costliest statement to plan, when the
+     * request counts an exact total anyway ({@code count} and its
+     * {@code track_total_hits}).
      */
-    static boolean countsFirst(SearchSourceBuilder source, boolean count, boolean needed) {
-        return needed && count && trackTotal(source);
+    static boolean countsFirst(SearchSourceBuilder source, boolean count, boolean scored) {
+        return scored && count && trackTotal(source);
     }
 
     /**
@@ -1381,28 +1380,6 @@ public final class InfinoSearch {
      * read by id those hits come without one ({@link Page#unsourced}).
      */
     static Page page(Index index, Plan plan, SearchSourceBuilder source, boolean count, boolean capTotal, boolean resumed, int sourceFrom) {
-        return page(index, plan, source, count, capTotal, resumed, sourceFrom, false);
-    }
-
-    /**
-     * As {@link #page(Index, Plan, SearchSourceBuilder, boolean, boolean, boolean, int)},
-     * with {@code skipsEmpty} for an index a multi-index search may skip: the
-     * page then counts its total before its rows, as a scored page does
-     * ({@link #countsFirst}), so an index holding no row the query keeps plans
-     * no hit statement. A search over many indices, few of which hold its rows,
-     * otherwise reads a page of hits from each: a session view reads about 100
-     * time-rotated indices, 1 to 3 of which hold the rows.
-     */
-    static Page page(
-        Index index,
-        Plan plan,
-        SearchSourceBuilder source,
-        boolean count,
-        boolean capTotal,
-        boolean resumed,
-        int sourceFrom,
-        boolean skipsEmpty
-    ) {
         final int from = Math.max(0, source.from());
         final int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
         final int fetch = from + size;
@@ -1431,7 +1408,7 @@ public final class InfinoSearch {
         boolean firstCount = plan.vector() == null
             && size > 0
             && !(bareRanked(plan) && !numbered)
-            && countsFirst(source, count, scoredPage(plan) || skipsEmpty);
+            && countsFirst(source, count, scoredPage(plan));
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
         // the total is counted on another thread while the page is read.
@@ -3958,10 +3935,11 @@ public final class InfinoSearch {
         // about 100 time-rotated indices, 1 to 3 of which hold the rows.
         // A scroll's first page skips them too: each index still reads its own page of hits.
         boolean skipsEmpty = indices.size() > 1 && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
-        // Count an index's total before its page only when the whole index can
-        // be skipped: a request whose aggregations leave a bucket, a hit or an
-        // overAll value on an empty index still has to read it.
-        boolean countFirstForEmpty = overAll.isEmpty() && !perIndexBuilders.isEmpty() && skipsEmpty;
+        // Leave a hit page's order as on main: an unscored short page is its
+        // own total, and a scored page counts first. That total also says
+        // whether the index is empty, so an unscored non-empty index pays no
+        // count before its hits. A size-0 request has no page to give the
+        // total and counts each index below.
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -3979,7 +3957,7 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
-            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom, countFirstForEmpty);
+            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).

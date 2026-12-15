@@ -108,50 +108,11 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
     }
 
     /**
-     * One of several indices that holds no row the query keeps counts its
-     * total before its hits: a count of 0 plans no hit statement at all.
-     * Removing {@code || skipsEmpty} from {@code page} reads the hits too.
+     * An unscored page reads its hits first: a short page is its own total,
+     * so a multi-index search whose indices all hold rows pays no count
+     * statement.
      */
-    public void testAPageOfSeveralIndicesCountsZeroBeforePlanningHits() {
-        String table = "totals_several_page";
-        InfinoNative.dropTable(table);
-        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
-        try {
-            String[] ids = { "1" };
-            String[] docs = { "{\"kind\":\"keep\"}" };
-            assertEquals(1, InfinoNative.indexBatch(table, ids, docs, 1).ok());
-            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
-                .query(QueryBuilders.termQuery("kind", "absent"))
-                .fetchSource(false);
-            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
-            assertFalse(InfinoSearch.scoredPage(plan));
-            InfinoSqlStatements statements = new InfinoSqlStatements();
-            Logger logger = LogManager.getLogger(InfinoNative.class);
-            Level was = logger.getLevel();
-            Loggers.addAppender(logger, statements);
-            Loggers.setLevel(logger, Level.DEBUG);
-            InfinoSearch.Page page;
-            try {
-                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0, true);
-            } finally {
-                Loggers.removeAppender(logger, statements);
-                Loggers.setLevel(logger, was);
-            }
-            assertEquals(0, page.total());
-            assertTrue(page.hits().isEmpty());
-            assertEquals(statements.sql.toString(), 1, statements.sql.size());
-            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT COUNT(*) AS c"));
-        } finally {
-            InfinoNative.dropTable(table);
-        }
-    }
-
-    /**
-     * A page of several indices with rows counts its total before it reads
-     * them: removing {@code || skipsEmpty} from {@code page} reads the hits
-     * first, since a short unranked page is its own total.
-     */
-    public void testAPageOfSeveralIndicesCountsBeforeReadingItsHits() {
+    public void testAnUnscoredPageReadsItsHitsFirst() {
         String table = "totals_several_page_hits";
         InfinoNative.dropTable(table);
         InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
@@ -171,16 +132,53 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
             Loggers.setLevel(logger, Level.DEBUG);
             InfinoSearch.Page page;
             try {
-                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0, true);
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
             } finally {
                 Loggers.removeAppender(logger, statements);
                 Loggers.setLevel(logger, was);
             }
             assertEquals(1, page.total());
             assertEquals(1, page.hits().size());
-            assertEquals(statements.sql.toString(), 2, statements.sql.size());
-            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT COUNT(*) AS c"));
-            assertTrue(statements.sql.get(1), statements.sql.get(1).contains("SELECT osid"));
+            assertEquals(statements.sql.toString(), 1, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT osid"));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /**
+     * An unscored page with no row the query keeps reads its hits first too:
+     * the empty page is its own total, so no count statement runs.
+     */
+    public void testAnUnscoredEmptyPageReadsItsHitsFirst() {
+        String table = "totals_several_page";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        try {
+            String[] ids = { "1" };
+            String[] docs = { "{\"kind\":\"keep\"}" };
+            assertEquals(1, InfinoNative.indexBatch(table, ids, docs, 1).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                .query(QueryBuilders.termQuery("kind", "absent"))
+                .fetchSource(false);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            assertFalse(InfinoSearch.scoredPage(plan));
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Level was = logger.getLevel();
+            Loggers.addAppender(logger, statements);
+            Loggers.setLevel(logger, Level.DEBUG);
+            InfinoSearch.Page page;
+            try {
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
+            } finally {
+                Loggers.removeAppender(logger, statements);
+                Loggers.setLevel(logger, was);
+            }
+            assertEquals(0, page.total());
+            assertTrue(page.hits().isEmpty());
+            assertEquals(statements.sql.toString(), 1, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT osid"));
         } finally {
             InfinoNative.dropTable(table);
         }

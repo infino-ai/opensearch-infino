@@ -14,6 +14,7 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       indices.create:
         index: eia_b_luc
@@ -25,6 +26,7 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       indices.create:
         index: eia_a_prx
@@ -36,6 +38,7 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       indices.create:
         index: eia_b_prx
@@ -47,6 +50,7 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       indices.create:
         index: eia_a_def
@@ -58,6 +62,7 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       indices.create:
         index: eia_b_def
@@ -69,72 +74,73 @@ setup:
               tag: { type: keyword }
               ts: { type: date }
               n: { type: long }
+              msg: { type: text }
   - do:
       bulk:
         refresh: true
         index: eia_a_luc
         body:
           - index: { _id: "1" }
-          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20, msg: "hello there" }
           - index: { _id: "3" }
-          - { kind: keep, ts: 1704153600000, n: 30 }
+          - { kind: keep, ts: 1704153600000, n: 30, msg: "goodbye" }
   - do:
       bulk:
         refresh: true
         index: eia_b_luc
         body:
           - index: { _id: "1" }
-          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200, msg: "goodbye" }
           - index: { _id: "3" }
-          - { kind: other, ts: 1704412800000, n: 300 }
+          - { kind: other, ts: 1704412800000, n: 300, msg: "hello again" }
   - do:
       bulk:
         refresh: true
         index: eia_a_prx
         body:
           - index: { _id: "1" }
-          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20, msg: "hello there" }
           - index: { _id: "3" }
-          - { kind: keep, ts: 1704153600000, n: 30 }
+          - { kind: keep, ts: 1704153600000, n: 30, msg: "goodbye" }
   - do:
       bulk:
         refresh: true
         index: eia_b_prx
         body:
           - index: { _id: "1" }
-          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200, msg: "goodbye" }
           - index: { _id: "3" }
-          - { kind: other, ts: 1704412800000, n: 300 }
+          - { kind: other, ts: 1704412800000, n: 300, msg: "hello again" }
   - do:
       bulk:
         refresh: true
         index: eia_a_def
         body:
           - index: { _id: "1" }
-          - { kind: keep, tag: x, ts: 1704067200000, n: 10 }
+          - { kind: keep, tag: x, ts: 1704067200000, n: 10, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: keep, tag: y, ts: 1704240000000, n: 20 }
+          - { kind: keep, tag: y, ts: 1704240000000, n: 20, msg: "hello there" }
           - index: { _id: "3" }
-          - { kind: keep, ts: 1704153600000, n: 30 }
+          - { kind: keep, ts: 1704153600000, n: 30, msg: "goodbye" }
   - do:
       bulk:
         refresh: true
         index: eia_b_def
         body:
           - index: { _id: "1" }
-          - { kind: other, tag: x, ts: 1704067200000, n: 100 }
+          - { kind: other, tag: x, ts: 1704067200000, n: 100, msg: "hello world" }
           - index: { _id: "2" }
-          - { kind: other, tag: z, ts: 1704326400000, n: 200 }
+          - { kind: other, tag: z, ts: 1704326400000, n: 200, msg: "goodbye" }
           - index: { _id: "3" }
-          - { kind: other, ts: 1704412800000, n: 300 }
+          - { kind: other, ts: 1704412800000, n: 300, msg: "hello again" }
 
 ---
 teardown:
@@ -444,6 +450,48 @@ teardown:
               aggs:
                 t: { terms: { field: tag, missing: none, order: { _key: asc } } }
   - match: { aggregations: $global_stock }
+
+  # With a text query the matches are a token_match relation; global still
+  # reads every row of the index.
+  - do:
+      search:
+        index: eia_a_luc
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - set: { aggregations: global_text_stock }
+  - match: { aggregations.g.doc_count: 3 }
+  - do:
+      search:
+        index: eia_a_prx
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - match: { aggregations: $global_text_stock }
+  - match: { aggregations.g.doc_count: 3 }
+  - do:
+      search:
+        index: eia_a_def
+        body:
+          size: 0
+          query: { match: { msg: hello } }
+          aggs:
+            g:
+              global: {}
+              aggs:
+                t: { terms: { field: tag, missing: none, order: { _key: asc } } }
+  - match: { aggregations: $global_text_stock }
+  - match: { aggregations.g.doc_count: 3 }
 
   # terms with min_doc_count 0 lists the terms the second index holds even
   # though none of its rows matches the query.
