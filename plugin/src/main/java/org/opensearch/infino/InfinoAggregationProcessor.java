@@ -1390,11 +1390,14 @@ public class InfinoAggregationProcessor {
      * milliseconds. A range field's values are read from the ends of its
      * ranges ({@link InfinoRangeField.Samples#columns}), and the layer writes
      * them under the field's name, which the keys then read: that name is no
-     * column of the table. Null, for the layer to read every column as
+     * column of the table. A subquery in the condition (one matching a
+     * field's list, say) reads the table again under its own alias, apart
+     * from the layer: the columns it names are read too, and the table's own
+     * name may stand in it. Null, for the layer to read every column as
      * before, when {@code from} is not one table with known {@code columns},
-     * when a source is a script's, when any part reads a subquery, or when it
-     * names anything that is not a column of the table or a range field's
-     * values.
+     * when a source is a script's, or when any part names anything that is
+     * not a column of the table, the table itself or a range field's values,
+     * such as another table a subquery reads.
      */
     static List<String> readColumns(String from, List<String> keyCols, String where, Collection<Source> multi, Set<String> columns) {
         if (columns == null || !from.startsWith("\"") || isUnion(from)) {
@@ -1404,6 +1407,8 @@ public class InfinoAggregationProcessor {
         parts.add(where);
         // The names the layer itself writes: a range field's values.
         Set<String> written = new HashSet<>();
+        // The table's own name, which a subquery in the condition may read it by.
+        String table = from.substring(1, from.length() - 1).replace("\"\"", "\"");
         for (Source s : multi) {
             if (s.values().derived()) {
                 return null;
@@ -1428,11 +1433,11 @@ public class InfinoAggregationProcessor {
             StringBuilder outside = new StringBuilder();
             List<String> names = identifiers(part, outside);
             String bare = outside.toString();
-            if (names == null || bare.toUpperCase(Locale.ROOT).contains("SELECT")) {
+            if (names == null) {
                 return null;
             }
             for (String name : names) {
-                if (written.contains(name)) {
+                if (written.contains(name) || name.equals(table)) {
                     continue;
                 }
                 if (!columns.contains(name)) {
