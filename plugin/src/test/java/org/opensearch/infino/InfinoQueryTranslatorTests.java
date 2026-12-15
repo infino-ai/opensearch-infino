@@ -5369,6 +5369,24 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * engine refuses one that expands to a word of the phrase), so the clause
      * is read apart, and a request read by its score is refused.
      */
+    public void testFuzzyMatchMinimumShouldMatch() {
+        // A count of every word is operator and; a count of one, or of a single word, changes nothing.
+        Translation and = translate(QueryBuilders.matchQuery("message", "quick brwn").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
+        Translation every = translate(QueryBuilders.matchQuery("message", "quick brwn").fuzziness(Fuzziness.AUTO).minimumShouldMatch("2"));
+        assertEquals(and.from(), every.from());
+        assertEquals(and.where(), every.where());
+        Translation or = translate(QueryBuilders.matchQuery("message", "quick brwn").fuzziness(Fuzziness.AUTO));
+        assertEquals(or.where(), translate(QueryBuilders.matchQuery("message", "quick brwn").fuzziness(Fuzziness.AUTO).minimumShouldMatch("1")).where());
+        // Stock counts each word's near terms as one clause; the table would count the words as written.
+        for (QueryBuilder qb : List.<QueryBuilder>of(
+            QueryBuilders.matchQuery("message", "quick brwn fox").fuzziness(Fuzziness.AUTO).minimumShouldMatch("2"),
+            QueryBuilders.multiMatchQuery("quick brwn fox", "message").fuzziness(Fuzziness.AUTO).minimumShouldMatch("2")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(qb));
+            assertTrue(e.getMessage(), e.getMessage().contains("minimum_should_match [2] with fuzziness is not served"));
+        }
+    }
+
     public void testFuzzyMatchJoiningTheRankedClause() {
         Translation t = translate(
             QueryBuilders.boolQuery()

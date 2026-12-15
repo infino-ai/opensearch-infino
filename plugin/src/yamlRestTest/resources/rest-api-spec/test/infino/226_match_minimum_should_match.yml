@@ -30,7 +30,7 @@
       indices.create:
         index: msm_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               body: { type: text }
@@ -526,7 +526,7 @@
       indices.create:
         index: msm_defr
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { pat: { type: pattern } } } }
           mappings:
             properties:
               body: { type: text }
@@ -672,7 +672,7 @@
       indices.create:
         index: msmk_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               body: { type: text }
@@ -880,7 +880,7 @@
           aggs: { f: { filter: { bool: { should: [ { match: { body: solar } }, { match: { body: wind } }, { match: { body: storage } } ], minimum_should_match: 2 } } } }
   - match: { aggregations.f.doc_count: 1 }
 ---
-"A default-mode minimum_should_match count after an update sees only the live row, as a Lucene twin does":
+"A shard-mode minimum_should_match count after an update sees only the live row, as a Lucene twin does":
   # The count reads ids over the token index and over the table. A replaced row
   # version must not add its id beside the live one and reach the count.
   - do:
@@ -895,9 +895,9 @@
               tag: { type: keyword }
   - do:
       indices.create:
-        index: msmu_def
+        index: msmu_shard
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               body: { type: text }
@@ -911,9 +911,9 @@
           - { body: "solar", k: "x", tag: "y" }
           - index: { _index: msmu_luc, _id: "d2" }
           - { body: "solar", k: "a", tag: "b" }
-          - index: { _index: msmu_def, _id: "d1" }
+          - index: { _index: msmu_shard, _id: "d1" }
           - { body: "solar", k: "x", tag: "y" }
-          - index: { _index: msmu_def, _id: "d2" }
+          - index: { _index: msmu_shard, _id: "d2" }
           - { body: "solar", k: "a", tag: "b" }
   - match: { errors: false }
 
@@ -928,7 +928,7 @@
   - match: { hits.hits.0._id: d1 }
   - do:
       search:
-        index: msmu_def
+        index: msmu_shard
         body:
           query: { bool: { should: [ { match: { body: solar } }, { term: { k: x } }, { term: { tag: y } } ], minimum_should_match: 2 } }
           sort: [ { k: asc } ]
@@ -945,7 +945,7 @@
   - match: { result: updated }
   - do:
       update:
-        index: msmu_def
+        index: msmu_shard
         id: d1
         refresh: true
         body: { doc: { k: "z", tag: "z" } }
@@ -960,7 +960,7 @@
   - match: { hits.total.value: 0 }
   - do:
       search:
-        index: msmu_def
+        index: msmu_shard
         body:
           query: { bool: { should: [ { match: { body: solar } }, { term: { k: x } }, { term: { tag: y } } ], minimum_should_match: 2 } }
   - match: { hits.total.value: 0 }
@@ -973,7 +973,103 @@
   - match: { hits.total.value: 2 }
   - do:
       search:
-        index: msmu_def
+        index: msmu_shard
         body:
           query: { bool: { should: [ { match: { body: solar } }, { term: { k: x } }, { term: { tag: y } } ], minimum_should_match: 1 } }
   - match: { hits.total.value: 2 }
+
+---
+"A shard-mode match with minimum_should_match after an update counts the live words only, as a Lucene twin does":
+  # Each word's ids come from the token index. The replaced version of a row must
+  # not add its words beside the live version's, and the live words must count.
+  - do:
+      indices.create:
+        index: msmt_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+  - do:
+      indices.create:
+        index: msmt_shard
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              body: { type: text }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: msmt_luc, _id: "d1" }
+          - { body: "solar wind battery" }
+          - index: { _index: msmt_luc, _id: "d2" }
+          - { body: "solar" }
+          - index: { _index: msmt_shard, _id: "d1" }
+          - { body: "solar wind battery" }
+          - index: { _index: msmt_shard, _id: "d2" }
+          - { body: "solar" }
+  - match: { errors: false }
+
+  # Before the update d1 holds all three words; d2 holds one.
+  - do:
+      search:
+        index: msmt_luc
+        body:
+          query: { match: { body: { query: "solar wind battery", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d1 }
+  - do:
+      search:
+        index: msmt_shard
+        body:
+          query: { match: { body: { query: "solar wind battery", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d1 }
+
+  # d1 now holds one of the words, d2 two of them.
+  - do:
+      update:
+        index: msmt_luc
+        id: d1
+        refresh: true
+        body: { doc: { body: "solar moon" } }
+  - match: { result: updated }
+  - do:
+      update:
+        index: msmt_shard
+        id: d1
+        refresh: true
+        body: { doc: { body: "solar moon" } }
+  - match: { result: updated }
+  - do:
+      update:
+        index: msmt_luc
+        id: d2
+        refresh: true
+        body: { doc: { body: "wind battery" } }
+  - match: { result: updated }
+  - do:
+      update:
+        index: msmt_shard
+        id: d2
+        refresh: true
+        body: { doc: { body: "wind battery" } }
+  - match: { result: updated }
+
+  # The old d1 held all three words; counted beside the live one it would still match.
+  - do:
+      search:
+        index: msmt_luc
+        body:
+          query: { match: { body: { query: "solar wind battery", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d2 }
+  - do:
+      search:
+        index: msmt_shard
+        body:
+          query: { match: { body: { query: "solar wind battery", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d2 }
