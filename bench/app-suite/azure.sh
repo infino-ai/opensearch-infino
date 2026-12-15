@@ -2,7 +2,8 @@
 # Bring up, or delete, an Azure test host for run.sh: one VM with a
 # system-assigned managed identity, and one storage account with a blob
 # container the identity may read and write. Everything lives in one resource
-# group of its own, so `down` deletes all of it.
+# group of its own, so `down` deletes all of it. `up` refuses a group that
+# already exists and tags the new one; `down` deletes only that tagged group.
 #
 #   RG=<new resource group> ACCOUNT=<new storage account> bench/app-suite/azure.sh up
 #   RG=<same resource group> bench/app-suite/azure.sh down
@@ -19,12 +20,17 @@ VM=${VM:-app-suite-test}
 SIZE=${SIZE:-Standard_D16ads_v7}
 CONTAINER=${CONTAINER:-app-suite}
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/id_rsa}
+GROUP_TAG=app-suite-managed
 
 case "$cmd" in
   up)
     ACCOUNT=${ACCOUNT:?set ACCOUNT to a new storage account name (3-24 lowercase letters and digits)}
+    if az group show -n "$RG" -o none 2>/dev/null; then
+      echo "resource group $RG already exists; refusing to use it" >&2
+      exit 1
+    fi
     SSH_FROM=${SSH_FROM:-$(curl -sf https://api.ipify.org)/32}
-    az group create -n "$RG" -l "$LOCATION" -o none
+    az group create -n "$RG" -l "$LOCATION" --tags "$GROUP_TAG=true" -o none
     az storage account create -n "$ACCOUNT" -g "$RG" -l "$LOCATION" --sku Standard_LRS --kind StorageV2 \
       --allow-blob-public-access false --min-tls-version TLS1_2 -o none
     az storage container-rm create --storage-account "$ACCOUNT" -g "$RG" -n "$CONTAINER" -o none
@@ -46,6 +52,14 @@ case "$cmd" in
     echo "INFINO_AZURE_ACCOUNT=$ACCOUNT"
     ;;
   down)
+    if ! group_tag=$(az group show -n "$RG" --query 'tags."app-suite-managed"' -o tsv 2>/dev/null); then
+      echo "resource group $RG does not exist" >&2
+      exit 1
+    fi
+    if [ "$group_tag" != true ]; then
+      echo "refusing to delete $RG: it is not tagged $GROUP_TAG=true by azure.sh up" >&2
+      exit 1
+    fi
     az group delete -n "$RG" --yes
     echo "deleted resource group $RG"
     ;;

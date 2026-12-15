@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run an application's test suite against one opensearch-infino node in proxy
-# mode. Runs on the test host: Linux with Docker and the compose plugin.
+# mode. Dedicated host only: Linux with Docker and the compose plugin. The node
+# uses its own compose project, image and container names.
 #
 #   APP_REPO=<git url> APP_REF=<commit> APP_IMAGE=<build image> \
 #   APP_BUILD_CMD=<build and install command> APP_BUILD_OPTS=<build options> \
@@ -12,7 +13,8 @@
 # tables. The application is cloned at APP_REF, built in APP_IMAGE with
 # APP_BUILD_CMD, and tested with APP_TEST_CMD in the image that build leaves.
 # APP_BUILD_OPTS is exported to both commands. The run exits with the suite's
-# status: 0 only when every test passed. Results land in $WORK/results/<run id>:
+# status: 0 only when every test passed and the node is still running. Results
+# land in $WORK/results/<run id>:
 # test.log (the suite's output), node.log, mem.csv (the node container's memory
 # every 5 s) and summary.txt.
 set -euo pipefail
@@ -32,6 +34,7 @@ INFINO_AZURE_ACCOUNT=${INFINO_AZURE_ACCOUNT:-}
 OPENSEARCH_VERSION=${OPENSEARCH_VERSION:-3.9.0}
 HEAP=${HEAP:-4g}
 ES=http://127.0.0.1:9200
+NODE_CONTAINER=app-suite-opensearch
 
 RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}
 RESULTS=$WORK/results/$RUN_ID
@@ -41,6 +44,8 @@ log() { echo "[app-suite $(date -u +%H:%M:%S)] $*" | tee -a "$RESULTS/summary.tx
 # --- The plugin node, proxy mode ---------------------------------------------
 if [ ! -d "$WORK/plugin/.git" ]; then
   git clone -q "$PLUGIN_REPO" "$WORK/plugin"
+else
+  git -C "$WORK/plugin" remote set-url origin "$PLUGIN_REPO"
 fi
 git -C "$WORK/plugin" fetch -q origin "$PLUGIN_REF"
 git -C "$WORK/plugin" checkout -q --detach FETCH_HEAD
@@ -58,10 +63,9 @@ INFINO_AZURE_ACCOUNT=$INFINO_AZURE_ACCOUNT
 INFINO_DEFAULT_MODE_ENABLED=false
 OPENSEARCH_JAVA_OPTS=-Xms$HEAP -Xmx$HEAP
 EOF
-compose=(docker compose --project-directory "$WORK/plugin" -f "$WORK/plugin/docker-compose.yml" -f "$HERE/compose.app-suite.yml")
+compose=(docker compose -p app-suite --project-directory "$WORK/plugin" -f "$WORK/plugin/docker-compose.yml" -f "$HERE/compose.app-suite.yml")
 
 log "run $RUN_ID: plugin $plugin_sha, OpenSearch $OPENSEARCH_VERSION, proxy mode, storage $uri${INFINO_AZURE_ACCOUNT:+ (account $INFINO_AZURE_ACCOUNT)}, heap $HEAP"
-log "application $APP_REF in $APP_IMAGE ($APP_BUILD_OPTS)"
 
 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
 log "building and starting the node"
@@ -80,7 +84,7 @@ log "new indices are in proxy mode"
 
 # Container memory every 5 s until the suite ends.
 ( while true; do
-    printf '%s,%s\n' "$(date -u +%s)" "$(docker stats --no-stream --format '{{.MemUsage}}' opensearch-infino | cut -d/ -f1 | tr -d ' ')"
+    printf '%s,%s\n' "$(date -u +%s)" "$(docker stats --no-stream --format '{{.MemUsage}}' "$NODE_CONTAINER" | cut -d/ -f1 | tr -d ' ')"
     sleep 5
   done ) > "$RESULTS/mem.csv" 2>/dev/null &
 sampler=$!
@@ -89,17 +93,23 @@ trap 'kill $sampler 2>/dev/null || true' EXIT
 # --- The application ---------------------------------------------------------
 if [ ! -d "$WORK/app/.git" ]; then
   git clone -q "$APP_REPO" "$WORK/app"
+else
+  git -C "$WORK/app" remote set-url origin "$APP_REPO"
 fi
 git -C "$WORK/app" fetch -q origin "$APP_REF"
 git -C "$WORK/app" checkout -q --detach FETCH_HEAD
+app_sha=$(git -C "$WORK/app" rev-parse HEAD)
+log "application $APP_REPO at $APP_REF resolved to $app_sha in $APP_IMAGE ($APP_BUILD_OPTS)"
 
 # The checkout goes into the image at /app, not a bind mount, so the committed
-# image carries the build output as well as the sources.
-built_image=app-suite-built:${APP_REF:0:12}
+# image carries the build output as well as the sources. The cache key covers
+# the resolved checkout and every setting that affects the build.
+settings_hash=$(printf '%s\0' "$APP_REPO" "$APP_IMAGE" "$APP_BUILD_CMD" "$APP_BUILD_OPTS" | sha256sum | cut -c1-12)
+built_image=app-suite-built:${app_sha}-${settings_hash}
 mounts=(-v "$WORK/app:/src:ro")
 
 if ! docker image inspect "$built_image" >/dev/null 2>&1; then
-  log "building application: $APP_BUILD_CMD"
+  log "building application at $app_sha: $APP_BUILD_CMD"
   docker rm -f app-suite-build >/dev/null 2>&1 || true
   docker run --name app-suite-build --network host "${mounts[@]}" \
     -e APP_BUILD_CMD="$APP_BUILD_CMD" -e APP_BUILD_OPTS="$APP_BUILD_OPTS" \
@@ -114,6 +124,8 @@ if ! docker image inspect "$built_image" >/dev/null 2>&1; then
     ' > "$RESULTS/app-build.log" 2>&1 || { log "FAIL: application build, see app-build.log"; tail -30 "$RESULTS/app-build.log"; exit 2; }
   docker commit app-suite-build "$built_image" >/dev/null
   docker rm app-suite-build >/dev/null
+else
+  log "reusing application build $built_image"
 fi
 app_run=(docker run --rm --network host -w /app -v "$RESULTS/tmp:/tmp" -e APP_BUILD_OPTS="$APP_BUILD_OPTS" "$built_image")
 
@@ -123,11 +135,24 @@ start=$(date +%s)
 set +e
 "${app_run[@]}" bash -c "$APP_TEST_CMD" > "$RESULTS/test.log" 2>&1
 status=$?
+suite_status=$status
 set -e
 elapsed=$(( $(date +%s) - start ))
 
+# The test container runs as root, so give its /tmp writes back to the user who
+# started the run rather than leaving files only sudo can remove.
+if ! docker run --rm --user root --entrypoint chown \
+    -v "$RESULTS/tmp:/tmp" "$built_image" -R "$(id -u):$(id -g)" /tmp >/dev/null; then
+  log "warning: could not change ownership of $RESULTS/tmp"
+fi
+
 kill $sampler 2>/dev/null || true
-docker logs opensearch-infino > "$RESULTS/node.log" 2>&1 || true
+node_state=$(docker inspect -f '{{.State.Status}}' "$NODE_CONTAINER" 2>/dev/null || echo missing)
+if [ "$node_state" != running ]; then
+  log "FAIL: node container $NODE_CONTAINER is $node_state after the suite"
+  if [ "$status" -eq 0 ]; then status=1; fi
+fi
+docker logs "$NODE_CONTAINER" > "$RESULTS/node.log" 2>&1 || true
 peak=$(cut -d, -f2 "$RESULTS/mem.csv" | python3 -c '
 import sys
 units = {"B": 1, "KiB": 2**10, "MiB": 2**20, "GiB": 2**30}
@@ -138,8 +163,8 @@ for v in sys.stdin:
         if v.endswith(u):
             best = max(best, float(v[: -len(u)]) * units[u])
             break
-print(f"{best / 2**30:.1f} GiB")')
+print(f"{best / 2**30:.1f} GiB")') || peak=unknown
 
-log "suite exit $status after ${elapsed}s; node container peak memory $peak"
+log "suite exit $suite_status after ${elapsed}s; node container peak memory $peak"
 log "results in $RESULTS"
 exit $status
