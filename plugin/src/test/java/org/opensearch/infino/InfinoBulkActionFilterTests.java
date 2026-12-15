@@ -11,28 +11,41 @@ import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.support.AutoCreateIndex;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.block.ClusterBlockException;
+import org.opensearch.cluster.block.ClusterBlockLevel;
+import org.opensearch.cluster.block.ClusterBlocks;
+import org.opensearch.cluster.coordination.NoClusterManagerBlockService;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.VersionType;
+import org.opensearch.indices.IndexClosedException;
 import org.opensearch.indices.SystemIndices;
+import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** How a bulk's items that require their index be an alias are answered. */
 public class InfinoBulkActionFilterTests extends OpenSearchTestCase {
@@ -268,5 +281,72 @@ public class InfinoBulkActionFilterTests extends OpenSearchTestCase {
         String openEnded = "<logs-{now/d>";
         expectThrows(RuntimeException.class, () -> resolver.resolveDateMathExpression(openEnded));
         assertNull(InfinoBulkActionFilter.notCreated(write(openEnded, false), Set.of(openEnded), Metadata.EMPTY_METADATA, resolver));
+    }
+
+    /** How long the no-cluster-manager wait may run in the test: far past the test, so only the block lifting ends it. */
+    private static final TimeValue LONG_WAIT = TimeValue.timeValueMinutes(10);
+
+    /**
+     * The wait for a cluster manager starts from the state the bulk read the
+     * block from: when the block lifted before the wait began, the bulk is
+     * sent again at once. Before, the wait started from the state current
+     * when it began, which no longer held the block, and so ran until the
+     * next change or the timeout, then answered the lifted block.
+     */
+    public void testABlockThatLiftedBeforeTheWaitBeganIsNotWaitedOut() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        DiscoveryNode local = new DiscoveryNode("node", buildNewFakeTransportAddress(), Version.CURRENT);
+        ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool, local);
+        InfinoServices.bind(clusters, threadPool);
+        try {
+            ClusterState unblocked = clusters.state();
+            ClusterState seen = ClusterState.builder(unblocked)
+                .blocks(ClusterBlocks.builder().addGlobalBlock(NoClusterManagerBlockService.NO_CLUSTER_MANAGER_BLOCK_WRITES))
+                .build();
+            ClusterBlockException blocked = seen.blocks().globalBlockedException(ClusterBlockLevel.WRITE);
+            assertNotNull(blocked);
+            assertTrue(blocked.retryable());
+            // A cluster manager is elected before the wait begins.
+            ClusterServiceUtils.setState(clusters, ClusterState.builder(unblocked).incrementVersion().build());
+            AtomicInteger retried = new AtomicInteger();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            InfinoBulkActionFilter.awaitUnblocked(
+                seen,
+                blocked,
+                LONG_WAIT,
+                clusters,
+                ActionListener.<BulkResponse>wrap(r -> {}, failed::set),
+                retried::incrementAndGet
+            );
+            assertEquals("the bulk was not sent again at once", 1, retried.get());
+            assertNull(String.valueOf(failed.get()), failed.get());
+        } finally {
+            InfinoServices.bind(null, null);
+            clusters.close();
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * An item of a closed index is refused as stock refuses it, and one of an
+     * open index whose writes are blocked is answered with the block, a 403;
+     * one of an open index with no block is written.
+     */
+    public void testAnItemOfAClosedOrWriteBlockedIndexIsRefusedAsStock() {
+        IndexMetadata open = IndexMetadata.builder("w")
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        IndexMetadata closed = IndexMetadata.builder(open).state(IndexMetadata.State.CLOSE).build();
+        ClusterState plain = ClusterState.builder(new ClusterName("test")).metadata(Metadata.builder().put(open, false)).build();
+        assertNull(InfinoBulkActionFilter.unwritable(plain, open));
+        assertTrue(InfinoBulkActionFilter.unwritable(plain, closed) instanceof IndexClosedException);
+        ClusterState blocked = ClusterState.builder(plain)
+            .blocks(ClusterBlocks.builder().addIndexBlock("w", IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+        Exception refused = InfinoBulkActionFilter.unwritable(blocked, open);
+        assertTrue(String.valueOf(refused), refused instanceof ClusterBlockException);
+        assertEquals(RestStatus.FORBIDDEN, ExceptionsHelper.status(refused));
     }
 }

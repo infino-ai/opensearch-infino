@@ -7,7 +7,6 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchStatusException;
-import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
@@ -20,7 +19,6 @@ import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.AutoCreateIndex;
-import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
@@ -1087,6 +1085,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         if (blocked != null) {
             if (blocked.retryable() && bulk.timeout().nanos() > 0) {
                 awaitUnblocked(
+                    state,
                     blocked,
                     bulk.timeout(),
                     clusters,
@@ -1353,42 +1352,36 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Wait up to {@code timeout} for {@code shard} to have an active primary,
-     * then {@code retry}; past it, answer that it has none, as the stock bulk
-     * does.
-     */
-    /**
      * Wait up to {@code timeout} for the cluster to take writes again (a
      * cluster manager elected), then {@code retry}; past it, answer with
-     * the block, as the stock bulk does.
+     * the block, as the stock bulk does. The wait starts from {@code seen},
+     * the state the block was read from: a block that lifted since is
+     * retried at once, not after the next change or the timeout.
      */
-    private static void awaitUnblocked(
+    static void awaitUnblocked(
+        ClusterState seen,
         ClusterBlockException blocked,
         TimeValue timeout,
         ClusterService clusters,
         ActionListener<BulkResponse> listener,
         Runnable retry
     ) {
-        ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, timeout, log, context);
-        observer.waitForNextChange(new ClusterStateObserver.Listener() {
-            @Override
-            public void onNewClusterState(ClusterState state) {
-                retry.run();
-            }
-
-            @Override
-            public void onClusterServiceClose() {
-                listener.onFailure(new NodeClosedException(clusters.localNode()));
-            }
-
-            @Override
-            public void onTimeout(TimeValue timeout) {
-                listener.onFailure(blocked);
-            }
-        }, state -> state.blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null);
+        awaitState(
+            seen,
+            clusters,
+            timeout,
+            state -> state.blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null,
+            retry,
+            () -> listener.onFailure(blocked),
+            listener::onFailure
+        );
     }
 
+    /**
+     * Wait up to {@code timeout} for {@code shard} to have an active primary,
+     * then {@code retry}; past it, answer that it has none, as the stock bulk
+     * does.
+     */
     private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
         awaitState(
             clusters.state(),
@@ -1414,12 +1407,17 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             listener.onFailure(new IllegalStateException("[infino] the node that writes the table cannot be reached"));
             return;
         }
-        ActionListener<BulkResponse> inCallerContext = new ContextPreservingActionListener<>(context.newRestorableContext(false), listener);
-        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
-            // A header once set stays for the request's life: one sent on again carries a second.
-            context.putHeader(context.getHeader(FORWARDED) == null ? FORWARDED : FORWARDED_AGAIN, "true");
-            transport.sendRequest(node, BulkAction.NAME, part, new ActionListenerResponseHandler<>(inCallerContext, BulkResponse::new));
-        }
+        InfinoForwarding.send(
+            transport,
+            context,
+            node,
+            BulkAction.NAME,
+            part,
+            BulkResponse::new,
+            FORWARDED,
+            FORWARDED_AGAIN,
+            listener
+        );
     }
 
     /**
