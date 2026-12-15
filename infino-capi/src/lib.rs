@@ -10879,30 +10879,60 @@ mod tests {
         assert!(!old.is_null() && !new.is_null());
         assert!(ensure(old, MAPPING).contains("\"created\":true"));
         let scope = "index-uuid/0";
-        assert_eq!(take_over(old, scope, OLD_EPOCH)["seq"], json!(OLD_EPOCH << COUNTER_BITS));
-        assert_eq!(append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"], 1);
-        assert_eq!(take_over(new, scope, NEW_EPOCH)["seq"], json!(NEW_EPOCH << COUNTER_BITS));
+        assert_eq!(
+            take_over(old, scope, OLD_EPOCH)["seq"],
+            json!(OLD_EPOCH << COUNTER_BITS)
+        );
+        assert_eq!(
+            append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            take_over(new, scope, NEW_EPOCH)["seq"],
+            json!(NEW_EPOCH << COUNTER_BITS)
+        );
 
         let conn = bridge_ref(old).expect("an open bridge");
         let table = conn.table("logs").expect("the table opens");
         let gate = conn.gate("logs");
         let held = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> {
-            Ok(vec![OldRow { id: "a".to_string(), row: 0, written: None }])
+            Ok(vec![OldRow {
+                id: "a".to_string(),
+                row: 0,
+                written: None,
+            }])
         };
         let mut failed = Vec::new();
         let doc = json!({ OSID: "a", "level": "late" });
-        let out = rewrite_rows(&table, None, &gate, Some(&held), &[(0, doc)], &mut failed, usize::MAX);
+        let out = rewrite_rows(
+            &table,
+            None,
+            &gate,
+            Some(&held),
+            &[(0, doc)],
+            &mut failed,
+            usize::MAX,
+        );
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
         assert!(failed.is_empty(), "no document is blamed: {failed:?}");
 
-        let rows: Vec<(usize, Value)> = (0..4).map(|i| (i, json!({ OSID: i.to_string() }))).collect();
+        let rows: Vec<(usize, Value)> = (0..4)
+            .map(|i| (i, json!({ OSID: i.to_string() })))
+            .collect();
         let mut failed = Vec::new();
         let out = write_checked(&rows, &mut failed, &|_| Err(taken_over(scope, None)));
         assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
-        assert!(failed.is_empty(), "not split, no document blamed: {failed:?}");
+        assert!(
+            failed.is_empty(),
+            "not split, no document blamed: {failed:?}"
+        );
 
         let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
-        assert_eq!(rows, json!([{"osid": "a", "level": "one"}]), "none of the old writer's late rows");
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "one"}]),
+            "none of the old writer's late rows"
+        );
         close(old);
         close(new);
     }
