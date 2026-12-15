@@ -421,8 +421,65 @@ teardown:
       search: { index: lit_def, body: { query: { query_string: { query: "m:dsk~1" } } } }
   - match: { hits.total.value: 2 }
 
+  # A transposition of two letters is one edit: dsik is one from disk, which ranks the shorter text first.
+  - do:
+      search: { index: lit_luc, body: { query: { match: { m: { query: dsik, fuzziness: 1 } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search: { index: lit_prx, body: { query: { match: { m: { query: dsik, fuzziness: 1 } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - do:
+      search: { index: lit_def, body: { query: { match: { m: { query: dsik, fuzziness: 1 } } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  # A fraction after ~ is its whole part, as stock's parser reads it: ~0.5 asks no edit, ~1.5 one.
+  - do:
+      search: { index: lit_luc, body: { query: { query_string: { query: "m:dsk~0.5" } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search: { index: lit_prx, body: { query: { query_string: { query: "m:dsk~0.5" } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search: { index: lit_def, body: { query: { query_string: { query: "m:dsk~0.5" } } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      search: { index: lit_luc, body: { query: { query_string: { query: "m:dsk~1.5" } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_prx, body: { query: { query_string: { query: "m:dsk~1.5" } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      search: { index: lit_def, body: { query: { query_string: { query: "m:dsk~1.5" } } } }
+  - match: { hits.total.value: 2 }
+
 ---
 "A search option the table cannot serve is refused, naming it":
+  # fn is two letters within one edit: stock would also match, scoring 0, a one-letter term such as a, which the table leaves out.
+  - do:
+      search: { index: lit_luc, body: { query: { match: { m: { query: fn, fuzziness: 1 } } } } }
+  - match: { hits.total.value: 2 }
+  - do:
+      catch: bad_request
+      search: { index: lit_prx, body: { query: { match: { m: { query: fn, fuzziness: 1 } } } } }
+  - match: { error.root_cause.0.reason: "/.*asks.for.fuzziness.on..fn..within.1.edits..which.is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: lit_def, body: { query: { match: { m: { query: fn, fuzziness: 1 } } } } }
+  - match: { error.root_cause.0.reason: "/.*asks.for.fuzziness.on..fn..within.1.edits..which.is.not.served.*/" }
+  # A number field has no terms to find near ones among: stock fails the query, even within 0 edits, and so does the table.
+  - do:
+      catch: bad_request
+      search: { index: lit_luc, body: { query: { match: { f: { query: "2", fuzziness: AUTO } } } } }
+  - do:
+      catch: bad_request
+      search: { index: lit_prx, body: { query: { match: { f: { query: "2", fuzziness: AUTO } } } } }
+  - match: { error.root_cause.0.reason: "/.*match.on..f..asks.for.fuzziness..AUTO..on..f...a.field.that.is.not.a.text.field.*/" }
+  - do:
+      catch: bad_request
+      search: { index: lit_def, body: { query: { match: { f: { query: "2", fuzziness: AUTO } } } } }
+  - match: { error.root_cause.0.reason: "/.*match.on..f..asks.for.fuzziness..AUTO..on..f...a.field.that.is.not.a.text.field.*/" }
   - do:
       catch: bad_request
       search: { index: lit_prx, body: { query: { match: { m: { query: dsk, fuzziness: AUTO, prefix_length: 1 } } } } }

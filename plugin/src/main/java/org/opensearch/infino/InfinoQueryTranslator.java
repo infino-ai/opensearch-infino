@@ -2869,8 +2869,10 @@ final class InfinoQueryTranslator {
         }
         if (qb instanceof MatchQueryBuilder m && m.value() != null) {
             Column c = column(m.fieldName());
-            // A fuzziness asking for edits on the value is no equality: the match refuses it (fuzzyOnFields).
-            boolean fuzzy = m.fuzziness() != null && m.fuzziness().asDistance(String.valueOf(m.value())) > 0;
+            // A fuzziness asking for edits on the value, or any fuzziness on a field with no terms (a number, a
+            // date), is no equality: the match refuses it (fuzzyOnFields).
+            boolean fuzzy = m.fuzziness() != null
+                && (m.fuzziness().asDistance(String.valueOf(m.value())) > 0 || c == null || !c.element().isString());
             return c != null && !c.fts() && !fuzzy ? String.valueOf(m.value()) : null;
         }
         return null;
@@ -5965,7 +5967,7 @@ final class InfinoQueryTranslator {
     private String composedFuzzyTerm(Term t, int edits, List<String> targets, String query) {
         queryAnalysis.fuzzy().refuseUnserved(queryKind + " [" + query + "]", "fuzzy_");
         String text = t.text();
-        if (!engineFuzzyToken(text)) {
+        if (!engineFuzzyToken(text) || reachesUnweightedTerms(text, edits)) {
             return null;
         }
         for (String f : targets) {
@@ -5979,10 +5981,7 @@ final class InfinoQueryTranslator {
             if (!c.fts()) {
                 return null;
             }
-            boolean one = pattern(c)
-                ? InfinoPatternAnalyzer.tokens(text).size() == 1 && InfinoPatternAnalyzer.tokens(text).get(0).length() == text.length()
-                : oneStandardToken(text);
-            if (!one) {
+            if (!oneTokenOf(c, text)) {
                 return null;
             }
         }
@@ -7271,7 +7270,36 @@ final class InfinoQueryTranslator {
                 "[infino] " + what + " asks for fuzziness on [" + word + "], which is not served: the table's analyzer may read it as several words"
             );
         }
+        if (reachesUnweightedTerms(word, edits)) {
+            throw new IllegalArgumentException(
+                "[infino] "
+                    + what
+                    + " asks for fuzziness on ["
+                    + word
+                    + "] within "
+                    + edits
+                    + " edits, which is not served: stock also matches, with a score of 0, a term that is as many edits away as"
+                    + " the shorter of the two words is long, and the table's fuzzy terms leave such a term out;"
+                    + " a word longer than twice its edits is served"
+            );
+        }
         return word + FUZZY_MARK + edits;
+    }
+
+    /**
+     * Whether fuzzy term {@code word} within {@code edits} may reach a term
+     * that stock matches and the engine's fuzzy term leaves out. Stock weighs
+     * a term {@code ed} edits away by {@code 1 - ed / min(len(term), len(word))}
+     * and matches it even where that is 0 or less, scoring it 0; the engine
+     * drops such a term. A term within {@code edits} is at most {@code edits}
+     * characters shorter than the word, so where the word is longer than
+     * twice its edits, every term within reach is longer than the edits and
+     * weighs more than 0: the two match the same terms. AUTO's edits (one up
+     * to five characters, two past that) always are; a number of edits on a
+     * short word (2 on {@code disk}, 1 on {@code ab}) is not.
+     */
+    static boolean reachesUnweightedTerms(String word, int edits) {
+        return word.codePointCount(0, word.length()) <= 2 * edits;
     }
 
     /**
@@ -7316,9 +7344,9 @@ final class InfinoQueryTranslator {
      * <p>Stock finds near terms on a keyword field too, which the table does
      * not: a keyword field among the fields is refused. A number, date,
      * boolean or ip field (and {@code _index}) has no terms to find near
-     * ones among; stock fails the query there unless it is
-     * {@code lenient}, where the field adds nothing, and so does the
-     * table. Options the engine's fuzzy terms do not read are refused
+     * ones among; stock fails the query there, even one within 0 edits,
+     * unless it is {@code lenient}, where the field adds nothing, and so
+     * does the table. Options the engine's fuzzy terms do not read are refused
      * ({@link FuzzyOptions}); {@code what} names the query in a refusal and
      * {@code names} its options' prefix.
      */
@@ -7343,7 +7371,9 @@ final class InfinoQueryTranslator {
             Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (InfinoIndexField.NAME.equals(f) || (c != null && !c.fts())) {
                 whole.add(f);
-                asks |= fuzziness.asDistance(value) > 0;
+                // Stock fails a fuzzy query on a field with no terms (a number, a date, _index) whatever its
+                // edits; on a keyword field, a value within 0 edits is the value itself.
+                asks |= !(c != null && c.element().isString()) || fuzziness.asDistance(value) > 0;
                 continue;
             }
             List<Column> text = new ArrayList<>();
@@ -7512,10 +7542,7 @@ final class InfinoQueryTranslator {
      */
     private String fuzzyQueryTerm(Term t, int edits, Column c, String what) {
         String text = t.text();
-        boolean one = pattern(c)
-            ? InfinoPatternAnalyzer.tokens(text).size() == 1 && InfinoPatternAnalyzer.tokens(text).get(0).length() == text.length()
-            : oneStandardToken(text);
-        if (!one) {
+        if (!oneTokenOf(c, text)) {
             throw new IllegalArgumentException(
                 "[infino] "
                     + what
@@ -7527,6 +7554,19 @@ final class InfinoQueryTranslator {
             );
         }
         return fuzzyTerm(text, edits, what);
+    }
+
+    /**
+     * Whether text column {@code c}'s analyzer (the standard one, or the
+     * field's pattern analyzer) makes one token of the whole of {@code text},
+     * so a fuzzy term of it reaches the column as stock's parser takes it.
+     */
+    private boolean oneTokenOf(Column c, String text) {
+        if (!pattern(c)) {
+            return oneStandardToken(text);
+        }
+        List<String> tokens = InfinoPatternAnalyzer.tokens(text);
+        return tokens.size() == 1 && tokens.get(0).length() == text.length();
     }
 
     // ---- scalars ----

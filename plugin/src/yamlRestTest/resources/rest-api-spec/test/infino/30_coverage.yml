@@ -124,12 +124,20 @@
         body:
           query: { query_string: { query: "(wool OR silk) AND -coat", default_field: title } }
   - match: { hits.total.value: 2 }
+  # A fuzzy term: wol is one edit from wool, and scraf one from scarf (a transposition counts as one edit).
   - do:
-      catch: bad_request
       search:
         index: shop
         body:
-          query: { query_string: { query: "wool~1", default_field: title } }
+          query: { query_string: { query: "wol~1", default_field: title } }
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: shop
+        body:
+          query: { query_string: { query: "scraf~1", default_field: title } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "3" }
 
   # mget: each id answered from the table, a missing one reported as not found.
   - do:

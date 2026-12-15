@@ -5199,11 +5199,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             translate(QueryBuilders.matchQuery("message", "ab dsk connexion").fuzziness(Fuzziness.AUTO)).from()
         );
         assertEquals(
-            messageSearch("ab~1 dsk~1 disk~2", "or"),
-            translate(QueryBuilders.matchQuery("message", "ab dsk disk").fuzziness(Fuzziness.build("AUTO:2,4"))).from()
+            messageSearch("x abc~1 disks~2", "or"),
+            translate(QueryBuilders.matchQuery("message", "x abc disks").fuzziness(Fuzziness.build("AUTO:2,4"))).from()
         );
         assertEquals(messageSearch("disk~1", "or"), translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.ONE)).from());
-        assertEquals(messageSearch("a~2", "or"), translate(QueryBuilders.matchQuery("message", "a").fuzziness(Fuzziness.TWO)).from());
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.matchQuery("message", "disks").fuzziness(Fuzziness.TWO)).from());
         // AUTO asks no edit of a word of one or two characters, and 0 of any: the words as written.
         assertEquals(messageSearch("ab", "or"), translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.AUTO)).from());
         assertEquals(
@@ -5303,6 +5303,35 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // A number field cannot read a fuzzy term: refused, unless the match is lenient, where it adds nothing.
         expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE)));
         assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ONE).lenient(true)).where());
+        // Stock fails it there within 0 edits too: AUTO on a one-character value, or a fuzziness of 0.
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO)));
+        assertTrue(e.getMessage(), e.getMessage().contains("a field that is not a text field"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("status", "500").fuzziness(Fuzziness.ZERO)));
+        assertEquals("1=0", translate(QueryBuilders.matchQuery("status", "5").fuzziness(Fuzziness.AUTO).lenient(true)).where());
+    }
+
+    /**
+     * A word whose edits are at least half its length is refused: stock also
+     * matches, scoring 0, a term as many edits away as the shorter of the two
+     * is long ({@code dk} for {@code disk~2}), which the engine's fuzzy term
+     * leaves out. AUTO never asks that many edits.
+     */
+    public void testFuzzyTermRefusesEditsReachingUnweightedTerms() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> translate(QueryBuilders.matchQuery("message", "disk").fuzziness(Fuzziness.TWO))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("asks for fuzziness on [disk] within 2 edits, which is not served"));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.matchQuery("message", "ab").fuzziness(Fuzziness.ONE)));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2").defaultField("message")));
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("disk~2 fan").defaultField("message")));
+        // simple_query_string's word~ is 2 edits.
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.simpleQueryStringQuery("dsk~").field("message")));
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.simpleQueryStringQuery("disks~").field("message")).from());
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("dsk", 1));
+        assertFalse(InfinoQueryTranslator.reachesUnweightedTerms("disks", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("disk", 2));
+        assertTrue(InfinoQueryTranslator.reachesUnweightedTerms("ab", 1));
     }
 
     /** A multi_match with fuzziness reads each text field's words as a match does, any field matching; a keyword field is refused. */
