@@ -61,6 +61,21 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         assertEquals(Set.of("osid", "tags", "tags[]"), Set.copyOf(read));
     }
 
+    /**
+     * A condition matching a field's list reads the table again in a
+     * subquery under its own alias: the layer still reads only the columns
+     * named, those of the subquery among them.
+     */
+    public void testASubqueryOverTheSameTableKeepsTheLayerNarrow() {
+        Grouped g = tags();
+        String where = "\"node\" = 'test' AND ((\"tags[]\" IS NULL AND \"tags\" LIKE 'a%') OR osid IN (SELECT list_rows.list_id FROM "
+            + "(SELECT list_source.osid AS list_id, unnest(list_source.\"tags[]\") AS list_value FROM "
+            + FROM
+            + " list_source WHERE list_source.\"tags[]\" IS NOT NULL) list_rows WHERE list_rows.list_value LIKE 'a%'))";
+        List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), where, List.of(g.source), names());
+        assertEquals(Set.of("osid", "node", "tags", "tags[]"), Set.copyOf(read));
+    }
+
     /** Anything the layer cannot be sure of reads every column, as before. */
     public void testAnUncertainStatementReadsEveryColumn() {
         Grouped g = tags();
