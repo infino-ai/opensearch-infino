@@ -2996,10 +2996,8 @@ public final class InfinoSearch {
         // Each field's aliases, read from the columns once: a table has hundreds
         // of columns and few aliases, and every hit of every index asks.
         Map<String, List<String>> aliases = new HashMap<>();
-        for (Map.Entry<String, Column> e : cols.entrySet()) {
-            if (InfinoNative.isAlias(e.getKey(), e.getValue())) {
-                aliases.computeIfAbsent(InfinoQueryTranslator.fieldOf(e.getValue().name()), k -> new ArrayList<>()).add(e.getKey());
-            }
+        for (Map.Entry<String, Column> e : InfinoNative.aliases(cols)) {
+            aliases.computeIfAbsent(InfinoQueryTranslator.fieldOf(e.getValue().name()), k -> new ArrayList<>()).add(e.getKey());
         }
         Set<String> out = new LinkedHashSet<>();
         for (List<String> targets : copies.values()) {
@@ -3369,6 +3367,7 @@ public final class InfinoSearch {
         boolean docValues,
         Set<String> nested
     ) {
+        List<Map.Entry<String, Column>> aliases = InfinoNative.aliases(cols);
         for (FieldAndFormat f : fields) {
             boolean found = false;
             for (Map.Entry<String, Object> e : flat.entrySet()) {
@@ -3386,10 +3385,10 @@ public final class InfinoSearch {
                     fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
                 }
             }
-            for (Map.Entry<String, Column> e : cols.entrySet()) {
+            for (Map.Entry<String, Column> e : aliases) {
                 Column c = e.getValue();
                 String target = InfinoQueryTranslator.fieldOf(c.name());
-                if (InfinoNative.isAlias(e.getKey(), c) && Regex.simpleMatch(f.field, e.getKey()) && flat.containsKey(target)) {
+                if (Regex.simpleMatch(f.field, e.getKey()) && flat.containsKey(target)) {
                     if (docValues && (underNested(e.getKey(), nested) || underNested(target, nested))) {
                         continue;
                     }
