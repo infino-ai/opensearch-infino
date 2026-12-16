@@ -2145,6 +2145,15 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             "+\"disk full\" +timeout",
             InfinoQueryTranslator.ALL
         );
+        // A phrase keeps its slop, required, optional or excluded.
+        assertOneSearch(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchPhraseQuery("message", "disk full").slop(2))
+                .should(QueryBuilders.matchPhraseQuery("message", "node down").slop(1))
+                .mustNot(QueryBuilders.matchPhraseQuery("message", "no space").slop(3)),
+            "+\"disk full\"~2 \"node down\"~1 -\"no space\"~3",
+            InfinoQueryTranslator.ALL
+        );
         // A must of all its words requires each.
         assertOneSearch(
             QueryBuilders.boolQuery()
@@ -5612,6 +5621,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         BoolQueryBuilder boosted = QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f));
         assertNotNull(translate(QueryBuilders.boolQuery().mustNot(boosted)));
         expectThrows(IllegalArgumentException.class, () -> translate(boosted));
+        // Beside text clauses read as one search too.
+        BoolQueryBuilder joined = QueryBuilders.boolQuery()
+            .must(QueryBuilders.matchQuery("message", "disk"))
+            .mustNot(QueryBuilders.matchQuery("message", "full"))
+            .mustNot(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f));
+        assertEquals(messageSearch("+disk -full", "or"), translate(joined).from());
         // With boost 0 it keeps its rows and scores 0 on each, as a match does, alone or in a should.
         Translation zero = translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk").boost(0f)));
         assertEquals(translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk"))).where(), zero.where());

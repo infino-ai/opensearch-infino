@@ -2731,14 +2731,7 @@ final class InfinoQueryTranslator {
             and.add(atLeast(or, required));
         }
         for (QueryBuilder c : b.mustNot()) {
-            // Like a filter clause, it scores nothing: a boost within it changes nothing.
-            filtering++;
-            String p;
-            try {
-                p = predicate(c, false);
-            } finally {
-                filtering--;
-            }
+            String p = excluded(c);
             if (p == null) {
                 return null;
             }
@@ -2748,6 +2741,16 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         return "(" + String.join(" AND ", and) + ")";
+    }
+
+    /** The predicate of a bool's must_not clause {@code c}. Like a filter clause it scores nothing, so a boost within it changes nothing. */
+    private String excluded(QueryBuilder c) {
+        filtering++;
+        try {
+            return predicate(c, false);
+        } finally {
+            filtering--;
+        }
     }
 
     /**
@@ -2815,7 +2818,7 @@ final class InfinoQueryTranslator {
      * ({@link #scoredAlone(QueryBuilder)}) and with two text clauses or more;
      * one alone is the principal already. Not where a clause scores otherwise than its
      * plain BM25 (a boost, minimum_should_match on a match, fuzziness, an
-     * analyzer, a phrase's slop), where minimum_should_match asks for two or
+     * analyzer), where minimum_should_match asks for two or
      * more should clauses, or where the bool's must and should clauses hold
      * anything but such text clauses, which would score beside them.
      */
@@ -2939,7 +2942,7 @@ final class InfinoQueryTranslator {
             and.add(not(textSubquery(table, t)));
         }
         for (QueryBuilder c : rest) {
-            String p = predicate(c, false);
+            String p = excluded(c);
             and.add(p == null ? null : not(p));
         }
         if (and.contains(null)) {
@@ -2956,8 +2959,9 @@ final class InfinoQueryTranslator {
      * Clause {@code qb} as one engine search scores it, when it is a match or
      * a match_phrase on a text column ({@link #textOnly}) with nothing that
      * changes which words it reads or how they score: boost 1, no
-     * minimum_should_match, fuzziness, own analyzer or slop, and the default
-     * zero_terms_query. When {@code column} holds a column already, only one
+     * minimum_should_match, fuzziness or own analyzer, and the default
+     * zero_terms_query. A phrase may have a slop, which the engine reads
+     * under any sigil. When {@code column} holds a column already, only one
      * on that column; when it holds none, the clause's column is put there.
      * Null for any other clause.
      */
@@ -2971,7 +2975,7 @@ final class InfinoQueryTranslator {
                 return null;
             }
         } else if (qb instanceof MatchPhraseQueryBuilder mp) {
-            if (mp.boost() != 1f || mp.slop() != 0 || mp.analyzer() != null || mp.zeroTermsQuery() != ZeroTermsQuery.NONE) {
+            if (mp.boost() != 1f || mp.analyzer() != null || mp.zeroTermsQuery() != ZeroTermsQuery.NONE) {
                 return null;
             }
         } else {
@@ -3027,7 +3031,7 @@ final class InfinoQueryTranslator {
      * Text clause {@code t} in one engine search under {@code sigil}
      * ({@code +} required, {@code -} excluded, empty for bare), matching and
      * scoring as the clause does on its own, or null when no such run says
-     * that. A phrase is one run under any sigil. A clause of all its words
+     * that. A phrase, with a slop or not, is one run under any sigil. A clause of all its words
      * requires each of them, so each takes {@code +}; a clause of any of its
      * words excludes each where any matches, so each takes {@code -}, and
      * bare its words score each where it matches, as the clause sums them.
@@ -3037,7 +3041,7 @@ final class InfinoQueryTranslator {
      */
     static String sigiled(TextClause t, String sigil) {
         String q = t.query().trim();
-        if (q.length() > 1 && q.charAt(0) == '"' && q.indexOf('"', 1) == q.length() - 1) {
+        if (ONE_PHRASE.matcher(q).matches()) {
             return sigil + q;
         }
         if (!plainQuery(q)) {
@@ -4221,6 +4225,9 @@ final class InfinoQueryTranslator {
 
     /** A double-quoted run of a query the engine reads, with the text inside it. */
     private static final Pattern QUOTED_RUN = Pattern.compile("\"([^\"]*)\"");
+
+    /** A query the engine reads that is one phrase, with its slop if it has one ({@link #phrase(String, int)}). */
+    private static final Pattern ONE_PHRASE = Pattern.compile("\"[^\"]*\"(?:" + FUZZY_MARK + "\\d+)?");
 
     /** A phrase's slop of 1 or more in a query the engine reads ({@link #phrase(String, int)}): its closing quote, the mark and the number. */
     private static final Pattern SLOPPY_PHRASE = Pattern.compile("\"~0*[1-9]");
