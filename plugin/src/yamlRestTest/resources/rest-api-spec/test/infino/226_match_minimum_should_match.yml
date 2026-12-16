@@ -1073,3 +1073,264 @@
           query: { match: { body: { query: "solar wind battery", minimum_should_match: 2 } } }
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: d2 }
+---
+"Two of three words, and 75% of three, keep only the rows with two of them, as a Lucene twin does":
+  # The third row holds one of the words; an OR read would return it too.
+  - do:
+      indices.create:
+        index: msmh_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              t: { type: text }
+              k: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        index: msmh_luc
+        body:
+          - index: { _id: "1" }
+          - { k: "1", t: "alpha bravo charlie" }
+          - index: { _id: "2" }
+          - { k: "2", t: "charlie bravo alpha" }
+          - index: { _id: "3" }
+          - { k: "3", t: "alpha x y z charlie" }
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msmh_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              t: { type: text }
+              k: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        index: msmh_def
+        body:
+          - index: { _id: "1" }
+          - { k: "1", t: "alpha bravo charlie" }
+          - index: { _id: "2" }
+          - { k: "2", t: "charlie bravo alpha" }
+          - index: { _id: "3" }
+          - { k: "3", t: "alpha x y z charlie" }
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msmh_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              t: { type: text }
+              k: { type: keyword }
+  - do:
+      bulk:
+        refresh: true
+        index: msmh_prx
+        body:
+          - index: { _id: "1" }
+          - { k: "1", t: "alpha bravo charlie" }
+          - index: { _id: "2" }
+          - { k: "2", t: "charlie bravo alpha" }
+          - index: { _id: "3" }
+          - { k: "3", t: "alpha x y z charlie" }
+  - match: { errors: false }
+  - do:
+      search:
+        index: msmh_luc
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: msmh_def
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: msmh_prx
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: msmh_luc
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: "75%" } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: msmh_def
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: "75%" } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+  - do:
+      search:
+        index: msmh_prx
+        body:
+          size: 10
+          sort: [ { k: asc } ]
+          query: { match: { t: { query: "alpha bravo zulu", minimum_should_match: "75%" } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "2" }
+
+---
+"A dynamically mapped text field reads the index default analyzer, so minimum_should_match under another default is refused":
+  # The mapping names no analyzer for body, so stock counts the words the index default (or default_search)
+  # analyzer keeps, here stop words removed. Under the standard default the count is served.
+  - do:
+      indices.create:
+        index: msmdynd_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default: { type: stop } } } }
+  - do:
+      index:
+        index: msmdynd_def
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      catch: bad_request
+      search:
+        index: msmdynd_def
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      indices.create:
+        index: msmdyns_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: stop } } } }
+  - do:
+      index:
+        index: msmdyns_def
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      catch: bad_request
+      search:
+        index: msmdyns_def
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      indices.create:
+        index: msmdyn_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      index:
+        index: msmdyn_def
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      search:
+        index: msmdyn_def
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: msmdyn_def
+        body:
+          query: { match: { body: { query: "the wind storage unit", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: msmdyn_def
+        body:
+          query: { match: { body: { query: "battery storage unit", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 0 }
+  - do:
+      indices.create:
+        index: msmdynd_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default: { type: stop } } } }
+  - do:
+      index:
+        index: msmdynd_prx
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      catch: bad_request
+      search:
+        index: msmdynd_prx
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      indices.create:
+        index: msmdyns_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0, analysis: { analyzer: { default_search: { type: stop } } } }
+  - do:
+      index:
+        index: msmdyns_prx
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      catch: bad_request
+      search:
+        index: msmdyns_prx
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { error.root_cause.0.reason: "/minimum_should_match/" }
+  - do:
+      indices.create:
+        index: msmdyn_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      index:
+        index: msmdyn_prx
+        id: "d1"
+        refresh: true
+        body: { body: "the solar wind" }
+  - do:
+      search:
+        index: msmdyn_prx
+        body:
+          query: { match: { body: { query: "the solar storage", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: msmdyn_prx
+        body:
+          query: { match: { body: { query: "the wind storage unit", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search:
+        index: msmdyn_prx
+        body:
+          query: { match: { body: { query: "battery storage unit", minimum_should_match: 2 } } }
+  - match: { hits.total.value: 0 }

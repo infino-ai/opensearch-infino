@@ -1725,13 +1725,15 @@ public final class InfinoNative {
     /**
      * The index, search and quoted-search analyzers of text field
      * {@code field} of {@code table} under the index's {@code settings}
-     * ({@link InfinoPatternAnalyzer#analyzers}); empty when the mapping
-     * declares no such text field.
+     * ({@link InfinoPatternAnalyzer#analyzers}). A text field the mapping
+     * does not declare, such as one dynamic mapping added, names no analyzer
+     * of its own, so it reads the index's {@code default} and
+     * {@code default_search} analyzers, as stock does.
      */
     static String[] analyzers(String table, String field, Settings settings) {
         Mapping mapping = MAPPINGS.get(table);
         Map<String, Object> declared = mapping == null ? null : mapping.textFields().get(field);
-        return declared == null ? new String[0] : InfinoPatternAnalyzer.analyzers(declared, settings);
+        return InfinoPatternAnalyzer.analyzers(declared == null ? Map.of() : declared, settings);
     }
 
     /**
