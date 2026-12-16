@@ -1538,7 +1538,9 @@ final class InfinoQueryTranslator {
      * unless set), a multi_match's (its type's unless set: 0 for
      * best_fields and phrase, 1 for most_fields). Read here: tie_breaker 0
      * or 1, no boost on the query or its fields, and no option that changes
-     * which words it reads (minimum_should_match, an analyzer, slop).
+     * which words it reads (an analyzer, slop, and on a query string
+     * minimum_should_match; on a multi_match the count only narrows the hits,
+     * and each one left scores as it would without it).
      */
     private ValueRanking valueRanking(QueryBuilder qb) {
         Float tieBreaker = null;
@@ -2575,7 +2577,16 @@ final class InfinoQueryTranslator {
                 // Stock needs each word in some field; each field matching all of them keeps fewer rows.
                 throw crossFieldsRefused(mm);
             }
-            if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS && mm.minimumShouldMatch() != null && textColumns(mm) >= 2) {
+            if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS
+                && mm.minimumShouldMatch() != null
+                && textColumns(mm) >= 2
+                && countNarrows(
+                    searchedFields(mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet()), mm.fields().isEmpty()),
+                    String.valueOf(mm.value()),
+                    mm.operator(),
+                    mm.minimumShouldMatch(),
+                    mm.analyzer()
+                )) {
                 // Stock counts each word once across the fields; the count here is per field.
                 throw new IllegalArgumentException(
                     "[infino] multi_match of type [cross_fields] with minimum_should_match over several text fields is not served"
@@ -3076,11 +3087,14 @@ final class InfinoQueryTranslator {
     /**
      * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
      * field, as stock counts per field when the query has two or more words, or matching a field read whole, one
-     * term the count leaves alone. Null when the count changes nothing, {@link #EVERY_WORD} when it asks for every
-     * word; refused where the table may count otherwise than stock.
+     * term the count leaves alone. Null when the count changes nothing ({@link #countNarrows}), {@link #EVERY_WORD}
+     * when it asks for every word; refused where the table may count otherwise than stock.
      */
     private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
         if (spec == null) {
+            return null;
+        }
+        if (!countNarrows(fields, value, op, spec, analyzer)) {
             return null;
         }
         String asked = "[infino] minimum_should_match [" + spec + "] on [" + value + "]";
@@ -3101,20 +3115,17 @@ final class InfinoQueryTranslator {
         if (text.isEmpty() || words.size() <= 1) {
             return null;
         }
-        if (analyzer != null && !STANDARD_ANALYZER.equals(analyzer)) {
+        if (analyzer != null && !InfinoPatternAnalyzer.standardIndexed(analyzer, indexSettings())) {
             throw new IllegalArgumentException(asked + " with analyzer [" + analyzer + "] is not served");
         }
-        int required;
-        if (op == Operator.AND) {
-            required = countedShouldMatch(0, spec) > 0 ? Integer.MAX_VALUE : 0;
-        } else {
+        if (op != Operator.AND) {
             for (String w : words) {
                 if (!oneToken(w)) {
                     throw new IllegalArgumentException(asked + " is not served: the table may split the word [" + w + "] otherwise than stock counts it");
                 }
             }
-            required = countedShouldMatch(words.size(), spec);
         }
+        int required = asked(words.size(), op, spec);
         if (required <= 1) {
             return null;
         }
@@ -3123,7 +3134,7 @@ final class InfinoQueryTranslator {
             // field's index analyzer kept and its search analyzer reads, unless the query names its own.
             String[] reads = InfinoNative.analyzers(table, fieldOf(column(f).name()), indexSettings());
             for (int i = 0; i < Math.min(2, reads.length) && (i == 0 || analyzer == null); i++) {
-                if (!STANDARD_ANALYZER.equals(reads[i])) {
+                if (!InfinoPatternAnalyzer.standardIndexed(reads[i], indexSettings())) {
                     throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's analyzer [" + reads[i] + "] may keep other words than the table counts");
                 }
             }
@@ -3146,6 +3157,59 @@ final class InfinoQueryTranslator {
         }
         perField.removeIf(NONE::equals);
         return perField.isEmpty() ? NONE : "(" + String.join(" OR ", perField) + ")";
+    }
+
+    /**
+     * Whether minimum_should_match {@code spec} may leave out a row the query keeps without it: on some text field
+     * of {@code fields} it asks for two or more of the words of {@code value}, as stock counts them there. Asked
+     * before any refusal, so a count that changes nothing is served whatever the field's analyzer. The words are
+     * those of the analyzer that reads the query on the field, when it is the built-in {@code standard} or the
+     * default pattern analyzer; another's number of words is not known here, so its count may narrow unless it
+     * asks for at most one of any number of them.
+     */
+    private boolean countNarrows(List<String> fields, String value, Operator op, String spec, String analyzer) {
+        for (String f : fields) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || !c.fts()) {
+                continue; // one term, which the count leaves alone
+            }
+            String reads = analyzer != null ? analyzer : InfinoNative.analyzers(table, fieldOf(c.name()), indexSettings())[1];
+            int words;
+            if (InfinoPatternAnalyzer.servedPattern(reads, indexSettings())) {
+                words = InfinoPatternAnalyzer.tokens(value).size();
+            } else if (InfinoPatternAnalyzer.standardIndexed(reads, indexSettings())) {
+                words = standardWords(value).size();
+            } else if (asksForAtMostOne(op, spec)) {
+                continue;
+            } else {
+                return true;
+            }
+            if (words > 1 && asked(words, op, spec) > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** How many of {@code words} words {@code spec} asks for under {@code op}: under {@code and} every word is required already, and stock counts the none that are optional. */
+    private static int asked(int words, Operator op, String spec) {
+        if (op == Operator.AND) {
+            return countedShouldMatch(0, spec) > 0 ? Integer.MAX_VALUE : 0;
+        }
+        return countedShouldMatch(words, spec);
+    }
+
+    /** The most words {@link #asksForAtMostOne} tries a count on. A bool holds no more clauses by default ({@code indices.query.bool.max_clause_count}). */
+    private static final int MAX_COUNTED_WORDS = 1024;
+
+    /** Whether {@code spec} asks for at most one word however many the query has: {@code 1}, {@code 0%} or {@code -100%}, not {@code 75%}. */
+    private static boolean asksForAtMostOne(Operator op, String spec) {
+        for (int words = 2; words <= MAX_COUNTED_WORDS; words++) {
+            if (asked(words, op, spec) > 1) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** {@code matched} narrowed to {@code atLeast} ({@link #wordsAtLeast}), when that is not null. */

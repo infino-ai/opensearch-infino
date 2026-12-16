@@ -9,6 +9,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.Fuzziness;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.MatchQueryBuilder;
 import org.opensearch.index.query.MultiMatchQueryBuilder;
 import org.opensearch.index.query.Operator;
 import org.opensearch.index.query.QueryBuilder;
@@ -2186,6 +2187,58 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         where.apply(QueryBuilders.matchQuery("s", "the solar wind").minimumShouldMatch("2").analyzer("standard"));
         where.apply(QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch("1"));
         where.apply(QueryBuilders.matchQuery("message", "the solar wind").minimumShouldMatch("2"));
+    }
+
+    /** A count that asks for at most one word changes nothing, so it is served whatever reads the field's words, as without it. */
+    public void testAMinimumShouldMatchOfAtMostOneWordIsServedOnAnyField() {
+        String table = "os_msm_one_0";
+        InfinoNative.keepMapping(
+            table,
+            "{\"_pattern_analyzer\":[\"p\"],\"properties\":{\"message\":{\"type\":\"text\"},\"title\":{\"type\":\"text\"},"
+                + "\"p\":{\"type\":\"text\",\"analyzer\":\"pattern\"},\"en\":{\"type\":\"text\",\"analyzer\":\"english\"}}}",
+            true
+        );
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("osid", new Column("osid", "str", false, false));
+        for (String f : List.of("message", "title", "p", "en")) {
+            cols.put(f, new Column(f, "str", true, false));
+        }
+        Function<QueryBuilder, Translation> read = qb -> InfinoQueryTranslator.translate(qb, cols, table, NOW, InfinoQueryTranslatorTests::aRowMatches);
+        Function<String, MatchQueryBuilder> accented = msm -> QueryBuilders.matchQuery("message", "caf\u00e9 latte").minimumShouldMatch(msm);
+        Function<String, MatchQueryBuilder> pattern = msm -> QueryBuilders.matchQuery("p", "error").minimumShouldMatch(msm);
+        Function<String, MultiMatchQueryBuilder> both = msm -> QueryBuilders.multiMatchQuery("error", "message", "p").minimumShouldMatch(msm);
+        Function<String, MatchQueryBuilder> own = msm -> QueryBuilders.matchQuery("message", "solar wind").analyzer("whitespace").minimumShouldMatch(msm);
+        Function<String, MatchQueryBuilder> english = msm -> QueryBuilders.matchQuery("en", "the solar wind").minimumShouldMatch(msm);
+        Function<String, MultiMatchQueryBuilder> cross = msm -> QueryBuilders.multiMatchQuery("solar wind", "message", "title")
+            .type(MultiMatchQueryBuilder.Type.CROSS_FIELDS)
+            .minimumShouldMatch(msm);
+        Map<QueryBuilder, QueryBuilder> served = new LinkedHashMap<>();
+        for (String msm : List.of("1", "75%", "-100%")) {
+            served.put(accented.apply(msm), accented.apply(null));
+        }
+        for (String msm : List.of("1", "75%", "2")) {
+            served.put(pattern.apply(msm), pattern.apply(null));
+            served.put(both.apply(msm), both.apply(null));
+        }
+        for (String msm : List.of("1", "0%")) {
+            served.put(own.apply(msm), own.apply(null));
+            served.put(english.apply(msm), english.apply(null));
+            served.put(cross.apply(msm), cross.apply(null));
+        }
+        served.forEach((counted, plain) -> {
+            assertEquals(counted.toString(), read.apply(plain).where(), read.apply(counted).where());
+            assertEquals(counted.toString(), read.apply(plain).from(), read.apply(counted).from());
+        });
+        for (QueryBuilder narrows : List.of(
+            accented.apply("2"),
+            QueryBuilders.matchQuery("p", "error disk").minimumShouldMatch("2"),
+            own.apply("75%"),
+            own.apply("2"),
+            cross.apply("2")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> read.apply(narrows));
+            assertTrue(e.getMessage(), e.getMessage().contains("minimum_should_match"));
+        }
     }
 
     public void testBoolMinimumShouldMatchCountsTextFromTheTokenIndex() {

@@ -1334,3 +1334,446 @@
         body:
           query: { match: { body: { query: "battery storage unit", minimum_should_match: 2 } } }
   - match: { hits.total.value: 0 }
+
+---
+"A minimum_should_match that asks for at most one word is served on any field, and one that asks for more is counted or refused, as on a Lucene twin":
+  # A count of 1, of 75% of two words or on a one-word query changes nothing in stock, but was refused
+  # on a pattern field, for a word that is not plain ASCII, under another analyzer and for cross_fields.
+  - do:
+      indices.create:
+        index: msmo_luc
+        body: {"settings": {"index.infino.enabled": false, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}, "p": {"type": "text", "analyzer": "pattern"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msmo_luc
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "caf\u00e9 latte", "u": "one", "p": "error.disk"}
+          - {"index": {"_id": "b"}}
+          - {"t": "latte art", "u": "caf\u00e9", "p": "disk full"}
+          - {"index": {"_id": "c"}}
+          - {"t": "solar wind", "u": "farm", "p": "error"}
+          - {"index": {"_id": "d"}}
+          - {"t": "wind farm", "u": "solar", "p": "nothing"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msmo_px
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "proxy", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}, "p": {"type": "text", "analyzer": "pattern"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msmo_px
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "caf\u00e9 latte", "u": "one", "p": "error.disk"}
+          - {"index": {"_id": "b"}}
+          - {"t": "latte art", "u": "caf\u00e9", "p": "disk full"}
+          - {"index": {"_id": "c"}}
+          - {"t": "solar wind", "u": "farm", "p": "error"}
+          - {"index": {"_id": "d"}}
+          - {"t": "wind farm", "u": "solar", "p": "nothing"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msmo_sh
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "shard", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}, "p": {"type": "text", "analyzer": "pattern"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msmo_sh
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "caf\u00e9 latte", "u": "one", "p": "error.disk"}
+          - {"index": {"_id": "b"}}
+          - {"t": "latte art", "u": "caf\u00e9", "p": "disk full"}
+          - {"index": {"_id": "c"}}
+          - {"t": "solar wind", "u": "farm", "p": "error"}
+          - {"index": {"_id": "d"}}
+          - {"t": "wind farm", "u": "solar", "p": "nothing"}
+  - match: { errors: false }
+
+  # A word that is not ASCII, a count of 1.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+
+  # A word that is not ASCII, a count of 75%.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+
+  # A word that is not ASCII, a count of -100%.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "-100%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "-100%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "caf\u00e9 latte", "minimum_should_match": "-100%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: b }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+
+  # One word on a pattern field.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.363814 }
+  - lt: { hits.hits.0._score: 0.365814 }
+  - match: { hits.hits.1._id: a }
+  - gt: { hits.hits.1._score: 0.276259 }
+  - lt: { hits.hits.1._score: 0.278259 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.363814 }
+  - lt: { hits.hits.0._score: 0.365814 }
+  - match: { hits.hits.1._id: a }
+  - gt: { hits.hits.1._score: 0.276259 }
+  - lt: { hits.hits.1._score: 0.278259 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error", "minimum_should_match": "75%"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.363814 }
+  - lt: { hits.hits.0._score: 0.365814 }
+  - match: { hits.hits.1._id: a }
+  - gt: { hits.hits.1._score: 0.276259 }
+  - lt: { hits.hits.1._score: 0.278259 }
+
+  # One word over a text field and a pattern field.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "error", "fields": ["t", "p"], "minimum_should_match": "75%"}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "error", "fields": ["t", "p"], "minimum_should_match": "75%"}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "error", "fields": ["t", "p"], "minimum_should_match": "75%"}}}
+  - match: { hits.total.value: 2 }
+
+  # Two words on a pattern field, a count of 1.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error full", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: b }
+  - gt: { hits.hits.0._score: 0.480589 }
+  - lt: { hits.hits.0._score: 0.482589 }
+  - match: { hits.hits.1._id: c }
+  - gt: { hits.hits.1._score: 0.363814 }
+  - lt: { hits.hits.1._score: 0.365814 }
+  - match: { hits.hits.2._id: a }
+  - gt: { hits.hits.2._score: 0.276259 }
+  - lt: { hits.hits.2._score: 0.278259 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error full", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: b }
+  - gt: { hits.hits.0._score: 0.480589 }
+  - lt: { hits.hits.0._score: 0.482589 }
+  - match: { hits.hits.1._id: c }
+  - gt: { hits.hits.1._score: 0.363814 }
+  - lt: { hits.hits.1._score: 0.365814 }
+  - match: { hits.hits.2._id: a }
+  - gt: { hits.hits.2._score: 0.276259 }
+  - lt: { hits.hits.2._score: 0.278259 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error full", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: b }
+  - gt: { hits.hits.0._score: 0.480589 }
+  - lt: { hits.hits.0._score: 0.482589 }
+  - match: { hits.hits.1._id: c }
+  - gt: { hits.hits.1._score: 0.363814 }
+  - lt: { hits.hits.1._score: 0.365814 }
+  - match: { hits.hits.2._id: a }
+  - gt: { hits.hits.2._score: 0.276259 }
+  - lt: { hits.hits.2._score: 0.278259 }
+
+  # An analyzer of the query's own, a count of 1.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "solar wind", "analyzer": "whitespace", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: d }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "solar wind", "analyzer": "whitespace", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: d }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "solar wind", "analyzer": "whitespace", "minimum_should_match": "1"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: c }
+  - gt: { hits.hits.0._score: 0.861327 }
+  - lt: { hits.hits.0._score: 0.863327 }
+  - match: { hits.hits.1._id: d }
+  - gt: { hits.hits.1._score: 0.314067 }
+  - lt: { hits.hits.1._score: 0.316067 }
+
+  # cross_fields over two text fields, a count of 0%.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"filter": [{"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "0%"}}]}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"filter": [{"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "0%"}}]}}}
+  - match: { hits.total.value: 2 }
+  - do:
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"filter": [{"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "0%"}}]}}}
+  - match: { hits.total.value: 2 }
+
+  # Both words on a pattern field are refused.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error disk", "minimum_should_match": "2"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: a }
+  - gt: { hits.hits.0._score: 0.553518 }
+  - lt: { hits.hits.0._score: 0.555518 }
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error disk", "minimum_should_match": "2"}}}}
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"p": {"query": "error disk", "minimum_should_match": "2"}}}}
+
+  # cross_fields with a count of 2 is refused.
+  - do:
+      search:
+        index: msmo_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "2"}}}
+  - match: { hits.total.value: 2 }
+  - gt: { hits.hits.0._score: 1.093521 }
+  - lt: { hits.hits.0._score: 1.095521 }
+  - gt: { hits.hits.1._score: 1.093521 }
+  - lt: { hits.hits.1._score: 1.095521 }
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msmo_px
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "2"}}}
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msmo_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"multi_match": {"query": "solar farm", "fields": ["t", "u"], "type": "cross_fields", "minimum_should_match": "2"}}}
+
+---
+"A minimum_should_match on an index that declares its own standard analyzer is refused where it would count other words":
+  # The index's standard analyzer drops stop words, so stock counts two words of three where the
+  # table counts three: a document holding only "the solar" would match a count of 2.
+  - do:
+      indices.create:
+        index: msms_luc
+        body: {"settings": {"index.infino.enabled": false, "analysis": {"analyzer": {"standard": {"type": "stop"}}}, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msms_luc
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "the solar panel"}
+          - {"index": {"_id": "b"}}
+          - {"t": "solar wind"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msms_px
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "proxy", "analysis": {"analyzer": {"standard": {"type": "stop"}}}, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msms_px
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "the solar panel"}
+          - {"index": {"_id": "b"}}
+          - {"t": "solar wind"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: msms_sh
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "shard", "analysis": {"analyzer": {"standard": {"type": "stop"}}}, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msms_sh
+        body:
+          - {"index": {"_id": "a"}}
+          - {"t": "the solar panel"}
+          - {"index": {"_id": "b"}}
+          - {"t": "solar wind"}
+  - match: { errors: false }
+
+  # A count of 2.
+  - do:
+      search:
+        index: msms_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "minimum_should_match": "2"}}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: b }
+  - gt: { hits.hits.0._score: 0.432400 }
+  - lt: { hits.hits.0._score: 0.434400 }
+  - match: { hits.hits.1._id: a }
+  - gt: { hits.hits.1._score: 0.366844 }
+  - lt: { hits.hits.1._score: 0.368844 }
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msms_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "minimum_should_match": "2"}}}}
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msms_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "minimum_should_match": "2"}}}}
+
+  # The query names that analyzer.
+  - do:
+      search:
+        index: msms_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "analyzer": "standard", "minimum_should_match": "2"}}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: b }
+  - gt: { hits.hits.0._score: 0.432400 }
+  - lt: { hits.hits.0._score: 0.434400 }
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msms_px
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "analyzer": "standard", "minimum_should_match": "2"}}}}
+  - do:
+      catch: /minimum_should_match/
+      search:
+        index: msms_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "analyzer": "standard", "minimum_should_match": "2"}}}}
