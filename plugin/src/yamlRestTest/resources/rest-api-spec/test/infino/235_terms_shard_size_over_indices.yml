@@ -1,0 +1,145 @@
+# A terms level over several indices keeps, on each index, only its shard
+# size of terms, as a stock shard does, and the reduce adds up only the
+# counts each index returned: a term past one index's shard size there
+# counts nothing from it. A cardinality under the level is answered once
+# over every index's rows read as one, and that read counted every row of
+# the term, so the same terms level answered other counts with a
+# cardinality under it than without one, which an application's test
+# suite compares. Each index now keeps its own shard size there too.
+#
+# With size 1 and shard_size 1: tso_*_0 holds t twice and hot once, so it
+# returns t; tso_*_1 holds hot three times. The reduce counts hot 3 and t
+# 2, keeps hot, and counts the other 3 rows; the users of the hot rows
+# tso_*_1 returned are y and z.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: tso_luc_0
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_luc_1
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_px_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_px_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_def_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tso_def_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: tso_luc_0, _id: "1" }
+          - { k: t, u: a }
+          - index: { _index: tso_luc_0, _id: "2" }
+          - { k: t, u: b }
+          - index: { _index: tso_luc_0, _id: "3" }
+          - { k: hot, u: x }
+          - index: { _index: tso_luc_1, _id: "1" }
+          - { k: hot, u: y }
+          - index: { _index: tso_luc_1, _id: "2" }
+          - { k: hot, u: z }
+          - index: { _index: tso_luc_1, _id: "3" }
+          - { k: hot, u: y }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tso_luc_0 }, dest: { index: tso_px_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tso_luc_1 }, dest: { index: tso_px_1 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tso_luc_0 }, dest: { index: tso_def_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tso_luc_1 }, dest: { index: tso_def_1 } }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: tso_luc_0,tso_luc_1,tso_px_0,tso_px_1,tso_def_0,tso_def_1
+        ignore_unavailable: true
+
+---
+"A terms level over several indices counts each index's shard size of terms, on a Lucene twin":
+  - do:
+      search:
+        index: tso_luc_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: tso_luc_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 }, aggs: { u: { cardinality: { field: u } } } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.buckets.0.u.value: 2 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
+
+---
+"A terms level over several indices counts each index's shard size of terms, with or without a cardinality, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: tso_px_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 }, aggs: { u: { cardinality: { field: u } } } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.buckets.0.u.value: 2 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
+
+---
+"A terms level over several indices counts each index's shard size of terms, with or without a cardinality, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: tso_def_*
+        body: { size: 0, aggs: { k: { terms: { field: k, size: 1, shard_size: 1 }, aggs: { u: { cardinality: { field: u } } } } } }
+  - match: { aggregations.k.buckets.0.key: hot }
+  - match: { aggregations.k.buckets.0.doc_count: 3 }
+  - match: { aggregations.k.buckets.0.u.value: 2 }
+  - match: { aggregations.k.sum_other_doc_count: 3 }
