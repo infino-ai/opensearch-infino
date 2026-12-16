@@ -56,6 +56,27 @@ opensearchplugin {
     classname = 'org.opensearch.infino.InfinoPlugin'
     licenseFile = rootProject.file('LICENSE.txt')
     noticeFile = rootProject.file('NOTICE.txt')
+    // The plugin's own version, as _cat/plugins shows it: the release workflow passes
+    // the tag's. Only the descriptor carries it; the zip stays infino-engine.zip.
+    version = System.getProperty('infino.version', '0.0.0-SNAPSHOT')
+}
+
+// The native bridges the zip carries, so the plugin installs in one step:
+// -Dinfino.native=<dir> holding linux-<arch>/libinfino_capi.so for each arch
+// (x86_64, aarch64). The plugin loads the one for the node's arch unless
+// -Dinfino.lib names another. Without the property the zip carries none.
+def nativeDir = System.getProperty('infino.native')
+if (nativeDir) {
+    def bridges = fileTree(nativeDir) { include 'linux-*/libinfino_capi.so' }
+    tasks.named('bundlePlugin') {
+        inputs.files(bridges)
+        doFirst {
+            if (bridges.isEmpty()) {
+                throw new GradleException("-Dinfino.native=${nativeDir} holds no linux-<arch>/libinfino_capi.so")
+            }
+        }
+        from(bridges) { into 'native' }
+    }
 }
 
 // Two classes exist per release line: the one reading the security plugin's

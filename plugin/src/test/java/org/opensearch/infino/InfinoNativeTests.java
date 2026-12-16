@@ -16,6 +16,8 @@ import com.sun.jna.Pointer;
 
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -465,6 +467,54 @@ public class InfinoNativeTests extends OpenSearchTestCase {
             UnsatisfiedLinkError e = expectThrows(UnsatisfiedLinkError.class, InfinoNative::checkStorage);
             assertEquals(why, e.getMessage());
         });
+    }
+
+    /** -Dinfino.lib wins over a bundled bridge. */
+    public void testTheLibPropertyWinsOverTheBundledBridge() throws Exception {
+        Path plugin = pluginWithBridges("x86_64");
+        InfinoNative.Bridge bridge = InfinoNative.bridge("/opt/lib/libinfino_capi.so", plugin, "Linux", "amd64");
+        assertEquals("/opt/lib/libinfino_capi.so", bridge.path());
+        assertEquals("-Dinfino.lib", bridge.source());
+    }
+
+    /** Without -Dinfino.lib, a Linux node loads the bridge the zip bundles for its arch. */
+    public void testALinuxNodeLoadsTheBridgeBundledForItsArch() throws Exception {
+        Path plugin = pluginWithBridges("x86_64", "aarch64");
+        for (String arch : List.of("amd64", "x86_64")) {
+            InfinoNative.Bridge bridge = InfinoNative.bridge(null, plugin, "Linux", arch);
+            assertEquals(plugin.resolve("native/linux-x86_64/libinfino_capi.so").toString(), bridge.path());
+        }
+        for (String arch : List.of("aarch64", "arm64")) {
+            InfinoNative.Bridge bridge = InfinoNative.bridge("", plugin, "Linux", arch);
+            assertEquals(plugin.resolve("native/linux-aarch64/libinfino_capi.so").toString(), bridge.path());
+            assertTrue(bridge.source(), bridge.source().contains("linux-aarch64"));
+        }
+    }
+
+    /**
+     * With no bridge bundled for the machine (another OS or arch, a zip built
+     * without bridges, a node built for a unit test), the bare name is loaded,
+     * from java.library.path.
+     */
+    public void testWithNoBundledBridgeTheBareNameIsLoaded() throws Exception {
+        Path onlyX86 = pluginWithBridges("x86_64");
+        assertEquals(InfinoNative.LIB_NAME, InfinoNative.bridge(null, onlyX86, "Linux", "aarch64").path());
+        assertEquals(InfinoNative.LIB_NAME, InfinoNative.bridge(null, onlyX86, "Mac OS X", "x86_64").path());
+        assertEquals(InfinoNative.LIB_NAME, InfinoNative.bridge(null, onlyX86, "Linux", "ppc64le").path());
+        assertEquals(InfinoNative.LIB_NAME, InfinoNative.bridge(null, null, "Linux", "amd64").path());
+        assertEquals(InfinoNative.LIB_NAME, InfinoNative.bridge(null, createTempDir(), "Linux", "amd64").path());
+        String source = InfinoNative.bridge(null, onlyX86, "Linux", "ppc64le").source();
+        assertTrue(source, source.contains("Linux on ppc64le"));
+    }
+
+    /** A plugin directory holding a bundled bridge for each of {@code arches}, as the release zip unpacks it. */
+    private Path pluginWithBridges(String... arches) throws Exception {
+        Path plugin = createTempDir();
+        for (String arch : arches) {
+            Path dir = Files.createDirectories(plugin.resolve("native").resolve("linux-" + arch));
+            Files.write(dir.resolve(InfinoNative.LIB_NAME), new byte[] { 0x7f, 'E', 'L', 'F' });
+        }
+        return plugin;
     }
 
     /** A node in memory has nothing to check, however its URI is spelled. */

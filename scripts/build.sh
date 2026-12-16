@@ -22,6 +22,16 @@ case "$(uname -s)" in
 esac
 echo "    bridge: $LIB"
 
+# On Linux the zip carries the bridge just built, which the plugin loads on a node
+# of this arch with no -Dinfino.lib. macOS nodes name the .dylib with -Dinfino.lib.
+native_args=()
+if [ "$(uname -s)" = Linux ]; then
+  NATIVE="$HERE/infino-capi/target/native"
+  rm -rf "$NATIVE" && mkdir -p "$NATIVE/linux-$(uname -m)"
+  cp "$LIB" "$NATIVE/linux-$(uname -m)/"
+  native_args=(-Dinfino.native="$NATIVE")
+fi
+
 echo "==> building the plugin zip for OpenSearch $OPENSEARCH_VERSION"
-( cd "$HERE/plugin" && "$GRADLE" -Dopensearch.version="$OPENSEARCH_VERSION" bundlePlugin )
+( cd "$HERE/plugin" && "$GRADLE" -Dopensearch.version="$OPENSEARCH_VERSION" ${native_args[@]+"${native_args[@]}"} bundlePlugin )
 echo "    zip: $HERE/plugin/build/distributions/infino-engine.zip (for OpenSearch $OPENSEARCH_VERSION)"

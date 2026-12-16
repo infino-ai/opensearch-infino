@@ -12,7 +12,7 @@ clone to a green pull request.
   want (see the table in the README's
   [Build and test](README.md#build-and-test)): 9.4.1 or later for the
   default release.
-- **Docker**, only for the quick start's `docker compose` node.
+- **Docker**, only for the `docker compose` node.
 
 No OpenSearch checkout is needed: the plugin builds against the release
 named by `OPENSEARCH_VERSION`, pulled from Maven.
@@ -45,6 +45,32 @@ README's [Build and test](README.md#build-and-test) section describes both.
   for the refusal.
 - If you skip one of OpenSearch's own REST tests, add it to
   `plugin/src/yamlRestTest/core-denylist.txt` with the reason.
+
+## Releases
+
+A maintainer publishes a release in two steps:
+
+1. A pull request that sets the new version in the README's compatibility
+   table (the zip URLs under [Install on a cluster](README.md#install-on-a-cluster)
+   and the quick start's install command), merged to `main`.
+2. A tag on that commit: `vX.Y.Z` (or `vX.Y.Z-rc.N` for a pre-release). The
+   tag is the only place the plugin's version is set, and the workflow
+   refuses a final tag the README's table does not list.
+
+`.github/workflows/release.yml` then builds the bridge for Linux x86_64 and
+aarch64, a zip for every supported OpenSearch release carrying both
+(`infino-engine-<version>-os<release>.zip`), and an image of each,
+smoke-tests every image, pushes the images to
+`ghcr.io/infino-ai/opensearch-infino`, and creates the GitHub release with
+the zips. A final release that is the highest version so far also moves the
+`:opensearch-<release>` and `:latest` image tags and becomes the release
+marked latest. A pre-release moves neither. Running the workflow by hand
+(Actions, Run workflow) is a dry run: it builds and smoke-tests everything
+and publishes nothing.
+
+To add an OpenSearch release, add it to the matrices in `release.yml` (and
+`NEWEST_OPENSEARCH`, if it is the newest) and to the README's compatibility
+table.
 
 ## Workflow
 

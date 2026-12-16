@@ -52,7 +52,7 @@ A table backs one live index. If two indices name the same table (explicitly, or
 
 | Property | Default | |
 |---|---|---|
-| `infino.lib` | `libinfino_capi.so` on the library path | The native bridge. On macOS, name the `.dylib`. |
+| `infino.lib` | the bridge the plugin's zip bundles for the node's arch (Linux x86_64 and aarch64); else `libinfino_capi.so` on the library path | The native bridge. Set it for a bridge of your own build: on macOS, the `.dylib`; on a Linux older than glibc 2.28, such as Amazon Linux 2, one built there. |
 | `infino.uri` | `memory://` | Where the tables live without an account: `file://`, `s3://` or `gs://`. |
 | `infino.engine.batch.docs` | `50000` | Shard mode: the most documents a shard's batch holds before it commits on its own, between refreshes. |
 | `infino.engine.batch.bytes` | 64 MiB | Shard mode: the most source bytes a shard's batch holds before it commits on its own. |
