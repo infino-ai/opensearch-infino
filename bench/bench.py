@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-import json, sys, time, urllib.request, random, statistics
+import json, sys, time, urllib.request, random, statistics, os
 
 H = "http://localhost:9200"
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 20000
+# Set INFINO_BENCH_PID to the node's pid to print its RSS and peak around each query.
+PID = int(os.environ.get("INFINO_BENCH_PID", "0"))
+ITERS = int(os.environ.get("INFINO_BENCH_ITERS", "20"))
 CHUNK = 5000
 VOCAB = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango".split()
 CATS = [f"cat{i}" for i in range(8)]
@@ -14,6 +17,21 @@ def req(method, path, body=None, raw=False):
                                headers={"Content-Type": "application/json" if not raw else "application/x-ndjson"})
     with urllib.request.urlopen(r) as resp:
         return json.loads(resp.read())
+
+def memory():
+    """The node's (resident, peak) MiB from /proc, when INFINO_BENCH_PID names it."""
+    if not PID:
+        return None
+    try:
+        with open(f"/proc/{PID}/status") as f:
+            values = {}
+            for line in f:
+                if line.startswith(("VmRSS:", "VmHWM:")):
+                    name, value = line.split(":")
+                    values[name] = int(value.split()[0]) // 1024
+        return values["VmRSS"], values["VmHWM"]
+    except (OSError, KeyError, ValueError):
+        return None
 
 def make_index(name, infino):
     try: req("DELETE", "/" + name)
@@ -51,6 +69,15 @@ def bulk_index(name, n):
 
 QUERIES = {
     "match(text:alpha)":        {"track_total_hits": True, "query": {"match": {"text": "alpha"}}},
+    "match(3 words, msm 2)":    {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie", "minimum_should_match": 2}}}},
+    "match(5 words, msm 3)":    {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie delta echo", "minimum_should_match": 3}}}},
+    "match(5 words, 100%)":     {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie delta echo", "minimum_should_match": "100%"}}}},
+    "match(5 words)":           {"track_total_hits": True, "query": {"match": {"text": "alpha bravo charlie delta echo"}}},
+    "match(10 words, 75%)":     {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie delta echo foxtrot golf hotel india juliet", "minimum_should_match": "75%"}}}},
+    "match(10 words, msm 5)":   {"track_total_hits": True, "query": {"match": {"text": {"query": "alpha bravo charlie delta echo foxtrot golf hotel india juliet", "minimum_should_match": 5}}}},
+    "match(10 words)":          {"track_total_hits": True, "query": {"match": {"text": "alpha bravo charlie delta echo foxtrot golf hotel india juliet"}}},
+    "multi_match(no fields)":   {"track_total_hits": True, "query": {"multi_match": {"query": "alpha bravo charlie", "minimum_should_match": 3}}},
+    "multi_match(text,category)": {"track_total_hits": True, "query": {"multi_match": {"query": "alpha bravo charlie", "fields": ["text", "category"], "minimum_should_match": 2}}},
     "terms(category)":          {"size": 0, "aggs": {"c": {"terms": {"field": "category"}}}},
     "metrics(sum,avg price)":   {"size": 0, "aggs": {"s": {"sum": {"field": "price"}}, "a": {"avg": {"field": "price"}}}},
     "range(price>500)":         {"track_total_hits": True, "query": {"range": {"price": {"gt": 500}}}},
@@ -70,6 +97,12 @@ def validate():
         wt[name] = round(r["aggregations"]["s"]["value"], 1)
     print("  validate match(alpha): lucene(hits,sum)=%s infino=%s" % (out["bench_lucene"], out["bench_infino"]))
     print("  validate whole sum:    lucene=%s infino=%s" % (wt["bench_lucene"], wt["bench_infino"]))
+    # The allocator's purge delay is 1 ms: show whether the run's RSS is still held once it has had time to return it.
+    if memory():
+        time.sleep(10)
+        end = memory()
+        if end:
+            print(f"  after 10s idle: rss {end[0]} MiB, peak {end[1]} MiB")
 
 def latency(name, body, iters=20):
     xs = []
@@ -94,13 +127,19 @@ def main():
     cnt_l = req("GET", "/bench_lucene/_count")["count"]
     cnt_i = req("GET", "/bench_infino/_count")["count"]
     print(f"  counts: lucene={cnt_l} infino={cnt_i}")
-    print(f"  {'query':26s} {'lucene ms':>10s} {'infino ms':>10s}")
+    start = memory()
+    if start:
+        print(f"  node {PID}: rss {start[0]} MiB, peak {start[1]} MiB")
+    print(f"  {'query':26s} {'lucene ms':>10s} {'infino ms':>10s}  node memory")
     for q, body in QUERIES.items():
-        ml = latency("bench_lucene", body)
-        mi = latency("bench_infino", body)
+        ml = latency("bench_lucene", body, ITERS)
+        before = memory()
+        mi = latency("bench_infino", body, ITERS)
+        after = memory()
         sl = f"{ml:10.1f}" if ml is not None else "       ERR"
         si = f"{mi:10.1f}" if mi is not None else "       ERR"
-        print(f"  {q:26s} {sl} {si}")
+        mem = f"  rss {before[0]}->{after[0]} MiB, peak {after[1]} MiB" if before and after else ""
+        print(f"  {q:26s} {sl} {si}{mem}")
     validate()
 
 if __name__ == "__main__":
