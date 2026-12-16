@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.opensearch.infino.InfinoAggregationProcessor.Grouped;
 import org.opensearch.infino.InfinoAggregationProcessor.Leaves;
 import org.opensearch.infino.InfinoNative.Column;
+import org.opensearch.script.Script;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -103,6 +104,40 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         names.add(TABLE);
         List<String> read = InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), FROM + " = 'x'", List.of(g.source), names);
         assertEquals(Set.of("osid", TABLE, "tags", "tags[]"), Set.copyOf(read));
+    }
+
+    /**
+     * A terms script returning a list reads, beside the document's id, only
+     * the columns the script names (and those the condition names): its
+     * values are written under a name of their own, which is no column.
+     */
+    public void testAScriptReturningAListReadsOnlyItsColumns() {
+        String[] scripts = {
+            "if (doc['f1'].size() == 0) return []; return [doc['f1'].value, doc['f2'].value]",
+            "if (doc['f1'].size() == 0) return []; return [doc['f1'].value + '_' + doc['f2'].value]" };
+        for (String script : scripts) {
+            TermsAggregationBuilder t = new TermsAggregationBuilder("t").script(new Script(script));
+            Grouped g = Grouped.terms(t, cols(), TABLE, Leaves.NONE, null, false, NOW);
+            assertTrue(g.source.multi());
+            assertTrue(g.source.values().derived());
+            List<String> keys = List.of(g.keyExpr + " AS k0");
+            List<String> read = InfinoAggregationProcessor.readColumns(FROM, keys, "\"node\" = 'test'", List.of(g.source), names());
+            assertEquals(script, Set.of("osid", "node", "f1", "f2"), Set.copyOf(read));
+            String sql = InfinoAggregationProcessor.groupStatement(keys, "", FROM, "\"node\" = 'test'", List.of(g.source), "", names());
+            // The table is read through the narrowed relation, never whole under the layer's alias.
+            assertFalse(sql, sql.contains(FROM + " value_layer_0"));
+            assertFalse(sql, sql.contains("\"f3\""));
+            assertTrue(sql, sql.contains("FROM " + FROM + ")"));
+        }
+    }
+
+    /** A script whose list names what is no column of the table reads every column, as before. */
+    public void testAScriptNamingNoColumnReadsEveryColumn() {
+        TermsAggregationBuilder t = new TermsAggregationBuilder("t").script(new Script("return [doc['f1'].value, doc['f2'].value]"));
+        Grouped g = Grouped.terms(t, cols(), TABLE, Leaves.NONE, null, false, NOW);
+        Set<String> without = new HashSet<>(names());
+        without.remove("f2");
+        assertNull(InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), "1=1", List.of(g.source), without));
     }
 
     /** Anything the layer cannot be sure of reads every column, as before. */
