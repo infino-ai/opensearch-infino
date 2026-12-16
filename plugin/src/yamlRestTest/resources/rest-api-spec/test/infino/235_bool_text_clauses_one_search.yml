@@ -1113,3 +1113,20 @@
         index: osn_sh
         body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "almost full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
   - match: { hits.total.value: 0 }
+
+  # Two of three should clauses are counted, not read as one search of any of them.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"should": [{"match": {"t": "python"}}, {"match": {"t": "code"}}, {"match": {"t": "words"}}], "minimum_should_match": 2}}}
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"should": [{"match": {"t": "python"}}, {"match": {"t": "code"}}, {"match": {"t": "words"}}], "minimum_should_match": 2}}}
+  - match: { hits.total.value: 3 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"should": [{"match": {"t": "python"}}, {"match": {"t": "code"}}, {"match": {"t": "words"}}], "minimum_should_match": 2}}}
+  - match: { hits.total.value: 3 }
