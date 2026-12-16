@@ -2074,6 +2074,32 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     /**
+     * A bool beside another scoring clause is not read as one search: that
+     * search would rank the hits by the bool's clauses alone, and drop what
+     * the clause beside it adds. One that filters and excluded clauses alone
+     * stand around still is.
+     */
+    public void testABoolBesideAnotherScoringClauseIsNotOneSearch() {
+        QueryBuilder inner = QueryBuilders.boolQuery()
+            .must(QueryBuilders.matchQuery("message", "python"))
+            .mustNot(QueryBuilders.matchQuery("message", "snake"));
+        for (QueryBuilder around : List.of(
+            QueryBuilders.boolQuery().must(inner).should(QueryBuilders.matchQuery("message", "code")),
+            QueryBuilders.boolQuery().must(inner).must(QueryBuilders.matchQuery("message", "code"))
+        )) {
+            Translation t = translate(around);
+            assertFalse(around + " ranked by the nested bool alone: " + t.from(), t.from().contains("-snake"));
+            assertNotNull(around + " sums both clauses", t.scoring().across());
+            assertEquals(2, t.scoring().across().clauses().size());
+        }
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(inner).filter(QueryBuilders.termQuery("level", "error")),
+            "+python -snake",
+            "(" + InfinoQueryTranslator.ALL + " AND \"level\" = 'error')"
+        );
+    }
+
+    /**
      * A bool's text clauses on one text column are one engine search: required
      * with +, excluded with -, optional bare, so no clause is a text_match read
      * on each of another clause's rows. A clause of any of several words that

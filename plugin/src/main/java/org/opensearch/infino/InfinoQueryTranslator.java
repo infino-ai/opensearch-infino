@@ -723,6 +723,7 @@ final class InfinoQueryTranslator {
         Map<String, List<Map<String, Object>>> read = new HashMap<>();
         InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, false, false, sql -> read.computeIfAbsent(sql, rows));
         t.filterTextIsPredicate = t.scoresText(qb);
+        t.scoredAlone = scoredAlone(qb);
         String where = t.predicate(qb, true);
         if (where == null) {
             return null;
@@ -2670,7 +2671,7 @@ final class InfinoQueryTranslator {
 
     private String bool(BoolQueryBuilder b, boolean positive) {
         refuseTooManyClauses(b);
-        if (positive && filtering == 0 && principal == null && !columnValuesOnly) {
+        if (b == scoredAlone && positive && filtering == 0 && principal == null && !columnValuesOnly) {
             String one = textOfOneSearch(b);
             if (one != null) {
                 return one;
@@ -2735,6 +2736,32 @@ final class InfinoQueryTranslator {
     private BoolQueryBuilder oneSearch;
 
     /**
+     * The bool whose score is the whole of each hit's score
+     * ({@link #scoredAlone(QueryBuilder)}), the only one
+     * {@link #textOfOneSearch} may join; null when the query is no such bool,
+     * or is read on its own by {@link #alone}.
+     */
+    private BoolQueryBuilder scoredAlone;
+
+    /**
+     * The bool of {@code root} that alone scores its hits: {@code root}, or
+     * the one must clause of it, at any depth, where no other clause around
+     * it scores or boosts (a filter or must_not clause may stand there). The
+     * innermost bool reached so. Null when {@code root} is no bool. A bool
+     * beside another scoring clause is not it: its search ranks the hits by
+     * its own clauses alone, and what the other adds would be lost.
+     */
+    private static BoolQueryBuilder scoredAlone(QueryBuilder root) {
+        if (!(root instanceof BoolQueryBuilder b)) {
+            return null;
+        }
+        while (b.boost() == 1f && b.should().isEmpty() && b.must().size() == 1 && b.must().get(0) instanceof BoolQueryBuilder inner) {
+            b = inner;
+        }
+        return b;
+    }
+
+    /**
      * Bool {@code b}'s text clauses as one engine search, its principal,
      * when they sit on one text column and the engine's query reads them as
      * stock's bool does: the predicate of what else the bool keeps, or null
@@ -2762,9 +2789,9 @@ final class InfinoQueryTranslator {
      * scores nothing. Any other filter or excluded clause is read as
      * {@link #bool} reads it.
      *
-     * <p>Only for a bool whose hits it ranks (in a required, scoring place,
-     * with no principal yet) and with two text clauses or more; one alone is
-     * the principal already. Not where a clause scores otherwise than its
+     * <p>Only for the bool that alone scores the hits
+     * ({@link #scoredAlone(QueryBuilder)}) and with two text clauses or more;
+     * one alone is the principal already. Not where a clause scores otherwise than its
      * plain BM25 (a boost, minimum_should_match on a match, fuzziness, an
      * analyzer, a phrase's slop), where minimum_should_match asks for two or
      * more should clauses, or where the bool's must and should clauses hold
@@ -2894,6 +2921,10 @@ final class InfinoQueryTranslator {
             and.add(p == null ? null : not(p));
         }
         if (and.contains(null)) {
+            // Read clause by clause after all: the principal is no longer this bool's.
+            principal = null;
+            principalRanks = false;
+            oneSearch = null;
             return null;
         }
         return and.isEmpty() ? ALL : "(" + String.join(" AND ", and) + ")";

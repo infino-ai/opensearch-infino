@@ -808,3 +808,308 @@
         index: osb_sh
         body: { query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
   - match: { count: 3 }
+
+---
+"A bool beside another scoring clause keeps that clause's score, and a phrase beside must_not stays within one value, as on a Lucene twin":
+  # A nested bool was read as the hits' one search even where a should or a must
+  # beside it scores too, so that clause added nothing and the hits ranked in the
+  # wrong order. It is one search only where it alone scores the hits.
+  - do:
+      indices.create:
+        index: osn_luc
+        body: {"settings": {"index.infino.enabled": false, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: osn_luc
+        body:
+          - {"index": {"_id": "n1"}}
+          - {"t": "python is a programming language", "u": "draft"}
+          - {"index": {"_id": "n2"}}
+          - {"t": "python code with a few more words here", "u": "final"}
+          - {"index": {"_id": "n3"}}
+          - {"t": "python snake code", "u": "draft"}
+          - {"index": {"_id": "n4"}}
+          - {"t": "python words", "u": "draft draft final"}
+          - {"index": {"_id": "n5"}}
+          - {"t": ["disk almost", "full report"], "u": "x"}
+          - {"index": {"_id": "n6"}}
+          - {"t": ["disk full", "other words"], "u": "x"}
+          - {"index": {"_id": "n7"}}
+          - {"t": ["disk full now", "snake here"], "u": "x"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: osn_px
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "proxy", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: osn_px
+        body:
+          - {"index": {"_id": "n1"}}
+          - {"t": "python is a programming language", "u": "draft"}
+          - {"index": {"_id": "n2"}}
+          - {"t": "python code with a few more words here", "u": "final"}
+          - {"index": {"_id": "n3"}}
+          - {"t": "python snake code", "u": "draft"}
+          - {"index": {"_id": "n4"}}
+          - {"t": "python words", "u": "draft draft final"}
+          - {"index": {"_id": "n5"}}
+          - {"t": ["disk almost", "full report"], "u": "x"}
+          - {"index": {"_id": "n6"}}
+          - {"t": ["disk full", "other words"], "u": "x"}
+          - {"index": {"_id": "n7"}}
+          - {"t": ["disk full now", "snake here"], "u": "x"}
+  - match: { errors: false }
+  - do:
+      indices.create:
+        index: osn_sh
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "shard", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"dynamic": "strict", "properties": {"t": {"type": "text"}, "u": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: osn_sh
+        body:
+          - {"index": {"_id": "n1"}}
+          - {"t": "python is a programming language", "u": "draft"}
+          - {"index": {"_id": "n2"}}
+          - {"t": "python code with a few more words here", "u": "final"}
+          - {"index": {"_id": "n3"}}
+          - {"t": "python snake code", "u": "draft"}
+          - {"index": {"_id": "n4"}}
+          - {"t": "python words", "u": "draft draft final"}
+          - {"index": {"_id": "n5"}}
+          - {"t": ["disk almost", "full report"], "u": "x"}
+          - {"index": {"_id": "n6"}}
+          - {"t": ["disk full", "other words"], "u": "x"}
+          - {"index": {"_id": "n7"}}
+          - {"t": ["disk full now", "snake here"], "u": "x"}
+  - match: { errors: false }
+
+  # A nested bool beside a should clause on the same column.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+  - match: { hits.hits.1._id: n4 }
+  - gt: { hits.hits.1._score: 0.336170 }
+  - lt: { hits.hits.1._score: 0.338170 }
+  - match: { hits.hits.2._id: n1 }
+  - gt: { hits.hits.2._score: 0.247416 }
+  - lt: { hits.hits.2._score: 0.249416 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+  - match: { hits.hits.1._id: n4 }
+  - gt: { hits.hits.1._score: 0.336170 }
+  - lt: { hits.hits.1._score: 0.338170 }
+  - match: { hits.hits.2._id: n1 }
+  - gt: { hits.hits.2._score: 0.247416 }
+  - lt: { hits.hits.2._score: 0.249416 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+  - match: { hits.hits.1._id: n4 }
+  - gt: { hits.hits.1._score: 0.336170 }
+  - lt: { hits.hits.1._score: 0.338170 }
+  - match: { hits.hits.2._id: n1 }
+  - gt: { hits.hits.2._score: 0.247416 }
+  - lt: { hits.hits.2._score: 0.249416 }
+
+  # A nested bool beside a must clause on the same column.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"t": "code"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n2 }
+  - gt: { hits.hits.0._score: 0.593200 }
+  - lt: { hits.hits.0._score: 0.595200 }
+
+  # A nested bool beside a must clause on another text column.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}, {"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+
+  # A nested bool beside a should clause on another text column.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+  - match: { hits.hits.2._id: n2 }
+  - gt: { hits.hits.2._score: 0.195651 }
+  - lt: { hits.hits.2._score: 0.197651 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+  - match: { hits.hits.2._id: n2 }
+  - gt: { hits.hits.2._score: 0.195651 }
+  - lt: { hits.hits.2._score: 0.197651 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "should": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.711933 }
+  - lt: { hits.hits.0._score: 0.713933 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.660756 }
+  - lt: { hits.hits.1._score: 0.662756 }
+  - match: { hits.hits.2._id: n2 }
+  - gt: { hits.hits.2._score: 0.195651 }
+  - lt: { hits.hits.2._score: 0.197651 }
+
+  # A nested bool under filters alone is still the hits' one search.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "filter": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.336170 }
+  - lt: { hits.hits.0._score: 0.338170 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.247416 }
+  - lt: { hits.hits.1._score: 0.249416 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "filter": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.336170 }
+  - lt: { hits.hits.0._score: 0.338170 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.247416 }
+  - lt: { hits.hits.1._score: 0.249416 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}}], "filter": [{"match": {"u": "draft"}}]}}}
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: n4 }
+  - gt: { hits.hits.0._score: 0.336170 }
+  - lt: { hits.hits.0._score: 0.338170 }
+  - match: { hits.hits.1._id: n1 }
+  - gt: { hits.hits.1._score: 0.247416 }
+  - lt: { hits.hits.1._score: 0.249416 }
+
+  # A phrase never matches across two values of a field, beside a must_not.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "disk full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n6 }
+  - gt: { hits.hits.0._score: 0.781505 }
+  - lt: { hits.hits.0._score: 0.783505 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "disk full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n6 }
+  - gt: { hits.hits.0._score: 0.781505 }
+  - lt: { hits.hits.0._score: 0.783505 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "disk full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: n6 }
+  - gt: { hits.hits.0._score: 0.781505 }
+  - lt: { hits.hits.0._score: 0.783505 }
+
+  # A phrase across the values' border matches no document.
+  - do:
+      search:
+        index: osn_luc
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "almost full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: osn_px
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "almost full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 0 }
+  - do:
+      search:
+        index: osn_sh
+        body: {"track_total_hits": true, "size": 20, "query": {"bool": {"must": [{"match_phrase": {"t": "almost full"}}], "must_not": [{"match": {"t": "snake"}}]}}}
+  - match: { hits.total.value: 0 }
