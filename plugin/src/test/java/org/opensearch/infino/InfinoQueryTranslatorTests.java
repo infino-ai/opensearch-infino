@@ -2206,6 +2206,23 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(InfinoQueryTranslator.ALL, alone.where());
     }
 
+    /**
+     * A ranked page whose candidates a subquery narrows after the ranking
+     * reads its sources by id, for the hits alone: in the statement, the
+     * source of every candidate in the window would be read.
+     */
+    public void testAPageNarrowedAfterRankingReadsItsSourcesById() {
+        Translation narrowed = translate(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "election")).filter(QueryBuilders.matchQuery("message", "vote"))
+        );
+        InfinoSearch.Plan plan = unsortedPlan(narrowed, columns());
+        assertTrue(InfinoSearch.sourcesById(plan));
+        String sql = InfinoSearch.hitStatement(plan, 10, false, InfinoSearch.Keyset.WHOLE);
+        assertTrue(sql, sql.startsWith("SELECT osid, score FROM bm25_search("));
+        // With nothing to narrow it, the search ranks the page's rows alone and their sources come with them.
+        assertFalse(InfinoSearch.sourcesById(unsortedPlan(translate(QueryBuilders.matchQuery("message", "election")), columns())));
+    }
+
     /** An excluded text clause on another column beside one search is a subquery over its token index, not a text_match. */
     public void testAnExcludedTextClauseOnAnotherColumnIsASubquery() {
         Map<String, Column> cols = columns();
