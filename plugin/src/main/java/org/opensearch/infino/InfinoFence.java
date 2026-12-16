@@ -31,8 +31,9 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>The bridge numbers the commits: the epoch, and a counter that rises
  * with each commit of the epoch's writer. In proxy mode, where one copy
- * writes the index's table, the epoch is the version of the cluster state in which the node found itself the writer (it holds the
- * active primary of shard 0, under an allocation it had not written as).
+ * writes the index's table, the epoch is the version of the cluster state
+ * in which the node found itself the writer (it holds the active primary of
+ * shard 0, under an allocation it had not written as).
  * The cluster state version rises across the whole cluster, so the node
  * that became the writer later always holds the higher epoch, a relocation
  * or a promotion included (each is a new allocation), and a node that wakes
