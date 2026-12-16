@@ -218,6 +218,8 @@ final class InfinoSql {
         // The one table of each name the caller reads whole: what a graph walk
         // may take as its edges or seeds, since it reads them whole.
         Map<String, String> whole = new LinkedHashMap<>();
+        // The names the caller reads under no rule at all, however many tables each is.
+        Set<String> unrestricted = new LinkedHashSet<>();
         // The fields masked in the result, each with the security plugin's mask
         // (one rule per field, as the result does not say which index a value
         // came from), and those masked in SQL: one field is not masked both ways.
@@ -266,6 +268,9 @@ final class InfinoSql {
             if (readWhole && parts.size() == 1) {
                 whole.put(name, parts.get(0).table());
             }
+            if (readWhole) {
+                unrestricted.add(name);
+            }
             Set<String> closed = new LinkedHashSet<>();
             parts.forEach(p -> closed.addAll(p.unsearchable()));
             if (!closed.isEmpty()) {
@@ -277,15 +282,16 @@ final class InfinoSql {
                 throw InfinoAccess.refused("[" + field + "] is masked for you by rules SQL reads two ways in the indices the statement reads");
             }
         }
-        return new Reads(views, searches, unsearchable, onOutput, whole, tables);
+        return new Reads(views, searches, unsearchable, onOutput, whole, tables, unrestricted);
     }
 
     /**
      * What a request may read, by the name it gives each index expression
      * ({@link #reads}): each name's view and search view, the columns a
      * search over it may not name, its tables, the one table of each name
-     * the caller reads whole, and the fields masked in the result, each with
-     * its mask.
+     * the caller reads whole, the fields masked in the result, each with
+     * its mask, and the names the caller reads under no rule (whatever
+     * number of tables each is).
      */
     record Reads(
         Map<String, String> views,
@@ -293,7 +299,8 @@ final class InfinoSql {
         Map<String, Set<String>> unsearchable,
         Map<String, UnaryOperator<String>> onOutput,
         Map<String, String> whole,
-        Map<String, List<String>> tables
+        Map<String, List<String>> tables,
+        Set<String> unrestricted
     ) {}
 
     /**
@@ -624,7 +631,7 @@ final class InfinoSql {
     }
 
     /** What the statement may read, as the bridge takes it (its {@code Reads}). */
-    private static String readsJson(Reads reads) {
+    static String readsJson(Reads reads) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {
             b.startObject();
             b.field("relations", reads.views());

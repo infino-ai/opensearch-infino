@@ -106,6 +106,34 @@
         database: any
   - contains: { $body: sec_api1 }
 
+  # find cuts the rows the caller may read into lines: a document rule hides the scarf's line.
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      infino.api:
+        op: find
+        database: any
+        body: { table_name: sec_api1, field_name: title, literal: "silk", projection: [tag] }
+  - match: { total: 1 }
+  - match: { lines.0.line: "silk scarf" }
+  - match: { lines.0.columns.tag: "y" }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: find
+        database: any
+        body: { table_name: sec_api1, field_name: title, literal: "wool", projection: [tag], group_by: tag }
+  - match: { total: 2 }
+  - match: { groups_total: 1 }
+  - match: { groups.0.value: "x" }
+  - match: { groups.0.lines: 2 }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: find
+        database: any
+        body: { table_name: sec_api1, field_name: title, literal: "silk" }
+  - match: { total: 0 }
+
   # A call over an index the caller may not read is refused before anything runs.
   - do:
       indices.create:
@@ -130,20 +158,13 @@
           mappings:
             properties:
               title: { type: text }
-  # A context call is the service's to answer; a node whose tables are in storage of its own has none.
+  # A table's card is the service's to answer; a node whose tables are in storage of its own has none.
   - do:
       catch: bad_request
       infino.api:
-        op: find
+        op: join_keys
         database: any
-        body: { table_name: api_refused1, field_name: title, literal: "x" }
-  # The views are the plugin's to send.
-  - do:
-      catch: bad_request
-      infino.api:
-        op: count
-        database: any
-        body: { table_name: api_refused1, field_name: title, query: x, mode: Or, views: {} }
+        body: { tables: [api_refused1] }
   # Writes go through the bulk API.
   - do:
       catch: bad_request

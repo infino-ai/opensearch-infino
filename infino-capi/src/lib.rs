@@ -8915,6 +8915,66 @@ pub unsafe extern "C" fn infino_sql_indices(sql: *const c_char) -> *mut c_char {
     .unwrap_or(ptr::null_mut())
 }
 
+/// What a caller may read, as the plugin sends it with a statement (see
+/// [`infino_sql_read`]).
+fn reads_of(views: &Value) -> read_sql::Reads {
+    read_sql::Reads {
+        views: string_map(&views["relations"]),
+        searches: string_map(&views["searches"]),
+        unsearchable: views["unsearchable"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(index, columns)| (index.clone(), string_set(columns)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        output_only: string_set(&views["output_only"]),
+        whole: string_map(&views["whole"]),
+    }
+}
+
+/// A caller's read-only statement with each index it names replaced by its
+/// view, as [`infino_sql_read`] would run it, without running it: `{"sql":
+/// "<statement over the tables>", "masked": {column: field}}`, or the
+/// refusal [`infino_sql_read`] would answer. For a read the plugin sends to
+/// the hosted service as SQL over the tables (a rerank, a check of the
+/// result), which so reads only what the views give.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_rewrite(
+    h: *mut Bridge,
+    sql: *const c_char,
+    views: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(sql), Some(views)) =
+            (bridge_ref(h), unsafe { cstr(sql) }, unsafe { cstr(views) })
+        else {
+            return ptr::null_mut();
+        };
+        let views: Value = match serde_json::from_str(views) {
+            Ok(v) => v,
+            Err(e) => return err_json(&format!("views: {e}")),
+        };
+        let tables = match conn.conn.list_tables() {
+            Ok(tables) => tables,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        match read_sql::rewrite(sql, &reads_of(&views), &tables) {
+            Ok(statement) => {
+                let masked: Map<String, Value> = statement
+                    .masked
+                    .iter()
+                    .map(|(column, field)| (column.clone(), json!(field)))
+                    .collect();
+                out_json(json!({ "sql": statement.sql, "masked": masked }))
+            }
+            Err(refusal) => refused_json(&refusal),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Run a caller's read-only statement with each index it names read
 /// through the view `views` gives for it, as `{"relations": {index: query},
 /// "searches": {index: query}, "unsearchable": {index: [column]},
@@ -8946,20 +9006,7 @@ pub unsafe extern "C" fn infino_sql_read(
             Ok(tables) => tables,
             Err(e) => return err_json(&e.to_string()),
         };
-        let reads = read_sql::Reads {
-            views: string_map(&views["relations"]),
-            searches: string_map(&views["searches"]),
-            unsearchable: views["unsearchable"]
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(index, columns)| (index.clone(), string_set(columns)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            output_only: string_set(&views["output_only"]),
-            whole: string_map(&views["whole"]),
-        };
+        let reads = reads_of(&views);
         let statement = match read_sql::rewrite(sql, &reads, &tables) {
             Ok(statement) => statement,
             Err(refusal) => return refused_json(&refusal),
@@ -10091,6 +10138,25 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
+
+    /// The plugin's views read as the rewrite reads them, each part in its place.
+    #[test]
+    fn the_views_a_rewrite_reads_are_the_plugins() {
+        let reads = reads_of(&json!({
+            "relations": {"logs": "(SELECT * FROM os_logs WHERE tag = 'x')"},
+            "searches": {"logs": "(SELECT * FROM infino_search('os_logs'))"},
+            "unsearchable": {"logs": ["secret"]},
+            "output_only": ["ip"],
+            "whole": {"users": "os_users"},
+        }));
+        assert_eq!(reads.views["logs"], "(SELECT * FROM os_logs WHERE tag = 'x')");
+        assert_eq!(reads.searches["logs"], "(SELECT * FROM infino_search('os_logs'))");
+        assert!(reads.unsearchable["logs"].contains("secret"));
+        assert!(reads.output_only.contains("ip"));
+        assert_eq!(reads.whole["users"], "os_users");
+        let empty = reads_of(&json!({}));
+        assert!(empty.views.is_empty() && empty.unsearchable.is_empty() && empty.output_only.is_empty());
+    }
 
     #[test]
     fn an_api_call_goes_to_the_op_of_the_uris_database() {

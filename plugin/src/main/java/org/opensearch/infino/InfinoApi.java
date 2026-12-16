@@ -16,7 +16,6 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
-import org.opensearch.infino.InfinoNative.HostedAnswer;
 import org.opensearch.infino.InfinoSql.Reads;
 
 import java.io.IOException;
@@ -29,7 +28,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -61,27 +59,13 @@ import java.util.regex.Pattern;
  *       and the searches ({@code bm25_search}, {@code token_match},
  *       {@code exact_match}, {@code vector_search}, {@code hybrid_search}),
  *       on any node.</li>
- *   <li>The calls the service answers: the context layer
- *       ({@code table_card}, {@code join_keys}, {@code find},
- *       {@code validate}, {@code cite}, {@code graph_expand},
- *       {@code graph_facts}, {@code sub_agent}, {@code page}), and a search
- *       or statement that asks for what only the service has (a
- *       {@code rerank}, a {@code validate} check, a query embedded by the
- *       service, BM25 parameters, a filter on a vector search). The plugin
- *       sends the call to the hosted database the node is on, with the
- *       caller's view of each index it names under {@code views}, for the
- *       service to read every table through, for every read the call makes
- *       (its own statements, its searches, a model's statements), naming the
- *       tables by the names the caller gave. Only on a node on Infino Cloud,
- *       and only to a service whose account features say it reads views
- *       ({@link #serviceReadsViews}): one that does not would read the
- *       tables whole.</li>
+ *   <li>The context layer and what only the service has, the calls the
+ *       engine's hosted client makes ({@link InfinoApiContext}): the call
+ *       goes to the hosted database the node is on with each index named by
+ *       its table, and the answer comes back with each table named by its
+ *       index and held to the caller's rules. Only on a node on Infino
+ *       Cloud.</li>
  * </ul>
- *
- * <p>A field masked by a rule SQL has no function for (the security plugin's
- * default, a salted BLAKE2b) is masked in a SQL result by the plugin; the
- * service's answers are not the plugin's to mask, so such a field is left out
- * of the views a call to the service reads, as a hidden field is.
  *
  * <p>Writes are not served here: an index is written through the bulk API.
  */
@@ -92,8 +76,6 @@ final class InfinoApi {
     /** What a refusal calls the request, and what reads the indices. */
     static final String WHAT = "an Infino API call";
     static final String READER = "the Infino API";
-    /** The body field a call to the service carries the caller's views in, which a caller may not send. */
-    static final String VIEWS = "views";
     /** How long a call to the service may take, and the retrieval loop's own budget past its wall clock. */
     static final long CALL_TIMEOUT_SECS = 120;
     static final long ASK_TIMEOUT_SECS = 660;
@@ -127,8 +109,12 @@ final class InfinoApi {
         "sub_agent",
         "page"
     );
-    /** The calls answered over every index the caller may read. */
-    private static final Set<String> EVERY_INDEX_OPS = Set.of("list_tables", "graph_facts");
+    /**
+     * The calls answered over every index the caller may read: a listing, and
+     * the calls whose answer may come from any table of the database (the
+     * graph's facts and expansions, the retrieval loop).
+     */
+    static final Set<String> EVERY_INDEX_OPS = Set.of("list_tables", "graph_facts", "graph_expand", "sub_agent");
 
     private InfinoApi() {}
 
@@ -198,15 +184,6 @@ final class InfinoApi {
                 }
             }
             case "join_keys" -> out.addAll(strings(body, "tables", true));
-            case "sub_agent" -> {
-                if (body.get("table") instanceof String t && !t.isBlank()) {
-                    out.add(t);
-                }
-                out.addAll(strings(body, "tables", false));
-                if (out.isEmpty()) {
-                    return List.of(EVERY_INDEX);
-                }
-            }
             default -> {
                 out.add(string(body, "table_name", true));
                 // A statement the call checks or expands from reads indices of its own.
@@ -223,11 +200,8 @@ final class InfinoApi {
         String op = request.op();
         checkServed(op, request.method());
         Map<String, Object> body = object(request.body());
-        if (body.containsKey(VIEWS)) {
-            throw new IllegalArgumentException("[infino] [" + VIEWS + "] is the plugin's to send: a call does not carry it");
-        }
         List<String> named = indices(op, request.query(), body);
-        boolean forwarded = forwarded(op, body);
+        boolean service = forwarded(op, body);
         // A call over every index reads those the security plugin left it;
         // one that names indices reads them, each as authorized.
         List<String> names = named.equals(List.of(EVERY_INDEX)) ? readable(request.indices()) : named;
@@ -237,9 +211,11 @@ final class InfinoApi {
             }
             throw InfinoAccess.refused("the call reads every index, and no Infino-backed index was authorized for it");
         }
-        Reads reads = InfinoSql.reads(names, request.indices(), WHAT, READER, forwarded);
-        if (forwarded) {
-            return forward(request, reads, body);
+        // A read the service answers is not the plugin's to mask: a field
+        // masked by a rule SQL has no function for is left out of its views.
+        Reads reads = InfinoSql.reads(names, request.indices(), WHAT, READER, service);
+        if (service) {
+            return InfinoApiContext.answer(new InfinoApiContext.Call(request, body, reads, names));
         }
         return new Answer(RestStatus.OK.getStatus(), local(op, body, reads, names), JSON);
     }
@@ -393,7 +369,7 @@ final class InfinoApi {
         return InfinoQueryTranslator.literal(string(body, field, true));
     }
 
-    private static String string(Map<String, Object> body, String field, boolean required) {
+    static String string(Map<String, Object> body, String field, boolean required) {
         Object v = body.get(field);
         if (v instanceof String s && !s.isBlank()) {
             return s;
@@ -404,7 +380,7 @@ final class InfinoApi {
         throw new IllegalArgumentException("[infino] [" + field + "] is required, as a string");
     }
 
-    private static List<String> strings(Map<String, Object> body, String field, boolean required) {
+    static List<String> strings(Map<String, Object> body, String field, boolean required) {
         Object v = body.get(field);
         if (v == null && !required) {
             return List.of();
@@ -511,140 +487,6 @@ final class InfinoApi {
         }
         out.put("type", arrow.toLowerCase(Locale.ROOT));
         return out;
-    }
-
-    // --- the calls the service answers ---------------------------------------------------------
-
-    /**
-     * Send the call to the hosted database the node is on, with the caller's
-     * views under {@link #VIEWS}: its answer as the service gave it, a
-     * refusal included.
-     */
-    static Answer forward(InfinoApiRequest request, Reads reads, Map<String, Object> body) {
-        String op = request.op();
-        if (!serviceReadsViews()) {
-            throw new InfinoException(
-                "[infino] [" + op + "] is answered by Infino Cloud, and this account's service does not yet read a caller's views, "
-                    + "so it could not hold the call to your roles",
-                RestStatus.NOT_IMPLEMENTED
-            );
-        }
-        long timeout = op.equals("sub_agent") ? askTimeout(body) : CALL_TIMEOUT_SECS;
-        // Always a POST: the views ride in the body, which a card's GET has
-        // none of. Its parameters stay in the query string.
-        HostedAnswer answer = InfinoNative.hostedCall(
-            "POST",
-            op,
-            request.query(),
-            withViews(request.body(), viewsJson(reads)),
-            timeout
-        );
-        return new Answer(answer.status(), answer.body(), JSON);
-    }
-
-    /** The account feature a service that reads a caller's views reports ({@code GET /v1/account/features}). */
-    static final String VIEWS_FEATURE = "views";
-    /** How long the service's answer about views is kept: a no is asked again sooner than a yes. */
-    private static final long READS_VIEWS_KEPT_NANOS = TimeUnit.MINUTES.toNanos(10);
-    private static final long READS_NO_VIEWS_KEPT_NANOS = TimeUnit.MINUTES.toNanos(1);
-    private static volatile Boolean readsViews;
-    private static volatile long readsViewsAt;
-
-    /**
-     * Whether the service reads a caller's views: its account features say
-     * {@code "views": true}. Nothing is sent to a service that does not, as
-     * it would read the tables whole. A features route it does not answer,
-     * or answers otherwise, is a no.
-     */
-    static boolean serviceReadsViews() {
-        Boolean known = readsViews;
-        long now = System.nanoTime();
-        if (known != null && now - readsViewsAt < (known ? READS_VIEWS_KEPT_NANOS : READS_NO_VIEWS_KEPT_NANOS)) {
-            return known;
-        }
-        boolean reads;
-        try {
-            HostedAnswer answer = InfinoNative.hostedCall("GET", "account_features", null, null, CALL_TIMEOUT_SECS);
-            reads = answer.status() == RestStatus.OK.getStatus() && readsViews(answer.body());
-        } catch (InfinoException e) {
-            if (e.status() == RestStatus.BAD_REQUEST) {
-                throw e; // a node not on the hosted service
-            }
-            reads = false;
-        }
-        readsViews = reads;
-        readsViewsAt = now;
-        return reads;
-    }
-
-    /** Whether the account's features, as the service wrote them, say it reads views. */
-    static boolean readsViews(String features) {
-        try {
-            return Boolean.TRUE.equals(object(features).get(VIEWS_FEATURE));
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-    }
-
-    /** Forget what the service said about views, as a test that changes it needs. */
-    static void forgetReadsViews() {
-        readsViews = null;
-    }
-
-    /** The retrieval loop's budget: its own wall clock and a margin, or the default when it names none. */
-    private static long askTimeout(Map<String, Object> body) {
-        return body.get("max_wall_secs") instanceof Number n && n.longValue() > 0 ? n.longValue() + ASK_MARGIN_SECS : ASK_TIMEOUT_SECS;
-    }
-
-    /**
-     * {@code body}, a JSON object as the caller wrote it (null for none),
-     * with {@code views} added as its {@link #VIEWS} field. Added to the text
-     * rather than parsed and written again, so a number in it (a 128-bit
-     * row id) reaches the service with every digit.
-     */
-    static String withViews(String body, String views) {
-        String field = "\"" + VIEWS + "\":" + views;
-        if (body == null || body.isBlank()) {
-            return "{" + field + "}";
-        }
-        String trimmed = body.strip();
-        if (!trimmed.startsWith("{")) {
-            throw new IllegalArgumentException("[infino] the body is a JSON object");
-        }
-        String rest = trimmed.substring(1).strip();
-        return "{" + field + (rest.startsWith("}") ? "" : ",") + rest;
-    }
-
-    /**
-     * The caller's view of each name, as the service reads it: {@code
-     * {name: {"relation", "search", "unsearchable", "tables", "whole"?}}}.
-     * {@code relation} gives the rows and columns the caller may read;
-     * {@code search} the same for an engine search, each of its tables read
-     * through the search placeholder ({@link InfinoSql#SEARCH_PLACEHOLDER});
-     * {@code unsearchable} the columns a search may not name; {@code tables}
-     * the engine tables behind it; {@code whole}, when the caller reads one
-     * table of it whole, that table.
-     */
-    static String viewsJson(Reads reads) {
-        try (XContentBuilder b = XContentFactory.jsonBuilder()) {
-            b.startObject();
-            for (Map.Entry<String, String> e : reads.views().entrySet()) {
-                String name = e.getKey();
-                b.startObject(name);
-                b.field("relation", e.getValue());
-                b.field("search", reads.searches().get(name));
-                b.field("unsearchable", reads.unsearchable().getOrDefault(name, Set.of()));
-                b.field("tables", reads.tables().getOrDefault(name, List.of()));
-                if (reads.whole().containsKey(name)) {
-                    b.field("whole", reads.whole().get(name));
-                }
-                b.endObject();
-            }
-            b.endObject();
-            return BytesReference.bytes(b).utf8ToString();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
     }
 
     // --- JSON ---------------------------------------------------------------------------------

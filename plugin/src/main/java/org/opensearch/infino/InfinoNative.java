@@ -1027,6 +1027,16 @@ public final class InfinoNative {
         return writtenAt + window - now;
     }
 
+    /** The hosted database the node is on: its URI's last segment. */
+    static String hostedDatabase() {
+        String uri = wanted.uri() == null ? "" : wanted.uri().replaceAll("/+$", "");
+        int query = uri.indexOf('?');
+        if (query >= 0) {
+            uri = uri.substring(0, query);
+        }
+        return uri.substring(uri.lastIndexOf('/') + 1);
+    }
+
     /** How the tables are served, for a status report. */
     static String serving() {
         return wanted.name();
@@ -2881,6 +2891,17 @@ public final class InfinoNative {
     static String sqlRead(String sql, String views) {
         init();
         return takeOrThrow(lib.infino_sql_read(conn, sql, views));
+    }
+
+    /**
+     * {@code sql}, a caller's read-only statement, with each index replaced by
+     * its view in {@code views}, unrun: the statement over the tables and the
+     * result columns to mask ({@code {"sql", "masked"}}), or a throw with the
+     * status a read of it would have been refused with.
+     */
+    static Map<String, Object> sqlRewrite(String sql, String views) {
+        init();
+        return object(takeOrThrow(lib.infino_sql_rewrite(conn, sql, views)));
     }
 
     public static List<Map<String, Object>> sqlRows(String q) {

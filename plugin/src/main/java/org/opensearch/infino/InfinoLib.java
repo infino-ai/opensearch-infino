@@ -226,6 +226,9 @@ public interface InfinoLib extends Library {
     /** A caller's read-only statement run through the views {@code views} gives each index it reads (see {@link InfinoSql}). */
     Pointer infino_sql_read(Pointer h, String sql, String views);
 
+    /** {@code sql} with each index replaced by its view in {@code views}, unrun: {@code {"sql", "masked"}}, or the refusal. */
+    Pointer infino_sql_rewrite(Pointer h, String sql, String views);
+
     Pointer infino_bm25(Pointer h, String name, String column, String query, String mode, int k);
 
     Pointer infino_sorted(Pointer h, String name, String column, int descending, int k, int withSource);

@@ -9,7 +9,6 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.UnaryOperator;
 
 public class InfinoApiTests extends OpenSearchTestCase {
@@ -30,13 +29,14 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(List.of("logs", "users"), InfinoApi.indices("join_keys", Map.of(), body("tables", List.of("logs", "users"))));
         assertEquals(List.of("logs"), InfinoApi.indices("table_card", Map.of("table", "logs"), Map.of()));
         assertEquals(List.of("logs", "users"), InfinoApi.indices("table_card", Map.of("tables", "logs, users"), Map.of()));
-        assertEquals(List.of("logs", "users"), InfinoApi.indices("sub_agent", Map.of(), body("table", "logs", "tables", List.of("users"))));
     }
 
     public void testACallThatNamesNoIndexReadsEveryIndexTheCallerMay() {
         assertEquals(List.of(InfinoApi.EVERY_INDEX), InfinoApi.indices("list_tables", Map.of(), Map.of()));
         assertEquals(List.of(InfinoApi.EVERY_INDEX), InfinoApi.indices("graph_facts", Map.of(), body("sql", "SELECT * FROM facts")));
-        assertEquals(List.of(InfinoApi.EVERY_INDEX), InfinoApi.indices("sub_agent", Map.of(), body("question", "why")));
+        assertEquals(List.of(InfinoApi.EVERY_INDEX), InfinoApi.indices("sub_agent", Map.of(), body("question", "why", "tables", List.of("logs"))));
+        // Its answer may come from any table: what the graph links a row to.
+        assertEquals(List.of(InfinoApi.EVERY_INDEX), InfinoApi.indices("graph_expand", Map.of(), body("table_name", "logs")));
     }
 
     public void testACallMissingWhatNamesItsIndicesIsRefused() {
@@ -94,37 +94,7 @@ public class InfinoApiTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> InfinoApi.statement("vector_search", body("table_name", "d", "field_name", "e", "query", List.of("a"), "k", 1)));
     }
 
-    public void testTheViewsRideInTheBodyAsTheCallerWroteIt() {
-        assertEquals("{\"views\":{}}", InfinoApi.withViews(null, "{}"));
-        assertEquals("{\"views\":{}}", InfinoApi.withViews("{ }", "{}"));
-        // A 128-bit row id keeps every digit: the body is not parsed and written again.
-        String body = "{\"table_name\":\"logs\",\"rows\":[{\"_id\":33023604937666786634178324594870}]}";
-        assertEquals(
-            "{\"views\":{\"logs\":{}},\"table_name\":\"logs\",\"rows\":[{\"_id\":33023604937666786634178324594870}]}",
-            InfinoApi.withViews(body, "{\"logs\":{}}")
-        );
-        expectThrows(IllegalArgumentException.class, () -> InfinoApi.withViews("[1]", "{}"));
-    }
 
-    public void testEachNamesViewSaysWhatTheServiceReadsThroughIt() {
-        InfinoSql.Reads reads = new InfinoSql.Reads(
-            Map.of("logs", "SELECT \"msg\" FROM \"os_logs\" WHERE \"tenant\" = 'a'"),
-            Map.of("logs", "SELECT \"msg\", \"score\" FROM infino_search('os_logs') WHERE \"tenant\" = 'a'"),
-            Map.of("logs", Set.of("secret")),
-            Map.of(),
-            Map.of(),
-            Map.of("logs", List.of("os_logs"))
-        );
-        Map<String, Object> views = InfinoNative.object(InfinoApi.viewsJson(reads));
-        @SuppressWarnings("unchecked")
-        Map<String, Object> logs = (Map<String, Object>) views.get("logs");
-        assertEquals("SELECT \"msg\" FROM \"os_logs\" WHERE \"tenant\" = 'a'", logs.get("relation"));
-        assertEquals("SELECT \"msg\", \"score\" FROM infino_search('os_logs') WHERE \"tenant\" = 'a'", logs.get("search"));
-        assertEquals(List.of("secret"), logs.get("unsearchable"));
-        assertEquals(List.of("os_logs"), logs.get("tables"));
-        // Read under a rule, the index is not read whole.
-        assertFalse(logs.containsKey("whole"));
-    }
 
     public void testAFieldMaskedByARuleSqlCannotComputeIsLeftOutOfAForwardedView() {
         Map<String, InfinoNative.Column> columns = new LinkedHashMap<>();
@@ -174,19 +144,98 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(List.of(Map.of("name", "msg", "type", "utf8", "nullable", true)), described);
     }
 
-    public void testOnlyAServiceThatSaysItReadsViewsIsSentACall() {
-        assertTrue(InfinoApi.readsViews("{\"agent_apis\":true,\"views\":true}"));
-        assertFalse(InfinoApi.readsViews("{\"agent_apis\":true}"));
-        assertFalse(InfinoApi.readsViews("{\"views\":\"yes\"}"));
-        assertFalse(InfinoApi.readsViews("not json"));
-        assertFalse(InfinoApi.readsViews("[]"));
-    }
 
     public void testABodyIsAJsonObject() {
         assertTrue(InfinoApi.object(null).isEmpty());
         assertEquals("logs", InfinoApi.object("{\"table_name\":\"logs\"}").get("table_name"));
         expectThrows(IllegalArgumentException.class, () -> InfinoApi.object("[1]"));
         expectThrows(IllegalArgumentException.class, () -> InfinoApi.object("{nope"));
+    }
+
+    public void testAnIndexIsNamedByItsTableGoingAndBackComing() {
+        Map<String, String> toTable = Map.of("logs", "os_logs", "logs-old", "os_logs-old");
+        assertEquals("SELECT a FROM os_logs JOIN os_logs-old ON os_logs.id = os_logs-old.id", InfinoApiContext.renamed("SELECT a FROM logs JOIN logs-old ON logs.id = logs-old.id", toTable));
+        // A name inside a longer one is not the name.
+        assertEquals("catalogs blogs logsx", InfinoApiContext.renamed("catalogs blogs logsx", toTable));
+        assertEquals("bm25_search('os_logs', 'msg', 'q', 5)", InfinoApiContext.renamed("bm25_search('logs', 'msg', 'q', 5)", toTable));
+        assertEquals("os_logs,os_logs-old", InfinoApiContext.renamed("logs,logs-old", toTable));
+        Object back = InfinoApiContext.renamedValue(
+            Map.of("joins", List.of(Map.of("from_table", "os_logs", "predicate", "os_logs.id = os_logs-old.id"))),
+            InfinoApiContext.inverse(toTable)
+        );
+        assertEquals(Map.of("joins", List.of(Map.of("from_table", "logs", "predicate", "logs.id = logs-old.id"))), back);
+    }
+
+    public void testARequestNamesItsIndicesByTheirTables() {
+        Map<String, Object> body = new LinkedHashMap<>(
+            body("table_name", "logs", "tables", List.of("logs", "users"), "statement", "SELECT * FROM logs", "query", "logs", "validate", Map.of("table_name", "users"))
+        );
+        InfinoApiContext.renameRequest(body, Map.of("logs", "os_logs", "users", "os_users"));
+        assertEquals("os_logs", body.get("table_name"));
+        assertEquals(List.of("os_logs", "os_users"), body.get("tables"));
+        assertEquals("SELECT * FROM os_logs", body.get("statement"));
+        assertEquals(Map.of("table_name", "os_users"), body.get("validate"));
+        // A search's text is the caller's words, not a name.
+        assertEquals("logs", body.get("query"));
+    }
+
+    public void testAFindCutsTheRowsIntoTheLinesHoldingTheLiteral() {
+        List<Map<String, Object>> rows = List.of(
+            Map.of("path", "b.rs", "text", "fn main() {\n    env::var(\"X\")\n}"),
+            Map.of("path", "a.rs", "text", "use std::env;\nlet v = env::var(\"Y\");\nlet w = ENV::VAR;")
+        );
+        Map<String, Object> found = InfinoApiContext.lines(rows, null, "text", "env::var", false, List.of("path"), "path", null, 500);
+        assertEquals(2, found.get("total"));
+        assertEquals(false, found.get("truncated"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> lines = (List<Map<String, Object>>) found.get("lines");
+        // Ordered by the placing columns, then by line.
+        assertEquals(Map.of("path", "a.rs"), lines.get(0).get("columns"));
+        assertEquals(1, lines.get(0).get("line_index"));
+        assertEquals("let v = env::var(\"Y\");", lines.get(0).get("line"));
+        assertEquals(Map.of("path", "b.rs"), lines.get(1).get("columns"));
+        assertEquals(2, found.get("groups_total"));
+        // Regardless of case, the third line counts too.
+        Map<String, Object> folded = InfinoApiContext.lines(rows, null, "text", "env::var", true, List.of("path"), null, null, 1);
+        assertEquals(3, folded.get("total"));
+        assertEquals(true, folded.get("truncated"));
+    }
+
+    public void testAFindOverOverlappingChunksCountsALineOnce() {
+        // Two chunks of one file, overlapping on line 11.
+        List<Map<String, Object>> rows = List.of(
+            Map.of("path", "a.rs", "start_line", 10, "text", "x\nneedle here"),
+            Map.of("path", "a.rs", "start_line", 11, "text", "needle here\ny")
+        );
+        Map<String, Object> found = InfinoApiContext.lines(rows, null, "text", "needle", false, List.of("path", "start_line"), null, "start_line", 500);
+        assertEquals(1, found.get("total"));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> lines = (List<Map<String, Object>>) found.get("lines");
+        assertEquals(11L, lines.get(0).get("file_line"));
+    }
+
+    public void testALongLineIsCutAroundTheLiteral() {
+        String line = "a".repeat(300) + "needle" + "b".repeat(300);
+        String cut = InfinoApiContext.excerpt(line, 300);
+        String mark = InfinoApiContext.TRUNCATION_MARK;
+        assertEquals(InfinoApiContext.FIND_EXCERPT_CHARS + 2 * mark.length(), cut.length());
+        assertTrue(cut.startsWith(mark) && cut.endsWith(mark) && cut.contains("needle"));
+        // Cut at the line's start, only the end is marked.
+        assertTrue(InfinoApiContext.excerpt(line, 0).startsWith("aaa"));
+        assertEquals("short", InfinoApiContext.excerpt("short", 0));
+    }
+
+    public void testValuesOrderAsTheServicesFindOrdersThem() {
+        assertTrue(InfinoApiContext.compareValues(2, "a") < 0);
+        assertTrue(InfinoApiContext.compareValues("a", true) < 0);
+        assertTrue(InfinoApiContext.compareValues(true, null) < 0);
+        assertTrue(InfinoApiContext.compareValues(10, 9.5) > 0);
+        assertTrue(InfinoApiContext.compareValues("a", "b") < 0);
+    }
+
+    public void testAFullTextQueryReadsALiteralAsWords() {
+        assertEquals("env  var", InfinoApiContext.searchable("env::var"));
+        assertEquals("a  b", InfinoApiContext.searchable("\"a\" +b"));
     }
 
     /** A body of alternating keys and values, in order. */

@@ -69,11 +69,7 @@ final class InfinoApiRoute {
             }
         }
         String body = request.hasContent() ? request.content().utf8ToString() : null;
-        Map<String, Object> parsed = InfinoApi.object(body);
-        if (parsed.containsKey(InfinoApi.VIEWS)) {
-            throw new IllegalArgumentException("[infino] [" + InfinoApi.VIEWS + "] is the plugin's to send: a call does not carry it");
-        }
-        List<String> indices = InfinoApi.indices(op, query, parsed);
+        List<String> indices = InfinoApi.indices(op, query, InfinoApi.object(body));
         return new InfinoApiRequest(op, method, query, body, indices.toArray(new String[0]));
     }
 
