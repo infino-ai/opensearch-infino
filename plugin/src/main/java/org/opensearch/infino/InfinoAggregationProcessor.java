@@ -1516,7 +1516,9 @@ public class InfinoAggregationProcessor {
      * milliseconds. A range field's values are read from the ends of its
      * ranges ({@link InfinoRangeField.Samples#columns}), and the layer writes
      * them under the field's name, which the keys then read: that name is no
-     * column of the table. A subquery in the condition (one matching a
+     * column of the table. A script's values are read the same way: the
+     * layer reads the columns the script's list names and writes its values
+     * under a name of their own ({@link Source#ofList}). A subquery in the condition (one matching a
      * field's list, say) reads the table again under its own alias, apart
      * from the layer: the columns it names are read too, and the table's own
      * name may stand in it. This rests on a rule every condition the
@@ -1529,8 +1531,9 @@ public class InfinoAggregationProcessor {
      * more than 16 values) is the one kind that reads
      * the outer row by design, so it reads every column, whatever it names.
      * Null, for the layer to read every column as before, when {@code from}
-     * is not one table with known {@code columns}, when a source is a
-     * script's, when the condition holds an {@code EXISTS}, or when any part
+     * is not one table with known {@code columns}, when a script's list reads
+     * a subquery or names anything that is not a column of the table
+     * ({@link #namedColumns}), when the condition holds an {@code EXISTS}, or when any part
      * quotes a name that is not a column of the table, the table itself or
      * a range field's values (another table a subquery reads by a quoted
      * name, say; one it reads unquoted is not seen).
@@ -1545,9 +1548,16 @@ public class InfinoAggregationProcessor {
         Set<String> written = new HashSet<>();
         // The table's own name, which a subquery in the condition may read it by.
         String table = from.substring(1, from.length() - 1).replace("\"\"", "\"");
+        // The columns a script's values read, which the layer then writes under a name of its own.
+        Set<String> scripted = new LinkedHashSet<>();
         for (Source s : multi) {
             if (s.values().derived()) {
-                return null;
+                Matcher name = QUOTED.matcher(s.expr());
+                if (!name.matches() || !namedColumns(s.values().list(), columns, scripted)) {
+                    return null;
+                }
+                written.add(name.group(1).replace("\"\"", "\""));
+                continue;
             }
             InfinoRangeField.Samples samples = s.values().samples();
             if (samples == null) {
@@ -1565,6 +1575,7 @@ public class InfinoAggregationProcessor {
         }
         Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
+        read.addAll(scripted);
         for (String part : parts) {
             StringBuilder outside = new StringBuilder();
             List<String> names = identifiers(part, outside);

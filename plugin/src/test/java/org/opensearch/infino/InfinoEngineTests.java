@@ -165,6 +165,32 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * An operation a refresh reads into Lucene while it is being applied,
+     * before it counts as processed, is covered by the next refresh, though
+     * that refresh finds no newer reader to open: the reader holds every
+     * operation processed when it began. Before, the operation stayed out
+     * of the reader's cover, hidden from every search over the reader,
+     * until a later write opened a newer one.
+     */
+    public void testARefreshThatFindsTheReaderCurrentRaisesItsCover() throws Exception {
+        try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+            Map<Long, Long> coveredByReader = new HashMap<>();
+            AtomicLong processed = new AtomicLong(-1);
+            try (ReaderManager internal = new ReaderManager(writer); External external = new External(internal, coveredByReader)) {
+                record(internal, external, processed, coveredByReader);
+                writer.addDocument(new Document());
+                // A refresh no search sees (a scheduled one's internal step, a realtime get's) reads the
+                // operation into a reader while it is still being applied.
+                internal.maybeRefreshBlocking();
+                processed.set(0);
+                // The refresh the write asked for finds that reader current, and publishes it.
+                external.maybeRefreshBlocking();
+                assertEquals(Long.valueOf(0), external.published.get(version(external)));
+            }
+        }
+    }
+
     public void testASearchDuringARefreshNeverMeetsAnUncoveredReader() throws Exception {
         try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
             Map<Long, Long> coveredByReader = new HashMap<>();
@@ -230,7 +256,6 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                 }
                 assertEquals(Long.valueOf(0), coveredByReader.get(searched));
                 // The next external refresh publishes the latest of them, with its own cover.
-                processed.set(99);
                 external.maybeRefreshBlocking();
                 assertEquals(Long.valueOf(20), external.published.get(version(external)));
             }
