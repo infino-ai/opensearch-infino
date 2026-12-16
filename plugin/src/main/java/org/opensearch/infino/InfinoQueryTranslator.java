@@ -612,7 +612,7 @@ final class InfinoQueryTranslator {
     private List<String> searched;
     /** Whether {@link #principal} came from a clause that scores, not one in filter context. */
     private boolean principalRanks;
-    /** How many filter clauses enclose the clause being translated: within any, a clause scores nothing. */
+    /** How many filter and must_not clauses enclose the clause being translated: within any, a clause scores nothing. */
     private int filtering;
     /**
      * Whether the full-text query being translated (a multi_match or a query
@@ -1582,6 +1582,9 @@ final class InfinoQueryTranslator {
 
     /** How a query string's JSON names its default type, best_fields: the builder has no getter for it. */
     private static final Pattern BEST_FIELDS = Pattern.compile("\"type\"\\s*:\\s*\"best_fields\"");
+
+    /** As {@link #BEST_FIELDS}, the types under which stock reads a query string's unquoted words as a phrase. */
+    private static final Pattern PHRASE_TYPE = Pattern.compile("\"type\"\\s*:\\s*\"phrase(_prefix)?\"");
 
     /**
      * The most BM25 searches (clauses times columns) a query string ranks
@@ -2595,6 +2598,10 @@ final class InfinoQueryTranslator {
                 // Stock refuses the pair, with this message.
                 throw new IllegalArgumentException("cannot use [fields] parameter in conjunction with [default_field]");
             }
+            if (qs.phraseSlop() > 0 && PHRASE_TYPE.matcher(qs.toString()).find()) {
+                // Under these types stock reads words outside quotes as phrases too, within phrase_slop; the table reads them as words.
+                throw new IllegalArgumentException("[infino] query_string with phrase_slop [" + qs.phraseSlop() + "] and type phrase or phrase_prefix is not served");
+            }
             return queryString(
                 qs.queryString(),
                 qs.defaultField(),
@@ -2610,6 +2617,7 @@ final class InfinoQueryTranslator {
                     qs.quoteAnalyzer(),
                     qs.analyzeWildcard() != null && qs.analyzeWildcard(),
                     qs.fuzziness() == null ? Fuzziness.AUTO : qs.fuzziness(),
+                    qs.phraseSlop(),
                     new FuzzyOptions(qs.fuzzyPrefixLength(), qs.fuzzyMaxExpansions(), qs.fuzzyTranspositions(), qs.fuzzyRewrite())
                 )
             );
@@ -2635,6 +2643,7 @@ final class InfinoQueryTranslator {
                         null,
                         sqs.analyzeWildcard(),
                         Fuzziness.AUTO,
+                        0, // simple_query_string has no phrase_slop
                         new FuzzyOptions(sqs.fuzzyPrefixLength(), sqs.fuzzyMaxExpansions(), sqs.fuzzyTranspositions(), null)
                     )
                 );
@@ -2706,7 +2715,14 @@ final class InfinoQueryTranslator {
             and.add(atLeast(or, required));
         }
         for (QueryBuilder c : b.mustNot()) {
-            String p = predicate(c, false);
+            // Like a filter clause, it scores nothing: a boost within it changes nothing.
+            filtering++;
+            String p;
+            try {
+                p = predicate(c, false);
+            } finally {
+                filtering--;
+            }
             if (p == null) {
                 return null;
             }
@@ -3781,11 +3797,12 @@ final class InfinoQueryTranslator {
      * {@code analyzer} and {@code quote_analyzer} (null when it names none),
      * whether it analyzes a prefix term ({@code analyze_wildcard}), the
      * {@code fuzziness} a {@code ~} with no number asks for (a
-     * query_string's; AUTO unless it sets another), and the options it sets
+     * query_string's; AUTO unless it sets another), the {@code phrase_slop}
+     * of its phrases with no {@code ~N} of their own, and the options it sets
      * on its fuzzy terms ({@link FuzzyOptions}).
      */
-    private record QueryAnalysis(String analyzer, String quoteAnalyzer, boolean analyzeWildcard, Fuzziness fuzziness, FuzzyOptions fuzzy) {
-        static final QueryAnalysis DEFAULTS = new QueryAnalysis(null, null, false, Fuzziness.AUTO, FuzzyOptions.SERVED);
+    private record QueryAnalysis(String analyzer, String quoteAnalyzer, boolean analyzeWildcard, Fuzziness fuzziness, int phraseSlop, FuzzyOptions fuzzy) {
+        static final QueryAnalysis DEFAULTS = new QueryAnalysis(null, null, false, Fuzziness.AUTO, 0, FuzzyOptions.SERVED);
     }
 
     /** {@link QueryAnalysis} of the query string being translated; {@link QueryAnalysis#DEFAULTS} outside one. */
@@ -3857,7 +3874,9 @@ final class InfinoQueryTranslator {
             // Stock's gap keeps a sloppy phrase within one value too, and no
             // pattern over the values says where its words may move to.
             throw new IllegalArgumentException(
-                "[infino] a phrase with slop on ["
+                "[infino] a phrase with "
+                    + (queryAnalysis.phraseSlop() > 0 ? "phrase_slop" : "slop")
+                    + " on ["
                     + field
                     + "] is not served: some documents give the field several values, and the table cannot keep a sloppy phrase's words within one of them"
             );
@@ -4736,8 +4755,8 @@ final class InfinoQueryTranslator {
         return out.toString();
     }
 
-    /** One atom of a query string: its polarity, the field it names (null for the default fields) and its text. */
-    private record Atom(char sigil, String field, String text, boolean quoted) {}
+    /** One atom of a query string: its polarity, the field it names (null for the default fields), its text and, quoted, its slop. */
+    private record Atom(char sigil, String field, String text, boolean quoted, int slop) {}
 
     /**
      * A query string, read as Lucene reads it ({@link InfinoLuceneQuery}) and
@@ -4750,9 +4769,8 @@ final class InfinoQueryTranslator {
      * range); a wildcard or regular expression on a text column matches a
      * term of its text; {@code _exists_:field} is a null check; a range or
      * comparison on a date column takes date math. Boosts change nothing
-     * here and are dropped. Fuzziness and proximity have no counterpart in
-     * the token index and are refused with the clause named, as is a range
-     * without a field. {@code minimumShouldMatch} applies to the optional
+     * here and are dropped. A phrase is read within its slop ({@link #slop(Term)}).
+     * A range without a field is refused with the clause named. {@code minimumShouldMatch} applies to the optional
      * clauses of the top level only, as stock applies it to the query the
      * string parses to when that query is a clause list; where the plugin
      * cannot tell that list's clauses as stock counts them, it is refused
@@ -5420,7 +5438,7 @@ final class InfinoQueryTranslator {
      * column it is the empty value, a clause like any other.
      */
     private boolean tokenless(Node n, List<String> targets) {
-        if (!(n instanceof Term t) || !t.quoted() || t.slop() > 0 || t.fuzzy() != 0 || !t.text().isBlank()) {
+        if (!(n instanceof Term t) || !t.quoted() || t.fuzzy() != 0 || !t.text().isBlank()) {
             return false;
         }
         List<String> fields = t.field() == null ? targets : List.of(t.field());
@@ -5574,7 +5592,7 @@ final class InfinoQueryTranslator {
         String column = null;
         List<String> words = new ArrayList<>();
         for (Node n : clauses) {
-            if (!(n instanceof Term t) || t.quoted() || t.fuzzy() != 0 || t.slop() > 0) {
+            if (!(n instanceof Term t) || t.quoted() || t.fuzzy() != 0) {
                 return null;
             }
             String word = plainTerms(t.text());
@@ -5643,6 +5661,23 @@ final class InfinoQueryTranslator {
         return only;
     }
 
+    /**
+     * The slop the phrase {@code t} of the query string being translated is read
+     * within: its own {@code ~N}, or else the query's {@code phrase_slop}, as
+     * in stock. A negative one is refused with stock's message. A term that
+     * is no phrase has none (0).
+     */
+    private int slop(Term t) {
+        if (!t.quoted()) {
+            return 0;
+        }
+        int slop = t.slop() == Term.QUERY_SLOP ? queryAnalysis.phraseSlop() : t.slop();
+        if (slop < 0) {
+            throw new IllegalArgumentException("Slop must be >= 0, got " + slop);
+        }
+        return slop;
+    }
+
     /** The predicate of one node of a query string's tree, or null when the table cannot take it; {@code op} reads a bare term's words. */
     private String node(Node n, List<String> targets, boolean positive, String query, Operator op) {
         if (n instanceof All) {
@@ -5707,13 +5742,10 @@ final class InfinoQueryTranslator {
                 // A term within edits of the text: on a text column, the engine's fuzzy term.
                 return fuzzyWord(t, edits, targets, op, positive, query);
             }
-            if (t.quoted() && t.slop() > 0) {
-                throw new InfinoLuceneQuery.Malformed("[" + query + "] asks for proximity on [\"" + t.text() + "\"], which the token index does not serve; a phrase matches adjacent terms");
-            }
             if (t.field() == null) {
                 // A run is one value on _index, with a space in it, which names no index.
                 List<String> fields = t.run() ? targets.stream().filter(f -> !InfinoIndexField.NAME.equals(f)).toList() : targets;
-                return textOnFields(fields, t.text(), op, positive, t.quoted(), true);
+                return textOnFields(fields, t.text(), op, positive, t.quoted(), slop(t), true, false);
             }
             if (t.run() && InfinoIndexField.NAME.equals(t.field())) {
                 // _index:(a b) is the one value "a b", and no index's name has a space in it.
@@ -5727,7 +5759,7 @@ final class InfinoQueryTranslator {
                 return textOnFields(List.of(t.field()), t.text(), op, positive, false, true);
             }
             atomMode = op == Operator.AND ? "and" : "or";
-            return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted()));
+            return fieldAtom(new Atom((char) 0, t.field(), t.text(), t.quoted(), slop(t)));
         }
         if (n instanceof Wildcard w) {
             if (w.field() == null) {
@@ -5971,7 +6003,7 @@ final class InfinoQueryTranslator {
         for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
             String sigil = group == b.must() ? "+" : group == b.mustNot() ? "-" : "";
             for (Node n : group) {
-                if (!(n instanceof Term t) || t.field() != null || t.slop() > 0) {
+                if (!(n instanceof Term t) || t.field() != null) {
                     return null;
                 }
                 int edits = t.fuzzy() == 0 || t.quoted() ? 0 : queryStringEdits(t);
@@ -5985,7 +6017,7 @@ final class InfinoQueryTranslator {
                     requiredFuzzy |= group == b.must();
                 } else {
                     // The parser has read the clause's own sigil; its text is the words alone.
-                    words = t.quoted() ? phrase(t.text()) : plainTerms(t.text());
+                    words = t.quoted() ? phrase(t.text(), slop(t)) : plainTerms(t.text());
                     quoted |= t.quoted();
                 }
                 if (words.isBlank() || (!t.quoted() && words.indexOf(' ') >= 0)) {
@@ -7131,7 +7163,7 @@ final class InfinoQueryTranslator {
             return NONE;
         }
         if (c.fts()) {
-            String query = a.quoted() ? phrase(a.text()) : plainTerms(a.text());
+            String query = a.quoted() ? phrase(a.text(), a.slop()) : plainTerms(a.text());
             // A term a pattern field splits into several tokens is read under the
             // query's default operator, as stock reads it.
             String mode = !a.quoted() && pattern(c) ? atomMode : "and";

@@ -1519,3 +1519,1108 @@ teardown:
       catch: bad_request
       search: { index: sp_shard, body: { query: {"fuzzy": {"k": "a"}} } }
   - match: { error.root_cause.0.reason: "/.*query.not.served.by.the.table[\\s\\S]*/" }
+
+---
+"A phrase of a query_string takes phrase_slop, or its own number":
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t"}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t"}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t"}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"~4", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.2029 }
+  - lt: { hits.hits.3._score: 0.2069 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"~4", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.2029 }
+  - lt: { hits.hits.3._score: 0.2069 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"~4", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.2029 }
+  - lt: { hits.hits.3._score: 0.2069 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"~0", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"~0", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"~0", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"~2", "default_field": "t"}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"~2", "default_field": "t"}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"~2", "default_field": "t"}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "+\"failed order\" never", "default_field": "t", "phrase_slop": 4}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "6" }
+  - gt: { hits.hits.1._score: 0.9691 }
+  - lt: { hits.hits.1._score: 0.9731 }
+  - match: { hits.hits.2._id: "5" }
+  - gt: { hits.hits.2._score: 0.5899 }
+  - lt: { hits.hits.2._score: 0.5939 }
+  - match: { hits.hits.3._id: "4" }
+  - gt: { hits.hits.3._score: 0.4129 }
+  - lt: { hits.hits.3._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "+\"failed order\" never", "default_field": "t", "phrase_slop": 4}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "6" }
+  - gt: { hits.hits.1._score: 0.9691 }
+  - lt: { hits.hits.1._score: 0.9731 }
+  - match: { hits.hits.2._id: "5" }
+  - gt: { hits.hits.2._score: 0.5899 }
+  - lt: { hits.hits.2._score: 0.5939 }
+  - match: { hits.hits.3._id: "4" }
+  - gt: { hits.hits.3._score: 0.4129 }
+  - lt: { hits.hits.3._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "+\"failed order\" never", "default_field": "t", "phrase_slop": 4}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "6" }
+  - gt: { hits.hits.1._score: 0.9691 }
+  - lt: { hits.hits.1._score: 0.9731 }
+  - match: { hits.hits.2._id: "5" }
+  - gt: { hits.hits.2._score: 0.5899 }
+  - lt: { hits.hits.2._score: 0.5939 }
+  - match: { hits.hits.3._id: "4" }
+  - gt: { hits.hits.3._score: 0.4129 }
+  - lt: { hits.hits.3._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "order -\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "6" }
+  - gt: { hits.hits.0._score: 0.3594 }
+  - lt: { hits.hits.0._score: 0.3634 }
+  - do:
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "order -\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "6" }
+  - gt: { hits.hits.0._score: 0.3594 }
+  - lt: { hits.hits.0._score: 0.3634 }
+  - do:
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "order -\"failed order\"", "default_field": "t", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "6" }
+  - gt: { hits.hits.0._score: 0.3594 }
+  - lt: { hits.hits.0._score: 0.3634 }
+  - do:
+      search: { index: sp_luc, body: { query: {"bool": {"must_not": [{"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}}]}} } }
+  - match: { hits.total.value: 9 }
+  - do:
+      search: { index: sp_prx, body: { query: {"bool": {"must_not": [{"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}}]}} } }
+  - match: { hits.total.value: 9 }
+  - do:
+      search: { index: sp_shard, body: { query: {"bool": {"must_not": [{"query_string": {"query": "\"failed order\"", "default_field": "t", "phrase_slop": 2}}]}} } }
+  - match: { hits.total.value: 9 }
+  - do:
+      search: { index: sp_luc, body: { query: {"simple_query_string": {"query": "\"failed order\"~2", "fields": ["t"]}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"simple_query_string": {"query": "\"failed order\"~2", "fields": ["t"]}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"simple_query_string": {"query": "\"failed order\"~2", "fields": ["t"]}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "l", "phrase_slop": 2}} } }
+  - match: { hits.total.value: 0 }
+  - do:
+      catch: bad_request
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "l", "phrase_slop": 2}} } }
+  - match: { error.root_cause.0.reason: "/.*a.phrase.with.phrase_slop.on..l..is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "\"failed order\"", "default_field": "l", "phrase_slop": 2}} } }
+  - match: { error.root_cause.0.reason: "/.*a.phrase.with.phrase_slop.on..l..is.not.served.*/" }
+  - do:
+      search: { index: sp_luc, body: { query: {"query_string": {"query": "failed order", "default_field": "t", "phrase_slop": 2, "type": "phrase"}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      catch: bad_request
+      search: { index: sp_prx, body: { query: {"query_string": {"query": "failed order", "default_field": "t", "phrase_slop": 2, "type": "phrase"}} } }
+  - match: { error.root_cause.0.reason: "/.*phrase_slop..2..and.type.phrase.or.phrase_prefix.is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: sp_shard, body: { query: {"query_string": {"query": "failed order", "default_field": "t", "phrase_slop": 2, "type": "phrase"}} } }
+  - match: { error.root_cause.0.reason: "/.*phrase_slop..2..and.type.phrase.or.phrase_prefix.is.not.served.*/" }
+
+---
+"A fuzzy query in must_not takes a boost, which changes nothing there":
+  - do:
+      search: { index: sp_luc, body: { query: {"bool": {"must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 8 }
+  - do:
+      search: { index: sp_prx, body: { query: {"bool": {"must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 8 }
+  - do:
+      search: { index: sp_shard, body: { query: {"bool": {"must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 8 }
+  - do:
+      search: { index: sp_luc, body: { query: {"bool": {"must": [{"match": {"t": "order"}}], "must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "5" }
+  - gt: { hits.hits.0._score: 0.5517 }
+  - lt: { hits.hits.0._score: 0.5557 }
+  - match: { hits.hits.1._id: "7" }
+  - gt: { hits.hits.1._score: 0.4867 }
+  - lt: { hits.hits.1._score: 0.4907 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4353 }
+  - lt: { hits.hits.2._score: 0.4393 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.3594 }
+  - lt: { hits.hits.3._score: 0.3634 }
+  - do:
+      search: { index: sp_prx, body: { query: {"bool": {"must": [{"match": {"t": "order"}}], "must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "5" }
+  - gt: { hits.hits.0._score: 0.5517 }
+  - lt: { hits.hits.0._score: 0.5557 }
+  - match: { hits.hits.1._id: "7" }
+  - gt: { hits.hits.1._score: 0.4867 }
+  - lt: { hits.hits.1._score: 0.4907 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4353 }
+  - lt: { hits.hits.2._score: 0.4393 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.3594 }
+  - lt: { hits.hits.3._score: 0.3634 }
+  - do:
+      search: { index: sp_shard, body: { query: {"bool": {"must": [{"match": {"t": "order"}}], "must_not": [{"fuzzy": {"t": {"value": "disk", "boost": 2}}}]}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "5" }
+  - gt: { hits.hits.0._score: 0.5517 }
+  - lt: { hits.hits.0._score: 0.5557 }
+  - match: { hits.hits.1._id: "7" }
+  - gt: { hits.hits.1._score: 0.4867 }
+  - lt: { hits.hits.1._score: 0.4907 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4353 }
+  - lt: { hits.hits.2._score: 0.4393 }
+  - match: { hits.hits.3._id: "6" }
+  - gt: { hits.hits.3._score: 0.3594 }
+  - lt: { hits.hits.3._score: 0.3634 }
+
+---
+"A sloppy phrase of three words, and one with a repeated word":
+  - do:
+      bulk:
+        refresh: true
+        index: sp_luc
+        body:
+          - index: { _id: "20" }
+          - {"t": "red green blue"}
+          - index: { _id: "21" }
+          - {"t": "blue green red"}
+          - index: { _id: "22" }
+          - {"t": "red one green two blue"}
+          - index: { _id: "23" }
+          - {"t": "green red blue"}
+          - index: { _id: "24" }
+          - {"t": "red green"}
+          - index: { _id: "30" }
+          - {"t": "tick tock tick"}
+          - index: { _id: "31" }
+          - {"t": "tick tick tock"}
+          - index: { _id: "32" }
+          - {"t": "tick tock"}
+          - index: { _id: "33" }
+          - {"t": "tock tick one tick"}
+          - index: { _id: "34" }
+          - {"t": "tick one two tock three tick four five six seven"}
+          - index: { _id: "35" }
+          - {"t": "tick tock tock tick tock tick"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: sp_prx
+        body:
+          - index: { _id: "20" }
+          - {"t": "red green blue"}
+          - index: { _id: "21" }
+          - {"t": "blue green red"}
+          - index: { _id: "22" }
+          - {"t": "red one green two blue"}
+          - index: { _id: "23" }
+          - {"t": "green red blue"}
+          - index: { _id: "24" }
+          - {"t": "red green"}
+          - index: { _id: "30" }
+          - {"t": "tick tock tick"}
+          - index: { _id: "31" }
+          - {"t": "tick tick tock"}
+          - index: { _id: "32" }
+          - {"t": "tick tock"}
+          - index: { _id: "33" }
+          - {"t": "tock tick one tick"}
+          - index: { _id: "34" }
+          - {"t": "tick one two tock three tick four five six seven"}
+          - index: { _id: "35" }
+          - {"t": "tick tock tock tick tock tick"}
+  - match: { errors: false }
+  - do:
+      bulk:
+        refresh: true
+        index: sp_shard
+        body:
+          - index: { _id: "20" }
+          - {"t": "red green blue"}
+          - index: { _id: "21" }
+          - {"t": "blue green red"}
+          - index: { _id: "22" }
+          - {"t": "red one green two blue"}
+          - index: { _id: "23" }
+          - {"t": "green red blue"}
+          - index: { _id: "24" }
+          - {"t": "red green"}
+          - index: { _id: "30" }
+          - {"t": "tick tock tick"}
+          - index: { _id: "31" }
+          - {"t": "tick tick tock"}
+          - index: { _id: "32" }
+          - {"t": "tick tock"}
+          - index: { _id: "33" }
+          - {"t": "tock tick one tick"}
+          - index: { _id: "34" }
+          - {"t": "tick one two tock three tick four five six seven"}
+          - index: { _id: "35" }
+          - {"t": "tick tock tock tick tock tick"}
+  - match: { errors: false }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 3}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 3}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 3}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 4}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - match: { hits.hits.3._id: "21" }
+  - gt: { hits.hits.3._score: 0.7527 }
+  - lt: { hits.hits.3._score: 0.7567 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 4}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - match: { hits.hits.3._id: "21" }
+  - gt: { hits.hits.3._score: 0.7527 }
+  - lt: { hits.hits.3._score: 0.7567 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "red green blue", "slop": 4}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "20" }
+  - gt: { hits.hits.0._score: 2.2550 }
+  - lt: { hits.hits.0._score: 2.2590 }
+  - match: { hits.hits.1._id: "23" }
+  - gt: { hits.hits.1._score: 1.1291 }
+  - lt: { hits.hits.1._score: 1.1331 }
+  - match: { hits.hits.2._id: "22" }
+  - gt: { hits.hits.2._score: 0.8372 }
+  - lt: { hits.hits.2._score: 0.8412 }
+  - match: { hits.hits.3._id: "21" }
+  - gt: { hits.hits.3._score: 0.7527 }
+  - lt: { hits.hits.3._score: 0.7567 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 2}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 2}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 2}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 3}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 3}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 3}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 6}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - match: { hits.hits.2._id: "23" }
+  - gt: { hits.hits.2._score: 0.7527 }
+  - lt: { hits.hits.2._score: 0.7567 }
+  - match: { hits.hits.3._id: "22" }
+  - gt: { hits.hits.3._score: 0.4609 }
+  - lt: { hits.hits.3._score: 0.4649 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 6}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - match: { hits.hits.2._id: "23" }
+  - gt: { hits.hits.2._score: 0.7527 }
+  - lt: { hits.hits.2._score: 0.7567 }
+  - match: { hits.hits.3._id: "22" }
+  - gt: { hits.hits.3._score: 0.4609 }
+  - lt: { hits.hits.3._score: 0.4649 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "blue red green", "slop": 6}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "21" }
+  - gt: { hits.hits.0._score: 1.1291 }
+  - lt: { hits.hits.0._score: 1.1331 }
+  - match: { hits.hits.1._id: "20" }
+  - gt: { hits.hits.1._score: 0.9033 }
+  - lt: { hits.hits.1._score: 0.9073 }
+  - match: { hits.hits.2._id: "23" }
+  - gt: { hits.hits.2._score: 0.7527 }
+  - lt: { hits.hits.2._score: 0.7567 }
+  - match: { hits.hits.3._id: "22" }
+  - gt: { hits.hits.3._score: 0.4609 }
+  - lt: { hits.hits.3._score: 0.4649 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 0}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 0}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 0}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 1}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 1}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 1}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 3}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 3}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 3}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 5}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 5}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tock tick", "slop": 5}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "30" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.7855 }
+  - lt: { hits.hits.1._score: 1.7895 }
+  - match: { hits.hits.2._id: "31" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.8110 }
+  - lt: { hits.hits.3._score: 0.8150 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.3303 }
+  - lt: { hits.hits.4._score: 0.3343 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 0}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "33" }
+  - gt: { hits.hits.2._score: 0.7323 }
+  - lt: { hits.hits.2._score: 0.7363 }
+  - match: { hits.hits.3._id: "35" }
+  - gt: { hits.hits.3._score: 0.5773 }
+  - lt: { hits.hits.3._score: 0.5813 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "33" }
+  - gt: { hits.hits.2._score: 0.7323 }
+  - lt: { hits.hits.2._score: 0.7363 }
+  - match: { hits.hits.3._id: "35" }
+  - gt: { hits.hits.3._score: 0.5773 }
+  - lt: { hits.hits.3._score: 0.5813 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "33" }
+  - gt: { hits.hits.2._score: 0.7323 }
+  - lt: { hits.hits.2._score: 0.7363 }
+  - match: { hits.hits.3._id: "35" }
+  - gt: { hits.hits.3._score: 0.5773 }
+  - lt: { hits.hits.3._score: 0.5813 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "35" }
+  - gt: { hits.hits.2._score: 0.8355 }
+  - lt: { hits.hits.2._score: 0.8395 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.7323 }
+  - lt: { hits.hits.3._score: 0.7363 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "35" }
+  - gt: { hits.hits.2._score: 0.8355 }
+  - lt: { hits.hits.2._score: 0.8395 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.7323 }
+  - lt: { hits.hits.3._score: 0.7363 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick", "slop": 2}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.2676 }
+  - lt: { hits.hits.0._score: 1.2716 }
+  - match: { hits.hits.1._id: "30" }
+  - gt: { hits.hits.1._score: 0.8457 }
+  - lt: { hits.hits.1._score: 0.8497 }
+  - match: { hits.hits.2._id: "35" }
+  - gt: { hits.hits.2._score: 0.8355 }
+  - lt: { hits.hits.2._score: 0.8395 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.7323 }
+  - lt: { hits.hits.3._score: 0.7363 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 1}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 2}}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 4}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.5316 }
+  - lt: { hits.hits.3._score: 0.5356 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.2686 }
+  - lt: { hits.hits.4._score: 0.2726 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 4}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.5316 }
+  - lt: { hits.hits.3._score: 0.5356 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.2686 }
+  - lt: { hits.hits.4._score: 0.2726 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match_phrase": {"t": {"query": "tick tick tock", "slop": 4}}} } }
+  - match: { hits.total.value: 5 }
+  - match: { hits.hits.0._id: "31" }
+  - gt: { hits.hits.0._score: 1.9024 }
+  - lt: { hits.hits.0._score: 1.9064 }
+  - match: { hits.hits.1._id: "35" }
+  - gt: { hits.hits.1._score: 1.4118 }
+  - lt: { hits.hits.1._score: 1.4158 }
+  - match: { hits.hits.2._id: "30" }
+  - gt: { hits.hits.2._score: 0.9524 }
+  - lt: { hits.hits.2._score: 0.9564 }
+  - match: { hits.hits.3._id: "33" }
+  - gt: { hits.hits.3._score: 0.5316 }
+  - lt: { hits.hits.3._score: 0.5356 }
+  - match: { hits.hits.4._id: "34" }
+  - gt: { hits.hits.4._score: 0.2686 }
+  - lt: { hits.hits.4._score: 0.2726 }

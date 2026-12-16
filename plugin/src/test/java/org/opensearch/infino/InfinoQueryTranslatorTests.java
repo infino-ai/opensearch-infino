@@ -2972,10 +2972,9 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("\"host.name\" LIKE 'n%'", translate(QueryBuilders.queryStringQuery("host.name:n*")).where());
         assertEquals(translate(QueryBuilders.regexpQuery("message", "d.sk")).where(), translate(QueryBuilders.queryStringQuery("message:/d.sk/")).where());
         assertEquals("regexp_like(\"level\", '^(?:err.*)$')", translate(QueryBuilders.queryStringQuery("level:/err.*/")).where());
-        // Boosts change nothing; fuzziness on a keyword field and proximity are refused with the clause named; so is a bad string.
+        // Boosts change nothing; fuzziness on a keyword field is refused with the clause named; so is a bad string.
         assertEquals("token_match('os_logs_0', 'message', '+disk +cache', 'or')", translate(QueryBuilders.queryStringQuery("disk^2 AND cache").defaultField("message")).from());
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("level:eror~1"))).getMessage().contains("fuzziness"));
-        assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("\"disk full\"~2"))).getMessage().contains("proximity"));
         assertTrue(expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.queryStringQuery("(disk"))).getMessage().contains("parenthesis"));
     }
 
@@ -5406,7 +5405,15 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "disk full")));
         e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f)));
         assertEquals("[infino] fuzzy on [message] sets boost [2.0], which is not served: the table's score does not weigh it", e.getMessage());
+        // In filter and must_not it scores nothing, so the boost changes nothing; in should it would, and is refused.
         assertNotNull(translate(QueryBuilders.boolQuery().filter(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f))));
+        assertEquals(
+            translate(QueryBuilders.boolQuery().mustNot(QueryBuilders.fuzzyQuery("message", "dsk"))).where(),
+            translate(QueryBuilders.boolQuery().mustNot(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f))).where()
+        );
+        BoolQueryBuilder boosted = QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f));
+        assertNotNull(translate(QueryBuilders.boolQuery().mustNot(boosted)));
+        expectThrows(IllegalArgumentException.class, () -> translate(boosted));
         // With boost 0 it keeps its rows and scores 0 on each, as a match does, alone or in a should.
         Translation zero = translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk").boost(0f)));
         assertEquals(translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk"))).where(), zero.where());
@@ -5452,6 +5459,49 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         );
         // One word is no phrase across values, slop or not.
         assertNotNull(InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "failed").slop(2), cols, TABLE, NOW));
+    }
+
+    /**
+     * A query string's phrase is read within its own {@code ~N}, or else
+     * the query's {@code phrase_slop} ({@code ~} with no number too), on its
+     * default fields, on a field it names and beside other clauses. A
+     * simple_query_string has no {@code phrase_slop}: its {@code ~N} alone.
+     */
+    public void testQueryStringPhraseSlop() {
+        assertEquals(messageSearch("\"failed order\"~2", "or"), slopped("\"failed order\"", 2).from());
+        assertEquals(messageSearch("\"failed order\"~2", "or"), slopped("\"failed order\"~", 2).from());
+        assertEquals(messageSearch("\"failed order\"~3", "or"), slopped("\"failed order\"~3", 2).from());
+        assertEquals(messageSearch("\"failed order\"", "or"), slopped("\"failed order\"~0", 2).from());
+        assertEquals(messageSearch("\"failed order\"", "or"), slopped("\"failed order\"", 0).from());
+        assertEquals(messageSearch("+\"failed order\"~2 -disk", "or"), slopped("\"failed order\" AND NOT disk", 2).from());
+        String named = slopped("message:\"failed order\" OR level:\"error\"", 2).where();
+        assertTrue(named, named.contains(messageSubquery("\"failed order\"~2", "and")) && named.contains("\"level\" = 'error'"));
+        assertEquals(
+            messageSearch("\"failed order\"~2", "or"),
+            translate(QueryBuilders.simpleQueryStringQuery("\"failed order\"~2").field("message")).from()
+        );
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoQueryTranslator.translate(QueryBuilders.queryStringQuery("\"failed order\"").defaultField("message").phraseSlop(2), cols, TABLE, NOW)
+        );
+        assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] a phrase with phrase_slop on [message] is not served"));
+        e = expectThrows(IllegalArgumentException.class, () -> slopped("\"failed order\"", -1));
+        assertEquals("Slop must be >= 0, got -1", e.getMessage());
+        // Under these types stock reads unquoted words as a phrase within phrase_slop.
+        for (MultiMatchQueryBuilder.Type type : List.of(MultiMatchQueryBuilder.Type.PHRASE, MultiMatchQueryBuilder.Type.PHRASE_PREFIX)) {
+            e = expectThrows(
+                IllegalArgumentException.class,
+                () -> translate(QueryBuilders.queryStringQuery("failed order").defaultField("message").type(type).phraseSlop(2))
+            );
+            assertEquals("[infino] query_string with phrase_slop [2] and type phrase or phrase_prefix is not served", e.getMessage());
+        }
+    }
+
+    /** Query string {@code query} on the message field, with {@code phrase_slop} {@code slop}. */
+    private static Translation slopped(String query, int slop) {
+        return translate(QueryBuilders.queryStringQuery(query).defaultField("message").phraseSlop(slop));
     }
 
     /**
