@@ -96,6 +96,10 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final String FIRST_WRITE_TIMEOUT = "10ms";
     /** The status of an item written as a new document. */
     private static final int CREATED = 201;
+    /** The status of an item refused under load. */
+    private static final int TOO_MANY_REQUESTS = 429;
+    /** More writes than a shard-mode table lets wait for a commit before it refuses one: four batches of the 1,000 this cluster sets (infino.engine.batch.docs in build.gradle), and some past them. */
+    private static final int PAST_BACKLOG_DOCS = 4_100;
     /** The statuses of a bulk refused whole while its index is not ready (503), or under load (429): any other fails the test. */
     private static final Set<Integer> BULK_REFUSED_WHOLE = Set.of(503, 429);
     /** Tries of a write and a search of it at once, for each way of refreshing, in the refresh tests. */
@@ -993,6 +997,89 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
             Map.of("true", 0, "wait_for", 0, "_refresh", 0),
             missed
         );
+    }
+
+    /**
+     * One bulk with more writes than a shard-mode table lets wait for a
+     * commit (four batches; the copies hold none of the bulk's
+     * writes until its sync, so none commits before then): the items past
+     * the bound are refused with 429 each and the ones before them are
+     * acknowledged. Only those are stored, on both copies alike, and the
+     * refused ones sent again are each stored once. Before, the refusal failed
+     * the whole bulk request: every item was answered 429, though the ones
+     * before the bound were applied on the primary alone, and the replica's
+     * missing operations held the shard's global checkpoint back, so the
+     * table took no write again and the shard refused every later one.
+     */
+    @SuppressWarnings("unchecked")
+    public void testABulkItemRefusedForTheBacklogIsNotStored() throws IOException {
+        String index = "multi_backlog";
+        Request create = new Request("PUT", "/" + index);
+        create.setJsonEntity(
+            "{\"settings\":{\"index.infino.enabled\":true,\"index.infino.mode\":\"shard\",\"number_of_shards\":1,"
+                + "\"number_of_replicas\":1,\"refresh_interval\":\"-1\"}}"
+        );
+        client().performRequest(create);
+        Request health = new Request("GET", "/_cluster/health/" + index);
+        health.addParameter("wait_for_status", "green");
+        client().performRequest(health);
+
+        List<Integer> all = new ArrayList<>();
+        for (int i = 0; i < PAST_BACKLOG_DOCS; i++) {
+            all.add(i);
+        }
+        List<Integer> refused = new ArrayList<>();
+        long acked = 0;
+        List<Object> items = bulkCreate(index, all);
+        for (int i = 0; i < items.size(); i++) {
+            int status = ((Number) ((Map<String, Object>) ((Map<String, Object>) items.get(i)).get("index")).get("status")).intValue();
+            if (status == CREATED) {
+                acked++;
+            } else if (status == TOO_MANY_REQUESTS) {
+                refused.add(all.get(i));
+            } else {
+                fail("item " + i + " answered " + items.get(i));
+            }
+        }
+        assertFalse("the bulk reached the bound", refused.isEmpty());
+        assertTrue("the items before the bound are acknowledged", acked > 0);
+        client().performRequest(new Request("POST", "/" + index + "/_refresh"));
+        assertEquals("only the acknowledged writes are stored", acked, total(0, index));
+        assertCopiesHold(index, acked);
+
+        for (Object item : bulkCreate(index, refused)) {
+            Map<String, Object> written = (Map<String, Object>) ((Map<String, Object>) item).get("index");
+            assertEquals("a refused item sent again is taken: " + written, CREATED, ((Number) written.get("status")).intValue());
+        }
+        client().performRequest(new Request("POST", "/" + index + "/_refresh"));
+        assertEquals("each document is stored once", PAST_BACKLOG_DOCS, total(0, index));
+        assertCopiesHold(index, PAST_BACKLOG_DOCS);
+    }
+
+    /** The items of a bulk that creates a document {@code {"n": n}} with an id of its own for each of {@code ns}. */
+    @SuppressWarnings("unchecked")
+    private List<Object> bulkCreate(String index, List<Integer> ns) throws IOException {
+        StringBuilder body = new StringBuilder();
+        for (int n : ns) {
+            body.append("{\"index\":{}}\n{\"n\":").append(n).append("}\n");
+        }
+        Request bulk = new Request("POST", "/" + index + "/_bulk");
+        bulk.setJsonEntity(body.toString());
+        Map<String, Object> answer = entityAsMap(client().performRequest(bulk));
+        return (List<Object>) answer.get("items");
+    }
+
+    /** Each copy of {@code index}'s one shard, primary and replica, holds {@code docs} documents in its skeleton. */
+    @SuppressWarnings("unchecked")
+    private void assertCopiesHold(String index, long docs) throws IOException {
+        Request shards = new Request("GET", "/_cat/shards/" + index);
+        shards.addParameter("format", "json");
+        shards.addParameter("h", "prirep,docs");
+        List<Object> rows = entityAsList(client().performRequest(shards));
+        assertEquals("a primary and a replica: " + rows, NODES, rows.size());
+        for (Object row : rows) {
+            assertEquals("each copy holds the acknowledged writes alone: " + rows, Long.toString(docs), String.valueOf(((Map<String, Object>) row).get("docs")));
+        }
     }
 
     /** The node, by its number here, that holds {@code index}'s primary. */
