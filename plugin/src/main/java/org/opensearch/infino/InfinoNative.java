@@ -1269,33 +1269,64 @@ public final class InfinoNative {
      * {@code attached} index ({@link InfinoPlugin#INFINO_ATTACHED}) declare
      * the table it reads without creating or changing it: a missing table,
      * or a mapped field the table has no column for, is refused.
+     *
+     * <p>A table is not made from a mapping whose analyzers it cannot serve
+     * ({@link InfinoTables#REFUSED_ANALYSIS}): an
+     * {@link IllegalArgumentException} with the reason. A text field an
+     * existing table indexes with {@code standard}, though the mapping lists
+     * it for another engine analyzer, came from a release that did not read
+     * its analyzer: the bridge names it as {@code kept}, and it is queried as
+     * that release queried it, not as one of {@link #patternFields}.
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
         forgetColumns(name);
         InfinoRequestCache.changed(name);
+        Map<String, Object> declared;
         try {
-            takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson));
+            declared = object(
+                takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson))
+            );
         } finally {
             InfinoRequestCache.changed(name);
             wrote(name);
         }
-        keepMapping(name, mappingJson, defaultBm25);
+        if (declared.get("refused") instanceof String why) {
+            throw new IllegalArgumentException(why);
+        }
+        List<?> kept = declared.get("kept") instanceof List<?> fields ? fields : List.of();
+        if (!kept.isEmpty()) {
+            log.warn(
+                "[infino] table {} was made by a release that indexed the fields {} with the standard analyzer, and keeps serving them so; reindex into a new index for the words their own analyzer makes",
+                name,
+                kept
+            );
+        }
+        keepMapping(name, mappingJson, defaultBm25, kept);
+    }
+
+    /** {@link #keepMapping(String, String, boolean, List)}, with every field indexed as the mapping lists it. */
+    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+        keepMapping(name, mappingJson, defaultBm25, List.of());
     }
 
     /**
      * Keep what {@code mappingJson} declares beyond the columns of table
      * {@code name} ({@link Mapping}), read under the index's default
-     * similarity being the default BM25 when {@code defaultBm25}.
+     * similarity being the default BM25 when {@code defaultBm25}, and which
+     * fields another analyzer than {@code standard} indexes: those it lists
+     * but {@code kept}, which the table indexes with {@code standard}.
      */
-    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+    private static void keepMapping(String name, String mappingJson, boolean defaultBm25, List<?> kept) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
         Map<String, Object> declared = object(mappingJson);
         Map<String, InfinoPatternAnalyzer.Split> pattern = new HashMap<>();
         for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
             if (declared.get(split.key) instanceof List<?> listed) {
                 for (Object f : listed) {
-                    pattern.put(String.valueOf(f), split);
+                    if (!kept.contains(f)) {
+                        pattern.put(String.valueOf(f), split);
+                    }
                 }
             }
         }

@@ -8,9 +8,11 @@ import org.opensearch.common.settings.Settings;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 
 /**
  * Text fields analyzed by OpenSearch's default {@code pattern} analyzer,
@@ -34,7 +36,7 @@ import java.util.Set;
  * <p>Any other pattern analyzer or tokenizer (another pattern, flags,
  * {@code lowercase: false}, stopwords, a group, other filters), and a field
  * whose index and search analyzers are not both that analyzer, are refused
- * when the index is created or its mapping updated ({@link #refusal}),
+ * when the index is created or its mapping updated ({@link #refusals}),
  * rather than served as {@code standard} with other hits than stock's.
  *
  * <p>A {@code custom} analyzer whose tokenizer is a {@code char_group} one
@@ -48,13 +50,21 @@ import java.util.Set;
  * {@code send} and {@code email}. Outside ASCII the two differ: the engine
  * keeps non-ASCII punctuation, symbols and spaces inside a word, and
  * lowercases only {@code A}-{@code Z}. ASCII control characters other than
- * white space are split on by the engine and kept by the tokenizer; no word
- * a query names holds one.
+ * white space (the ESC of a terminal's color codes) are split on by the
+ * engine and kept inside a word by the tokenizer, so {@code refused}
+ * followed by one is found by {@code refused} here and not on stock. A
+ * tokenizer that names a character outside ASCII is refused.
  *
  * <p>Any other {@code custom} analyzer is refused the same way, since the
  * table would index it with {@code standard} and give other hits than
  * stock's; one with the {@code standard} tokenizer and only the
  * {@code lowercase} filter, which is the {@code standard} analyzer, is not.
+ *
+ * <p>Only a new index, or a change that brings such a field or dynamic
+ * template to one, is refused. An index made before a release that refuses
+ * or splits its analyzer keeps its table, whose fields are indexed with
+ * {@code standard}, and is served from it as it was: the table says which
+ * analyzer each of its fields has ({@link InfinoNative#ensureTable}).
  */
 final class InfinoPatternAnalyzer {
 
@@ -101,7 +111,7 @@ final class InfinoPatternAnalyzer {
 
         /** Whether code point {@code ch} belongs to a token rather than parting two. */
         boolean word(int ch) {
-            if (ch >= 0x80) {
+            if (ch >= ASCII_END) {
                 return this == NON_ALPHA;
             }
             return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || (this == PATTERN && ch == '_');
@@ -177,8 +187,20 @@ final class InfinoPatternAnalyzer {
     private static final String CHAR_GROUP = "char_group";
     private static final String MAX_TOKEN_LENGTH = "max_token_length";
     private static final String TOKENIZE_ON_CHARS = "tokenize_on_chars";
+    /** The first character past ASCII. */
+    private static final int ASCII_END = 0x80;
+    /** The most characters in an escape by code in {@code tokenize_on_chars}: the backslash, the {@code u} and four hex digits. */
+    private static final int MAX_UNICODE_ESCAPE = 6;
+    private static final int HEX = 16;
     /** The classes of characters a {@code char_group} tokenizer's {@code tokenize_on_chars} may name. */
     private static final Set<String> CHAR_CLASSES = Set.of("letter", "digit", "whitespace", "punctuation", "symbol");
+    private static final String PROPERTIES = "properties";
+    /** A mapping's key for whether documents add fields to it, and that of the field they add among its {@link #refusals}. */
+    private static final String DYNAMIC = "dynamic";
+    /** What starts a field's key among a mapping's {@link #refusals}. */
+    private static final String FIELD_KEY = "field:";
+    /** What starts a dynamic template's key among a mapping's {@link #refusals}. */
+    private static final String TEMPLATE_KEY = "template:";
     private static final String TEXT = "text";
     private static final String MATCH_ONLY_TEXT = "match_only_text";
     /** What a refusal says is served. */
@@ -206,105 +228,170 @@ final class InfinoPatternAnalyzer {
     static List<String> fields(Map<String, Object> properties, Settings settings, Split split) {
         List<String> out = new ArrayList<>();
         if (properties != null) {
-            walk(properties, "", settings, out, null, split);
+            walk(properties, "", (path, field) -> {
+                if (text(field.get("type")) && served(field, settings, split)) {
+                    out.add(path);
+                }
+            });
         }
         return out;
     }
 
     /**
-     * Why a mapping cannot be served under {@code settings}, the index's
-     * settings: the first text field or dynamic template that names a
-     * pattern analyzer other than the default one, or that is indexed and
-     * searched with different analyzers where one of them is a pattern
-     * analyzer. Null when nothing is refused. A multi-field is never
-     * refused here: the table keeps no column of a text multi-field, so a
-     * query on one is refused instead, whatever its analyzer.
+     * Why an index cannot be made with {@code mapping} under {@code settings},
+     * the index's settings: the first of its {@link #refusals}. Null when
+     * nothing is refused.
+     */
+    static String refusal(Map<String, Object> mapping, Settings settings) {
+        return first(refusals(mapping, settings, false, true));
+    }
+
+    /**
+     * {@link #refusal} on the hosted service, which does not serve the
+     * engine's {@code pattern} or {@code split_by_non_alpha} analyzer yet:
+     * a field it would index with one is refused too.
+     */
+    static String hostedRefusal(Map<String, Object> mapping, Settings settings) {
+        return first(refusals(mapping, settings, true, true));
+    }
+
+    /** The reason of the first of {@code refusals}; null when there is none. */
+    private static String first(Map<String, Refusal> refusals) {
+        return refusals.isEmpty() ? null : refusals.values().iterator().next().why();
+    }
+
+    /**
+     * Why a field or dynamic template is refused: the whole reason, and
+     * whether it is for a {@code custom} analyzer, which an earlier release
+     * indexed with {@code standard}, or for a pattern analyzer, which it
+     * refused too.
+     */
+    record Refusal(String why, boolean custom) {}
+
+    /**
+     * Why the change from {@code before} to {@code after}, each the
+     * {@link #refusals} of an index's mapping, is refused: the first one
+     * only {@code after} holds. A field or dynamic template refused before
+     * the change too came before this check, and its index is served as it
+     * was, so a change that leaves it there is no reason to refuse it. Null
+     * when the change brings none.
+     */
+    static String added(Map<String, Refusal> before, Map<String, Refusal> after) {
+        for (Map.Entry<String, Refusal> e : after.entrySet()) {
+            if (!before.containsKey(e.getKey())) {
+                return e.getValue().why();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Why a field a document brings, {@code update}'s, is refused: for a
+     * pattern analyzer alone. A {@code custom} one it takes from a dynamic
+     * template or the index's default analyzer, which a new index is refused
+     * for, so this index came before that check and is served as it was.
+     */
+    static String broughtRefusal(Map<String, Refusal> update) {
+        for (Refusal refusal : update.values()) {
+            if (!refusal.custom()) {
+                return refusal.why();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Each text field and dynamic template of {@code mapping} the table
+     * cannot serve under {@code settings}, the index's settings, by its path
+     * or template name, in the mapping's order, with why: one that names an
+     * analyzer this class refuses, or that is indexed and searched with
+     * different analyzers where one of them is a pattern or
+     * {@code char_group} analyzer, or, when {@code hosted}, one the hosted
+     * service does not serve. Last comes the text field dynamic mapping
+     * adds where no template says otherwise, which takes the index's
+     * default analyzer, for a mapping that adds such fields: judged with
+     * the mapping, because the fields themselves are not as documents bring
+     * them ({@link #broughtRefusal}).
+     * {@code whole} is whether {@code mapping} is all of the index's, where
+     * no {@code dynamic} means fields are added, and not a part of it. A
+     * multi-field is never refused here: the table keeps no column of a
+     * text multi-field, so a query on one is refused instead, whatever its
+     * analyzer.
      */
     @SuppressWarnings("unchecked")
-    static String refusal(Map<String, Object> mapping, Settings settings) {
+    static Map<String, Refusal> refusals(Map<String, Object> mapping, Settings settings, boolean hosted, boolean whole) {
+        Map<String, Refusal> out = new LinkedHashMap<>();
         if (mapping == null) {
-            return null;
+            return out;
         }
         if (mapping.size() == 1 && mapping.get("_doc") instanceof Map<?, ?> typed) {
             mapping = (Map<String, Object>) typed;
         }
-        List<String> refused = new ArrayList<>();
-        if (mapping.get("properties") instanceof Map<?, ?> properties) {
-            walk((Map<String, Object>) properties, "", settings, new ArrayList<>(), refused, null);
+        if (mapping.get(PROPERTIES) instanceof Map<?, ?> properties) {
+            walk((Map<String, Object>) properties, "", (path, field) -> {
+                Refusal refusal = fieldRefusal("field [" + path + "]", field, settings, false, hosted);
+                if (refusal != null) {
+                    out.put(FIELD_KEY + path, refusal);
+                }
+            });
         }
-        if (refused.isEmpty() && mapping.get("dynamic_templates") instanceof List<?> templates) {
+        if (mapping.get("dynamic_templates") instanceof List<?> templates) {
             for (Object t : templates) {
                 if (!(t instanceof Map<?, ?> named)) {
                     continue;
                 }
                 for (Map.Entry<?, ?> e : named.entrySet()) {
                     if (e.getValue() instanceof Map<?, ?> template && template.get("mapping") instanceof Map<?, ?> m) {
-                        String why = fieldRefusal((Map<String, Object>) m, settings, true);
-                        if (why != null) {
-                            return "[infino] dynamic template [" + e.getKey() + "] " + why;
+                        Refusal refusal = fieldRefusal("dynamic template [" + e.getKey() + "]", (Map<String, Object>) m, settings, true, hosted);
+                        if (refusal != null) {
+                            out.put(TEMPLATE_KEY + e.getKey(), refusal);
                         }
                     }
                 }
             }
         }
-        return refused.isEmpty() ? null : refused.get(0);
+        if (addsFields(mapping, whole)) {
+            Refusal refusal = fieldRefusal("a text field added by dynamic mapping", Map.of("type", TEXT), settings, false, hosted);
+            if (refusal != null) {
+                out.put(DYNAMIC, refusal);
+            }
+        }
+        return out;
     }
 
     /**
-     * Why a mapping cannot be served on the hosted service, which does not
-     * serve the engine's {@code pattern} or {@code split_by_non_alpha}
-     * analyzer yet: the first field it would index with one. Null when there
-     * is none.
+     * Whether dynamic mapping adds fields to {@code object}, a mapping or an
+     * object field of one, or to an object inside it: its {@code dynamic}
+     * is true, or it names none and {@code byDefault} says so.
      */
     @SuppressWarnings("unchecked")
-    static String hostedRefusal(Map<String, Object> mapping, Settings settings) {
-        if (mapping == null) {
-            return null;
+    private static boolean addsFields(Map<String, Object> object, boolean byDefault) {
+        Object dynamic = object.get(DYNAMIC);
+        if (dynamic == null ? byDefault : "true".equals(String.valueOf(dynamic))) {
+            return true;
         }
-        if (mapping.size() == 1 && mapping.get("_doc") instanceof Map<?, ?> typed) {
-            mapping = (Map<String, Object>) typed;
+        if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
+            for (Object field : properties.values()) {
+                if (field instanceof Map<?, ?> inner && addsFields((Map<String, Object>) inner, false)) {
+                    return true;
+                }
+            }
         }
-        Object properties = mapping.get("properties");
-        Map<String, Object> props = properties instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
-        List<String> served = fields(props, settings, Split.PATTERN);
-        if (!served.isEmpty()) {
-            return "[infino] field [" + served.get(0) + "] uses the pattern analyzer, which tables on the hosted service do not serve yet";
-        }
-        served = fields(props, settings, Split.NON_ALPHA);
-        return served.isEmpty()
-            ? null
-            : "[infino] field [" + served.get(0) + "] uses a char_group analyzer, which tables on the hosted service do not serve yet";
+        return false;
     }
 
+    /** Gives {@code each} every field of {@code properties}, a mapping's, at any depth, by its dotted path, in the mapping's order. */
     @SuppressWarnings("unchecked")
-    private static void walk(
-        Map<String, Object> properties,
-        String prefix,
-        Settings settings,
-        List<String> out,
-        List<String> refused,
-        Split split
-    ) {
+    private static void walk(Map<String, Object> properties, String prefix, BiConsumer<String, Map<String, Object>> each) {
         for (Map.Entry<String, Object> e : properties.entrySet()) {
             if (!(e.getValue() instanceof Map<?, ?> raw)) {
                 continue;
             }
             Map<String, Object> field = (Map<String, Object>) raw;
             String path = prefix.isEmpty() ? e.getKey() : prefix + "." + e.getKey();
-            if (refused != null) {
-                String why = fieldRefusal(field, settings, false);
-                if (why != null) {
-                    refused.add("[infino] field [" + path + "] " + why);
-                    return;
-                }
-            } else if (text(field.get("type")) && served(field, settings, split)) {
-                out.add(path);
-            }
-            if (field.get("properties") instanceof Map<?, ?> inner) {
-                walk((Map<String, Object>) inner, path, settings, out, refused, split);
-                if (refused != null && !refused.isEmpty()) {
-                    return;
-                }
+            each.accept(path, field);
+            if (field.get(PROPERTIES) instanceof Map<?, ?> inner) {
+                walk((Map<String, Object>) inner, path, each);
             }
         }
     }
@@ -355,10 +442,10 @@ final class InfinoPatternAnalyzer {
 
     /**
      * Why a text field (or a dynamic template's mapping, which may leave its
-     * type to the value) cannot be served; null when it can, or names no
-     * pattern analyzer.
+     * type to the value) cannot be served, by the hosted service when
+     * {@code hosted}, naming it as {@code what}; null when it can.
      */
-    private static String fieldRefusal(Map<String, Object> field, Settings settings, boolean template) {
+    private static Refusal fieldRefusal(String what, Map<String, Object> field, Settings settings, boolean template, boolean hosted) {
         Object type = field.get("type");
         if (!(text(type) || (template && (type == null || "{dynamic_type}".equals(type))))) {
             return null;
@@ -370,7 +457,7 @@ final class InfinoPatternAnalyzer {
         for (int i = 0; i < names.length; i++) {
             Kind k = kind(names[i], settings);
             if (k.refused != null) {
-                return "uses " + roles[i] + " [" + names[i] + "], " + k.refused;
+                return new Refusal("[infino] " + what + " uses " + roles[i] + " [" + names[i] + "], " + k.refused, k.custom);
             }
             if (k.split != null && named == null) {
                 named = k.split;
@@ -378,44 +465,54 @@ final class InfinoPatternAnalyzer {
             same &= k.split == kind(names[0], settings).split;
         }
         if (named != null && !same) {
-            return "is indexed with analyzer ["
+            String why = "[infino] "
+                + what
+                + " is indexed with analyzer ["
                 + names[0]
                 + "] and searched with ["
                 + names[1]
                 + "] (quoted: ["
                 + names[2]
-                + "]): "
-                + (named == Split.PATTERN ? "a pattern analyzer" : "a char_group analyzer")
-                + " is served only when it both indexes and searches the field";
+                + "]): a "
+                + named.label
+                + " analyzer is served only when it both indexes and searches the field";
+            return new Refusal(why, named != Split.PATTERN);
         }
-        return null;
+        if (named == null || !hosted) {
+            return null;
+        }
+        return new Refusal(
+            "[infino] " + what + " uses the " + named.label + " analyzer, which tables on the hosted service do not serve yet",
+            named != Split.PATTERN
+        );
     }
 
     /**
      * What an analyzer is to this class: one served with an engine analyzer
      * other than {@code standard} ({@code split} set), a refused one
-     * ({@code refused} set, the whole reason), or neither.
+     * ({@code refused} set, the whole reason, {@code custom} when it is no
+     * pattern analyzer), or neither.
      */
-    record Kind(Split split, String refused) {
-        static final Kind OTHER = new Kind(null, null);
+    record Kind(Split split, String refused, boolean custom) {
+        static final Kind OTHER = new Kind(null, null, false);
 
-        static Kind refused(String why) {
-            return new Kind(null, why);
+        static Kind served(Split split) {
+            return new Kind(split, null, false);
         }
 
         /** A refused pattern analyzer: {@code why}, and what is served of one. */
         static Kind refusedPattern(String why) {
-            return refused(why + "; " + SERVED);
+            return new Kind(null, why + "; " + SERVED, false);
         }
 
         /** A refused custom analyzer: {@code why}, and what is served of one. */
         static Kind refusedCustom(String why) {
-            return refused(why + "; " + SERVED_CUSTOM);
+            return new Kind(null, why + "; " + SERVED_CUSTOM, true);
         }
     }
 
-    private static final Kind SERVED_PATTERN = new Kind(Split.PATTERN, null);
-    private static final Kind SERVED_NON_ALPHA = new Kind(Split.NON_ALPHA, null);
+    private static final Kind SERVED_PATTERN = Kind.served(Split.PATTERN);
+    private static final Kind SERVED_NON_ALPHA = Kind.served(Split.NON_ALPHA);
 
     private static boolean defined(Settings settings, String analyzer) {
         return !settings.getByPrefix(ANALYZERS + analyzer + ".").isEmpty();
@@ -528,21 +625,20 @@ final class InfinoPatternAnalyzer {
         Set<String> classes = new HashSet<>();
         Set<Integer> chars = new HashSet<>();
         for (String c : on) {
-            if (c.length() == 1) {
-                chars.add((int) c.charAt(0));
-            } else if (c.startsWith("\\")) {
-                int escaped = escapedChar(c);
-                if (escaped < 0) {
-                    return "splits on [" + c + "], which it does not read";
-                }
-                chars.add(escaped);
-            } else if (CHAR_CLASSES.contains(c)) {
+            if (CHAR_CLASSES.contains(c)) {
                 classes.add(c);
-            } else {
+                continue;
+            }
+            int named = c.length() == 1 ? c.charAt(0) : escapedChar(c);
+            if (named < 0) {
                 return "splits on [" + c + "], which it does not read";
             }
+            if (named >= ASCII_END) {
+                return "splits on [" + c + "], a character outside ASCII, where the table splits no word";
+            }
+            chars.add(named);
         }
-        for (int ch = 0; ch < 0x80; ch++) {
+        for (int ch = 0; ch < ASCII_END; ch++) {
             boolean splits = chars.contains(ch)
                 || (classes.contains("whitespace") && Character.isWhitespace(ch))
                 || (classes.contains("letter") && Character.isLetter(ch))
@@ -550,7 +646,7 @@ final class InfinoPatternAnalyzer {
                 || (classes.contains("punctuation") && punctuation(ch))
                 || (classes.contains("symbol") && symbol(ch));
             boolean word = Split.NON_ALPHA.word(ch);
-            // A control character that is no white space is split on by the engine and kept by stock's default classes; no query names one.
+            // A control character that is no white space is split on by the engine and kept in the word by stock's classes: a known difference.
             boolean either = !word && !Character.isWhitespace(ch) && !punctuation(ch) && !symbol(ch);
             if (splits == word && !either) {
                 return "splits on " + on + ", which on ASCII text is not exactly [whitespace, punctuation, symbol]";
@@ -559,29 +655,34 @@ final class InfinoPatternAnalyzer {
         return null;
     }
 
-    /** The character an escape in {@code tokenize_on_chars} names (a backslash and {@code n}, or a backslash, {@code u} and four hex digits), or -1 for one OpenSearch does not read. */
+    /**
+     * The character an escape in {@code tokenize_on_chars} names, read as
+     * OpenSearch reads it: a backslash and {@code n}, {@code t}, {@code r},
+     * {@code b}, {@code f} or another backslash, or a backslash, {@code u}
+     * and up to four hex digits. -1 for anything else, which OpenSearch
+     * refuses.
+     */
     private static int escapedChar(String c) {
-        if (c.length() == 2) {
-            return switch (c.charAt(1)) {
-                case '\\' -> '\\';
-                case '\'' -> '\'';
-                case '"' -> '"';
-                case 'n' -> '\n';
-                case 't' -> '\t';
-                case 'r' -> '\r';
-                case 'b' -> '\b';
-                case 'f' -> '\f';
-                default -> -1;
-            };
+        if (c.length() < 2 || c.charAt(0) != '\\') {
+            return -1;
         }
-        if (c.length() == 6 && c.charAt(1) == 'u') {
+        char kind = c.charAt(1);
+        if (kind == 'u' && c.length() <= MAX_UNICODE_ESCAPE) {
             try {
-                return Integer.parseInt(c.substring(2), 16);
+                return Integer.parseInt(c.substring(2), HEX);
             } catch (NumberFormatException e) {
                 return -1;
             }
         }
-        return -1;
+        return c.length() > 2 ? -1 : switch (kind) {
+            case '\\' -> '\\';
+            case 'n' -> '\n';
+            case 't' -> '\t';
+            case 'r' -> '\r';
+            case 'b' -> '\b';
+            case 'f' -> '\f';
+            default -> -1;
+        };
     }
 
     /** Whether {@code ch} is punctuation as a {@code char_group} tokenizer's {@code punctuation} class reads it. */

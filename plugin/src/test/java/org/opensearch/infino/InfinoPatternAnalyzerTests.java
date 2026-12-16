@@ -107,6 +107,7 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
         for (Settings settings : List.of(
             charGroup("whitespace", "punctuation", "symbol"),
             charGroup("symbol", "whitespace", "punctuation", "-", "\\n"),
+            charGroup("whitespace", "punctuation", "symbol", "\\u5f", "\\u005F"),
             charGroup(eachChar.toArray(String[]::new))
         )) {
             assertNull(InfinoPatternAnalyzer.refusal(BODY, settings));
@@ -115,7 +116,7 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
             assertTrue(InfinoPatternAnalyzer.served("body", settings, InfinoPatternAnalyzer.Split.NON_ALPHA));
         }
         assertEquals(
-            "[infino] field [Body] uses a char_group analyzer, which tables on the hosted service do not serve yet",
+            "[infino] field [Body] uses the char_group analyzer, which tables on the hosted service do not serve yet",
             InfinoPatternAnalyzer.hostedRefusal(BODY, charGroup("whitespace", "punctuation", "symbol"))
         );
     }
@@ -127,6 +128,9 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
             charGroup("whitespace", "punctuation"),
             charGroup("whitespace", "punctuation", "symbol", "letter"),
             charGroup("whitespace", "punctuation", "symbol", "nonsense"),
+            charGroup("whitespace", "punctuation", "symbol", "\\'"),
+            charGroup("whitespace", "punctuation", "symbol", "\\u0005f"),
+            charGroup("whitespace", "punctuation", "symbol", "\\u5g"),
             Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).put("index.analysis.tokenizer.t.max_token_length", 100).build(),
             Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).putList("index.analysis.analyzer.body.filter", "lowercase", "asciifolding").build(),
             Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).putList("index.analysis.analyzer.body.char_filter", "html_strip").build(),
@@ -152,6 +156,45 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
         );
         assertNotNull(why);
         assertTrue(why, why.endsWith("a char_group analyzer is served only when it both indexes and searches the field"));
+    }
+
+    /**
+     * A tokenize_on_chars that names a character outside ASCII, as itself or
+     * by its code, is refused: stock splits there and the engine does not.
+     * Before, only the ASCII characters of the list were checked, and the
+     * field was served with {@code foo}, a no-break space and {@code bar} as
+     * one word.
+     */
+    public void testACharGroupThatNamesACharacterOutsideAsciiIsRefused() {
+        for (String named : List.of("\u00a0", "\\u00a0", "\\ua0", "\u3001")) {
+            String why = InfinoPatternAnalyzer.refusal(BODY, charGroup("whitespace", "punctuation", "symbol", named));
+            assertNotNull(named, why);
+            assertTrue(why, why.contains("splits on [" + named + "], a character outside ASCII"));
+        }
+    }
+
+    /**
+     * An index whose default analyzer the table cannot serve is refused when
+     * documents may add text fields to it, as they would take that analyzer,
+     * and is not when none can. A field that names its own is judged alone.
+     */
+    public void testADefaultAnalyzerIsRefusedWhereDocumentsAddFields() {
+        Settings folding = Settings.builder()
+            .put("index.analysis.analyzer.default.tokenizer", "standard")
+            .putList("index.analysis.analyzer.default.filter", "lowercase", "asciifolding")
+            .build();
+        String tag = "\"properties\":{\"tag\":{\"type\":\"keyword\"},\"msg\":{\"type\":\"text\",\"analyzer\":\"standard\",\"search_analyzer\":\"standard\"}}}";
+        String why = InfinoPatternAnalyzer.refusal(mapping("{" + tag), folding);
+        assertNotNull(why);
+        assertTrue(why, why.startsWith("[infino] a text field added by dynamic mapping uses analyzer [default], a custom analyzer with tokenizer [standard]"));
+        assertNotNull(InfinoPatternAnalyzer.refusal(mapping("{}"), folding));
+        assertNotNull(
+            InfinoPatternAnalyzer.refusal(mapping("{\"dynamic\":false,\"properties\":{\"o\":{\"dynamic\":true,\"properties\":{}}}}"), folding)
+        );
+        for (String dynamic : List.of("false", "\"false\"", "\"strict\"")) {
+            assertNull(dynamic, InfinoPatternAnalyzer.refusal(mapping("{\"dynamic\":" + dynamic + "," + tag), folding));
+        }
+        assertNull(InfinoPatternAnalyzer.refusal(mapping("{}"), Settings.EMPTY));
     }
 
     /** The split_by_non_alpha analyzer's tokens, as the engine makes them. */

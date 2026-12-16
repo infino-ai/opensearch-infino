@@ -170,6 +170,11 @@ const PATTERN_FIELDS: &str = "_pattern_analyzer";
 /// character outside `[A-Za-z0-9]` and lowercases (the plugin's
 /// `InfinoPatternAnalyzer`).
 const SPLIT_FIELDS: &str = "_split_by_non_alpha_analyzer";
+/// The key at a table mapping's root with why no table is made from it: it
+/// names an analyzer no table can index as OpenSearch does. A table that
+/// exists was made by a release that indexed such a field with `standard`,
+/// and is served as it is (the plugin's `InfinoTables.REFUSED_ANALYSIS`).
+const REFUSED_ANALYSIS: &str = "_refused_analysis";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -2522,6 +2527,40 @@ fn listed_analyzer(index: &Option<ColumnIndex>) -> Option<Analyzer> {
     }
 }
 
+/// Takes out of `analyzed` (the columns the mapping lists for another
+/// analyzer than `standard`) those the existing table `held` indexes with
+/// `standard`, and gives their fields' names, in order. Such a table was made
+/// by a release that did not read the analyzer, and is served as it was: the
+/// words its columns hold say what a query on them can find, whatever the
+/// mapping names. A listed field the table has no column for yet joins them,
+/// so one index never reads two of its fields by different rules; and so it
+/// does on the `hosted` service, which indexes every text column with
+/// `standard`.
+fn keep_standard(
+    held: &TableSchema,
+    analyzed: &mut HashMap<String, Analyzer>,
+    hosted: bool,
+) -> Vec<String> {
+    let column = |path: &str| held.fields().iter().find(|c| c.name == path);
+    let standard = |path: &str| column(path).is_some_and(|c| listed_analyzer(&c.index).is_none());
+    if !hosted && !analyzed.keys().any(|path| standard(path)) {
+        return Vec::new();
+    }
+    let mut kept: Vec<String> = analyzed
+        .keys()
+        .filter(|path| standard(path) || column(path).is_none())
+        .cloned()
+        .collect();
+    kept.sort_unstable();
+    for path in &mut kept {
+        analyzed.remove(path.as_str());
+        if let Some(field) = path.strip_prefix(OWN_COLUMN_PREFIX) {
+            *path = field.to_string();
+        }
+    }
+    kept
+}
+
 /// The `properties` object of a mapping, whether the caller passed the
 /// mapping source itself, a `{"_doc": {...}}` wrapper, or `{"properties": ...}`.
 fn properties_of(mapping: &Value) -> Option<&Map<String, Value>> {
@@ -3212,6 +3251,12 @@ impl Columns {
 /// mapping cannot express over this table: the call fails naming it, so the
 /// index answers with the reason instead of serving the column as something
 /// it is not.
+///
+/// A text field the mapping lists for another analyzer than `standard`, over
+/// a table that indexes it with `standard`, is served as the table holds it,
+/// and the answer names it under `kept` ([`keep_standard`]). A mapping no
+/// table is made from ([`REFUSED_ANALYSIS`]) is answered with the reason
+/// under `refused` when the table does not exist.
 fn ensure_table(
     bridge: &Bridge,
     name: &str,
@@ -3244,10 +3289,20 @@ fn declare_table(
     let listed = pattern_fields(mapping);
     let mut analyzed: HashMap<String, Analyzer> = HashMap::new();
     let conn = &bridge.conn;
-    let opened = conn.open_table(name);
+    // The table, when it exists, with the schema that says how it indexes
+    // each column.
+    let opened = match conn.open_table(name) {
+        Ok(table) => Ok((table, conn.schema(name).map_err(|e| e.to_string())?)),
+        Err(e) => Err(e),
+    };
+    if let (Err(InfinoError::NotFound(_)), false, Some(why)) =
+        (&opened, attached, mapping.get(REFUSED_ANALYSIS))
+    {
+        return Ok(json!({ "refused": why }));
+    }
     let holds_score = opened
         .as_ref()
-        .is_ok_and(|table| table.schema().field_with_name(SCORE).is_ok());
+        .is_ok_and(|(table, _)| table.schema().field_with_name(SCORE).is_ok());
     for f in &mut mapped {
         let in_listed = listed.get(&f.path).copied().filter(|_| f.fts);
         if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
@@ -3257,6 +3312,13 @@ fn declare_table(
             analyzed.insert(f.path.clone(), analyzer);
         }
     }
+    // An attach is judged before its index exists, so nothing is kept for it.
+    let kept = match &opened {
+        Ok((_, held)) if !check_only => {
+            keep_standard(held, &mut analyzed, !bridge.pattern_analyzer())
+        }
+        _ => Vec::new(),
+    };
     let pattern: HashSet<String> = analyzed
         .iter()
         .filter(|(_, a)| matches!(a, Analyzer::Pattern))
@@ -3286,9 +3348,8 @@ fn declare_table(
         bridge.forget(name);
     }
     match opened {
-        Ok(table) => {
+        Ok((table, table_schema)) => {
             let schema = table.schema();
-            let table_schema = conn.schema(name).map_err(|e| e.to_string())?;
             // The text index a field added now gets: the one creation gives a
             // text field, the engine's defaults (as the id column's index
             // carries them) with positions. A table made since the id column
@@ -3372,12 +3433,13 @@ fn declare_table(
                 }
                 // The analyzer is part of the index too, both ways: a field
                 // the `pattern` or `split_by_non_alpha` analyzer now reads
-                // that the table indexed under another (as a build before
-                // such fields did), or a column one of them indexed that the
-                // mapping now reads otherwise (an attached index, or a second
-                // index on an explicit table), would match other terms than
-                // the query reads. A table indexed one way is not re-indexed
-                // the other: its rows must be written again, into a new index.
+                // that the table indexed under the other, or under
+                // `standard` in an attach being judged, or a column one of
+                // them indexed that the mapping now reads otherwise (an
+                // attached index, or a second index on an explicit table),
+                // would match other terms than the query reads. A table
+                // indexed one way is not re-indexed the other: its rows must
+                // be written again, into a new index.
                 let held = table_schema
                     .fields()
                     .iter()
@@ -3391,7 +3453,13 @@ fn declare_table(
                         analyzer_name(want)
                     ));
                 }
-                if let Some(held) = held.filter(|_| present && f.fts && wanted.is_none()) {
+                // An index attached to a `split_by_non_alpha` table before
+                // attaches were judged by it is served as it was.
+                let attached_before =
+                    attached && !check_only && held == Some(Analyzer::SplitByNonAlpha);
+                if let Some(held) =
+                    held.filter(|_| present && f.fts && wanted.is_none() && !attached_before)
+                {
                     conflicts.push(format!(
                         "[{}] is mapped with an analyzer other than the {held} analyzer but the table indexes it with the {held} analyzer; reindex into a new index to serve it",
                         f.path,
@@ -3478,7 +3546,7 @@ fn declare_table(
                         }),
                     );
                 }
-                return Ok(json!({ "created": false, "added": 0 }));
+                return Ok(json!({ "created": false, "added": 0, "kept": kept }));
             }
             // A range field's two ends are added unless a row already holds the
             // field in its source. Such rows were written while the table kept
@@ -3557,7 +3625,7 @@ fn declare_table(
                 bridge.forget(name);
                 applied.map_err(|e| e.to_string())?;
             }
-            Ok(json!({ "created": false, "added": added }))
+            Ok(json!({ "created": false, "added": added, "kept": kept }))
         }
         Err(InfinoError::NotFound(_)) if attached => Err(format!(
             "table {name} does not exist; an attached index reads a table that already exists"
@@ -13552,10 +13620,10 @@ mod tests {
     /// A text field the mapping lists under [`PATTERN_FIELDS`] is added with
     /// the `pattern` analyzer, and declaring it again is accepted. A text
     /// field the table already indexes with the standard analyzer, as a
-    /// build before pattern fields left it, is refused when the mapping
-    /// lists it: its terms are not those the pattern analyzer reads.
+    /// build before pattern fields left it, is named as kept when the
+    /// mapping lists it, and keeps its standard terms.
     #[test]
-    fn a_pattern_field_the_table_indexes_otherwise_is_refused() {
+    fn a_pattern_field_the_table_indexes_with_standard_is_kept_so() {
         let h = open_logs();
         let pattern = r#"{"_pattern_analyzer":["host"],"properties":{"host":{"type":"text"}}}"#;
         let out = ensure(h, pattern);
@@ -13571,10 +13639,108 @@ mod tests {
             h,
             r#"{"_pattern_analyzer":["url"],"properties":{"url":{"type":"text"}}}"#,
         );
-        assert!(
-            out.contains("[url] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
-            "{out}"
+        assert!(out.contains("\"kept\":[\"url\"]"), "{out}");
+        index(h, &[("p2", r#"{"url":"www.Example.com"}"#)]);
+        assert!(bm25(h, "url", "www.example.com").contains("\"p2\""));
+        assert!(!bm25(h, "url", "example").contains("\"p2\""));
+        close(h);
+    }
+
+    /// A table made before char_group fields were split by
+    /// `split_by_non_alpha` holds them under `standard`. Declared from the
+    /// mapping that lists them now, it is served as it was: its rows and
+    /// new ones hold the same terms, and a listed field added to it later is
+    /// indexed as the others are. Declaring it again, as a restart does,
+    /// keeps the same fields. Before, the declaration was refused, so each
+    /// write and search of such an index failed.
+    #[test]
+    fn a_table_made_before_split_fields_keeps_its_standard_terms() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"properties":{"body":{"type":"text"},"note":{"type":"text"}}}"#,
         );
+        assert!(out.contains("\"created\":true"), "{out}");
+        index(h, &[("o1", r#"{"body":"send_email now"}"#)]);
+        let listed = r#"{"_split_by_non_alpha_analyzer":["body"],"properties":{"body":{"type":"text"},"note":{"type":"text"}}}"#;
+        let out = ensure(h, listed);
+        assert!(out.contains("\"kept\":[\"body\"]"), "{out}");
+        index(h, &[("o2", r#"{"body":"send_email later"}"#)]);
+        let hits = bm25(h, "body", "send_email");
+        assert!(hits.contains("\"o1\"") && hits.contains("\"o2\""), "{hits}");
+        let hits = bm25(h, "body", "email");
+        assert!(
+            !hits.contains("\"o1\"") && !hits.contains("\"o2\""),
+            "{hits}"
+        );
+        let grown = r#"{"_split_by_non_alpha_analyzer":["body","late"],"properties":{"body":{"type":"text"},"late":{"type":"text"},"note":{"type":"text"}}}"#;
+        for added in ["\"added\":1", "\"added\":0"] {
+            let out = ensure(h, grown);
+            assert!(out.contains(added), "{out}");
+            assert!(out.contains("\"kept\":[\"body\",\"late\"]"), "{out}");
+        }
+        index(h, &[("o3", r#"{"late":"send_email"}"#)]);
+        assert!(bm25(h, "late", "send_email").contains("\"o3\""));
+        assert!(!bm25(h, "late", "email").contains("\"o3\""));
+        close(h);
+    }
+
+    /// An index attached to a table whose text column is split by
+    /// `split_by_non_alpha`, under a mapping that reads it as plain text, or
+    /// to one under `standard` that the mapping lists as split: a new attach
+    /// is judged and refused, and one made before attaches were judged by
+    /// the analyzer is declared as it was.
+    #[test]
+    fn an_index_attached_before_its_analyzer_was_judged_is_still_declared() {
+        let plain = r#"{"properties":{"title":{"type":"text"}}}"#;
+        let listed =
+            r#"{"_split_by_non_alpha_analyzer":["title"],"properties":{"title":{"type":"text"}}}"#;
+        for (held, mapping, kept) in [
+            ("split_by_non_alpha", plain, "\"kept\":[]"),
+            ("standard", listed, "\"kept\":[\"title\"]"),
+        ] {
+            let h = open_logs();
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "title",
+                DataType::LargeUtf8,
+                false,
+            )]));
+            let spec = IndexSpec::new().fts(FtsField::new("title".to_string()).analyzer(held));
+            let conn = &bridge_ref(h).unwrap().conn;
+            conn.create_table("plain", schema, spec).unwrap();
+            let judged =
+                take(unsafe { infino_attach_check(h, c("plain").as_ptr(), c(mapping).as_ptr()) });
+            assert!(judged.contains("reindex into a new index"), "{judged}");
+            let out = attach_plain(h, mapping);
+            assert!(out.contains(kept), "{out}");
+            close(h);
+        }
+    }
+
+    /// A mapping no table can serve makes none, and the answer is its
+    /// reason; a table made from the mapping before is served as it is, and
+    /// a field the mapping gains is added to it.
+    #[test]
+    fn a_mapping_refused_for_its_analyzer_is_served_by_a_table_made_before() {
+        let h = open_storage();
+        let refused = r#"{"_refused_analysis":"the reason","properties":{"body":{"type":"text"}}}"#;
+        let out = ensure(h, refused);
+        assert_eq!(out, r#"{"refused":"the reason"}"#);
+        // Asked again, there is still no table.
+        let out = ensure(h, refused);
+        assert!(out.contains("the reason"), "{out}");
+        let out = ensure(h, r#"{"properties":{"body":{"type":"text"}}}"#);
+        assert!(out.contains("\"created\":true"), "{out}");
+        let out = ensure(h, refused);
+        assert!(out.contains("\"added\":0"), "{out}");
+        let out = ensure(
+            h,
+            r#"{"_refused_analysis":"the reason","properties":{"body":{"type":"text"},"late":{"type":"text"}}}"#,
+        );
+        assert!(out.contains("\"added\":1"), "{out}");
+        index(h, &[("r1", r#"{"body":"hello there","late":"again"}"#)]);
+        assert!(bm25(h, "body", "hello").contains("\"r1\""));
+        assert!(bm25(h, "late", "again").contains("\"r1\""));
         close(h);
     }
 
@@ -13625,8 +13791,9 @@ mod tests {
     /// the `split_by_non_alpha` analyzer, at creation and when added later:
     /// `_`, `.` and `:` part words, so `send_email` holds `email`, and a
     /// word pattern over the lowercased text finds a word by its start or
-    /// end. A field the plain mapping indexed with `standard` is refused
-    /// when the mapping lists it, and the other way round.
+    /// end. A field the plain mapping indexed with `standard` keeps it when
+    /// the mapping lists it; a split field the mapping reads otherwise is
+    /// refused.
     #[test]
     fn a_split_by_non_alpha_field_splits_at_every_ascii_non_alphanumeric() {
         let h = open_storage();
@@ -13673,10 +13840,7 @@ mod tests {
             h,
             r#"{"_split_by_non_alpha_analyzer":["body","late","note"],"properties":{"body":{"type":"text"},"note":{"type":"text"},"late":{"type":"text"}}}"#,
         );
-        assert!(
-            out.contains("[note] is mapped with the split_by_non_alpha analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
-            "{out}"
-        );
+        assert!(out.contains("\"kept\":[\"note\"]"), "{out}");
         let out = ensure(
             h,
             r#"{"_pattern_analyzer":["body"],"properties":{"body":{"type":"text"}}}"#,

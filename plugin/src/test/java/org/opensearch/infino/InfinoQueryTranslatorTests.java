@@ -3728,27 +3728,31 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     /**
      * A prefix, wildcard or regexp on a split_by_non_alpha field that is a
      * run of letters and digits, open only at its ends, is a word pattern
-     * over the lowercased text, bounded where a word starts or ends at a
-     * character outside [a-z0-9], so {@code ord*} finds
+     * over the lowercased text, so {@code ord*} finds
      * {@code send_order_confirmation} and {@code *tion} finds
-     * {@code transaction_id}; the engine answers it from the field's terms.
-     * Any other reads the value's tokens, split at ASCII characters outside
+     * {@code transaction_id}: one the engine answers from the field's terms,
+     * and one that tells a word's start or end from a character outside
+     * ASCII, which is inside a word ({@code caféorder}). {@code ?} and
+     * {@code .} take such a character too. Any other reads the value's tokens, split at ASCII characters outside
      * [A-Za-z0-9].
      */
     public void testAPatternOnASplitByNonAlphaFieldReadsItsWords() {
         String table = "os_split_words_0";
-        String startsOrd = "regexp_like(lower(\"b\"), '(^|[^a-z0-9])ord')";
+        String gap = "[\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{60}\\x{7B}-\\x{7F}]";
+        String any = "[A-Za-z0-9\\x{80}-\\x{10FFFF}]";
+        String startsOrd = "(regexp_like(lower(\"b\"), '(^|[^a-z0-9])ord') AND regexp_like(lower(\"b\"), '(^|" + gap + ")ord'))";
+        String endsTion = "(regexp_like(lower(\"b\"), 'tion([^a-z0-9]|$)') AND regexp_like(lower(\"b\"), 'tion(" + gap + "|$)'))";
         assertEquals(startsOrd, splitWhere(table, QueryBuilders.regexpQuery("b", "ord.*")));
         assertEquals(startsOrd, splitWhere(table, QueryBuilders.prefixQuery("b", "ord")));
         assertEquals(startsOrd, splitWhere(table, QueryBuilders.wildcardQuery("b", "ord*")));
         assertEquals(startsOrd, splitWhere(table, QueryBuilders.wildcardQuery("b", "ORD*").caseInsensitive(true)));
-        assertEquals("regexp_like(lower(\"b\"), 'tion([^a-z0-9]|$)')", splitWhere(table, QueryBuilders.wildcardQuery("b", "*tion")));
-        assertEquals("regexp_like(lower(\"b\"), 'tion([^a-z0-9]|$)')", splitWhere(table, QueryBuilders.regexpQuery("b", ".*tion")));
-        assertEquals(
-            "regexp_like(lower(\"b\"), '(^|[^a-z0-9])e[a-z0-9]ail([^a-z0-9]|$)')",
-            splitWhere(table, QueryBuilders.wildcardQuery("b", "e?ail"))
-        );
-        String tokens = "regexp_like(lower(btrim(regexp_replace(\"b\", '[\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{60}\\x{7B}-\\x{7F}]+', ' ', 'g'))), ";
+        assertEquals(endsTion, splitWhere(table, QueryBuilders.wildcardQuery("b", "*tion")));
+        assertEquals(endsTion, splitWhere(table, QueryBuilders.regexpQuery("b", ".*tion")));
+        assertEquals("regexp_like(lower(\"b\"), 'rde')", splitWhere(table, QueryBuilders.wildcardQuery("b", "*rde*")));
+        String anyOne = "regexp_like(lower(\"b\"), '(^|" + gap + ")e" + any + "ail(" + gap + "|$)')";
+        assertEquals(anyOne, splitWhere(table, QueryBuilders.wildcardQuery("b", "e?ail")));
+        assertEquals(anyOne, splitWhere(table, QueryBuilders.regexpQuery("b", "e.ail")));
+        String tokens = "regexp_like(lower(btrim(regexp_replace(\"b\", '" + gap + "+', ' ', 'g'))), ";
         for (org.opensearch.index.query.QueryBuilder qb : List.of(
             QueryBuilders.wildcardQuery("b", "o*d"),
             QueryBuilders.regexpQuery("b", ".*o.*n"),
@@ -3759,6 +3763,29 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
         // An upper-case letter is in no term unless the query is case-insensitive.
         assertFalse(splitWhere(table, QueryBuilders.wildcardQuery("b", "*TION")).contains("tion"));
+    }
+
+    /**
+     * A class escape in a regexp on a split_by_non_alpha field holds the
+     * ASCII characters Lucene's does, in a class or out of one, since such a
+     * field's words hold others: {@code caf\w} is no match for
+     * {@code café}, and {@code caf\W} is one.
+     */
+    public void testAClassEscapeOnASplitByNonAlphaFieldIsAscii() {
+        String table = "os_split_words_2";
+        String any = "[A-Za-z0-9\\x{80}-\\x{10FFFF}]";
+        for (String[] escape : new String[][] {
+            { "caf\\w", "caf[[0-9A-Za-z_]&&" + any + "]" },
+            { "caf\\W", "caf[[^0-9A-Za-z_]&&" + any + "]" },
+            { "a\\d", "a[[0-9]&&" + any + "]" },
+            { "a\\D", "a[[^0-9]&&" + any + "]" },
+            { "a\\s", "a[[ \\t\\n\\r]&&" + any + "]" },
+            { "a\\S", "a[[^ \\t\\n\\r]&&" + any + "]" },
+            { "caf[\\wx]", "caf[[[0-9A-Za-z_]\\x{78}]&&" + any + "]" },
+            { "caf[^\\w]", "caf[[^[0-9A-Za-z_]]&&" + any + "]" } }) {
+            String where = splitWhere(table, QueryBuilders.regexpQuery("b", escape[0]));
+            assertTrue(where, where.contains("(^| )(?:" + escape[1] + ")($| )"));
+        }
     }
 
     /** A split_by_non_alpha field's tokens: `_` and every other ASCII non-alphanumeric part words, as the engine's analyzer parts them. */

@@ -6848,15 +6848,21 @@ final class InfinoQueryTranslator {
 
     /**
      * Where a word of a {@code split_by_non_alpha} column starts and ends in
-     * its lowercased text, in the one spelling the engine reads off a
-     * {@code regexp_like(lower(column), pattern)} and answers from the
-     * column's terms: a character outside {@code [a-z0-9]}, or the text's
-     * start or end.
+     * its lowercased text: at a character that parts two tokens, or the
+     * text's start or end.
      */
-    private static final String NON_ALPHA_START = "(^|[^a-z0-9])";
-    private static final String NON_ALPHA_END = "([^a-z0-9]|$)";
-    /** Any one token character of a {@code split_by_non_alpha} word pattern's core: an ASCII letter or digit, lowercased. */
-    private static final String NON_ALPHA_ANY = "[a-z0-9]";
+    private static final String NON_ALPHA_START = "(^|" + Split.NON_ALPHA.gap + ")";
+    private static final String NON_ALPHA_END = "(" + Split.NON_ALPHA.gap + "|$)";
+    /**
+     * The same bounds in the one spelling the engine reads off a
+     * {@code regexp_like(lower(column), pattern)} and answers from the
+     * column's terms, with no read of the text. They take a character
+     * outside ASCII for a bound too, which a token holds ({@code caféorder}
+     * is one token, and no word starts with {@code ord} there), so they find
+     * every row the bounds above find, and some more.
+     */
+    private static final String INDEXED_START = "(^|[^a-z0-9])";
+    private static final String INDEXED_END = "([^a-z0-9]|$)";
 
     /**
      * A prefix ({@code wildcard} false) or a wildcard on a column indexed with
@@ -6871,8 +6877,7 @@ final class InfinoQueryTranslator {
      *
      * <p>On a {@code split_by_non_alpha} column a pattern that is a run of
      * ASCII letters, digits and {@code ?}, with {@code *} only at its ends,
-     * is a word pattern the engine answers from the column's terms
-     * ({@link #nonAlphaWordPattern}). Any other reads the value's tokens
+     * is read off the lowercased text ({@link #nonAlphaWordPattern}). Any other reads the value's tokens
      * ({@link #patternTokens}), with no case folding of its own: under
      * Unicode case folding {@code [A-Za-z0-9_]} would also take U+017F (long
      * s) and U+212A (Kelvin sign), which the pattern analyzer, reading
@@ -6923,21 +6928,17 @@ final class InfinoQueryTranslator {
     /**
      * A prefix ({@code wildcard} false) or a wildcard on a
      * {@code split_by_non_alpha} column as a word pattern over its lowercased
-     * text, which the engine answers from the column's terms: the pattern's
-     * letters, digits and {@code ?} its core, bounded at a word's start unless
+     * text ({@link #nonAlphaWords}): the pattern's letters, digits and {@code ?} its core, bounded at a word's start unless
      * the pattern starts with {@code *} and at its end unless it ends with
      * one (a prefix never is). So {@code ord*} finds a word starting
      * {@code ord} and {@code *tion} one ending {@code tion}, as stock finds
      * the terms. Null for any other pattern: a {@code *} inside it, a
      * character other than an ASCII letter or digit, an upper-case letter
      * unless {@code caseInsensitive}, or no core at all.
-     *
-     * <p>A word of the text is a maximal run of {@code [a-z0-9]} there, as the
-     * analyzer's token is on ASCII text; a token holding a non-ASCII
-     * character is read as words parted at it.
      */
     private static String nonAlphaWordPattern(Column c, String value, boolean wildcard, boolean caseInsensitive) {
         StringBuilder core = new StringBuilder();
+        boolean literal = true;
         boolean leadingAny = false;
         boolean trailingAny = false;
         for (int i = 0; i < value.length();) {
@@ -6961,7 +6962,8 @@ final class InfinoQueryTranslator {
                 return null;
             }
             if (wildcard && !escaped && ch == '?') {
-                core.append(NON_ALPHA_ANY);
+                core.append(Split.NON_ALPHA.word);
+                literal = false;
                 continue;
             }
             int folded = caseInsensitive ? Split.NON_ALPHA.fold(ch) : ch;
@@ -6970,13 +6972,27 @@ final class InfinoQueryTranslator {
             }
             core.appendCodePoint(folded);
         }
-        return core.isEmpty() ? null : nonAlphaWords(c, !leadingAny, core.toString(), wildcard && !trailingAny);
+        return core.isEmpty() ? null : nonAlphaWords(c, !leadingAny, core.toString(), wildcard && !trailingAny, literal);
     }
 
-    /** A word pattern over {@code split_by_non_alpha} column {@code c}'s lowercased text ({@link #NON_ALPHA_START}): {@code core}, bounded as {@code start} and {@code end} say. */
-    private static String nonAlphaWords(Column c, boolean start, String core, boolean end) {
-        String pattern = (start ? NON_ALPHA_START : "") + core + (end ? NON_ALPHA_END : "");
-        return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(pattern) + ")";
+    /**
+     * The rows where {@code core} matches inside one token of
+     * {@code split_by_non_alpha} column {@code c}, at its start and end as
+     * {@code start} and {@code end} say ({@link #NON_ALPHA_START}). A
+     * {@code literal} core, letters and digits alone, is asked of the
+     * column's terms first ({@link #INDEXED_START}), so only the rows they
+     * give have their text read to tell the bounds apart; with no bound
+     * there is nothing to tell, and no text is read. Another core may match
+     * a character outside ASCII, which the terms are not asked about.
+     */
+    private static String nonAlphaWords(Column c, boolean start, String core, boolean end, boolean literal) {
+        String lowered = "lower(" + quoteIdent(c.name()) + ")";
+        String exact = regexpMatches(lowered, (start ? NON_ALPHA_START : "") + core + (end ? NON_ALPHA_END : ""));
+        if (!literal || !(start || end)) {
+            return exact;
+        }
+        String indexed = regexpMatches(lowered, (start ? INDEXED_START : "") + core + (end ? INDEXED_END : ""));
+        return "(" + indexed + " AND " + exact + ")";
     }
 
     /**
@@ -7000,11 +7016,13 @@ final class InfinoQueryTranslator {
             core = core.substring(0, core.length() - 2);
         }
         StringBuilder out = new StringBuilder();
+        boolean literal = true;
         for (int i = 0; i < core.length();) {
             int ch = core.codePointAt(i);
             i += Character.charCount(ch);
             if (ch == '.') {
-                out.append(NON_ALPHA_ANY);
+                out.append(Split.NON_ALPHA.word);
+                literal = false;
                 continue;
             }
             int folded = caseInsensitive ? Split.NON_ALPHA.fold(ch) : ch;
@@ -7013,7 +7031,7 @@ final class InfinoQueryTranslator {
             }
             out.appendCodePoint(folded);
         }
-        return out.isEmpty() ? null : nonAlphaWords(c, start, out.toString(), end);
+        return out.isEmpty() ? null : nonAlphaWords(c, start, out.toString(), end, literal);
     }
 
     /**
@@ -7114,7 +7132,7 @@ final class InfinoQueryTranslator {
      * A regexp on a column indexed with engine analyzer {@code split}: the
      * rows where one of its tokens matches the whole expression, as stock
      * matches it against each term. On a {@code split_by_non_alpha} column
-     * an expression the engine answers as a word pattern is read so
+     * an expression that is a word pattern is read off the lowercased text
      * ({@link #nonAlphaWordRegexp}). Otherwise the value's tokens,
      * lowercased, are joined by single spaces, and the expression reads
      * token characters only ({@link #tokenRegex}), so a match bounded by
@@ -7211,7 +7229,7 @@ final class InfinoQueryTranslator {
                                 allowed = textAnyChar(prev, nextLiteral(regex, after));
                             }
                         }
-                        out.append("[\\").append((char) esc).append("&&").append(allowed).append(']');
+                        out.append('[').append(classEscape(esc, words)).append("&&").append(allowed).append(']');
                         prev = -1;
                     } else {
                         out.append(text ? textTokenChar(esc, prev, nextLiteral(regex, i)) : tokenChar(esc, words));
@@ -7290,8 +7308,30 @@ final class InfinoQueryTranslator {
         return flag == 0 || (flags & flag) != 0;
     }
 
-    /** The class escapes a Lucene regular expression reads, which the engine's expressions read alike over token characters. */
+    /** The class escapes a Lucene regular expression reads ({@link #classEscape}). */
     private static final String CLASS_ESCAPES = "dDsSwW";
+
+    /**
+     * Class escape {@code esc} as the engine's expression names its
+     * characters. Lucene's hold ASCII characters only ({@code \w} is
+     * {@code [A-Za-z0-9_]}), where the engine's read all of Unicode. Over
+     * the pattern analyzer's words, which are ASCII, the two agree, and the
+     * escape stays as it is; a {@code split_by_non_alpha} token may hold
+     * {@code é}, so there each escape is spelled out.
+     */
+    private static String classEscape(int esc, WordChars words) {
+        if (words != NON_ALPHA_CHARS) {
+            return "\\" + (char) esc;
+        }
+        return switch (esc) {
+            case 'd' -> "[0-9]";
+            case 'D' -> "[^0-9]";
+            case 's' -> "[ \\t\\n\\r]";
+            case 'S' -> "[^ \\t\\n\\r]";
+            case 'w' -> "[0-9A-Za-z_]";
+            default -> "[^0-9A-Za-z_]";
+        };
+    }
 
     /** How Lucene starts its message for an escape it rejects, before the escaped character's code. */
     private static final String INVALID_ESCAPE = "invalid character class \\";
@@ -7452,7 +7492,7 @@ final class InfinoQueryTranslator {
                 i += Character.charCount(lo);
                 checkEscape(lo);
                 if (CLASS_ESCAPES.indexOf(lo) >= 0) {
-                    items.append('\\').append((char) lo);
+                    items.append(classEscape(lo, words));
                     continue;
                 }
             }

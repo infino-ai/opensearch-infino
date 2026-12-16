@@ -231,6 +231,23 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
+     * A field the mapping lists for another engine analyzer, which the bridge
+     * says the table indexes with {@code standard} as an earlier release made
+     * it, is not read as one of that analyzer's: its queries stay those of
+     * that release. The fields the bridge does not name are.
+     */
+    public void testAFieldTheTableIndexesWithStandardIsNotReadAsSplit() {
+        String table = "split-fields-kept";
+        String mapping = "{\"_split_by_non_alpha_analyzer\":[\"body\",\"late\"],\"properties\":{\"body\":{\"type\":\"text\"},\"late\":{\"type\":\"text\"}}}";
+        Map<String, Supplier<Object>> bridge = Map.of("infino_ensure_table", () -> cString("{\"created\":false,\"added\":0,\"kept\":[\"body\"]}"));
+        withBridge(new InfinoNative.Target(LOCAL, null, false, LOCAL), bridge, () -> {
+            InfinoNative.ensureTable(table, mapping);
+            assertEquals(Map.of("late", InfinoPatternAnalyzer.Split.NON_ALPHA), InfinoNative.patternFields(table));
+            assertNull(InfinoNative.patternField(table, "body"));
+        });
+    }
+
+    /**
      * A mapping change forgets a table's kept columns, aliases and all: the
      * next lookup keeps a new {@link InfinoNative.ColumnView} whose aliases
      * are the new mapping's, not the ones found before the change.

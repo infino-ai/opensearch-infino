@@ -79,6 +79,21 @@ public final class InfinoTables {
      * could not be applied over (the bridge's {@code MAPPED_FIRST}).
      */
     static final String MAPPED_FIRST = "_mapped_first";
+    /**
+     * Why the table cannot serve the mapping's analyzers
+     * ({@link InfinoAnalyzerActionFilter#analysisRefusal}), at the root of a
+     * table mapping: the bridge makes no table from such a mapping, and each
+     * write and search of the index fails with the reason. The requests that
+     * make or change an index are judged before they run; this holds for
+     * every other way an index gets its mapping and settings (a snapshot
+     * restore). A table that exists was made from the mapping by a release
+     * that indexed such a field with {@code standard}, and is served as it is.
+     * A vector's dimension is not judged here: a table made with one the
+     * engine does not index is refused by the engine, and an index that got
+     * one later (before the requests adding it were judged) holds it as a
+     * plain column, and must still open.
+     */
+    static final String REFUSED_ANALYSIS = "_refused_analysis";
     private static final String TYPE = "type";
     /**
      * The root settings of a mapping that say what it indexes of a document
@@ -442,7 +457,6 @@ public final class InfinoTables {
             if (last != null && last.covers(md)) {
                 return table;
             }
-            refuseUnservedAnalysis(md);
             InfinoNative.ensureTable(table, tableMapping(md), defaultBm25(md.getSettings()), InfinoPlugin.INFINO_ATTACHED.get(md.getSettings()));
             noteDeclared(table, md.getIndexUUID(), version, md.getSettingsVersion(), over);
             log.info("[infino] table {} declared from mapping version {} of {}", table, version, md.getIndex().getName());
@@ -460,27 +474,6 @@ public final class InfinoTables {
     private synchronized void noteDeclared(String table, String uuid, long version, long settingsVersion, long over) {
         if (declaredOver == over && InfinoNative.opens() == over) {
             declared.put(table, new Declared(uuid, version, settingsVersion));
-        }
-    }
-
-    /**
-     * Refuse to declare a table for {@code md} when its mapping uses a
-     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#analysisRefusal}).
-     * A vector's dimension is not judged here: a table made with one the
-     * engine does not index is refused by the engine, and an index that got
-     * one later (before the requests adding it were judged) holds it as a
-     * plain column, and must still open.
-     * The requests that make or change an index are judged before they run;
-     * this holds for every other way an index gets its mapping and settings
-     * (a snapshot restore, the registry recreating an index, a release
-     * before this check), so such a field is never indexed with another
-     * analyzer: each write and search of the index fails with the reason.
-     */
-    static void refuseUnservedAnalysis(IndexMetadata md) {
-        MappingMetadata mapping = md.mapping();
-        String why = mapping == null ? null : InfinoAnalyzerActionFilter.analysisRefusal(mapping.sourceAsMap(), md.getSettings());
-        if (why != null) {
-            throw new IllegalArgumentException(why);
         }
     }
 
@@ -507,7 +500,9 @@ public final class InfinoTables {
      * the engine's id type. The mapping's root {@code dynamic} and
      * {@code enabled} go along ({@link #INDEXING_SETTINGS}). A proxy index's
      * table is marked as one whose new fields are mapped first
-     * ({@link #MAPPED_FIRST}).
+     * ({@link #MAPPED_FIRST}). It says too which fields another analyzer than
+     * {@code standard} indexes, and why a table is not made for it
+     * ({@link #analysis}).
      */
     @SuppressWarnings("unchecked")
     static String tableMapping(IndexMetadata md) {
@@ -517,7 +512,7 @@ public final class InfinoTables {
         if (!stamped && !edges) {
             Map<String, Object> table = new LinkedHashMap<>(mapping == null ? Map.of() : mapping.sourceAsMap());
             table.put(MAPPED_FIRST, true);
-            patternFields(table, md.getSettings());
+            analysis(table, md);
             return json(table);
         }
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
@@ -553,17 +548,20 @@ public final class InfinoTables {
         if (!stamped) {
             table.put(MAPPED_FIRST, true);
         }
-        patternFields(table, md.getSettings());
+        analysis(table, md);
         return json(table);
     }
 
     /**
-     * Name, at the root of a table mapping, the text fields the table indexes
-     * with the engine's {@code pattern} or {@code split_by_non_alpha} analyzer
-     * ({@link InfinoPatternAnalyzer}), under each one's key; none, no key.
+     * Say, at the root of a table mapping, how its text fields are analyzed:
+     * those the table indexes with the engine's {@code pattern} or
+     * {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}),
+     * under each one's key, and under {@link #REFUSED_ANALYSIS} why the table
+     * cannot serve the mapping; none, no key.
      */
     @SuppressWarnings("unchecked")
-    private static void patternFields(Map<String, Object> table, Settings settings) {
+    private static void analysis(Map<String, Object> table, IndexMetadata md) {
+        Settings settings = md.getSettings();
         Object properties = table.get(PROPERTIES);
         for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
             List<String> fields = InfinoPatternAnalyzer.fields(
@@ -574,6 +572,10 @@ public final class InfinoTables {
             if (!fields.isEmpty()) {
                 table.put(split.key, fields);
             }
+        }
+        String why = md.mapping() == null ? null : InfinoAnalyzerActionFilter.analysisRefusal(md.mapping().sourceAsMap(), settings);
+        if (why != null) {
+            table.put(REFUSED_ANALYSIS, why);
         }
     }
 
