@@ -4227,7 +4227,7 @@ final class InfinoQueryTranslator {
     private static final Pattern QUOTED_RUN = Pattern.compile("\"([^\"]*)\"");
 
     /** A query the engine reads that is one phrase, with its slop if it has one ({@link #phrase(String, int)}). */
-    private static final Pattern ONE_PHRASE = Pattern.compile("\"[^\"]*\"(?:" + FUZZY_MARK + "\\d+)?");
+    private static final Pattern ONE_PHRASE = Pattern.compile("\"[^\"]*\"(?:~\\d+)?");
 
     /** A phrase's slop of 1 or more in a query the engine reads ({@link #phrase(String, int)}): its closing quote, the mark and the number. */
     private static final Pattern SLOPPY_PHRASE = Pattern.compile("\"~0*[1-9]");
