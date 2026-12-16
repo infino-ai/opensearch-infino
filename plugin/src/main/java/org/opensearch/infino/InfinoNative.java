@@ -955,8 +955,9 @@ public final class InfinoNative {
 
     /**
      * Note a write to {@code name}. On the hosted service a read may be
-     * answered from a snapshot taken before it, for up to the read window;
-     * the node's own storage answers every read with what was written.
+     * answered from a snapshot taken before it, for up to the read window.
+     * Over the node's own storage a refresh moves every node's view of the
+     * table to its latest commit instead ({@link InfinoViewRefresh}).
      */
     private static void wrote(String name) {
         if (hosted() && readWindowNanos > 0) {
@@ -1000,6 +1001,25 @@ public final class InfinoNative {
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * Move this node's view of {@code name} to the table's latest commit: a
+     * read of the table's pointer, and of its new manifest when it moved. A
+     * node reads another node's commit under the engine's staleness bound,
+     * up to its window after the commit; a refresh asks every node that
+     * answers searches of the table for this ({@link InfinoViewRefresh}), so
+     * the search after it finds the writes. Nothing to do on the hosted
+     * service, which {@link #awaitVisible} waits on instead. Whether the view
+     * moved, or had nothing to move to; false when the pointer could not be
+     * read, which leaves the view where it was.
+     */
+    static boolean refreshView(String name) {
+        if (hosted()) {
+            return true;
+        }
+        init();
+        return lib.infino_refresh_view(conn, name) == 0;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */

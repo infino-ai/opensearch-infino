@@ -181,6 +181,13 @@ public interface InfinoLib extends Library {
     /** Close the connection the latest reads go through, held or not, so the next opens it afresh without the table handles it held. */
     void infino_forget_latest(Pointer h);
 
+    /**
+     * Move the connection's view of table {@code name} to its latest commit,
+     * for a refresh: 0 when done or nothing to do, -2 when the table's
+     * pointer could not be read.
+     */
+    int infino_refresh_view(Pointer h, String name);
+
     /** Keep at most {@code bytes} in each table's disk cache on the connections opened from here on (0 for 90% of the cache's disk). */
     void infino_set_cache_budget_bytes(long bytes);
 
