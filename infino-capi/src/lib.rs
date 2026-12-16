@@ -12449,7 +12449,12 @@ mod tests {
                 ("s4", r#"{"body":"payment (transaction_id: e403)"}"#),
             ],
         );
-        for (word, id) in [("email", "s1"), ("order", "s2"), ("failed", "s3"), ("transaction", "s4")] {
+        for (word, id) in [
+            ("email", "s1"),
+            ("order", "s2"),
+            ("failed", "s3"),
+            ("transaction", "s4"),
+        ] {
             let hits = bm25(h, "body", word);
             assert!(hits.contains(&format!("\"{id}\"")), "{word}: {hits}");
         }

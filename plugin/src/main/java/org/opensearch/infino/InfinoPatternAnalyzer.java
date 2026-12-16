@@ -75,7 +75,7 @@ final class InfinoPatternAnalyzer {
          * The engine's {@code split_by_non_alpha} analyzer: runs of ASCII
          * letters and digits and of any non-ASCII character, with
          * {@code A}-{@code Z} and the Kelvin sign lowercased, a run longer
-         * than {@link #MAX_TOKEN_CHARS} characters cut into pieces of that
+         * than {@link InfinoPatternAnalyzer#MAX_TOKEN_CHARS} characters cut into pieces of that
          * length.
          */
         NON_ALPHA(SPLIT_KEY, "[A-Za-z0-9\\x{80}-\\x{10FFFF}]", "[\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{60}\\x{7B}-\\x{7F}]", "char_group");
