@@ -11,6 +11,13 @@
 # returns t; tso_*_1 holds hot three times. The reduce counts hot 3 and t
 # 2, keeps hot, and counts the other 3 rows; the users of the hot rows
 # tso_*_1 returned are y and z.
+#
+# A second terms level is cut per index too. Under each of the parents p and
+# q, each index keeps one child: tso_*_0 keeps a and c by count, tso_*_1 keeps
+# b and d. A cardinality under a sees only the a rows of tso_*_0, and each
+# parent's other count holds the child groups its shards dropped. With
+# shard_min_doc_count 2 and key order, the child of count 1 no shard returns
+# takes no slot, so a and c are kept on both indices.
 
 ---
 setup:
@@ -19,37 +26,37 @@ setup:
         index: tso_luc_0
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_1
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       bulk:
         refresh: true
@@ -66,6 +73,57 @@ setup:
           - { k: hot, u: z }
           - index: { _index: tso_luc_1, _id: "3" }
           - { k: hot, u: y }
+          # The two levels below: parent p with children a, b and 0 on each
+          # index, likewise q with c, d and 0. The counts differ per index, so
+          # each index keeps a different child by count.
+          - index: { _index: tso_luc_0, _id: "11" }
+          - { p: p, c: a, u: pa0 }
+          - index: { _index: tso_luc_0, _id: "12" }
+          - { p: p, c: a, u: pa0 }
+          - index: { _index: tso_luc_0, _id: "13" }
+          - { p: p, c: a, u: pa0 }
+          - index: { _index: tso_luc_0, _id: "14" }
+          - { p: p, c: b, u: pb0 }
+          - index: { _index: tso_luc_0, _id: "15" }
+          - { p: p, c: b, u: pb0 }
+          - index: { _index: tso_luc_0, _id: "16" }
+          - { p: p, c: "0", u: pz0 }
+          - index: { _index: tso_luc_0, _id: "21" }
+          - { p: q, c: c, u: qc0 }
+          - index: { _index: tso_luc_0, _id: "22" }
+          - { p: q, c: c, u: qc0 }
+          - index: { _index: tso_luc_0, _id: "23" }
+          - { p: q, c: c, u: qc0 }
+          - index: { _index: tso_luc_0, _id: "24" }
+          - { p: q, c: d, u: qd0 }
+          - index: { _index: tso_luc_0, _id: "25" }
+          - { p: q, c: d, u: qd0 }
+          - index: { _index: tso_luc_0, _id: "26" }
+          - { p: q, c: "0", u: qz0 }
+          - index: { _index: tso_luc_1, _id: "11" }
+          - { p: p, c: a, u: pa1 }
+          - index: { _index: tso_luc_1, _id: "12" }
+          - { p: p, c: a, u: pa1 }
+          - index: { _index: tso_luc_1, _id: "13" }
+          - { p: p, c: b, u: pb1 }
+          - index: { _index: tso_luc_1, _id: "14" }
+          - { p: p, c: b, u: pb1 }
+          - index: { _index: tso_luc_1, _id: "15" }
+          - { p: p, c: b, u: pb1 }
+          - index: { _index: tso_luc_1, _id: "16" }
+          - { p: p, c: "0", u: pz1 }
+          - index: { _index: tso_luc_1, _id: "21" }
+          - { p: q, c: c, u: qc1 }
+          - index: { _index: tso_luc_1, _id: "22" }
+          - { p: q, c: c, u: qc1 }
+          - index: { _index: tso_luc_1, _id: "23" }
+          - { p: q, c: d, u: qd1 }
+          - index: { _index: tso_luc_1, _id: "24" }
+          - { p: q, c: d, u: qd1 }
+          - index: { _index: tso_luc_1, _id: "25" }
+          - { p: q, c: d, u: qd1 }
+          - index: { _index: tso_luc_1, _id: "26" }
+          - { p: q, c: "0", u: qz1 }
   - do:
       reindex:
         refresh: true
@@ -143,3 +201,171 @@ teardown:
   - match: { aggregations.k.buckets.0.doc_count: 3 }
   - match: { aggregations.k.buckets.0.u.value: 2 }
   - match: { aggregations.k.sum_other_doc_count: 3 }
+
+---
+"A second terms level is cut on each index, with a cardinality under it, on a Lucene twin":
+  - do:
+      search:
+        index: tso_luc_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - match: { aggregations.groups.buckets.0.doc_count: 12 }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - match: { aggregations.groups.buckets.1.doc_count: 12 }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+
+  - do:
+      search:
+        index: tso_luc_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+
+---
+"A second terms level is cut on each index, with a cardinality under it, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - match: { aggregations.groups.buckets.0.doc_count: 12 }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - match: { aggregations.groups.buckets.1.doc_count: 12 }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+
+  - do:
+      search:
+        index: tso_px_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+
+---
+"A second terms level is cut on each index, with a cardinality under it, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - match: { aggregations.groups.buckets.0.doc_count: 12 }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - match: { aggregations.groups.buckets.1.doc_count: 12 }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+
+  - do:
+      search:
+        index: tso_def_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs:
+                children:
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  aggs: { users: { cardinality: { field: u } } }
+  - length: { aggregations.groups.buckets: 2 }
+  - match: { aggregations.groups.buckets.0.key: p }
+  - length: { aggregations.groups.buckets.0.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.key: q }
+  - length: { aggregations.groups.buckets.1.children.buckets: 1 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
