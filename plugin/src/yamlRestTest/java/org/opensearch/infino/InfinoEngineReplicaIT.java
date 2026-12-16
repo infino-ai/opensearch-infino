@@ -19,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -80,6 +81,8 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
     private static final int WRONG_SHOWN = 10;
     /** Documents the writer sends while the primary moves, at most. */
     private static final int MOVING_DOCS = 400;
+    /** What an update in the moving-primary test adds to a document's {@code n}, so the updated value differs from the first write's. */
+    private static final int UPDATED_BY = 100_000;
     /** How long a primary that moved may take to serve its documents and take updates. */
     private static final long MOVED_SERVES_SECONDS = 60;
 
@@ -621,14 +624,22 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
         AtomicBoolean done = new AtomicBoolean();
         AtomicInteger written = new AtomicInteger(DOCS);
         List<String> wrong = new CopyOnWriteArrayList<>();
-        // Each document is written, then updated, until both are acknowledged;
-        // a write refused while the primary moves is sent again, as a client does.
+        // Each step writes document d{i}, then updates d{i - DOCS} to a new value,
+        // until both are acknowledged; a write refused while the primary moves is
+        // sent again, as a client does. The writer stops only between steps, so
+        // every acknowledged document is counted and every counted update applied.
         Thread writer = new Thread(() -> {
-            while (!done.get() && written.get() < DOCS + MOVING_DOCS) {
+            boolean put = false;
+            while (written.get() < DOCS + MOVING_DOCS && (put || !done.get())) {
                 int i = written.get();
                 try {
-                    call("PUT", "/" + index + "/_doc/d" + i, "{\"n\":" + i + "}");
-                    call("POST", "/" + index + "/_update/d" + (i - DOCS), "{\"doc\":{\"n\":" + (i - DOCS) + "},\"detect_noop\":false}");
+                    if (!put) {
+                        call("PUT", "/" + index + "/_doc/d" + i, "{\"n\":" + i + "}");
+                        put = true;
+                    }
+                    int updated = i - DOCS;
+                    call("POST", "/" + index + "/_update/d" + updated, "{\"doc\":{\"n\":" + (updated + UPDATED_BY) + "},\"detect_noop\":false}");
+                    put = false;
                     written.incrementAndGet();
                 } catch (ResponseException e) {
                     int status = e.getResponse().getStatusLine().getStatusCode();
@@ -662,19 +673,21 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
         }
         assertEquals(List.of(), wrong);
         int docs = written.get();
+        // The documents the writer updated (d0 up to d{docs - DOCS}) hold their updated value; the rest their first.
+        IntUnaryOperator expected = i -> i < docs - DOCS ? i + UPDATED_BY : i;
         String last = to;
         assertBusy(() -> {
             try {
-                call("POST", "/" + index + "/_update/d0", "{\"doc\":{\"n\":0},\"detect_noop\":false}");
+                call("POST", "/" + index + "/_update/d0", "{\"doc\":{\"n\":" + expected.applyAsInt(0) + "},\"detect_noop\":false}");
                 for (int i = 0; i < docs; i++) {
                     Map<String, Object> doc = call("GET", "/" + index + "/_doc/d" + i, null);
-                    assertEquals("d" + i + " on " + last, i, ((Map<String, Object>) doc.get("_source")).get("n"));
+                    assertEquals("d" + i + " on " + last, expected.applyAsInt(i), ((Map<String, Object>) doc.get("_source")).get("n"));
                 }
                 String idList = ids(0, docs).stream().map(id -> "\"" + id + "\"").collect(Collectors.joining(","));
                 List<Object> found = (List<Object>) call("POST", "/" + index + "/_mget", "{\"ids\":[" + idList + "]}").get("docs");
                 for (int i = 0; i < docs; i++) {
                     Map<String, Object> doc = (Map<String, Object>) found.get(i);
-                    assertEquals("mget d" + i + ": " + doc, i, ((Map<String, Object>) doc.get("_source")).get("n"));
+                    assertEquals("mget d" + i + ": " + doc, expected.applyAsInt(i), ((Map<String, Object>) doc.get("_source")).get("n"));
                 }
                 call("POST", "/" + index + "/_refresh", null);
                 assertEquals(docs, count(index));
