@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.core.index.Index;
 
 /**
@@ -39,7 +41,22 @@ import org.opensearch.core.index.Index;
  * index's writers: the old index is gone by then, and its copies with it.
  * An index imported as dangling into a rebuilt cluster keeps its UUID while
  * the new cluster's state versions start low: its takeovers are refused
- * until the version passes the epoch the table holds.
+ * until the version passes the epoch the table holds. The table holds an
+ * epoch below 2^32, so past that cluster state version no takeover succeeds
+ * and the table's writes fail, naming the version; a cluster that publishes
+ * ten states a second gets there after about 13 years.
+ *
+ * <p>The first takeover of a table moves its manifest list to a format that
+ * engines before 0.13.11 cannot read: a node of such a build that has the
+ * table open goes on answering searches from before the move, and fails
+ * reads by id. So while a node of the cluster runs a build from before
+ * fences ({@link #everyNodeFences}), no node takes a table over: writes
+ * carry no token, as those of that build carry none, and a writer that was
+ * replaced without knowing it is not cut off, as before fences. Once every
+ * node fences, the writer takes its tables over, and settles each one's
+ * numbers again past the takeover. A writer that was paused before then and
+ * wakes after it, with its old cluster state, still writes without a token,
+ * which the table takes.
  *
  * <p>A table on a hosted account keeps no tokens: its writes carry none and
  * are not fenced.
@@ -49,7 +66,31 @@ final class InfinoFence {
     /** No epoch: a writer that does not know which copy writes the table, and takes nothing over. */
     static final long NONE = 0L;
 
+    /**
+     * The node attribute a node whose build fences its writes carries, by
+     * which the others tell it from a node of an earlier build: the version
+     * a node reports is OpenSearch's, not the plugin's.
+     */
+    static final String NODE_ATTRIBUTE = "infino_fence";
+
+    /** The value of {@link #NODE_ATTRIBUTE}: the major version of the manifest list a takeover leaves a table at. */
+    static final String NODE_ATTRIBUTE_VALUE = "6";
+
     private InfinoFence() {}
+
+    /**
+     * Whether every node of {@code nodes} runs a build that fences its
+     * writes, and so opens a table after a takeover. A node without the
+     * plugin counts as one that does not: it is not known to.
+     */
+    static boolean everyNodeFences(DiscoveryNodes nodes) {
+        for (DiscoveryNode node : nodes) {
+            if (!node.getAttributes().containsKey(NODE_ATTRIBUTE)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /** The scope a table's writers of {@code index} commit under. */
     static String scope(Index index) {

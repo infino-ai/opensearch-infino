@@ -181,7 +181,10 @@ On local or bucket storage, upgrading to this version is one way for any index t
 - **No downgrade.** A plugin build whose engine predates that release cannot open these tables. Rolling back leaves them unreadable, not only slower.
 - **No mixed-version cluster while such indices are written.** During a rolling upgrade, a primary on an upgraded node can declare a column that a node still on the old build cannot read. Upgrade every node, or stop writes to Infino-backed indices until every node runs the new build.
 
-**Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over (its first write after it becomes the writer), the table's manifest list moves to major 6, and engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) refuse to open the table after that. They fail loudly; they never read it wrong. The same two rules hold: no downgrade past that change, and no mixed-version cluster while such indices are written.
+**Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over, the table's manifest list moves to major 6, which engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) cannot read.
+
+- **When it happens.** Not while a node of an earlier version is in the cluster: until then writes carry no token, and a replaced writer is not cut off, as before. Once every node runs this version, each table's writer takes it over within seconds, even if nobody writes to the index. From then on, a node takes a table over as soon as it becomes its writer, which includes starting up. A node tells the others its version with the node attribute `infino_fence`.
+- **No downgrade after that,** and no node of an earlier version may join. Such a node does not always fail: if it already has a table open, `_search` and `_count` keep answering from before the move with a 200, while a get by id fails with a 503. Restart it on this version.
 
 On a hosted account none of this applies: keyword fields don't take the analyzer there, so tables stay readable by older builds.
 

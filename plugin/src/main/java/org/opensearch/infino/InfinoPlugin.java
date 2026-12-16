@@ -1009,6 +1009,12 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         );
     }
 
+    /** Tells the cluster's other nodes that this one fences its writes ({@link InfinoFence#NODE_ATTRIBUTE}). */
+    @Override
+    public Settings additionalSettings() {
+        return Settings.builder().put("node.attr." + InfinoFence.NODE_ATTRIBUTE, InfinoFence.NODE_ATTRIBUTE_VALUE).build();
+    }
+
     @Override
     public List<Setting<?>> getSettings() {
         return List.of(

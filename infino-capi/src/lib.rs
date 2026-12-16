@@ -5972,9 +5972,9 @@ fn ends_the_write(e: &InfinoError) -> bool {
 /// write ([`ends_the_write`]), or the table refused it because another node
 /// took over its writes ([`InfinoError::Fenced`]). A fenced call is refused
 /// whatever rows it carries, so halving it would only cost a refused call
-/// per document; it is returned, and the caller fails the whole write as
-/// fenced, which the plugin answers 503 and notes so it stops writing the
-/// table.
+/// per document; it is returned, and the caller reports every document not
+/// written before it as fenced, which the plugin answers 503 and notes so it
+/// stops writing the table.
 fn stops_the_write(e: &InfinoError) -> bool {
     ends_the_write(e) || matches!(e, InfinoError::Fenced(_))
 }
@@ -6016,12 +6016,14 @@ fn untried(rows: &[(usize, Value)], stop: &InfinoError, failed: &mut Vec<Value>)
     } else {
         short_reason(stop)
     };
+    let fenced = matches!(stop, InfinoError::Fenced(_));
     for (i, _) in rows {
         failed.push(json!({
             "i": i,
             "reason": reason,
             "permanent": false,
             "status": status,
+            FENCED: fenced,
         }));
     }
 }
@@ -6687,18 +6689,23 @@ pub unsafe extern "C" fn infino_index_batch(
             .collect();
         // A write the service ended reports what it did not write
         // ([`untried`]); only a failure of no document fails the call.
-        let unanswered = match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed)
-        {
-            Err(e) if !ends_the_write(&e) => return engine_err_json(&e),
-            Err(e) => matches!(e, InfinoError::Unavailable(_)),
-            Ok(()) => false,
-        };
+        let (unanswered, fenced) =
+            match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed) {
+                Err(e) if !stops_the_write(&e) => return engine_err_json(&e),
+                // Nothing of the write is in the table: it fails whole as fenced.
+                Err(e @ InfinoError::Fenced(_)) if failed.len() >= n => return engine_err_json(&e),
+                Err(e) => (
+                    matches!(e, InfinoError::Unavailable(_)),
+                    matches!(e, InfinoError::Fenced(_)),
+                ),
+                Ok(()) => (false, false),
+            };
         let ok = n - failed.len();
         // A service that stopped answering is not asked for the schema too.
         if adds_columns && ok > 0 && !unanswered {
             conn.reread_schema(name);
         }
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -6780,8 +6787,9 @@ pub unsafe extern "C" fn infino_index_batch_buf(
         if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
+        let fenced = failed.iter().any(|f| f.fenced);
         let failed: Vec<Value> = failed.iter().map(|f| f.to_json(false)).collect();
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -7129,6 +7137,9 @@ struct NotTaken {
     /// be deleted ([`not_deleted`]): its status ended nothing, and the
     /// others of the write went on.
     landed: bool,
+    /// Whether the table refused its call because another node took over its
+    /// writes ([`InfinoError::Fenced`]), which ended the write.
+    fenced: bool,
 }
 
 impl NotTaken {
@@ -7151,6 +7162,7 @@ impl NotTaken {
             over_budget: false,
             never_fits: false,
             landed: false,
+            fenced: false,
         }
     }
 
@@ -7422,28 +7434,21 @@ fn added_since(typed: &TableSchema, now: &TableSchema, column: &str) -> bool {
         .any(|f| f.name == column && f.id.0 > known)
 }
 
-/// Whether a write landed. One the hosted service ended ([`ends_the_write`]:
-/// it did not answer, or turned the call away for the account's request
-/// rate) did not land as far as this call knows, and is kept in `stop`: the
-/// caller makes no further call, and reports every document it has not
-/// written under it ([`untried`]).
-///
-/// A write the table refused because another node took over its writes
-/// ([`InfinoError::Fenced`]) fails the call: no other write of this node's
-/// would land, and splitting the batch would report its documents one by
-/// one as refused for what they carry.
-fn landed<T>(
-    result: Result<T, InfinoError>,
-    stop: &mut Option<InfinoError>,
-) -> Result<bool, InfinoError> {
+/// Whether a write landed. One that stops the write ([`stops_the_write`]:
+/// the hosted service did not answer or turned the call away for the
+/// account's request rate, or the table refused it because another node took
+/// over its writes) did not land as far as this call knows, and is kept in
+/// `stop`: the caller makes no further call, and reports every document it
+/// has not written under it ([`untried`]).
+fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> bool {
     match result {
-        Ok(_) => Ok(true),
-        Err(e) if matches!(e, InfinoError::Fenced(_)) => Err(e),
-        Err(e) if ends_the_write(&e) => {
-            *stop = Some(e);
-            Ok(false)
+        Ok(_) => true,
+        Err(e) => {
+            if stops_the_write(&e) {
+                *stop = Some(e);
+            }
+            false
         }
-        Err(_) => Ok(false),
     }
 }
 
@@ -7475,6 +7480,13 @@ fn landed<T>(
 /// answered 503, as after any write that timed out: a retry looks their ids
 /// up and replaces those rows, so they are not stored twice, and a retry
 /// with `op_type=create` is answered 409 for them, as they exist.
+///
+/// A write the table refuses because another node took over its writes
+/// ([`InfinoError::Fenced`]) ends the same way: what landed before it is
+/// taken, so an auto-id document is not stored twice by a client that sends
+/// the bulk again, and every other document is reported under 503 and marked
+/// fenced ([`NotTaken::fenced`]). The call fails with the error only when
+/// nothing of it is in the table.
 fn append_prepared(
     table: &Supertable,
     gate: &Gate,
@@ -7487,6 +7499,7 @@ fn append_prepared(
     recheck: &mut Recheck,
 ) -> Result<Vec<NotTaken>, InfinoError> {
     let mut failed: Vec<NotTaken> = Vec::new();
+    let documents: usize = prepared.iter().map(|p| p.n).sum();
     for (b, p) in prepared.iter_mut().enumerate() {
         // Refused by the columns before conversion, as every try would be;
         // except a document whose field the table's mapping does not hold
@@ -7549,7 +7562,7 @@ fn append_prepared(
             fresh_landed = landed(
                 noting_mismatch(gate.append_tokened(table, batch), &mut mismatch),
                 &mut stop,
-            )?;
+            );
             replaced_landed = true;
         } else {
             match split_by_osid(batch, replaced) {
@@ -7575,7 +7588,7 @@ fn append_prepared(
                                     &mut mismatch,
                                 ),
                                 &mut stop,
-                            )?
+                            )
                         }
                     };
                     fresh_landed = fresh.num_rows() == 0
@@ -7584,7 +7597,7 @@ fn append_prepared(
                             landed(
                                 noting_mismatch(gate.append_tokened(table, &fresh), &mut mismatch),
                                 &mut stop,
-                            )?
+                            )
                         });
                 }
                 None => {
@@ -7699,7 +7712,7 @@ fn append_prepared(
             match wrote {
                 Ok(()) => {}
                 // Every document it did not write is reported ([`untried`]).
-                Err(e) if ends_the_write(&e) => stop = Some(e),
+                Err(e) if stops_the_write(&e) => stop = Some(e),
                 Err(e) => return Err(e),
             }
         }
@@ -7710,6 +7723,7 @@ fn append_prepared(
                 over_budget: r["over_budget"].as_bool().unwrap_or(false),
                 never_fits: r["never_fits"].as_bool().unwrap_or(false),
                 landed: r["landed"].as_bool().unwrap_or(false),
+                fenced: r[FENCED].as_bool().unwrap_or(false),
                 ..NotTaken::new(
                     b,
                     i,
@@ -7720,7 +7734,11 @@ fn append_prepared(
             });
         }
     }
-    Ok(failed)
+    match stop {
+        // Nothing of the write is in the table: it fails whole as fenced.
+        Some(e @ InfinoError::Fenced(_)) if failed.len() >= documents => Err(e),
+        _ => Ok(failed),
+    }
 }
 
 /// Parse and convert a batch ahead of its append; see [`Prepared`]. The
@@ -7878,8 +7896,10 @@ fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
 /// `stale_schema` says the last, whose document the service did not store
 /// ([`Recheck`]), `over_budget` says the memory budget's
 /// ([`refused_status`]), and `never_fits` that of a document that asks more
-/// than the budget's whole limit ([`never_fits`]); or `{"error":..}` when
-/// nothing ran (the handles are released either way).
+/// than the budget's whole limit ([`never_fits`]). `"fenced": true` beside
+/// them says another node took over the table's writes partway: the
+/// documents not in `failed` are stored. Or `{"error":..}` when nothing was
+/// stored (the handles are released either way).
 #[no_mangle]
 pub unsafe extern "C" fn infino_append_prepared(
     h: *mut Bridge,
@@ -7967,8 +7987,9 @@ pub unsafe extern "C" fn infino_append_prepared(
         if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
+        let fenced = failed.iter().any(|f| f.fenced);
         let failed: Vec<Value> = failed.iter().map(|f| f.to_json(true)).collect();
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -8968,7 +8989,10 @@ pub unsafe extern "C" fn infino_take_over(
             return err_json(&format!("epoch {epoch} cannot take the writes over: an epoch starts at 1"));
         }
         if epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
-            return err_json(&format!("epoch {epoch} does not fit a sequence number"));
+            return err_json(&format!(
+                "epoch {epoch} does not fit a sequence number: the cluster state version has passed 2^{}, and no node can take the table's writes over again",
+                u64::BITS - COUNTER_BITS
+            ));
         }
         let table = match conn.table(name) {
             Ok(t) => t,
@@ -10949,6 +10973,55 @@ mod tests {
             rows,
             json!([{"osid": "a", "level": "one"}]),
             "none of the old writer's late rows"
+        );
+        close(old);
+        close(new);
+    }
+
+    /// Another node takes the writes over partway through one call: the
+    /// joined batch has landed, and the document after it, which goes alone,
+    /// is refused. The call answers only that document, 503 and fenced, so a
+    /// client that sends it again does not store the landed one, which has an
+    /// auto id, a second time. Before, the whole call failed as fenced.
+    #[test]
+    fn a_write_fenced_partway_keeps_what_landed() {
+        let (old, new) = fenced_out_pair("fenced-partway");
+        // The first node writes again, at an epoch above the second's.
+        assert!(take_over(old, "index-uuid", TAKER_EPOCH + 1)["seq"].is_u64());
+        let conn = bridge_ref(old).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let landing = *unsafe { Box::from_raw(prepared(old, &[("auto", r#"{"level":"new"}"#)])) };
+        let mut alone = *unsafe { Box::from_raw(prepared(old, &[("x", r#"{"level":"late"}"#)])) };
+        alone.batch = None; // as one that could not be typed as Arrow
+        // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
+        let taken = std::cell::Cell::new(false);
+        let old_rows = |ids: &[String]| {
+            if !taken.replace(true) {
+                assert!(take_over(new, "index-uuid", TAKER_EPOCH + 2)["seq"].is_u64());
+            }
+            rows_under_ids(&conn.conn, "logs", &[], ids)
+        };
+        let failed = append_prepared(
+            &table,
+            &conn.gate("logs"),
+            Some(&old_rows),
+            vec![landing, alone],
+            &["x".to_string()],
+            &[],
+            &[],
+            usize::MAX,
+            &mut Recheck::none(),
+        )
+        .expect("what landed is kept, so the call does not fail whole");
+        assert!(taken.get(), "the second node took over during the call");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].batch, failed[0].index), (1, 0), "{failed:?}");
+        assert!(failed[0].fenced, "{failed:?}");
+        assert_eq!(failed[0].status, Some(SERVICE_UNAVAILABLE), "{failed:?}");
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "one"}, {"osid": "auto", "level": "new"}])
         );
         close(old);
         close(new);
