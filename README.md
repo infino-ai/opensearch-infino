@@ -184,7 +184,8 @@ On local or bucket storage, upgrading to this version is one way for any index t
 **Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over, the table's manifest list moves to major 6, which engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) cannot read.
 
 - **When it happens.** Not while a node of an earlier version is in the cluster: until then writes carry no token, and a replaced writer is not cut off, as before. Once every node runs this version, each table's writer takes it over within seconds, even if nobody writes to the index. From then on, a node takes a table over as soon as it becomes its writer, which includes starting up. A node tells the others its version with the node attribute `infino_fence`.
-- **No downgrade after that,** and no node of an earlier version may join. Such a node does not always fail: if it already has a table open, `_search` and `_count` keep answering from before the move with a 200, while a get by id fails with a 503. Restart it on this version.
+- **No downgrade after that,** and no node of an earlier version may join. Such a node does not always fail: if it already has a table open, `_search` and `_count` keep answering from before the move with a 200, while a get by id fails with a 503. Upgrade it.
+- **During the upgrade, do not leave the last node of an earlier version cut off or stopped for long.** A node that is out of the cluster is not seen, so the tables are taken over without it. One that kept running, as after a network cut, answers as above when it comes back, until it is upgraded. Nothing is lost: writes sent to it go to the node that writes the table.
 
 On a hosted account none of this applies: keyword fields don't take the analyzer there, so tables stay readable by older builds.
 
