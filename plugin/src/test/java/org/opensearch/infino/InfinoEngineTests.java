@@ -1665,6 +1665,76 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertTrue(batch.anyTakenBy(7));
     }
 
+    /**
+     * A write a take may carry, but that waits behind an older write of its
+     * id the take may not carry yet, is not taken: the batch has nothing a
+     * commit through {@code through} takes, and says so. When it said
+     * otherwise, the commit loop took the same empty batch again and again
+     * while holding the commit lock, and a shard's new primary after a move
+     * never committed again.
+     */
+    public void testAWriteWaitingBehindOneNotYetTakenLeavesNothingToTake() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.ABSENT, gated(8, "{}"));
+        batch.add("a", InfinoEngine.Base.ABSENT, write(9, "{}"));
+
+        assertTrue(batch.take(5, 2, Long.MAX_VALUE).isEmpty());
+        assertFalse("nothing a commit through 5 takes", batch.anyTakenBy(5));
+        assertTrue(batch.anyTakenBy(8));
+        assertEquals(List.of(8L, 9L), batch.take(8, 2, Long.MAX_VALUE).entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertTrue(batch.isEmpty());
+    }
+
+    /**
+     * An older write of an id that arrives after a newer one (a recovery
+     * replaying an operation a live write overtook) does not become the
+     * id's latest: a commit writes the newest operation, and a replayed
+     * delete does not remove a document a later write put back.
+     */
+    public void testAnOlderWriteArrivingLateDoesNotBecomeTheLatest() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.PRESENT, gated(8, "{\"v\":8}"));
+        batch.add("a", InfinoEngine.Base.PRESENT, write(3, null));
+
+        assertEquals(8L, batch.latest("a").seq());
+        assertEquals("{\"v\":8}", batch.latest("a").source());
+        assertTrue("the replay may go first", batch.anyTakenBy(5));
+        InfinoEngine.Batch first = batch.take(5, 2, Long.MAX_VALUE);
+        assertEquals(List.of(3L), first.entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertEquals(8L, batch.latest("a").seq());
+
+        InfinoEngine.Batch failed = new InfinoEngine.Batch();
+        failed.add("a", InfinoEngine.Base.PRESENT, write(3, null));
+        batch.putBack(failed);
+        assertEquals(List.of(3L, 8L), batch.entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+    }
+
+    /**
+     * A write that goes ahead of an id's waiting writes leaves what the table
+     * holds before it unknown: the entry's base was read for a later write,
+     * and trusting it (an absent row, say) would append a second row where
+     * the table already holds one. The commit looks the row up instead. A
+     * write that goes after them keeps the base.
+     */
+    public void testAWriteGoingAheadOfAnIdsWritesLeavesItsBaseUnknown() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.ABSENT, gated(8, "{}"));
+        batch.add("a", InfinoEngine.Base.PRESENT, write(3, "{}"));
+        assertEquals(InfinoEngine.Base.UNKNOWN, batch.entries.get("a").base);
+
+        batch.add("b", InfinoEngine.Base.ABSENT, gated(4, "{}"));
+        batch.add("b", InfinoEngine.Base.PRESENT, gated(9, "{}"));
+        assertEquals(InfinoEngine.Base.ABSENT, batch.entries.get("b").base);
+
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        open.add("c", InfinoEngine.Base.PRESENT, gated(5, "{}"));
+        InfinoEngine.Batch failed = new InfinoEngine.Batch();
+        failed.add("c", InfinoEngine.Base.ABSENT, gated(7, "{}"));
+        open.putBack(failed, false);
+        assertEquals(List.of(5L, 7L), open.entries.get("c").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertEquals(InfinoEngine.Base.UNKNOWN, open.entries.get("c").base);
+    }
+
     /** A take stops once it carries about the bytes asked for, with one write at least. */
     public void testATakeIsCappedAtItsBytes() {
         InfinoEngine.Batch batch = new InfinoEngine.Batch();
