@@ -1865,13 +1865,16 @@ public final class InfinoSearch {
 
     /**
      * Whether the page's sources are read by id once its rows are chosen,
-     * rather than in the hit statement: a sorted page without a collapse.
-     * The sort weighs every row the predicate keeps, and every row that ties
-     * on the first key competes on the next, so a source in the statement
+     * rather than in the hit statement: a sorted page, or a ranked one whose
+     * window of candidates is narrowed after the ranking
+     * ({@link #rankedInWindow}), without a collapse. The sort weighs every
+     * row the predicate keeps, and every row that ties on the first key
+     * competes on the next, and the window ranks {@link #RANK_WINDOW} rows
+     * or more before the predicate is applied, so a source in the statement
      * would be read for each of those rows to keep a page's worth.
      */
     static boolean sourcesById(Plan plan) {
-        return !plan.sorts().isEmpty() && plan.collapse() == null;
+        return plan.collapse() == null && (!plan.sorts().isEmpty() || rankedInWindow(plan));
     }
 
     /** Most rows a sorted page reads with their sources in its hit statement ({@link #sourceInSortedStatement}). */
@@ -1959,7 +1962,7 @@ public final class InfinoSearch {
 
     /**
      * Whether {@link #hitRows} reads this page's sources by id after its
-     * rows: a sorted page's ({@link #sourcesById}), or a page ranked across
+     * rows: a sorted or a windowed page's ({@link #sourcesById}), or a page ranked across
      * text columns, whose ranked search returns no source ({@link #ranksAcross}).
      */
     private static boolean readsSourcesById(Plan plan, SearchSourceBuilder source, boolean resumed) {
