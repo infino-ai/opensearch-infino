@@ -3121,19 +3121,17 @@ public final class InfinoNative {
             + String.join(", ", lits) + ")" + (where == null ? "" : " AND (" + where + ")");
     }
 
-    /** Ids per statement when probing which of a batch's ids the table already holds. */
+    /** Ids per statement of {@link #rowsOf}, which reads a few columns of the rows under a batch of ids. */
     private static final int PROBE_IDS_PER_STATEMENT = 1_000;
 
     /**
-     * Which of these ids the table already holds: one statement per thousand
-     * ids, each an {@code IN} list of whole ids ({@link #byIds}). The engine
-     * looks each id up as one value: the rows holding all of its terms, then
-     * an exact comparison. A union of every id's terms would also match the
-     * rows that share only one piece of an id, such as a uuid's group of four
-     * hex digits, and on a large table that is most of the table.
+     * Which of these ids the table already holds. The bridge looks each id
+     * up whole through the id column's index, as a get does
+     * ({@link #stored}): no id is split into its terms, so a uuid does not
+     * match every row sharing one of its groups.
      */
     public static Set<String> existingOsids(String name, Collection<String> osids) {
-        return probe(name, osids, false, false).keySet();
+        return stored(name, osids, false).keySet();
     }
 
     /**
@@ -3143,13 +3141,13 @@ public final class InfinoNative {
      * another.
      */
     public static Set<String> existingOsidsLatest(String name, Collection<String> osids) {
-        return probe(name, osids, false, true).keySet();
+        return stored(name, osids, true).keySet();
     }
 
     /**
      * The sequence number of each of these ids the table holds, by id, the
-     * same probe as {@link #existingOsids} reading the sequence column too:
-     * an id the table does not hold is absent.
+     * same lookup as {@link #existingOsids}: an id the table does not hold is
+     * absent.
      */
     public static Map<String, Long> storedSeqs(String name, Collection<String> osids) {
         Map<String, Long> out = new HashMap<>();
@@ -3162,66 +3160,44 @@ public final class InfinoNative {
 
     /**
      * The sequence number and version of each of these ids the table holds,
-     * by id, the same probe as {@link #existingOsids} reading those columns
-     * too: an id the table does not hold is absent. As of the table's latest
-     * commit when {@code latest} ({@link #latestRows}).
+     * by id: an id the table does not hold is absent. As of the table's latest
+     * commit when {@code latest} ({@link #latestRows}). One call to the
+     * bridge for the whole batch, which looks each id up through the id
+     * column's index and reads only those two columns. A statement of a
+     * thousand ids ({@code osid IN (..)}), as this read once was, plans the
+     * list against every superfile of the table, and the memory that took
+     * stayed with the node: a load of a few million documents with ids of
+     * their own grew it until the node was killed for memory. A lookup that
+     * fails throws, so a failed read is never taken for an id the table does
+     * not hold.
      */
     public static Map<String, Stored> stored(String name, Collection<String> osids, boolean latest) {
-        return probe(name, osids, true, latest);
-    }
-
-    private static Map<String, Stored> probe(String name, Collection<String> osids, boolean withSeqs, boolean latest) {
-        Set<String> wanted = new HashSet<>(osids);
         Map<String, Stored> found = new HashMap<>();
-        if (wanted.isEmpty()) {
+        if (osids.isEmpty()) {
             return found;
         }
-        // A table made before the plugin kept versions gains the column when its index is declared again.
-        boolean withVersions = withSeqs && columns(name).containsKey(InfinoQueryTranslator.VER);
-        List<String> batch = new ArrayList<>(PROBE_IDS_PER_STATEMENT);
-        // A latest probe's statements share one connection.
-        if (latest) {
-            holdLatest();
-        }
-        try {
-            for (String id : wanted) {
-                batch.add(id);
-                if (batch.size() == PROBE_IDS_PER_STATEMENT) {
-                    probe(name, batch, withSeqs, withVersions, latest, wanted, found);
-                    batch.clear();
-                }
-            }
-            if (!batch.isEmpty()) {
-                probe(name, batch, withSeqs, withVersions, latest, wanted, found);
-            }
-        } finally {
-            if (latest) {
-                releaseLatest();
-            }
-        }
-        return found;
+        init();
+        String[] ids = new HashSet<>(osids).toArray(new String[0]);
+        String json = takeOrThrow(lib.infino_stored(conn, name, ids, ids.length, latest ? 1 : 0));
+        return storedFrom(json);
     }
 
-    private static void probe(
-        String name,
-        List<String> ids,
-        boolean withSeqs,
-        boolean withVersions,
-        boolean latest,
-        Set<String> wanted,
-        Map<String, Stored> found
-    ) {
-        String columns = withSeqs ? InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SEQ : InfinoQueryTranslator.OSID;
-        if (withVersions) {
-            columns += ", " + InfinoQueryTranslator.VER;
+    /**
+     * The rows of a {@code stored} answer, {@code {"stored": {id: {"seq", "version"}}}}, by id.
+     * The ids sit under {@code stored}, never at the top, so an id such as
+     * {@code error} cannot make the answer read as an error object.
+     */
+    static Map<String, Stored> storedFrom(String json) {
+        if (!(object(json).get("stored") instanceof Map<?, ?> byId)) {
+            throw new InfinoException("the bridge answered no stored ids", RestStatus.INTERNAL_SERVER_ERROR);
         }
-        String sql = byIds(name, columns, ids, null);
-        for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
-            Object id = row.get(InfinoQueryTranslator.OSID);
-            if (id != null && wanted.contains(id.toString())) {
-                found.put(id.toString(), new Stored(seq(row.get(InfinoQueryTranslator.SEQ)), version(row.get(InfinoQueryTranslator.VER))));
+        Map<String, Stored> out = new HashMap<>();
+        for (Map.Entry<?, ?> e : byId.entrySet()) {
+            if (e.getValue() instanceof Map<?, ?> row) {
+                out.put(e.getKey().toString(), new Stored(seq(row.get("seq")), version(row.get("version"))));
             }
         }
+        return out;
     }
 
     /** The paths of the fields the mapper ignored in {@code id}'s document, as the table holds them ({@link InfinoIgnored}); none when it ignored none. */
