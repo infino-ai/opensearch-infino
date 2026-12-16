@@ -1913,7 +1913,9 @@ pub unsafe extern "C" fn infino_hosted_call(
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(uri), Some(method), Some(op)) =
-            (unsafe { cstr(uri) }, unsafe { cstr(method) }, unsafe { cstr(op) })
+            (unsafe { cstr(uri) }, unsafe { cstr(method) }, unsafe {
+                cstr(op)
+            })
         else {
             return err_json("null argument");
         };
@@ -1929,7 +1931,15 @@ pub unsafe extern "C" fn infino_hosted_call(
             None => None,
         };
         let body = unsafe { cstr(body) };
-        match hosted_call(uri, key.as_deref(), method, op, query.as_ref(), body, timeout_secs) {
+        match hosted_call(
+            uri,
+            key.as_deref(),
+            method,
+            op,
+            query.as_ref(),
+            body,
+            timeout_secs,
+        ) {
             Ok(answer) => out_json(answer),
             // No answer came: a later try may pass. Anything else is a call
             // the mirror should not have made.
@@ -1983,7 +1993,9 @@ fn hosted_call(
     };
     let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(0).max(1));
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-    let mut request = agent.request(method, &url).set("Accept", "application/json");
+    let mut request = agent
+        .request(method, &url)
+        .set("Accept", "application/json");
     if let Some(key) = key {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
@@ -10149,13 +10161,21 @@ mod tests {
             "output_only": ["ip"],
             "whole": {"users": "os_users"},
         }));
-        assert_eq!(reads.views["logs"], "(SELECT * FROM os_logs WHERE tag = 'x')");
-        assert_eq!(reads.searches["logs"], "(SELECT * FROM infino_search('os_logs'))");
+        assert_eq!(
+            reads.views["logs"],
+            "(SELECT * FROM os_logs WHERE tag = 'x')"
+        );
+        assert_eq!(
+            reads.searches["logs"],
+            "(SELECT * FROM infino_search('os_logs'))"
+        );
         assert!(reads.unsearchable["logs"].contains("secret"));
         assert!(reads.output_only.contains("ip"));
         assert_eq!(reads.whole["users"], "os_users");
         let empty = reads_of(&json!({}));
-        assert!(empty.views.is_empty() && empty.unsearchable.is_empty() && empty.output_only.is_empty());
+        assert!(
+            empty.views.is_empty() && empty.unsearchable.is_empty() && empty.output_only.is_empty()
+        );
     }
 
     #[test]
@@ -10193,7 +10213,11 @@ mod tests {
                 if let Some(head) = text.find("\r\n\r\n") {
                     let length = text[..head]
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
                         .unwrap_or(0);
                     if seen.len() >= head + 4 + length {
                         break;
@@ -10225,9 +10249,15 @@ mod tests {
             5,
         )
         .unwrap();
-        assert_eq!(answer, json!({ "status": 403, "body": "{\"error\":\"nope\"}" }));
+        assert_eq!(
+            answer,
+            json!({ "status": 403, "body": "{\"error\":\"nope\"}" })
+        );
         let request = served.join().unwrap();
-        assert!(request.starts_with("POST /v1/find/support?table=logs HTTP/1.1"), "{request}");
+        assert!(
+            request.starts_with("POST /v1/find/support?table=logs HTTP/1.1"),
+            "{request}"
+        );
         assert!(request.contains("Authorization: Bearer k1"), "{request}");
         assert!(request.ends_with("{\"table_name\":\"logs\"}"), "{request}");
     }
@@ -10237,7 +10267,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let err = hosted_call(&format!("{address}/support"), None, "GET", "table_card", None, None, 2).unwrap_err();
+        let err = hosted_call(
+            &format!("{address}/support"),
+            None,
+            "GET",
+            "table_card",
+            None,
+            None,
+            2,
+        )
+        .unwrap_err();
         assert!(err.starts_with(UNANSWERED), "{err}");
     }
 

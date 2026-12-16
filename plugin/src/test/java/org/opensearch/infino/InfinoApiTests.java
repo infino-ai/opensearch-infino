@@ -4,12 +4,22 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.function.UnaryOperator;
+
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class InfinoApiTests extends OpenSearchTestCase {
 
@@ -58,6 +68,23 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertFalse(InfinoApi.forwarded("hybrid_search", body("mode", "Or")));
         // The engine's hybrid search in SQL is Or only.
         assertTrue(InfinoApi.forwarded("hybrid_search", body("mode", "And")));
+    }
+
+    public void testASearchTheServiceAnswersRunsOffTheSearchPool() {
+        ThreadPool pool = mock(ThreadPool.class);
+        when(pool.executor(anyString())).thenReturn(mock(ExecutorService.class));
+        InfinoServices.bind(null, pool);
+        try {
+            TransportInfinoApiAction action = new TransportInfinoApiAction(mock(TransportService.class), mock(ActionFilters.class));
+            ActionListener<InfinoApiResponse> listener = ActionListener.wrap(response -> {}, e -> {});
+            action.doExecute(null, search("{\"table_name\":\"logs\"}"), listener);
+            verify(pool).executor(ThreadPool.Names.SEARCH);
+            // A search the service reranks waits on it, off the search pool.
+            action.doExecute(null, search("{\"table_name\":\"logs\",\"rerank\":{\"question\":\"q\"}}"), listener);
+            verify(pool).executor(ThreadPool.Names.GENERIC);
+        } finally {
+            InfinoServices.bind(null, null);
+        }
     }
 
     public void testALocalSearchIsTheEnginesSearchOverTheNameItGives() {
@@ -236,6 +263,11 @@ public class InfinoApiTests extends OpenSearchTestCase {
     public void testAFullTextQueryReadsALiteralAsWords() {
         assertEquals("env  var", InfinoApiContext.searchable("env::var"));
         assertEquals("a  b", InfinoApiContext.searchable("\"a\" +b"));
+    }
+
+    /** A bm25 search over logs, with {@code body} as its JSON body. */
+    private static InfinoApiRequest search(String body) {
+        return new InfinoApiRequest("bm25_search", "POST", Map.of(), body, new String[] { "logs" });
     }
 
     /** A body of alternating keys and values, in order. */

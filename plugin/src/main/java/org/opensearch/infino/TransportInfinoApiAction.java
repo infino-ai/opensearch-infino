@@ -13,6 +13,8 @@ import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 
+import java.util.Map;
+
 /**
  * Runs {@link InfinoApiAction} on the node that took it, once the security
  * plugin has authorized it: a read the plugin answers on the search pool, as
@@ -33,10 +35,25 @@ public final class TransportInfinoApiAction extends HandledTransportAction<Infin
             listener.onFailure(new IllegalStateException("[infino] the node is not ready"));
             return;
         }
-        String executor = InfinoApi.LOCAL.contains(request.op()) ? ThreadPool.Names.SEARCH : ThreadPool.Names.GENERIC;
+        String executor;
+        try {
+            executor = executor(request.op(), InfinoApi.object(request.body()));
+        } catch (RuntimeException e) {
+            listener.onFailure(e);
+            return;
+        }
         pool.executor(executor).execute(ActionRunnable.supply(listener, () -> {
             InfinoApi.Answer answer = InfinoApi.run(request);
             return new InfinoApiResponse(answer.status(), answer.body(), answer.contentType());
         }));
+    }
+
+    /**
+     * The pool a call runs on: the search pool for a read the plugin answers
+     * itself, the generic pool for a call the service answers, which may wait
+     * on its retrieval loop.
+     */
+    static String executor(String op, Map<String, Object> body) {
+        return InfinoApi.forwarded(op, body) ? ThreadPool.Names.GENERIC : ThreadPool.Names.SEARCH;
     }
 }
