@@ -6491,9 +6491,9 @@ public class InfinoAggregationProcessor {
     /**
      * Terms level {@code i}'s {@code rows} with the rows of the groups shards
      * dropped under their parent ({@link #droppedRows}) added to keyed_total:
-     * as a stock shard counts the groups past its shard size as other, and
-     * the reduce those past its size, the level's other count is keyed_total less the buckets
-     * it returns.
+     * a stock shard counts the groups past its shard size as other, and the
+     * reduce counts those past its size too, so the level's other count is
+     * keyed_total less the buckets it returns.
      */
     private static List<Map<String, Object>> withDroppedRows(List<Map<String, Object>> rows, int i, Map<List<String>, Long> dropped) {
         List<Map<String, Object>> out = new ArrayList<>(rows.size());
