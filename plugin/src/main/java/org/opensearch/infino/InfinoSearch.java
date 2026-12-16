@@ -3966,6 +3966,8 @@ public final class InfinoSearch {
         // The rows the indices read match, each counted by its own aggregations
         // below: the population of an aggregation over all of them (overAll).
         long readTotal = 0;
+        // The rows each of readPlans matches, in its order.
+        List<Long> readRows = new ArrayList<>();
         List<SortSpec> sorts = List.of();
         boolean terminatedEarly = false;
         // Each index is read on its own (its plan, page and aggregations), all
@@ -4048,6 +4050,8 @@ public final class InfinoSearch {
             IndexAnswer answer = answers.get(i);
             if (reads.contains(index)) {
                 readPlans.add(answer.plan());
+                // An index whose aggregations were not answered matches no row.
+                readRows.add(answer.counted() == null ? 0L : answer.counted().total());
             }
             sorts = answer.plan().sorts();
             if (answer.counted() != null) {
@@ -4080,7 +4084,7 @@ public final class InfinoSearch {
             hits = withoutIds(hits);
         }
         if (!overAll.isEmpty()) {
-            aggs.set(0, withOverAll(aggs.get(0), overAll, builders, read, readPlans, accessOf, readTotal));
+            aggs.set(0, withOverAll(aggs.get(0), overAll, builders, read, readPlans, accessOf, readTotal, readRows));
         }
         InternalAggregations reduced = null;
         if (!aggs.isEmpty()) {
@@ -4118,7 +4122,8 @@ public final class InfinoSearch {
      * read as one ({@link InfinoAggregationProcessor#evaluateOver}), all in the
      * order {@code builders} names them. No other index holds a part of those
      * answers, so the reduce takes each as it is. {@code total} is the rows
-     * they match, as each index counted its own. Refused as over shard-mode
+     * they match, as each index counted its own ({@code rows}, in the order of
+     * {@code plans}). Refused as over shard-mode
      * shards: with a top_hits under it, over an index read under a field or
      * masking rule, or with a significant_terms over an index read under a
      * document rule (see {@link InfinoExactAggregation#refuseRestrictedOverSeveral}).
@@ -4131,7 +4136,8 @@ public final class InfinoSearch {
         List<Index> indices,
         List<Plan> plans,
         Function<Index, InfinoAccess> accessOf,
-        long total
+        long total,
+        List<Long> rows
     ) {
         List<String> names = new ArrayList<>(indices.size());
         for (Index index : indices) {
@@ -4143,7 +4149,7 @@ public final class InfinoSearch {
                 InfinoExactAggregation.refuseRestrictedOverSeveral(b, index.getName(), accessOf.apply(index));
             }
         }
-        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total).aggregations();
+        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows).aggregations();
         List<InternalAggregation> ordered = new ArrayList<>(builders.size());
         for (AggregationBuilder b : builders) {
             InternalAggregation a = overAll.contains(b) ? answered.get(b.getName()) : first.get(b.getName());

@@ -19,7 +19,19 @@
 # shard_min_doc_count 2 and key order, the count-1 `0` child takes no slot, so
 # a and c are kept on both of those indices. A third index holds only a
 # count-1 `0` under each parent: the setting returns nothing from it, while
-# without the setting that child takes the slot and wins the reduce.
+# without the setting that child takes the slot and wins the reduce. Whether
+# the rows under the minimum count as other differs in stock by the order and
+# by concurrent segment search; here they do not, with a cardinality as
+# without one.
+#
+# A shard minimum count drops a term from an index that holds fewer terms than
+# its shard size too: of p's children each index holds `0` once, so it is in no
+# bucket, though all three indices' rows hold it three times.
+#
+# g holds r and s in one document and r and s in one more each on tso_*_0,
+# s twice and r once on tso_*_1. With size 1 and shard_size 1, tso_*_0 keeps
+# r and tso_*_1 s: the reduce keeps r 2, and what is under it reads only the
+# documents of tso_*_0, 2 of them, though one of tso_*_1 holds r too.
 
 ---
 setup:
@@ -30,55 +42,55 @@ setup:
           # shard_min_doc_count is applied per shard below, so keep the stock
           # Lucene twin off concurrent segment search, which would ignore it.
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_1
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_2
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_2
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_2
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
   - do:
       bulk:
         refresh: true
@@ -152,6 +164,17 @@ setup:
           - { p: p, c: "0", u: pz2 }
           - index: { _index: tso_luc_2, _id: "26" }
           - { p: q, c: "0", u: qz2 }
+          # A field some document gives several values.
+          - index: { _index: tso_luc_0, _id: "31" }
+          - { g: [r, s], u: g1 }
+          - index: { _index: tso_luc_0, _id: "32" }
+          - { g: r, u: g2 }
+          - index: { _index: tso_luc_0, _id: "33" }
+          - { g: s, u: g3 }
+          - index: { _index: tso_luc_1, _id: "31" }
+          - { g: s, u: g4 }
+          - index: { _index: tso_luc_1, _id: "32" }
+          - { g: [s, r], u: g5 }
   - do:
       reindex:
         refresh: true
@@ -342,13 +365,13 @@ teardown:
   - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
   - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
   - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 2 }
-  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 8 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 5 }
   - match: { aggregations.groups.buckets.1.key: q }
   - length: { aggregations.groups.buckets.1.children.buckets: 1 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
   - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 2 }
-  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 8 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 5 }
 
 ---
 "A second terms level is cut on each index, with a cardinality under it, shard mode":
@@ -398,10 +421,148 @@ teardown:
   - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
   - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
   - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 2 }
-  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 8 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 5 }
   - match: { aggregations.groups.buckets.1.key: q }
   - length: { aggregations.groups.buckets.1.children.buckets: 1 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
   - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 2 }
-  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 8 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 5 }
+
+---
+"A shard minimum count drops a term from an index that holds fewer terms than its shard size, on a Lucene twin":
+  - do:
+      search:
+        index: tso_luc_*
+        body:
+          size: 0
+          query: { term: { p: p } }
+          aggs: { c: { terms: { field: c, min_doc_count: 2, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.c.buckets: 2 }
+  - match: { aggregations.c.buckets.0.key: a }
+  - match: { aggregations.c.buckets.0.doc_count: 5 }
+  - match: { aggregations.c.buckets.0.users.value: 2 }
+  - match: { aggregations.c.buckets.1.key: b }
+  - match: { aggregations.c.buckets.1.doc_count: 5 }
+  - match: { aggregations.c.sum_other_doc_count: 0 }
+
+---
+"What is under a terms level on a field of several values reads the indices that kept its bucket, on a Lucene twin":
+  - do:
+      search:
+        index: tso_luc_*
+        body:
+          size: 0
+          aggs:
+            g:
+              terms: { field: g, size: 1, shard_size: 1 }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: r }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.users.value: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }
+
+---
+"A shard minimum count on a second terms level counts the same without a cardinality, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs: { children: { terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, order: { _key: asc }, shard_min_doc_count: 2 } } }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 5 }
+
+---
+"A shard minimum count drops a term from an index that holds fewer terms than its shard size, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body:
+          size: 0
+          query: { term: { p: p } }
+          aggs: { c: { terms: { field: c, min_doc_count: 2, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.c.buckets: 2 }
+  - match: { aggregations.c.buckets.0.key: a }
+  - match: { aggregations.c.buckets.0.doc_count: 5 }
+  - match: { aggregations.c.buckets.0.users.value: 2 }
+  - match: { aggregations.c.buckets.1.key: b }
+  - match: { aggregations.c.buckets.1.doc_count: 5 }
+  - match: { aggregations.c.sum_other_doc_count: 0 }
+
+---
+"What is under a terms level on a field of several values reads the indices that kept its bucket, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body:
+          size: 0
+          aggs:
+            g:
+              terms: { field: g, size: 1, shard_size: 1 }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: r }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.users.value: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }
+
+---
+"A shard minimum count on a second terms level counts the same without a cardinality, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body:
+          size: 0
+          aggs:
+            groups:
+              terms: { field: p, size: 2, shard_size: 2 }
+              aggs: { children: { terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, order: { _key: asc }, shard_min_doc_count: 2 } } }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 5 }
+
+---
+"A shard minimum count drops a term from an index that holds fewer terms than its shard size, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body:
+          size: 0
+          query: { term: { p: p } }
+          aggs: { c: { terms: { field: c, min_doc_count: 2, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.c.buckets: 2 }
+  - match: { aggregations.c.buckets.0.key: a }
+  - match: { aggregations.c.buckets.0.doc_count: 5 }
+  - match: { aggregations.c.buckets.0.users.value: 2 }
+  - match: { aggregations.c.buckets.1.key: b }
+  - match: { aggregations.c.buckets.1.doc_count: 5 }
+  - match: { aggregations.c.sum_other_doc_count: 0 }
+
+---
+"What is under a terms level on a field of several values reads the indices that kept its bucket, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body:
+          size: 0
+          aggs:
+            g:
+              terms: { field: g, size: 1, shard_size: 1 }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: r }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.users.value: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }

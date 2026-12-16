@@ -48,4 +48,15 @@ public class InfinoReadOnceTests extends OpenSearchTestCase {
         String sql = "SELECT COUNT(*) AS n FROM \"t0\" WHERE (\"a\" = 'x' OR \"a\" = 'y')";
         assertEquals(sql, InfinoAggregationProcessor.readOnce(sql));
     }
+
+    /** A union of only some shards' branches starts at another shard's number, and is shared as one of every shard's is. */
+    public void testAUnionOfSomeShardsIsReadOnceToo() {
+        String some = "(SELECT 1 AS \"_infino_shard\", \"a\" AS \"a\" FROM \"t1\" WHERE (\"a\" = 'x' OR \"a\" = 'z'))";
+        String sql = "SELECT * FROM " + UNION + " a JOIN " + some + " b ON TRUE JOIN " + some + " c ON TRUE";
+        assertEquals(
+            "WITH \"_infino_union_0\" AS " + some + " SELECT * FROM " + UNION
+                + " a JOIN \"_infino_union_0\" b ON TRUE JOIN \"_infino_union_0\" c ON TRUE",
+            InfinoAggregationProcessor.readOnce(sql)
+        );
+    }
 }
