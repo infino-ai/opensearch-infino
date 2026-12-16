@@ -98,10 +98,8 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
     private static final int CREATED = 201;
     /** The status of an item refused under load. */
     private static final int TOO_MANY_REQUESTS = 429;
-    /** More writes than a shard-mode table lets wait for a commit before it refuses one: four batches of 50,000, and a few past them. */
-    private static final int PAST_BACKLOG_DOCS = 200_005;
-    /** How long the test client waits for an answer: a bulk past the backlog bound takes longer than the default minute on a slow machine. */
-    private static final String SOCKET_TIMEOUT = "300s";
+    /** More writes than a shard-mode table lets wait for a commit before it refuses one: four batches of the 1,000 this cluster sets (infino.engine.batch.docs in build.gradle), and some past them. */
+    private static final int PAST_BACKLOG_DOCS = 4_100;
     /** The statuses of a bulk refused whole while its index is not ready (503), or under load (429): any other fails the test. */
     private static final Set<Integer> BULK_REFUSED_WHOLE = Set.of(503, 429);
     /** Tries of a write and a search of it at once, for each way of refreshing, in the refresh tests. */
@@ -118,11 +116,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
 
     @Override
     protected Settings restClientSettings() {
-        return Settings.builder()
-            .put(super.restClientSettings())
-            .put(ThreadContext.PREFIX + ".Authorization", adminAuthorization())
-            .put(CLIENT_SOCKET_TIMEOUT, SOCKET_TIMEOUT)
-            .build();
+        return Settings.builder().put(super.restClientSettings()).put(ThreadContext.PREFIX + ".Authorization", adminAuthorization()).build();
     }
 
     /** The Authorization header of the admin user. */
@@ -1007,7 +1001,7 @@ public class InfinoMultiNodeWriteIT extends OpenSearchRestTestCase {
 
     /**
      * One bulk with more writes than a shard-mode table lets wait for a
-     * commit (four batches of 50,000; the copies hold none of the bulk's
+     * commit (four batches; the copies hold none of the bulk's
      * writes until its sync, so none commits before then): the items past
      * the bound are refused with 429 each and the ones before them are
      * acknowledged. Only those are stored, on both copies alike, and the
