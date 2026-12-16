@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.infino.InfinoNative.Column;
@@ -15,6 +16,7 @@ import com.sun.jna.Pointer;
 
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -267,16 +269,72 @@ public class InfinoNativeTests extends OpenSearchTestCase {
     }
 
     /**
-     * The id probe looks each id up as one whole value, an {@code IN} list
-     * of quoted ids: no id is split into its terms, so a uuid does not match
-     * every row sharing one of its groups, and a leading + or - or a quote is
-     * part of the value, not query syntax.
+     * A read of a few columns of the rows under a batch of ids looks each id
+     * up as one whole value, an {@code IN} list of quoted ids: no id is split
+     * into its terms, so a uuid does not match every row sharing one of its
+     * groups, and a leading + or - or a quote is part of the value, not query
+     * syntax.
      */
     public void testIdsAreLookedUpAsWholeValues() {
         assertEquals(
             "SELECT osid FROM \"t\" WHERE osid IN ('550e8400-e29b-41d4-a716-446655440000', '+15551234', 'it''s', '---')",
             InfinoNative.byIds("t", "osid", List.of("550e8400-e29b-41d4-a716-446655440000", "+15551234", "it's", "---"), null)
         );
+    }
+
+    /**
+     * The lookup ahead of an append is one call to the bridge for the whole
+     * batch, each id named once, and plans no statement: it reads each row's
+     * sequence number and version, a row that holds neither reads as stock's
+     * untracked numbers, and an id spelled {@code error} is an id like any
+     * other. No ids ask the bridge nothing, and a lookup that fails throws
+     * with the bridge's status rather than answering that the table holds
+     * none of the ids.
+     */
+    public void testTheLookupAheadOfAnAppendIsOneCallForTheBatch() {
+        List<Object[]> calls = new ArrayList<>();
+        AtomicReference<String> answer = new AtomicReference<>(
+            "{\"stored\":{\"error\":{\"seq\":7,\"version\":3},\"u\":{\"seq\":null,\"version\":null}}}"
+        );
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> switch (m.getName()) {
+            case "infino_open_with" -> new Memory(1);
+            case "infino_stored" -> {
+                calls.add(a);
+                yield cString(answer.get());
+            }
+            case "infino_sql", "infino_sql_latest" -> throw new AssertionError("the lookup planned a statement");
+            default -> null;
+        }));
+        InfinoNative.configure(new InfinoNative.Target(LOCAL, null, false, LOCAL));
+        try {
+            assertEquals(
+                Map.of(
+                    "error",
+                    new InfinoNative.Stored(7, 3),
+                    "u",
+                    new InfinoNative.Stored(InfinoDocumentVersion.UNTRACKED_SEQ_NO, InfinoDocumentVersion.VERSION)
+                ),
+                InfinoNative.stored("t", List.of("error", "u", "missing", "u"), true)
+            );
+            assertEquals(1, calls.size());
+            assertEquals("t", calls.get(0)[1]);
+            assertEquals(Set.of("error", "u", "missing"), Set.of((String[]) calls.get(0)[2]));
+            assertEquals(3, calls.get(0)[3]);
+            assertEquals("as of the latest commit", 1, calls.get(0)[4]);
+
+            assertEquals(Set.of("error", "u"), InfinoNative.existingOsids("t", List.of("error", "u")));
+            assertEquals("through the node's own view", 0, calls.get(1)[4]);
+
+            assertTrue(InfinoNative.existingOsidsLatest("t", List.of()).isEmpty());
+            assertEquals("no ids, no call", 2, calls.size());
+
+            answer.set("{\"error\":\"stored t: over connection memory budget\",\"status\":429,\"over_budget\":true}");
+            InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoNative.stored("t", List.of("a"), false));
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());
+        } finally {
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
+        }
     }
 
     /**
