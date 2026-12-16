@@ -99,6 +99,20 @@ final class InfinoApiContext {
     /** What a table name may hold beside letters and digits, for finding one in text. */
     private static final String NAME_CHARS = "A-Za-z0-9_\\-";
 
+    /** The engine's table functions whose first argument names a table as a string literal. */
+    private static final Set<String> SEARCH_FUNCTIONS = Set.of(
+        "bm25_search",
+        "bm25_search_prefix",
+        "bm25_search_fields",
+        "vector_search",
+        "token_match",
+        "exact_match",
+        "hybrid_search",
+        "infino_search"
+    );
+    /** The engine's graph functions, whose first three arguments name tables as string literals. */
+    private static final Set<String> GRAPH_FUNCTIONS = Set.of("graph_walk", "graph_rank");
+
     private InfinoApiContext() {}
 
     /** Answer {@code call} through the service, held to the caller's rules. */
@@ -222,11 +236,132 @@ final class InfinoApiContext {
 
     // --- names, both ways ----------------------------------------------------------------------
 
-    /** {@code text} with each name in {@code names} that stands as a name (not part of a longer one) replaced. */
+    /**
+     * {@code text} with each name in {@code names} that stands as an identifier replaced: a name inside a quoted
+     * literal is left alone, except a table function's table argument, which is an identifier SQL writes as a
+     * string literal. A double-quoted identifier is a name, so it is replaced.
+     */
     static String renamed(String text, Map<String, String> names) {
         if (text == null || names.isEmpty()) {
             return text;
         }
+        if (names.containsKey(text)) {
+            return names.get(text);
+        }
+        Pattern p = namePattern(names);
+        StringBuilder out = new StringBuilder();
+        List<SqlCall> calls = new ArrayList<>();
+        int copied = 0;
+        int i = 0;
+        String word = null;
+        boolean wordPending = false;
+        while (i < text.length()) {
+            char c = text.charAt(i);
+            if (c == '\'' || c == '"') {
+                int end = quotedEnd(text, i);
+                if (end < 0) {
+                    // An unclosed quote is no literal; leave it as ordinary text.
+                    i++;
+                    continue;
+                }
+                out.append(replaced(text.substring(copied, i), p, names));
+                String quoted = text.substring(i, end);
+                if (c == '"') {
+                    // A double-quoted identifier.
+                    out.append(renamedQuoted(quoted, names));
+                } else if (tableArgument(calls.isEmpty() ? null : calls.get(calls.size() - 1))) {
+                    out.append(renamedQuoted(quoted, names));
+                } else {
+                    out.append(quoted);
+                }
+                if (!calls.isEmpty()) {
+                    calls.get(calls.size() - 1).start = false;
+                }
+                i = end;
+                copied = end;
+                word = null;
+                wordPending = false;
+                continue;
+            }
+            if (c == '-' && i + 1 < text.length() && text.charAt(i + 1) == '-' && (i == 0 || Character.isWhitespace(text.charAt(i - 1)) || (i + 2 < text.length() && Character.isWhitespace(text.charAt(i + 2))))) {
+                int end = lineCommentEnd(text, i);
+                out.append(replaced(text.substring(copied, i), p, names));
+                out.append(text.substring(i, end));
+                i = end;
+                copied = end;
+                continue;
+            }
+            if (c == '/' && i + 1 < text.length() && text.charAt(i + 1) == '*') {
+                int end = blockCommentEnd(text, i);
+                out.append(replaced(text.substring(copied, i), p, names));
+                out.append(text.substring(i, end));
+                i = end;
+                copied = end;
+                continue;
+            }
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            if (isWordStart(c)) {
+                int end = i + 1;
+                while (end < text.length() && isWordPart(text.charAt(end))) {
+                    end++;
+                }
+                word = text.substring(i, end).toLowerCase(Locale.ROOT);
+                wordPending = true;
+                if (!calls.isEmpty()) {
+                    calls.get(calls.size() - 1).start = false;
+                }
+                i = end;
+                continue;
+            }
+            if (c == '(') {
+                if (!calls.isEmpty()) {
+                    calls.get(calls.size() - 1).start = false;
+                }
+                calls.add(new SqlCall(wordPending ? word : null));
+                word = null;
+                wordPending = false;
+                i++;
+                continue;
+            }
+            if (c == ')') {
+                if (!calls.isEmpty()) {
+                    calls.remove(calls.size() - 1);
+                }
+                if (!calls.isEmpty()) {
+                    calls.get(calls.size() - 1).start = false;
+                }
+                word = null;
+                wordPending = false;
+                i++;
+                continue;
+            }
+            if (c == ',') {
+                if (!calls.isEmpty()) {
+                    SqlCall call = calls.get(calls.size() - 1);
+                    call.argument++;
+                    call.start = true;
+                }
+                word = null;
+                wordPending = false;
+                i++;
+                continue;
+            }
+            if (!calls.isEmpty()) {
+                calls.get(calls.size() - 1).start = false;
+            }
+            word = null;
+            wordPending = false;
+            i++;
+        }
+        out.append(replaced(text.substring(copied), p, names));
+        return out.toString();
+    }
+
+    /** The pattern that finds a name in {@code names} where it is not part of a longer name. */
+    private static Pattern namePattern(Map<String, String> names) {
         List<String> keys = new ArrayList<>(names.keySet());
         // The longer first, so a name inside another is not replaced in it.
         keys.sort(Comparator.comparingInt(String::length).reversed());
@@ -237,14 +372,89 @@ final class InfinoApiContext {
             }
             alternation.append(Pattern.quote(key));
         }
-        Pattern p = Pattern.compile("(?<![" + NAME_CHARS + "])(" + alternation + ")(?![" + NAME_CHARS + "])");
-        Matcher m = p.matcher(text);
+        return Pattern.compile("(?<![" + NAME_CHARS + "])(" + alternation + ")(?![" + NAME_CHARS + "])");
+    }
+
+    /** {@code text} with every match of {@code pattern} replaced by the name it stands for. */
+    private static String replaced(String text, Pattern pattern, Map<String, String> names) {
+        Matcher m = pattern.matcher(text);
         StringBuilder out = new StringBuilder();
         while (m.find()) {
             m.appendReplacement(out, Matcher.quoteReplacement(names.get(m.group(1))));
         }
         m.appendTail(out);
         return out.toString();
+    }
+
+    /** A quoted identifier or string literal whose whole text is one of {@code names}, renamed; any other is unchanged. */
+    private static String renamedQuoted(String quoted, Map<String, String> names) {
+        char quote = quoted.charAt(0);
+        String body = quoted.substring(1, quoted.length() - 1);
+        String name = quote == '\'' ? body.replace("''", "'") : body.replace("\"\"", "\"");
+        if (!names.containsKey(name)) {
+            return quoted;
+        }
+        String replacement = names.get(name);
+        String escaped = quote == '\'' ? replacement.replace("'", "''") : replacement.replace("\"", "\"\"");
+        return quote + escaped + quote;
+    }
+
+    /** A parenthesis in the statement being read: its function, if it calls one, and the argument being read. */
+    private static final class SqlCall {
+        final String function;
+        int argument;
+        boolean start = true;
+
+        SqlCall(String function) {
+            this.function = function;
+        }
+    }
+
+    /** Whether the quote opening here starts an argument that names a table. */
+    private static boolean tableArgument(SqlCall call) {
+        if (call == null || !call.start || call.function == null) {
+            return false;
+        }
+        if (SEARCH_FUNCTIONS.contains(call.function)) {
+            return call.argument == 0;
+        }
+        return GRAPH_FUNCTIONS.contains(call.function) && call.argument < 3;
+    }
+
+    /** The first index past the quoted text opening at {@code start}, or -1 when the quote is not closed. */
+    private static int quotedEnd(String text, int start) {
+        char quote = text.charAt(start);
+        for (int i = start + 1; i < text.length(); i++) {
+            if (text.charAt(i) != quote) {
+                continue;
+            }
+            if (i + 1 < text.length() && text.charAt(i + 1) == quote) {
+                i++;
+                continue;
+            }
+            return i + 1;
+        }
+        return -1;
+    }
+
+    /** The end of the line comment starting at {@code start}. */
+    private static int lineCommentEnd(String text, int start) {
+        int end = text.indexOf('\n', start + 2);
+        return end < 0 ? text.length() : end;
+    }
+
+    /** The end of the block comment starting at {@code start}. */
+    private static int blockCommentEnd(String text, int start) {
+        int end = text.indexOf("*/", start + 2);
+        return end < 0 ? text.length() : end + 2;
+    }
+
+    private static boolean isWordStart(char c) {
+        return Character.isLetter(c) || c == '_' || c == '$';
+    }
+
+    private static boolean isWordPart(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '$';
     }
 
     /** A JSON value with every name in its strings and keys replaced (see {@link #renamed(String, Map)}). */

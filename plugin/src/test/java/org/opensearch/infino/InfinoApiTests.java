@@ -193,6 +193,42 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(Map.of("joins", List.of(Map.of("from_table", "logs", "predicate", "logs.id = logs-old.id"))), back);
     }
 
+    public void testOnlyIdentifiersOutsideQuotedLiteralsAreRenamed() {
+        Map<String, String> toTable = Map.of("logs", "os_logs", "logs-old", "os_logs-old");
+        assertEquals(
+            "SELECT * FROM os_logs WHERE tag = 'logs' AND note = 'it''s logs'",
+            InfinoApiContext.renamed("SELECT * FROM logs WHERE tag = 'logs' AND note = 'it''s logs'", toTable)
+        );
+        // A double-quoted identifier is a name; a single-quoted literal is not.
+        assertEquals(
+            "SELECT * FROM \"os_logs\" WHERE tag = 'logs'",
+            InfinoApiContext.renamed("SELECT * FROM \"logs\" WHERE tag = 'logs'", toTable)
+        );
+        // A table function names its table in a string literal, but its other arguments are the caller's text.
+        assertEquals(
+            "bm25_search('os_logs', 'logs', 'q', 5)",
+            InfinoApiContext.renamed("bm25_search('logs', 'logs', 'q', 5)", toTable)
+        );
+        assertEquals(
+            "token_match('os_logs', 'logs', 'logs')",
+            InfinoApiContext.renamed("token_match('logs', 'logs', 'logs')", toTable)
+        );
+        assertEquals(
+            "graph_walk('os_logs', 'os_logs', 'os_logs', 'logs')",
+            InfinoApiContext.renamed("graph_walk('logs', 'logs', 'logs', 'logs')", toTable)
+        );
+        Map<String, String> back = InfinoApiContext.inverse(toTable);
+        assertEquals(
+            Map.of("query", "SELECT * FROM logs WHERE tag = 'os_logs'", "table", "logs"),
+            InfinoApiContext.parse(
+                InfinoApiContext.renamedBody(
+                    InfinoApi.json(Map.of("query", "SELECT * FROM os_logs WHERE tag = 'os_logs'", "table", "os_logs")),
+                    back
+                )
+            )
+        );
+    }
+
     public void testARequestNamesItsIndicesByTheirTables() {
         Map<String, Object> body = new LinkedHashMap<>(
             body("table_name", "logs", "tables", List.of("logs", "users"), "statement", "SELECT * FROM logs", "query", "logs", "validate", Map.of("table_name", "users"))
