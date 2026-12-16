@@ -569,6 +569,22 @@ teardown:
   - match: { hits.hits.0._id: "3" }
   - match: { hits.hits.1._id: "6" }
 ---
+"A minimum_should_match that changes nothing is served, and one that counts the field's words is refused":
+  - do: { count: { index: cg_luc, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": "50%"}}}} } }
+  - match: { count: 3 }
+  - do: { count: { index: cg_prx, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": "50%"}}}} } }
+  - match: { count: 3 }
+  - do: { count: { index: cg_def, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": "50%"}}}} } }
+  - match: { count: 3 }
+  - do:
+      catch: bad_request
+      count: { index: cg_prx, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": 2}}}} }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*char_group.analyzer.splits.words.otherwise.*/" }
+  - do:
+      catch: bad_request
+      count: { index: cg_def, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": 2}}}} }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*char_group.analyzer.splits.words.otherwise.*/" }
+---
 "A word holds a character outside ASCII, and a class escape does not, as on stock":
   - do:
       bulk:

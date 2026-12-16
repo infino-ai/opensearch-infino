@@ -529,6 +529,11 @@ final class InfinoPatternAnalyzer {
         return name != null && kind(name, settings).split == split;
     }
 
+    /** The engine analyzer, other than {@code standard}, the analyzer named {@code name} is served with under {@code settings}, the index's; null for none. */
+    static Split split(String name, Settings settings) {
+        return kind(name, settings).split;
+    }
+
     /** What the analyzer named {@code name} is under {@code settings}. */
     static Kind kind(String name, Settings settings) {
         Settings a = settings.getByPrefix(ANALYZERS + name + ".");

@@ -3430,7 +3430,7 @@ final class InfinoQueryTranslator {
             Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
             if (c != null && c.fts()) {
                 if (pattern(c)) {
-                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's pattern analyzer splits words otherwise");
+                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's " + split(c).label + " analyzer splits words otherwise");
                 }
                 text.add(f);
             } else if (c != null || InfinoIndexField.NAME.equals(f)) {
@@ -3489,8 +3489,8 @@ final class InfinoQueryTranslator {
      * Whether minimum_should_match {@code spec} may leave out a row the query keeps without it: on some text field
      * of {@code fields} it asks for two or more of the words of {@code value}, as stock counts them there. Asked
      * before any refusal, so a count that changes nothing is served whatever the field's analyzer. The words are
-     * those of the analyzer that reads the query on the field, when it is the built-in {@code standard} or the
-     * default pattern analyzer; another's number of words is not known here, so its count may narrow unless it
+     * those of the analyzer that reads the query on the field, when it is the built-in {@code standard} or one
+     * served with another engine analyzer ({@link Split}); another's number of words is not known here, so its count may narrow unless it
      * asks for at most one of any number of them.
      */
     private boolean countNarrows(List<String> fields, String value, Operator op, String spec, String analyzer) {
@@ -3500,9 +3500,10 @@ final class InfinoQueryTranslator {
                 continue; // one term, which the count leaves alone
             }
             String reads = analyzer != null ? analyzer : InfinoNative.analyzers(table, fieldOf(c.name()), indexSettings())[1];
+            Split split = InfinoPatternAnalyzer.split(reads, indexSettings());
             int words;
-            if (InfinoPatternAnalyzer.servedPattern(reads, indexSettings())) {
-                words = InfinoPatternAnalyzer.tokens(value).size();
+            if (split != null) {
+                words = split.tokens(value).size();
             } else if (InfinoPatternAnalyzer.standardIndexed(reads, indexSettings())) {
                 words = standardWords(value).size();
             } else if (asksForAtMostOne(op, spec)) {
