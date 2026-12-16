@@ -4,12 +4,14 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.ReferenceManager;
 import org.opensearch.index.shard.RefreshListeners;
 import org.opensearch.index.translog.Translog;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -31,10 +33,13 @@ import java.util.function.Supplier;
  */
 final class RefreshRelease implements ReferenceManager.RefreshListener {
 
+    private static final Logger log = InfinoLog.getLogger(RefreshRelease.class);
+
     private final String table;
     private final RefreshListeners waiting;
     private final Supplier<Translog.Location> lastWrite;
     private final Runnable commit;
+    private final Consumer<Runnable> commitThen;
 
     /** Where the translog ended as the refresh under way began; under the refresh lock. */
     private Translog.Location starting;
@@ -49,10 +54,29 @@ final class RefreshRelease implements ReferenceManager.RefreshListener {
      * @param commit makes the writes applied so far readable on every node, ahead of the wait
      */
     RefreshRelease(String table, RefreshListeners waiting, Supplier<Translog.Location> lastWrite, Runnable commit) {
+        this(table, waiting, lastWrite, commit, then -> {
+            commit.run();
+            then.run();
+        });
+    }
+
+    /**
+     * @param commitThen what {@code commit} does, then runs its argument once
+     *     the writes are readable on every node, on whatever thread that is
+     *     known: for {@link #releaseLater}, which holds no thread for it
+     */
+    RefreshRelease(
+        String table,
+        RefreshListeners waiting,
+        Supplier<Translog.Location> lastWrite,
+        Runnable commit,
+        Consumer<Runnable> commitThen
+    ) {
         this.table = table;
         this.waiting = waiting;
         this.lastWrite = lastWrite;
         this.commit = commit;
+        this.commitThen = commitThen;
     }
 
     @Override
@@ -78,6 +102,28 @@ final class RefreshRelease implements ReferenceManager.RefreshListener {
     void release() {
         Translog.Location through = refreshed;
         commit.run();
+        releaseThrough(through);
+    }
+
+    /**
+     * {@link #release} for a refresh nobody waits on but its {@code wait_for}
+     * requests (a scheduled one): the refreshing thread goes on at once, and
+     * the requests are released once the writes are readable on every node,
+     * from whichever thread learns it.
+     */
+    void releaseLater() {
+        Translog.Location through = refreshed;
+        commitThen.accept(() -> {
+            try {
+                releaseThrough(through);
+            } catch (RuntimeException e) {
+                log.warn("[infino] releasing the wait_for requests of a refresh of {} failed", table, e);
+            }
+        });
+    }
+
+    /** Wait out the read window, then release the {@code wait_for} requests the writes through {@code through} cover. */
+    private void releaseThrough(Translog.Location through) {
         InfinoNative.awaitVisible(table);
         if (waiting == null) {
             return;

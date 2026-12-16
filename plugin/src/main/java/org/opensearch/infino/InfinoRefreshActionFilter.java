@@ -156,10 +156,11 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         };
         // The node the refresh came to has every node read the tables' latest
         // commit once the writes are in; a refresh sent on to a writer leaves
-        // that to the node that sent it.
+        // that to the node that sent it. On the hosted service a node's view
+        // moves by the read window alone, as for a refreshed bulk.
         boolean forwarded = context.getHeader(InfinoBulkActionFilter.FORWARDED) != null;
         List<String> refreshed = List.copyOf(tables);
-        Runnable afterWrites = forwarded ? goOn : () -> InfinoViewRefresh.everywhere(refreshed, true, goOn);
+        Runnable afterWrites = forwarded || InfinoNative.hosted() ? goOn : () -> InfinoViewRefresh.everywhere(refreshed, true, goOn);
         Runnable oneDone = () -> {
             if (pending.decrementAndGet() == 0 && !failed.get()) {
                 afterWrites.run();

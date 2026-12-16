@@ -65,11 +65,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * not hold the refresh back past it: the refresh is acknowledged, and that
  * node's searches may miss its writes for up to the staleness window, as
  * before this. A warning names the node the first time. A node whose answer
- * timed out is not asked again for {@link #SKIP_AFTER_TIMEOUT}: an engine's
- * refresh waits for the answers on the thread that refreshed, so a node that
- * hangs while the cluster still lists it would otherwise hold every refresh of
- * every table it holds a copy of for the whole timeout, and the refresh
- * threads, shared with the node's other indices, would run out.
+ * timed out, or came later than {@link #SLOW_ANSWER}, is not asked again for
+ * {@link #SKIP_AFTER_TIMEOUT}: a refresh asked for ({@code refresh=true},
+ * {@code _refresh}) waits for the answers on its own thread, so a node that
+ * hangs or crawls while the cluster still lists it would otherwise hold every
+ * such refresh of every table it holds a copy of. A scheduled refresh holds
+ * no thread for them: its {@code wait_for} requests are released from the
+ * answers ({@link RefreshRelease#releaseLater}).
  */
 final class InfinoViewRefresh {
 
@@ -86,11 +88,18 @@ final class InfinoViewRefresh {
     /** What the blocking wait adds to {@link #TIMEOUT}, for the answers' own timeouts to fire first. */
     private static final long AWAIT_SLACK_MILLIS = 1000;
     /**
-     * How long a node whose answer timed out is not asked: about as long as
-     * the cluster takes to remove a node that stopped answering, so a node
-     * that hangs holds back one round of refreshes in that time, not each one.
+     * How long a node whose answer timed out, or was slow, is not asked:
+     * about as long as the cluster takes to remove a node that stopped
+     * answering, so a node that hangs holds back one round of refreshes in
+     * that time, not each one.
      */
     static final TimeValue SKIP_AFTER_TIMEOUT = TimeValue.timeValueSeconds(30);
+    /**
+     * An answer later than this skips its node as a timeout does: a node
+     * reads one pointer from object storage to answer, in milliseconds when
+     * it is well.
+     */
+    static final TimeValue SLOW_ANSWER = TimeValue.timeValueSeconds(2);
 
     /** The nodes, by ephemeral id, whose answer timed out, with the {@link System#nanoTime} they may be asked again from. */
     private static final Map<String, Long> SKIPPED = new ConcurrentHashMap<>();
@@ -258,18 +267,19 @@ final class InfinoViewRefresh {
         // Sent as the node itself, whatever request this thread serves.
         try (ThreadContext.StoredContext ignored = context.stashContext()) {
             for (DiscoveryNode node : to) {
-                transport.sendRequest(node, ACTION, request, options, answer(node, named, oneDone));
+                transport.sendRequest(node, ACTION, request, options, answer(node, named, oneDone, System.nanoTime()));
             }
         }
     }
 
     /**
      * What handles {@code node}'s answer to a request to move its views of
-     * {@code named}: {@code oneDone} runs whether it answered or failed, and
-     * a timed-out answer leaves the node out of the next refreshes
-     * ({@link #timedOut}).
+     * {@code named}, sent at {@code sent} ({@link System#nanoTime}):
+     * {@code oneDone} runs whether it answered or failed, and an answer that
+     * timed out, or came later than {@link #SLOW_ANSWER}, leaves the node out
+     * of the next refreshes ({@link #timedOut}).
      */
-    static TransportResponseHandler<TransportResponse.Empty> answer(DiscoveryNode node, List<String> named, Runnable oneDone) {
+    static TransportResponseHandler<TransportResponse.Empty> answer(DiscoveryNode node, List<String> named, Runnable oneDone, long sent) {
         return new TransportResponseHandler<>() {
             @Override
             public TransportResponse.Empty read(StreamInput in) {
@@ -278,6 +288,11 @@ final class InfinoViewRefresh {
 
             @Override
             public void handleResponse(TransportResponse.Empty response) {
+                long now = System.nanoTime();
+                if (now - sent > SLOW_ANSWER.nanos()) {
+                    timedOut(node, now);
+                    log.debug("[infino] node {} took {} ms to move its view of {}", node.getName(), (now - sent) / 1_000_000, named);
+                }
                 oneDone.run();
             }
 
@@ -327,7 +342,7 @@ final class InfinoViewRefresh {
         return out;
     }
 
-    /** Note that {@code node}'s answer timed out at {@code now} ({@link System#nanoTime}), forgetting nodes whose skip has passed. */
+    /** Note that {@code node}'s answer timed out, or was slow, at {@code now} ({@link System#nanoTime}), forgetting nodes whose skip has passed. */
     static void timedOut(DiscoveryNode node, long now) {
         SKIPPED.values().removeIf(from -> now - from >= 0);
         SKIPPED.put(node.getEphemeralId(), now + SKIP_AFTER_TIMEOUT.nanos());

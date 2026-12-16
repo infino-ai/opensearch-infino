@@ -1431,6 +1431,13 @@ public class InfinoEngine extends InternalEngine {
             } else {
                 tellCopies();
             }
+        }, then -> {
+            if (InfinoNative.hosted()) {
+                commitBeforeLucene("refresh", appliedSoFar());
+                then.run();
+            } else {
+                tellCopies(then);
+            }
         });
         readers.addListener(refreshRelease);
         getReferenceManager(SearcherScope.INTERNAL).addListener(wholeReaders());
@@ -3698,6 +3705,33 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * {@link #tellCopies()} without waiting: {@code then} runs once every
+     * copy's node has answered, failed or timed out, on the thread that
+     * learns it, or here at once when there is no copy to tell.
+     */
+    private void tellCopies(Runnable then) {
+        if (!primaryCopy()) {
+            then.run();
+            return;
+        }
+        List<DiscoveryNode> copies = InfinoViewRefresh.copyNodes(shardId);
+        if (copies.isEmpty()) {
+            then.run();
+            return;
+        }
+        commitBeforeLucene("refresh", appliedSoFar());
+        long made = commitsMade.get();
+        if (made == commitsTold.get()) {
+            then.run();
+            return;
+        }
+        InfinoViewRefresh.on(copies, List.of(table), false, () -> {
+            commitsTold.accumulateAndGet(made, Math::max);
+            then.run();
+        });
+    }
+
+    /**
      * The local checkpoint once every write under way is recorded: it
      * reaches each operation applied before the call, as a write holds
      * {@link #recordLock} from its apply to its record.
@@ -3721,7 +3755,10 @@ public class InfinoEngine extends InternalEngine {
         boolean refreshed = super.maybeRefresh(source);
         rememberCovered(covered);
         if (refreshed) {
-            refreshRelease.release(); // a refresh that did not run is released by the one that did
+            // Nobody waits on a scheduled refresh but its wait_for requests: they are
+            // released from the copies' answers, and no refresh thread waits for them.
+            // A refresh that did not run is released by the one that did.
+            refreshRelease.releaseLater();
         }
         return refreshed;
     }

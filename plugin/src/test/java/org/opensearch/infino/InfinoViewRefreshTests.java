@@ -98,13 +98,31 @@ public class InfinoViewRefreshTests extends OpenSearchTestCase {
         AtomicInteger done = new AtomicInteger();
         List<String> tables = List.of("os_hung");
 
-        InfinoViewRefresh.answer(hung, tables, done::incrementAndGet)
+        long sent = System.nanoTime();
+        InfinoViewRefresh.answer(hung, tables, done::incrementAndGet, sent)
             .handleException(new ReceiveTimeoutTransportException(hung, InfinoViewRefresh.ACTION, "timed out"));
-        InfinoViewRefresh.answer(gone, tables, done::incrementAndGet).handleException(new NodeNotConnectedException(gone, "left"));
-        InfinoViewRefresh.answer(quick, tables, done::incrementAndGet).handleResponse(TransportResponse.Empty.INSTANCE);
+        InfinoViewRefresh.answer(gone, tables, done::incrementAndGet, sent).handleException(new NodeNotConnectedException(gone, "left"));
+        InfinoViewRefresh.answer(quick, tables, done::incrementAndGet, sent).handleResponse(TransportResponse.Empty.INSTANCE);
 
         assertEquals("each answer goes on with the refresh", 3, done.get());
         assertEquals(List.of(gone, quick), InfinoViewRefresh.answering(List.of(hung, gone, quick), System.nanoTime()));
+    }
+
+    /**
+     * A node that answers, but later than {@link InfinoViewRefresh#SLOW_ANSWER},
+     * is left out of the next refreshes as a timed-out one is, so a node that
+     * crawls holds back one round, not each one; a prompt answer keeps it in.
+     */
+    public void testASlowAnswerLeavesTheNodeOutOfTheNextRefreshes() {
+        DiscoveryNode slow = new DiscoveryNode("slow", buildNewFakeTransportAddress(), Version.CURRENT);
+        DiscoveryNode prompt = new DiscoveryNode("prompt", buildNewFakeTransportAddress(), Version.CURRENT);
+        AtomicInteger done = new AtomicInteger();
+        long now = System.nanoTime();
+        InfinoViewRefresh.answer(slow, List.of("os_slow"), done::incrementAndGet, now - InfinoViewRefresh.SLOW_ANSWER.nanos() - 1)
+            .handleResponse(TransportResponse.Empty.INSTANCE);
+        InfinoViewRefresh.answer(prompt, List.of("os_slow"), done::incrementAndGet, now).handleResponse(TransportResponse.Empty.INSTANCE);
+        assertEquals(2, done.get());
+        assertEquals(List.of(prompt), InfinoViewRefresh.answering(List.of(slow, prompt), System.nanoTime()));
     }
 
     /** With no node to ask and this one left out, the refresh goes on at once. */
