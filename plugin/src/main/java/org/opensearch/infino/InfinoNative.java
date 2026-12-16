@@ -866,7 +866,7 @@ public final class InfinoNative {
      * blocks. Null when the node caches nothing.
      */
     static String databaseCacheDir(String name) {
-        return cacheDir == null ? null : cacheDir + "-databases" + java.io.File.separator + name;
+        return cacheDir == null ? null : cacheDir + "-databases" + org.opensearch.common.io.PathUtils.getDefaultFileSystem().getSeparator() + name;
     }
 
     /**
