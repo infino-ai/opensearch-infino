@@ -1510,6 +1510,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         answers.put("infino_take_over", "{\"seq\":180388626432}");
         answers.put("infino_check_writer", "{\"writes\":true}");
         answers.put("infino_append_prepared", "{\"ok\":1,\"failed\":[]}");
+        answers.put("infino_stored", NONE_STORED);
         answers.putAll(overrides);
         return answers;
     }
@@ -1720,6 +1721,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** The table's answer to a lookup of the ids a bulk names: it holds {@code x}, written under sequence number 5. */
     private static final String HOLDS_X = "[{\"osid\":\"x\",\"osseq\":5}]";
+    /** What the table answers a lookup of the stored numbers of {@code x}: it holds the row, at sequence number 5. */
+    private static final String STORES_X = "{\"stored\":{\"x\":{\"seq\":5,\"version\":1}}}";
     /** What the bridge returns for a delete that failed for a reason it has no code of its own for. */
     private static final int DELETE_FAILED = -2;
 
@@ -1737,7 +1740,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         IndexMetadata md = takenIndex();
         for (int rc : new int[] { InfinoNative.DELETE_FENCED, DELETE_FAILED }) {
             List<String> calls = new ArrayList<>();
-            Map<String, Object> answers = takesEverything(Map.of("infino_sql_latest", HOLDS_X, "infino_delete_osids", rc));
+            Map<String, Object> answers = takesEverything(Map.of("infino_sql_latest", HOLDS_X, "infino_stored", STORES_X, "infino_delete_osids", rc));
             asTheWriter(md, answers, calls, () -> {
                 InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
                 AtomicReference<BulkResponse> answered = new AtomicReference<>();
