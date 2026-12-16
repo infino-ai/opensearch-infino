@@ -241,6 +241,8 @@ public class InfinoEngine extends InternalEngine {
     private static volatile long maxRecentBytes = MAX_RECENT_BYTES;
     /** The writes that may wait for a commit before a write is refused, {@link #MAX_PENDING_BATCHES} batches' worth, which a test may lower. */
     private static volatile long maxPendingWrites = (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS;
+    /** The writes that make a batch full ({@link #batchFull}), {@link #MAX_BATCH_DOCS}, which a test may lower. */
+    private static volatile int fullBatchDocs = MAX_BATCH_DOCS;
     /** Locks over ids that order each id's skeleton write with its record in the batch. */
     private static final int ID_LOCK_STRIPES = 1024;
     /** Skeleton readers whose covered sequence number is remembered; a search on an older one sees no stamped row. */
@@ -2337,7 +2339,7 @@ public class InfinoEngine extends InternalEngine {
     /** Whether the open batch is past its bounds with writes a commit would take now. */
     private boolean batchFull() {
         Batch b = batch;
-        return (b.size() >= MAX_BATCH_DOCS || b.bytes >= MAX_BATCH_BYTES)
+        return (b.size() >= fullBatchDocs || b.bytes >= MAX_BATCH_BYTES)
             && b.anyTakenBy(config().getGlobalCheckpointSupplier().getAsLong());
     }
 
@@ -3076,6 +3078,11 @@ public class InfinoEngine extends InternalEngine {
      */
     static boolean pastBound(long waiting, long bytes) {
         return waiting >= maxPendingWrites || bytes >= MAX_PENDING_BATCHES * MAX_BATCH_BYTES;
+    }
+
+    /** For tests: commit a batch once it holds {@code docs} writes ({@link #batchFull}); a negative value restores the default. */
+    static void fullBatchDocs(int docs) {
+        fullBatchDocs = docs < 0 ? MAX_BATCH_DOCS : docs;
     }
 
     /** For tests: refuse a write once {@code writes} wait for a commit ({@link #pastBound}); a negative value restores the default. */

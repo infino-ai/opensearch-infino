@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import com.sun.jna.Pointer;
+
 import org.apache.lucene.index.NoMergePolicy;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.TestShardRouting;
@@ -18,8 +20,11 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.Translog;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A shard-mode engine whose writes waiting for a commit reach the bound a
@@ -27,12 +32,18 @@ import java.util.List;
  * failed result, and leaves no trace. Before, the refusal was thrown, which
  * fails a whole bulk request: every item of it was answered 429, though the
  * items before the refused one were in the skeleton, the translog and the
- * batch, and the next commit wrote them to the table.
+ * batch, and the next commit wrote them to the table. The commit a full
+ * batch asks for fails no write either: the write that filled it is applied.
  */
 public class InfinoEngineBacklogTests extends EngineTestCase {
 
     /** The writes that may wait for a commit in these tests, lowered from four batches' worth. */
     private static final long BOUND = 2;
+
+    /** Whether the library fails each append, writing nothing. */
+    private volatile boolean failAppends;
+    /** The appends failed so. */
+    private final AtomicInteger failedAppends = new AtomicInteger();
 
     private Store store;
     private InfinoEngine infino;
@@ -50,6 +61,7 @@ public class InfinoEngineBacklogTests extends EngineTestCase {
     @Override
     public void setUp() throws Exception {
         super.setUp();
+        InfinoNative.useLib(failingLib(InfinoNative.lib()));
         String data = "file://" + createTempDir().toAbsolutePath();
         InfinoNative.configure(new InfinoNative.Target(data, null, false, data));
         InfinoEngine.copyOf(shardId, TestShardRouting.newShardRouting(shardId, "node", true, ShardRoutingState.STARTED));
@@ -77,10 +89,30 @@ public class InfinoEngineBacklogTests extends EngineTestCase {
             }
         } finally {
             InfinoEngine.maxPendingWrites(-1);
+            InfinoEngine.fullBatchDocs(-1);
             InfinoEngine.forgetCopy(shardId);
             InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
             super.tearDown();
         }
+    }
+
+    /** {@code real}, but an append fails while {@link #failAppends}: the bridge answers null, which the plugin throws. */
+    private InfinoLib failingLib(InfinoLib real) {
+        return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
+            if (failAppends && method.getName().equals("infino_append_prepared")) {
+                failedAppends.incrementAndGet();
+                for (Pointer prepared : (Pointer[]) args[2]) {
+                    real.infino_free_prepared(prepared);
+                }
+                return null;
+            }
+            try {
+                return method.invoke(real, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
     }
 
     /** Index {@code id} as the primary, with no sync: the write waits for a commit. */
@@ -157,5 +189,31 @@ public class InfinoEngineBacklogTests extends EngineTestCase {
         assertTrue(again.isFound());
         infino.refresh("test");
         assertNull("the delete sent again removed it", read("a"));
+    }
+
+    /**
+     * The commit a full batch asks for fails: the write that filled the
+     * batch is applied, so it succeeds all the same, and both writes wait in
+     * the batch. The next commit that the table takes stores each once.
+     */
+    public void testAFailedCommitOfAFullBatchFailsNoWrite() throws Exception {
+        InfinoEngine.fullBatchDocs(2);
+        failAppends = true;
+        assertEquals(Engine.Result.Type.SUCCESS, index("a").getResultType());
+        assertEquals("the batch is not full yet", 0, failedAppends.get());
+
+        Engine.IndexResult filled = index("b");
+        assertEquals("the full batch's commit ran and failed", 1, failedAppends.get());
+        assertEquals("the write is applied, so it succeeds", Engine.Result.Type.SUCCESS, filled.getResultType());
+        assertEquals(1, filled.getSeqNo());
+        assertNotNull("both writes wait in the batch", infino.backlog());
+        assertTrue("the table holds neither", InfinoNative.existingOsidsLatest(table, List.of("a", "b")).isEmpty());
+
+        failAppends = false;
+        infino.commitBeforeSync();
+        assertNull("no write waits any more", infino.backlog());
+        assertEquals("the table holds both", 2, InfinoNative.existingOsidsLatest(table, List.of("a", "b")).size());
+        Object rows = InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM \"" + table + "\"").get(0).get("c");
+        assertEquals("each stored once", 2, ((Number) rows).intValue());
     }
 }
