@@ -5407,6 +5407,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f)));
         assertEquals("[infino] fuzzy on [message] sets boost [2.0], which is not served: the table's score does not weigh it", e.getMessage());
         assertNotNull(translate(QueryBuilders.boolQuery().filter(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f))));
+        // With boost 0 it keeps its rows and scores 0 on each, as a match does, alone or in a should.
+        Translation zero = translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk").boost(0f)));
+        assertEquals(translate(QueryBuilders.boolQuery().should(QueryBuilders.fuzzyQuery("message", "dsk"))).where(), zero.where());
+        assertNull(zero.ranked());
+        assertTrue(zero.scoring().zero());
+        assertTrue(translate(QueryBuilders.fuzzyQuery("message", "dsk").boost(0f)).scoring().zero());
         e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").prefixLength(1)));
         assertEquals("[infino] fuzzy on [message] sets prefix_length [1], which is not served: the table's fuzzy terms require no common prefix", e.getMessage());
         e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").maxExpansions(10)));
