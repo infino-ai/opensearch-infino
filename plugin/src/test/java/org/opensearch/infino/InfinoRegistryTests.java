@@ -20,6 +20,7 @@ import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.set.Sets;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.MockLogAppender;
@@ -86,6 +87,50 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         assertEquals("tag_logs", request.settings().get("index.default_pipeline"));
         assertEquals("1", request.settings().get("index.number_of_shards"));
         assertTrue(leftOut.isEmpty());
+    }
+
+    /**
+     * A row recorded before shard mode was called shard mode names it by its
+     * former name, {@code default}. The cluster takes that value as given, so
+     * the index comes back in shard mode, marked rebuilt, rather than left
+     * without a mode and created in whatever mode new indices get now.
+     */
+    public void testARowNamingShardModeByItsFormerNameComesBackInShardMode() {
+        IndexScopedSettings known = new IndexScopedSettings(
+            Settings.EMPTY,
+            Sets.union(IndexScopedSettings.BUILT_IN_INDEX_SETTINGS, Set.of(InfinoPlugin.INFINO_ENABLED, InfinoPlugin.INFINO_MODE, InfinoPlugin.INFINO_REBUILT))
+        );
+        Map<String, Object> row = Map.of(
+            "settings",
+            Map.of("index.number_of_shards", "2", "index.infino.enabled", "true", "index.infino.mode", "default")
+        );
+        List<String> leftOut = new ArrayList<>();
+        CreateIndexRequest request = InfinoRegistry.requestOf("logs", row, known, leftOut);
+        assertTrue(leftOut.isEmpty());
+        assertEquals("default", request.settings().get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inShardMode(request.settings()));
+        assertTrue(InfinoPlugin.INFINO_REBUILT.get(request.settings()));
+    }
+
+    /**
+     * A row that names no mode, which only a loader outside the plugin
+     * writes, comes back in proxy mode, its layout of one table per index,
+     * on any node, and is not marked rebuilt: proxy mode keeps no Lucene
+     * skeleton to rebuild.
+     */
+    public void testARowNamingNoModeComesBackInProxyModeNotRebuilt() {
+        IndexScopedSettings known = new IndexScopedSettings(
+            Settings.EMPTY,
+            Sets.union(IndexScopedSettings.BUILT_IN_INDEX_SETTINGS, Set.of(InfinoPlugin.INFINO_ENABLED, InfinoPlugin.INFINO_MODE, InfinoPlugin.INFINO_REBUILT))
+        );
+        Map<String, Object> row = Map.of("settings", Map.of("index.number_of_shards", "1", "index.infino.enabled", "true"));
+        CreateIndexRequest request = InfinoRegistry.requestOf("logs", row, known, new ArrayList<>());
+        assertEquals(InfinoPlugin.MODE_PROXY, request.settings().get(InfinoPlugin.INFINO_MODE.getKey()));
+        assertTrue(InfinoPlugin.inProxyMode(request.settings()));
+        assertFalse(InfinoPlugin.INFINO_REBUILT.get(request.settings()));
+        // A row of an index Infino does not back gets no mode.
+        Map<String, Object> stock = Map.of("settings", Map.of("index.number_of_shards", "1"));
+        assertNull(InfinoRegistry.requestOf("stock", stock, known, new ArrayList<>()).settings().get(InfinoPlugin.INFINO_MODE.getKey()));
     }
 
     public void testOfTwoRowsUnderOneIdEveryReadTakesTheSameOne() {
@@ -362,6 +407,32 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
             assertEquals(1, bridge.appends.get());
         } finally {
             InfinoRegistry.forget("stopped");
+            unbind(clusterService, threadPool);
+        }
+    }
+
+    /**
+     * The delete of a deleted index's row is turned away (the node's memory
+     * budget, say), and its retry is a delayed task the stop drops: the stop
+     * tries the delete once more, so the row does not bring the index back
+     * at the next boot.
+     */
+    public void testAStopRemovesTheRowOfADeletedIndexWhoseRemovalFailed() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        StubBridge bridge = new StubBridge();
+        try {
+            // No pool for the registry: no retry runs on its own, as on a node stopping.
+            bind(clusterService, null, bridge);
+            bridge.deleteRc = InfinoNative.DELETE_RATE_LIMITED;
+            InfinoRegistry.forget("cut_short");
+            bridge.deleteRc = 0;
+            InfinoRegistry.drainOnStop();
+            assertEquals(List.of(List.of("cut_short"), List.of("cut_short")), bridge.deletedIds);
+            // Removed: a second stop deletes nothing.
+            InfinoRegistry.drainOnStop();
+            assertEquals(2, bridge.deletedIds.size());
+        } finally {
             unbind(clusterService, threadPool);
         }
     }

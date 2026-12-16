@@ -211,7 +211,7 @@
       indices.create:
         index: capagg_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { message: { type: text }, tag: { type: keyword } } }
   - do:
       bulk:
@@ -294,7 +294,7 @@
       indices.create:
         index: captot_default
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { message: { type: text } } }
   - do:
       bulk:

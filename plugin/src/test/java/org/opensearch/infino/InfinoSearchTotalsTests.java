@@ -4,7 +4,13 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.common.logging.Loggers;
+import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoSearch.CountedRows;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.SearchContext;
@@ -20,6 +26,9 @@ import java.util.function.Function;
 public class InfinoSearchTotalsTests extends OpenSearchTestCase {
 
     private static final int CAP = SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO;
+
+    /** Two keyword columns: a query on both can name values the table holds that no one row holds together. */
+    private static final String TWO_KEYWORDS = "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"tag\":{\"type\":\"keyword\"}}}";
 
     public void testASearchThatNamesNoLimitCountsUpToTheDefaultCap() {
         SearchSourceBuilder source = new SearchSourceBuilder();
@@ -99,6 +108,170 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
         assertEquals(List.of("count", "hits"), calls);
         assertEquals(ONE_ROW, read.rows());
         assertEquals(Long.valueOf(3), read.total());
+    }
+
+    /**
+     * An unscored page reads its hits first: a short page is its own total,
+     * so a multi-index search whose indices all hold rows pays no count
+     * statement.
+     */
+    public void testAnUnscoredPageReadsItsHitsFirst() {
+        String table = "totals_several_page_hits";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"}}}");
+        try {
+            String[] ids = { "1" };
+            String[] docs = { "{\"kind\":\"keep\"}" };
+            assertEquals(1, InfinoNative.indexBatch(table, ids, docs, 1).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                .query(QueryBuilders.termQuery("kind", "keep"))
+                .fetchSource(false);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            assertFalse(InfinoSearch.scoredPage(plan));
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Level was = logger.getLevel();
+            Loggers.addAppender(logger, statements);
+            Loggers.setLevel(logger, Level.DEBUG);
+            InfinoSearch.Page page;
+            try {
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
+            } finally {
+                Loggers.removeAppender(logger, statements);
+                Loggers.setLevel(logger, was);
+            }
+            assertEquals(1, page.total());
+            assertEquals(1, page.hits().size());
+            assertEquals(statements.sql.toString(), 1, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT osid"));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /**
+     * An unscored page with no row the query keeps reads its hits first too:
+     * the empty page is its own total, so no count statement runs. Each
+     * value the query names is in the table, so its statistics cannot rule
+     * the query out; no one row holds both.
+     */
+    public void testAnUnscoredEmptyPageReadsItsHitsFirst() {
+        String table = "totals_several_page";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, TWO_KEYWORDS);
+        try {
+            String[] ids = { "1", "2" };
+            String[] docs = { "{\"kind\":\"keep\",\"tag\":\"x\"}", "{\"kind\":\"drop\",\"tag\":\"y\"}" };
+            assertEquals(2, InfinoNative.indexBatch(table, ids, docs, 2).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                .query(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("kind", "keep")).filter(QueryBuilders.termQuery("tag", "y")))
+                .fetchSource(false);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+            assertTrue(InfinoNative.mayMatch(table, plan.query().where()));
+            assertFalse(InfinoSearch.scoredPage(plan));
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Level was = logger.getLevel();
+            Loggers.addAppender(logger, statements);
+            Loggers.setLevel(logger, Level.DEBUG);
+            InfinoSearch.Page page;
+            try {
+                page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
+            } finally {
+                Loggers.removeAppender(logger, statements);
+                Loggers.setLevel(logger, was);
+            }
+            assertEquals(0, page.total());
+            assertTrue(page.hits().isEmpty());
+            assertEquals(statements.sql.toString(), 1, statements.sql.size());
+            assertTrue(statements.sql.get(0), statements.sql.get(0).contains("SELECT osid"));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /**
+     * A page whose query the table's statistics rule out (every value of the
+     * column is below the one asked for) runs no statement at all: no hit
+     * read and no count, and it reports no hit and a total of 0. A query the
+     * statistics cannot test, and a match_all, still read the table.
+     */
+    public void testAPageTheStatisticsRuleOutRunsNoStatement() {
+        String table = "totals_ruled_out_page";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, TWO_KEYWORDS);
+        try {
+            String[] ids = { "1", "2" };
+            String[] docs = { "{\"kind\":\"keep\",\"tag\":\"x\"}", "{\"kind\":\"drop\",\"tag\":\"y\"}" };
+            assertEquals(2, InfinoNative.indexBatch(table, ids, docs, 2).ok());
+            for (boolean scored : new boolean[] { false, true }) {
+                SearchSourceBuilder source = new SearchSourceBuilder().size(10)
+                    .query(
+                        scored
+                            ? QueryBuilders.boolQuery().must(QueryBuilders.termQuery("kind", "zzz")).should(QueryBuilders.termQuery("tag", "x"))
+                            : QueryBuilders.termQuery("kind", "zzz")
+                    )
+                    .fetchSource(false);
+                InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+                assertFalse(InfinoNative.mayMatch(table, plan.query().where()));
+                List<String> sql = statementsOf(() -> {
+                    InfinoSearch.Page page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
+                    assertEquals(0, page.total());
+                    assertTrue(page.hits().isEmpty());
+                });
+                assertEquals(sql.toString(), List.of(), sql);
+            }
+            SearchSourceBuilder all = new SearchSourceBuilder().size(10).query(QueryBuilders.matchAllQuery()).fetchSource(false);
+            InfinoSearch.Plan everyRow = InfinoSearch.plan(table, all, System.currentTimeMillis());
+            List<String> sql = statementsOf(() -> {
+                InfinoSearch.Page page = InfinoSearch.page(new Index(table, "_na_"), everyRow, all, true, true, false, 0);
+                assertEquals(2, page.total());
+                assertEquals(2, page.hits().size());
+            });
+            assertFalse(sql.isEmpty());
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /**
+     * A capped count whose predicate the table's statistics rule out is 0
+     * with no statement; one they cannot rule out is counted by one.
+     */
+    public void testACappedCountTheStatisticsRuleOutRunsNoStatement() {
+        String table = "totals_ruled_out_count";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, TWO_KEYWORDS);
+        try {
+            String[] ids = { "1", "2" };
+            String[] docs = { "{\"kind\":\"keep\",\"tag\":\"x\"}", "{\"kind\":\"drop\",\"tag\":\"y\"}" };
+            assertEquals(2, InfinoNative.indexBatch(table, ids, docs, 2).ok());
+            long[] counted = new long[1];
+            InfinoSearch.Plan ruledOut = InfinoSearch.plan(table, new SearchSourceBuilder().query(QueryBuilders.termQuery("kind", "zzz")), 0);
+            assertEquals(List.of(), statementsOf(() -> counted[0] = InfinoSearch.count(table, ruledOut.query(), CAP)));
+            assertEquals(0, counted[0]);
+            InfinoSearch.Plan possible = InfinoSearch.plan(table, new SearchSourceBuilder().query(QueryBuilders.termQuery("kind", "keep")), 0);
+            assertEquals(1, statementsOf(() -> counted[0] = InfinoSearch.count(table, possible.query(), CAP)).size());
+            assertEquals(1, counted[0]);
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** The SQL statements {@link InfinoNative} runs while {@code body} runs. */
+    private static List<String> statementsOf(Runnable body) {
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        try {
+            body.run();
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        return statements.sql;
     }
 
     /**

@@ -7,7 +7,7 @@
 # the columns cannot answer (a prefix query, any query on an ip_range, a
 # histogram over a range that reaches more buckets than one request may
 # build) is refused with 400, never answered with no hits. Each request runs
-# on a Lucene twin, a proxy-mode index and a default-mode index.
+# on a Lucene twin, a proxy-mode index and a shard-mode index.
 setup:
   - do:
       indices.create:
@@ -37,7 +37,7 @@ setup:
       indices.create:
         index: rgf_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings:
             properties:
               r: { type: long_range }
@@ -544,7 +544,7 @@ teardown:
       indices.create:
         index: rgs_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 2, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 }
           mappings: { properties: { r: { type: long_range }, k: { type: keyword }, n: { type: long } } }
   - do:
       bulk:
@@ -697,7 +697,7 @@ teardown:
       indices.create:
         index: rfl_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { f: { type: float_range }, r: { type: long_range } } }
   - do:
       bulk:
@@ -838,7 +838,7 @@ teardown:
       indices.create:
         index: rmp_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { i: { type: integer_range, coerce: false }, d: { type: date_range, format: "yyyy-MM-dd" } } }
   - do:
       catch: /9.8 cannot be converted to Integer without data loss/
@@ -939,7 +939,7 @@ teardown:
       indices.create:
         index: rhb_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
           mappings: { properties: { r: { type: long_range }, ts: { type: date } } }
   - do:
       bulk:
@@ -1152,7 +1152,7 @@ teardown:
       indices.create:
         index: rga_def
         body:
-          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 2, number_of_replicas: 0 }
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 }
           mappings: { properties: { k: { type: keyword } } }
   - do:
       bulk:

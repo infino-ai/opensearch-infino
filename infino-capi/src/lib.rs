@@ -13,7 +13,9 @@
 //! Four reserved columns are always present: `osid` (the OpenSearch `_id`),
 //! `source` (the raw `_source` JSON, served back on fetch), `osseq` (the
 //! sequence number the plugin wrote the row under) and `osver` (the
-//! document's `_version` in proxy mode).
+//! document's `_version` in proxy mode). A document's field named like one
+//! of them, or like `score` (which the engine's search functions add to
+//! every row), is kept in a column of its own ([`RESERVED`]).
 //!
 //! Documents are checked against the declared columns before they reach
 //! the engine, OpenSearch-style: a value a column cannot hold fails that
@@ -84,6 +86,10 @@ use rayon::prelude::*;
 
 /// The OpenSearch `_id` of a row.
 const OSID: &str = "osid";
+/// The idempotency token [`Bridge::refresh_view`] asks a table about: no
+/// write is ever made under it, as the plugin's writes carry no token. Only
+/// the asking matters, which reads the table's latest commit.
+const VIEW_PROBE_TOKEN: &str = "_infino_view_probe";
 /// The raw `_source` JSON of a row, served back by the fetch phase.
 const SOURCE: &str = "source";
 /// The row id column the engine keeps beside every row.
@@ -94,13 +100,13 @@ const ROW_ID: &str = "_id";
 const ROUTING: &str = "osrouting";
 /// The sequence number of the write that put the row there: in proxy mode
 /// the one the plugin hands out, which a conditional write is checked
-/// against; in default mode the shard's own, stamped by its writer, and a
+/// against; in shard mode the shard's own, stamped by its writer, and a
 /// search over a reader that does not hold that write yet leaves the row
 /// out. Null for a row written without one (it reads as 0).
 const SEQ: &str = "osseq";
 /// The `_version` of the document the row holds, in proxy mode: the plugin
 /// counts each document's writes as stock does and stamps the count here.
-/// Null for a row written without one (a default-mode row, or one written
+/// Null for a row written without one (a shard-mode row, or one written
 /// before the plugin kept versions); it reads as 1.
 const VER: &str = "osver";
 /// The sequence number of the operation that wrote a row, when the writer
@@ -119,11 +125,28 @@ const IGNORED: &str = "osignored";
 /// What separates the paths of a document's ignored fields where the caller
 /// hands them over: no field name holds it.
 const IGNORED_SEPARATOR: char = '\n';
-/// The columns every table keeps for itself. A document's field of the same
-/// name is kept in a column of its own, named [`OWN_COLUMN_PREFIX`] and the
-/// field's name: no mapping can name a field so.
-const RESERVED: [&str; 5] = [OSID, SOURCE, SEQ, VER, IGNORED];
+/// The column the engine's search functions (`bm25_search`, `token_match`
+/// and the others) add to a table's own: each hit's score.
+const SCORE: &str = "score";
+/// The columns every table keeps for itself, and [`SCORE`], which every
+/// search over it adds: a search function's rows would name a column of
+/// that name twice, and no statement over one would plan. A document's
+/// field of the same name is kept in a column of its own, named
+/// [`OWN_COLUMN_PREFIX`] and the field's name: no mapping can name a field so.
+const RESERVED: [&str; 6] = [OSID, SOURCE, SEQ, VER, IGNORED, SCORE];
 const OWN_COLUMN_PREFIX: &str = ".";
+
+/// Whether a document's field named `name` goes to a column of its own
+/// ([`RESERVED`]) in a table that `holds_score` or not: a column named
+/// [`SCORE`], which only a table written before that name was reserved
+/// holds, and which holds the documents' field of that name. Such a table
+/// keeps the field there, so its rows written before and after read as one
+/// field; a second column would leave the older rows out of every query on
+/// it. Its searches keep the clash the name was reserved for, until the
+/// index is reindexed.
+fn takes_own_column(name: &str, holds_score: bool) -> bool {
+    RESERVED.contains(&name) && !(holds_score && name == SCORE)
+}
 /// Where a table's mapping declares, as `properties` declares fields, the
 /// columns the plugin's engine writes beside a document's fields in default
 /// mode ([`ROUTING`], [`OP`], [`GEN`]). Like [`RESERVED`], they hold no
@@ -813,6 +836,20 @@ impl Bridge {
     /// the schema is the same, so a wide table's map is not built again for
     /// every document checked before it is acknowledged.
     fn columns(&self, name: &str, schema: &Schema) -> Arc<Columns> {
+        self.columns_read(name, schema, || self.table_schema(name))
+    }
+
+    /// [`Bridge::columns`], reading the table's indexes with `read`. Columns
+    /// built when that read failed are not kept: they count every vector
+    /// column as indexed, so keeping them would refuse a document without a
+    /// vector a mapping added later until the schema changed. The next check
+    /// reads the indexes again instead.
+    fn columns_read<E>(
+        &self,
+        name: &str,
+        schema: &Schema,
+        read: impl FnOnce() -> Result<TableSchema, E>,
+    ) -> Arc<Columns> {
         let kept = self
             .columns
             .read()
@@ -821,7 +858,10 @@ impl Bridge {
         if let Some(columns) = kept.filter(|c| c.is_of(schema)) {
             return columns;
         }
-        let columns = Arc::new(Columns::of(schema));
+        let columns = Arc::new(Columns::indexed(schema, read));
+        if columns.read_failed {
+            return columns;
+        }
         if let Ok(mut all) = self.columns.write() {
             all.insert(name.to_string(), Arc::clone(&columns));
         }
@@ -1220,6 +1260,33 @@ impl Bridge {
     /// for `conn`'s handles, which this bridge holds itself).
     fn forget_latest(&self) {
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Move `conn`'s view of `name` to the table's latest commit, for a
+    /// refresh: `conn` reads under the engine's staleness bound, so for up
+    /// to its window after another node commits a search here can answer
+    /// from the commit before. The engine moves a handle forward on demand
+    /// only where an answer must be read from the latest commit; asking the
+    /// table what it records about a write's token is such a read, and it
+    /// moves the handle every read of `name` on `conn` goes through. It
+    /// costs one read of the table's pointer (a conditional one, answered
+    /// without a body when the pointer has not moved) and, when it moved,
+    /// the read of the new manifest the next search would make anyway. A
+    /// table this node has not opened is opened, as its first search would
+    /// open it. Nothing to do where `conn` reads every commit already
+    /// (hosted, `memory://`), or for a table that does not exist.
+    fn refresh_view(&self, name: &str) -> Result<(), InfinoError> {
+        if self.latest_from.is_none() {
+            return Ok(());
+        }
+        let table = match self.table(name) {
+            Ok(table) => table,
+            Err(InfinoError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        table
+            .idempotency_token_status(IdempotencyToken::Key(VIEW_PROBE_TOKEN), 0)
+            .map(|_| ())
     }
 
     /// How many bytes of ids one mutation may name ([`HOSTED_ID_LIST_BYTES`]
@@ -2989,6 +3056,12 @@ struct Columns {
     /// Every dot prefix of a column's name, built the first time a path is
     /// looked for beneath the columns ([`Columns::holds_under`]).
     under: OnceLock<HashSet<String>>,
+    /// The columns the engine indexes as vectors ([`Columns::indexed`]),
+    /// which it holds no row without ([`missing_vector`]).
+    vectors: Vec<String>,
+    /// Whether reading the table's indexes failed, so `vectors` counts every
+    /// vector column ([`Bridge::columns_read`]).
+    read_failed: bool,
 }
 
 impl Columns {
@@ -3003,7 +3076,42 @@ impl Columns {
             schema: schema.clone(),
             at,
             under: OnceLock::new(),
+            vectors: Vec::new(),
+            read_failed: false,
         }
+    }
+
+    /// [`Columns::of`], knowing which columns the engine indexes as vectors:
+    /// those `read` gives a vector index. Only a vector declared when the
+    /// table is created is indexed; one a mapping adds later is a plain
+    /// column, which holds a null like any other. `read` runs only when the
+    /// table holds a vector column at all. A table whose indexes cannot be
+    /// read counts every vector column as indexed, so no document the
+    /// engine would refuse after its write was acknowledged gets through.
+    fn indexed<E>(schema: &Schema, read: impl FnOnce() -> Result<TableSchema, E>) -> Self {
+        let mut columns = Self::of(schema);
+        let is_vector = |dt: &DataType| matches!(dt, DataType::FixedSizeList(..));
+        if !schema.fields().iter().any(|f| is_vector(f.data_type())) {
+            return columns;
+        }
+        columns.vectors = match read() {
+            Ok(table) => table
+                .fields()
+                .iter()
+                .filter(|c| matches!(c.index, Some(ColumnIndex::Vector { .. })))
+                .map(|c| c.name.clone())
+                .collect(),
+            Err(_) => {
+                columns.read_failed = true;
+                schema
+                    .fields()
+                    .iter()
+                    .filter(|f| is_vector(f.data_type()))
+                    .map(|f| f.name().clone())
+                    .collect()
+            }
+        };
+        columns
     }
 
     /// Whether these are the columns of `schema` ([`Bridge::columns`]).
@@ -3076,9 +3184,14 @@ fn declare_table(
     // The text fields the `pattern` analyzer indexes, by their columns.
     let listed = pattern_fields(mapping);
     let mut pattern: HashSet<String> = HashSet::new();
+    let conn = &bridge.conn;
+    let opened = conn.open_table(name);
+    let holds_score = opened
+        .as_ref()
+        .is_ok_and(|table| table.schema().field_with_name(SCORE).is_ok());
     for f in &mut mapped {
         let in_pattern = f.fts && listed.contains(&f.path);
-        if RESERVED.contains(&f.path.as_str()) || engine_columns.contains(&f.path) {
+        if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
         if in_pattern {
@@ -3094,7 +3207,6 @@ fn declare_table(
             fields.join(", ")
         ));
     }
-    let conn = &bridge.conn;
     if !check_only {
         bridge.keep_rules(name, &mapped, &pattern);
         bridge.engine_rule(name, engine_columns);
@@ -3106,7 +3218,7 @@ fn declare_table(
         // The cached handle, if any, predates whatever this changes.
         bridge.forget(name);
     }
-    match conn.open_table(name) {
+    match opened {
         Ok(table) => {
             let schema = table.schema();
             let table_schema = conn.schema(name).map_err(|e| e.to_string())?;
@@ -3268,10 +3380,12 @@ fn declare_table(
                 }
                 // A range field's two ends are columns only the plugin makes:
                 // over another's table, the field is kept in `_source` only.
+                // Named as the mapping names them, not by the column a
+                // field named like a reserved one would have.
                 let missing: Vec<&str> = mapped
                     .iter()
                     .filter(|f| !f.range_end && schema.field_with_name(&f.path).is_err())
-                    .map(|f| f.path.as_str())
+                    .map(|f| f.path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(&f.path))
                     .collect();
                 if !missing.is_empty() {
                     return Err(format!(
@@ -4661,8 +4775,10 @@ fn conform_doc(
     }
     // A field named like a reserved column goes to its own column once the
     // mapping declares it, and never to the reserved one.
+    let holds_score = columns.has(SCORE);
     for reserved in RESERVED
         .into_iter()
+        .filter(|r| takes_own_column(r, holds_score))
         .chain(engine.iter().map(String::as_str))
     {
         if let Some(value) = flat.remove(reserved) {
@@ -4683,7 +4799,7 @@ fn conform_doc(
         .keys()
         .filter(|path| {
             path.split_once('.').is_some_and(|(head, _)| {
-                RESERVED.contains(&head) || engine.iter().any(|e| e == head)
+                takes_own_column(head, holds_score) || engine.iter().any(|e| e == head)
             }) && !columns.has(path)
         })
         .cloned()
@@ -4847,7 +4963,33 @@ fn conform_doc(
     for (path, values) in lists {
         flat.insert(path, values);
     }
+    if let Some(column) = missing_vector(&flat, columns) {
+        return Err(no_vector(column));
+    }
     Ok(flat)
+}
+
+/// The first column the engine indexes as a vector that `row` gives no
+/// vector, if any. The engine holds no row without one: it refuses the
+/// whole commit, so in default mode the document would be lost after
+/// OpenSearch acknowledged it. A vector column added after the table was
+/// created has no index, and holds a null as any column does
+/// ([`Columns::indexed`]).
+fn missing_vector<'a>(row: &Map<String, Value>, columns: &'a Columns) -> Option<&'a str> {
+    columns
+        .vectors
+        .iter()
+        .map(String::as_str)
+        .find(|name| row.get(*name).map_or(true, Value::is_null))
+}
+
+/// Why a document without a value for the vector column `column` is
+/// refused ([`missing_vector`]).
+fn no_vector(column: &str) -> String {
+    let field = column.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(column);
+    format!(
+        "field [{field}]: the document gives no vector; an Infino-backed index stores a document only with a vector for each of its knn_vector fields"
+    )
 }
 
 /// What starts the reason a document is refused with when it gives a value
@@ -6451,7 +6593,7 @@ pub unsafe extern "C" fn infino_index_batch(
         let indexed = conn.indexed(name);
         let engine = conn.engine_columns(name);
         let stamp = conn.stamp(name);
-        let columns = Columns::of(&schema);
+        let columns = Columns::indexed(&schema, || conn.table_schema(name));
 
         let mut failed: Vec<Value> = Vec::new();
         let mut rows: Vec<(usize, Map<String, Value>)> = Vec::with_capacity(n);
@@ -6704,7 +6846,7 @@ unsafe fn prepare(
                 if matches!(item.data_type(), DataType::Utf8 | DataType::LargeUtf8))
     });
 
-    let columns = Columns::of(&schema);
+    let columns = Columns::indexed(&schema, || Ok::<_, InfinoError>(table_schema.clone()));
 
     // Each row's id, source, routing value and ignored fields as borrowed
     // slices of the buffer, with its stamp and operation.
@@ -7924,7 +8066,6 @@ pub unsafe extern "C" fn infino_delete_osids(
 /// or for an attached table every column it holds, which its hits are made
 /// of ([`attached::hits_json`]).
 fn ranked_columns(conn: &Bridge, name: &str) -> Vec<String> {
-    const SCORE: &str = "score";
     match conn.attached_columns(name) {
         Some(columns) => columns
             .iter()
@@ -8816,6 +8957,29 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     }
 }
 
+/// Move this node's view of table `name` to its latest commit
+/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the table, so a search after it finds the writes it
+/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
+/// the table's pointer could not be read (the view stays where it was, and
+/// the next read past the staleness bound tries again).
+#[no_mangle]
+pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return -1;
+        };
+        match bridge.refresh_view(name) {
+            Ok(()) => 0,
+            Err(e) => {
+                note!("[capi] refresh view of {name}: {e}");
+                -2
+            }
+        }
+    }))
+    .unwrap_or(-99)
+}
+
 /// The indices a caller's read-only statement reads, as
 /// `{"indices": [..]}`, for the plugin to have the caller authorized for
 /// before it runs ([`infino_sql_read`]); a statement the route does not
@@ -9110,7 +9274,7 @@ pub unsafe extern "C" fn infino_sorted(
         };
         match table.sorted_search(column, descending != 0, k.max(0) as usize, Some(projection)) {
             // The engine fixes every row's `score` at zero; a sorted hit has none.
-            Ok(b) => out_string(batches_to_json(&without_column(&b, "score"))),
+            Ok(b) => out_string(batches_to_json(&without_column(&b, SCORE))),
             Err(e) => query_err_json(&e),
         }
     }))
@@ -9374,6 +9538,64 @@ pub unsafe extern "C" fn infino_count_from_index(
                 Some(count) => out_string(json!(count).to_string()),
                 None => err_json("count_from_index: the engine gave no count"),
             },
+            Err(e) => query_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Whether some row of table `name` may hold `predicate` (SQL over its
+/// columns), as the table's statistics tell it with no statement planned:
+/// `false` when they prove that no row does, so a statement under that
+/// `WHERE` would return no row and the caller can skip it; `true`
+/// otherwise. The engine runs the prune a scan under the `WHERE` runs
+/// before it reads a file (`Supertable::may_match`). A predicate that does
+/// not parse as an expression of the table's columns, one with a subquery,
+/// and an attached table are `true`: the caller's statement runs as before.
+#[no_mangle]
+pub unsafe extern "C" fn infino_may_match(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let possible = || out_string(json!(true).to_string());
+        if conn.is_attached(name) {
+            return possible();
+        }
+        // Describe the table first, as infino_count_from_index does: over
+        // storage, that checks the open handle against the table's latest
+        // commit (within the connection's read window), so rows another
+        // connection wrote are seen and never ruled out. A false here skips a
+        // statement, so it must come from the snapshot that statement would
+        // read, not an older one. A hosted connection answers from the
+        // document it keeps, and its tables rule nothing out.
+        if let Err(e) = conn.table_schema(name) {
+            return query_err_json(&e);
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return query_err_json(&e),
+        };
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return possible();
+        };
+        if holds_subquery(&expr) {
+            return possible();
+        }
+        match table.may_match(&expr) {
+            Ok(may) => out_string(json!(may).to_string()),
             Err(e) => query_err_json(&e),
         }
     }))
@@ -11950,6 +12172,96 @@ mod tests {
         close(h);
     }
 
+    /// A predicate the statistics rule out is `false`, and its statement
+    /// counts no row; one they cannot, or one the bridge does not hand
+    /// them, is `true`.
+    #[test]
+    fn may_match_is_false_only_for_a_predicate_the_statistics_rule_out() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+                ("c", r#"{"status":503,"level":"warn"}"#),
+            ],
+        );
+        let may = |predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let count = |predicate: &str| -> Value {
+            sql(
+                h,
+                &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {predicate}"#),
+            )[0]["c"]
+                .clone()
+        };
+        // Past every value the table holds, or none of an IN list.
+        for ruled_out in [
+            r#""status" > 600"#,
+            r#""status" < 100"#,
+            r#""status" IN (100, 150)"#,
+            r#""status" > 600 AND "level" = 'warn'"#,
+        ] {
+            assert!(!may(ruled_out), "{ruled_out}");
+            assert_eq!(count(ruled_out), json!(0), "{ruled_out}");
+        }
+        // In range, or nothing the statistics test.
+        assert!(may(r#""status" >= 400"#));
+        assert!(may(r#""level" LIKE 'w%'"#));
+        assert!(may(r#""status" % 7 = 3"#));
+        // A predicate the bridge cannot parse, and a subquery.
+        assert!(may(r#""no_such_column" = 1"#));
+        assert!(may(
+            r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
+        ));
+        // A full-text clause, which the statistics are not handed: the
+        // predicate parser knows no text_match, so every row stays possible.
+        assert!(may(r#"text_match("message", 'nothing', 'or')"#));
+        assert!(may(
+            r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
+        ));
+        close(h);
+    }
+
+    /// Rows another connection writes are not ruled out once the reader's
+    /// read window has passed, as its statements see them then.
+    #[test]
+    fn may_match_sees_another_connections_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-may-match-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        let may = |h: *mut Bridge, predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let high = r#""status" > 600"#;
+        index(writer, &[("a", r#"{"status":200}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!may(reader, high), "only a 200 is written");
+        index(writer, &[("b", r#"{"status":700}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(may(reader, high), "the writer's 700 is ruled out");
+        let counted = sql(
+            reader,
+            &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {high}"#),
+        );
+        assert_eq!(counted[0]["c"], json!(1));
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A table's size is the bytes its committed data takes on storage,
     /// growing with each write; a hosted connection has no storage to
     /// measure.
@@ -13311,7 +13623,7 @@ mod tests {
         close(h);
     }
 
-    /// A field named like a column the engine writes in default mode, which
+    /// A field named like a column the engine writes in shard mode, which
     /// the plugin declares apart from the fields ([`ENGINE_COLUMNS`]), gets
     /// a column of its own, declared or not: the engine's column holds only
     /// what the write gives it.
@@ -14011,6 +14323,198 @@ mod tests {
             "{rows}"
         );
         assert!(rows[0]["osseq"].is_null(), "{rows}");
+        close(h);
+    }
+
+    /// A mapping with a vector field of the engine's smallest dimension.
+    const VECTOR_MAPPING: &str =
+        r#"{"properties":{"emb":{"type":"knn_vector","dimension":16},"tag":{"type":"keyword"}}}"#;
+    const A_VECTOR: &str = "[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]";
+
+    /// A document without a value for a vector field is refused before it
+    /// is written, by the check default mode runs before OpenSearch
+    /// acknowledges the write and by the append proxy mode runs: the engine
+    /// holds no row without its vector, so its commit would refuse the
+    /// document after the acknowledgement, and the document would be lost.
+    /// The other documents of the batch are written.
+    #[test]
+    fn a_document_without_its_vector_is_refused_before_it_is_written() {
+        let h = open_storage();
+        let out = ensure(h, VECTOR_MAPPING);
+        assert!(out.contains("\"created\":true"), "{out}");
+        let with = format!(r#"{{"emb":{A_VECTOR},"tag":"x"}}"#);
+        assert_eq!(check(h, &with), "");
+        for without in [
+            r#"{"tag":"no-vector"}"#,
+            r#"{"emb":null,"tag":"null-vector"}"#,
+        ] {
+            let why = check(h, without);
+            assert!(
+                why.contains("field [emb]") && why.contains("no vector"),
+                "{why}"
+            );
+        }
+        let out = index(h, &[("a", &with), ("b", r#"{"tag":"no-vector"}"#)]);
+        assert_eq!(out["ok"], 1, "{out}");
+        assert_eq!(out["failed"][0]["i"], 1, "{out}");
+        assert_eq!(out["failed"][0]["permanent"], true, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
+        assert_eq!(rows, json!([{"osid":"a"}]), "{rows}");
+        close(h);
+    }
+
+    /// A vector field a mapping adds after the table was made is a plain
+    /// column: the engine indexes only a vector declared at creation, and
+    /// holds a null in any other. A document without a value there is
+    /// written, as the engine and stock take it. Before, every such document
+    /// was refused, a new one and one written before the field alike.
+    #[test]
+    fn a_vector_added_after_creation_holds_documents_without_one() {
+        let h = open_storage();
+        let out = ensure(h, r#"{"properties":{"tag":{"type":"keyword"}}}"#);
+        assert!(out.contains("\"created\":true"), "{out}");
+        let out = index(h, &[("a", r#"{"tag":"x"}"#), ("b", r#"{"tag":"y"}"#)]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let out = ensure(h, VECTOR_MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        let cols = columns(h);
+        let emb = cols
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|col| col["name"] == "emb")
+            .cloned()
+            .unwrap_or_else(|| panic!("{cols}"));
+        assert_eq!(emb["vector"], false, "{cols}");
+        for without in [r#"{"tag":"z"}"#, r#"{"emb":null,"tag":"z"}"#] {
+            assert_eq!(check(h, without), "", "{without}");
+        }
+        let with = format!(r#"{{"emb":{A_VECTOR},"tag":"w"}}"#);
+        let out = index(h, &[("c", r#"{"tag":"x"}"#), ("d", &with)]);
+        assert_eq!(out["ok"], 2, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs ORDER BY osid");
+        assert_eq!(
+            rows,
+            json!([{"osid":"a"},{"osid":"b"},{"osid":"c"},{"osid":"d"}]),
+            "{rows}"
+        );
+        close(h);
+    }
+
+    /// A table made before `score` was reserved holds the documents' field
+    /// of that name in a column named `score`. Declared again, it keeps the
+    /// field there, so a query on the field finds the rows written before
+    /// and after. Before, a second column was added and new rows went there,
+    /// so every query on the field left out the older rows.
+    #[test]
+    fn a_table_holding_score_from_before_keeps_the_field_there() {
+        const MAPPING: &str = r#"{"properties":{"score":{"type":"float"}}}"#;
+        let h = open_storage();
+        let bridge = bridge_ref(h).unwrap();
+        // The table as a build before the name was reserved made it.
+        let mut fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+            Field::new(VER, DataType::Int64, true),
+        ];
+        let mapping: Value = serde_json::from_str(MAPPING).unwrap();
+        fields.extend(
+            mapped_fields(&mapping)
+                .into_iter()
+                .map(|f| Field::new(&f.path, f.data_type, true)),
+        );
+        bridge
+            .conn
+            .create_table(
+                "logs",
+                Arc::new(Schema::new(fields)),
+                IndexSpec::new().fts(FtsField::new(OSID.to_string())),
+            )
+            .unwrap();
+        bridge
+            .conn
+            .open_table("logs")
+            .unwrap()
+            .append_rows(
+                &[json!({ OSID: "old", SOURCE: r#"{"score":0.5}"#, SCORE: 0.5 })],
+                None,
+            )
+            .unwrap();
+        let out = ensure(h, MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        let own = format!("{OWN_COLUMN_PREFIX}{SCORE}");
+        assert!(!column_names(h).contains(&own), "{:?}", column_names(h));
+        assert_eq!(check(h, r#"{"score":0.75}"#), "");
+        let out = index(h, &[("new", r#"{"score":0.75}"#)]);
+        assert_eq!(out["ok"], 1, "{out}");
+        let rows = sql(h, "SELECT osid FROM logs WHERE score > 0.25 ORDER BY osid");
+        assert_eq!(rows, json!([{"osid":"new"},{"osid":"old"}]), "{rows}");
+        close(h);
+    }
+
+    /// An attached index whose mapping names a field its table has no column
+    /// for is refused naming the field as the mapping does: a field named
+    /// like a reserved column too, not by the column of its own it would
+    /// have in a table of the plugin's.
+    #[test]
+    fn an_attached_index_names_a_missing_field_as_mapped() {
+        let h = open_logs();
+        let bridge = bridge_ref(h).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "title",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let spec = IndexSpec::new().fts(FtsField::new("title".to_string()));
+        bridge.conn.create_table("plain", schema, spec).unwrap();
+        let out = attach_plain(
+            h,
+            r#"{"properties":{"title":{"type":"text"},"score":{"type":"float"}}}"#,
+        );
+        assert!(out.contains("[score]"), "{out}");
+        assert!(!out.contains(".score"), "{out}");
+        close(h);
+    }
+
+    /// A field named `score`, the column the engine's search functions add
+    /// to a table's own, gets a column of its own (#392). Before, a search
+    /// function over the table named `score` twice, so every statement over
+    /// one failed to plan (each proxy write probes the table so), and a
+    /// ranked hit's score was the document's field, not its BM25 score.
+    #[test]
+    fn a_field_named_score_gets_its_own_column() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"properties":{"body":{"type":"text"},"score":{"type":"float"}}}"#,
+        );
+        assert!(out.contains("\"created\":true"), "{out}");
+        // The field ranks the documents the other way from BM25.
+        let out = index(
+            h,
+            &[
+                ("1", r#"{"body":"solar panels","score":0.75}"#),
+                ("2", r#"{"body":"solar solar solar","score":0.25}"#),
+            ],
+        );
+        assert_eq!(out["ok"], 2, "{out}");
+        let rows = sql(
+            h,
+            r#"SELECT osid FROM token_match('logs', 'body', 'solar', 'or') ORDER BY osid"#,
+        );
+        assert_eq!(rows, json!([{"osid":"1"},{"osid":"2"}]), "{rows}");
+        let rows = sql(h, r#"SELECT osid, ".score" FROM logs ORDER BY osid"#);
+        assert_eq!(rows[0][".score"], 0.75, "{rows}");
+        assert_eq!(rows[1][".score"], 0.25, "{rows}");
+        let hits: Value = serde_json::from_str(&bm25(h, "body", "solar")).unwrap();
+        let hits = hits.as_array().expect("hits");
+        assert_eq!(hits[0]["osid"], "2", "{hits:?}");
+        assert_eq!(hits[1]["osid"], "1", "{hits:?}");
+        for hit in hits {
+            let score = hit["score"].as_f64().expect("score");
+            assert!(score != 0.75 && score != 0.25, "{hits:?}");
+        }
         close(h);
     }
 
@@ -14932,7 +15436,7 @@ mod tests {
             .join(MULTI_VALUE_SEPARATOR);
         assert!(joined.len() > MAX_TERM_BYTES, "premise: {}", joined.len());
         assert_eq!(check(h, &doc(MANY_VALUES)), "");
-        // The direct append (proxy mode's) and the prepared one (default mode's).
+        // The direct append (proxy mode's) and the prepared one (shard mode's).
         let out = index(h, &[("a1", &doc(MANY_VALUES))]);
         assert_eq!(out["ok"], 1, "{out}");
         let p = prepared(h, &[("a2", &doc(MANY_VALUES))]);
@@ -17792,6 +18296,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A refresh moves a node's own view of a table to another node's latest
+    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// finds the rows that commit wrote, where before it may answer from the
+    /// commit it last read for up to the engine's staleness window. A table
+    /// that does not exist has no view to move.
+    #[test]
+    fn a_refreshed_view_reads_another_nodes_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-refresh-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let uri = c(&format!("file://{}", data.display()));
+        let cache_dir = c(&root.join("cache").display().to_string());
+
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!writer.is_null());
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        index(writer, &[("a", r#"{"level":"info"}"#)]);
+
+        let reader = unsafe { infino_open_with(uri.as_ptr(), ptr::null(), cache_dir.as_ptr()) };
+        assert!(!reader.is_null());
+        let count = "SELECT count(*) AS n FROM logs";
+        let read_at = Instant::now();
+        assert_eq!(sql(reader, count)[0]["n"], 1);
+
+        index(writer, &[("b", r#"{"level":"warn"}"#)]);
+        let stale = sql(reader, count)[0]["n"].clone();
+        if read_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                stale, 1,
+                "the default read answers from the commit it last read"
+            );
+        }
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
+            0
+        );
+        assert_eq!(
+            sql(reader, count)[0]["n"],
+            2,
+            "a read after the refresh finds the other node's commit"
+        );
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            0,
+            "a table that does not exist has nothing to refresh"
+        );
+
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A latest read of a table dropped and made again under its name reads
     /// the table made again, whether the drop was this node's or another's:
     /// the first write to a recreated index probes it before it holds a row.
@@ -20424,6 +20987,40 @@ mod tests {
         let after = bridge.columns("logs", &schema());
         assert!(!Arc::ptr_eq(&first, &after));
         assert!(after.has("o.p") && after.holds_under("o") && !after.holds_under("o.p"));
+        close(h);
+    }
+
+    /// The dimension of the vector column in
+    /// [`columns_from_a_failed_index_read_are_not_kept`], the engine's least.
+    const FAILED_READ_DIMENSION: i32 = 16;
+
+    /// Columns built when the table's indexes could not be read count every
+    /// vector column as indexed, and are not kept: the next check reads the
+    /// indexes again, and keeps what that read gives.
+    #[test]
+    fn columns_from_a_failed_index_read_are_not_kept() {
+        let h = open_storage();
+        let bridge = bridge_ref(h).unwrap();
+        let schema = Schema::new(vec![Field::new(
+            "emb",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                FAILED_READ_DIMENSION,
+            ),
+            true,
+        )]);
+        let failed = || Err::<TableSchema, &str>("read failed");
+        let first = bridge.columns_read("logs", &schema, failed);
+        assert_eq!(first.vectors, vec!["emb".to_string()]);
+        let again = bridge.columns_read("logs", &schema, failed);
+        assert!(!Arc::ptr_eq(&first, &again));
+        let unindexed = || Ok::<_, &str>(typed_doc(false));
+        let read = bridge.columns_read("logs", &schema, unindexed);
+        assert!(read.vectors.is_empty());
+        assert!(Arc::ptr_eq(
+            &read,
+            &bridge.columns_read("logs", &schema, failed)
+        ));
         close(h);
     }
 }

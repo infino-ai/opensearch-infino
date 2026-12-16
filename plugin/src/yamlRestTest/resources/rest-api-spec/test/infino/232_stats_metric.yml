@@ -1,0 +1,303 @@
+# The stats metric over a long field, one document of which gives it two
+# values: at the top, under terms (ordered by count and by one of its values),
+# under a date_histogram with buckets between that hold no document or no
+# value, and over a query that matches nothing. On a stock index, in proxy
+# mode and in default mode over two indices read as one, the same answer. A
+# bucket with no values has a count and sum of 0 and null bounds and average.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: stm_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { t: { type: date }, k: { type: keyword }, v: { type: long } } }
+  - do:
+      indices.create:
+        index: stm_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { t: { type: date }, k: { type: keyword }, v: { type: long } } }
+  - do:
+      indices.create:
+        index: stm_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { t: { type: date }, k: { type: keyword }, v: { type: long } } }
+  - do:
+      indices.create:
+        index: stm_def2
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { t: { type: date }, k: { type: keyword }, v: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: stm_luc, _id: "0" }
+          - { t: "2026-01-01T00:10:00Z", k: a, v: 3 }
+          - index: { _index: stm_luc, _id: "1" }
+          - { t: "2026-01-01T01:10:00Z", k: a, v: 7 }
+          - index: { _index: stm_luc, _id: "2" }
+          - { t: "2026-01-01T03:10:00Z", k: a, v: [ 1, 9 ] }
+          - index: { _index: stm_luc, _id: "3" }
+          - { t: "2026-01-01T03:20:00Z", k: b, v: 11 }
+          - index: { _index: stm_luc, _id: "4" }
+          - { t: "2026-01-01T04:10:00Z", k: b }
+          - index: { _index: stm_luc, _id: "5" }
+          - { t: "2026-01-01T04:20:00Z", k: c }
+          - index: { _index: stm_px, _id: "0" }
+          - { t: "2026-01-01T00:10:00Z", k: a, v: 3 }
+          - index: { _index: stm_px, _id: "1" }
+          - { t: "2026-01-01T01:10:00Z", k: a, v: 7 }
+          - index: { _index: stm_px, _id: "2" }
+          - { t: "2026-01-01T03:10:00Z", k: a, v: [ 1, 9 ] }
+          - index: { _index: stm_px, _id: "3" }
+          - { t: "2026-01-01T03:20:00Z", k: b, v: 11 }
+          - index: { _index: stm_px, _id: "4" }
+          - { t: "2026-01-01T04:10:00Z", k: b }
+          - index: { _index: stm_px, _id: "5" }
+          - { t: "2026-01-01T04:20:00Z", k: c }
+          - index: { _index: stm_def, _id: "0" }
+          - { t: "2026-01-01T00:10:00Z", k: a, v: 3 }
+          - index: { _index: stm_def, _id: "1" }
+          - { t: "2026-01-01T01:10:00Z", k: a, v: 7 }
+          - index: { _index: stm_def, _id: "3" }
+          - { t: "2026-01-01T03:20:00Z", k: b, v: 11 }
+          - index: { _index: stm_def2, _id: "2" }
+          - { t: "2026-01-01T03:10:00Z", k: a, v: [ 1, 9 ] }
+          - index: { _index: stm_def2, _id: "4" }
+          - { t: "2026-01-01T04:10:00Z", k: b }
+          - index: { _index: stm_def2, _id: "5" }
+          - { t: "2026-01-01T04:20:00Z", k: c }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: stm_luc,stm_px,stm_def,stm_def2,stm_num_luc,stm_num_px,stm_num_def
+        ignore_unavailable: true
+
+---
+"Stats at the top and under terms, as stock answers them":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { s: { stats: { field: v } }, t: { terms: { field: k }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.s: { count: 5, min: 1.0, max: 11.0, avg: 6.2, sum: 31.0 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.s: { count: 4, min: 1.0, max: 9.0, avg: 5.0, sum: 20.0 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.s: { count: 1, min: 11.0, max: 11.0, avg: 11.0, sum: 11.0 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { s: { stats: { field: v } }, t: { terms: { field: k }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.s: { count: 5, min: 1.0, max: 11.0, avg: 6.2, sum: 31.0 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.s: { count: 4, min: 1.0, max: 9.0, avg: 5.0, sum: 20.0 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.s: { count: 1, min: 11.0, max: 11.0, avg: 11.0, sum: 11.0 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_def,stm_def2
+        body: { size: 0, aggs: { s: { stats: { field: v } }, t: { terms: { field: k }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.s: { count: 5, min: 1.0, max: 11.0, avg: 6.2, sum: 31.0 } }
+  - match: { aggregations.t.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.s: { count: 4, min: 1.0, max: 9.0, avg: 5.0, sum: 20.0 } }
+  - match: { aggregations.t.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.s: { count: 1, min: 11.0, max: 11.0, avg: 11.0, sum: 11.0 } }
+  - match: { aggregations.t.buckets.2.key: c }
+  - match: { aggregations.t.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+
+---
+"Terms ordered by a stats' average, the bucket with no values last both ways, as stock orders NaN":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { t: { terms: { field: k, order: { s.avg: desc } }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: c }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { t: { terms: { field: k, order: { s.avg: desc } }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: c }
+  - do:
+      search:
+        index: stm_def,stm_def2
+        body: { size: 0, aggs: { t: { terms: { field: k, order: { s.avg: desc } }, aggs: { s: { stats: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: c }
+
+---
+"A size cut ordered by a stats' average or an avg keeps the buckets stock keeps, not the one with no values":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { s.avg: desc } }, aggs: { s: { stats: { field: v } } } }, u: { terms: { field: k, size: 2, shard_size: 2, order: { a: desc } }, aggs: { a: { avg: { field: v } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.u.buckets.0.key: b }
+  - match: { aggregations.u.buckets.1.key: a }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { s.avg: desc } }, aggs: { s: { stats: { field: v } } } }, u: { terms: { field: k, size: 2, shard_size: 2, order: { a: desc } }, aggs: { a: { avg: { field: v } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.u.buckets.0.key: b }
+  - match: { aggregations.u.buckets.1.key: a }
+
+---
+"Stats over a double and a scaled_float, and with a missing value over a field of one value each, as stock answers them":
+  - do:
+      indices.create:
+        index: stm_num_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: double }, sf: { type: scaled_float, scaling_factor: 100 }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: stm_num_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: double }, sf: { type: scaled_float, scaling_factor: 100 }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: stm_num_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: double }, sf: { type: scaled_float, scaling_factor: 100 }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: stm_num_luc, _id: "0" }
+          - { d: 1.5, sf: 2.5, n: 4 }
+          - index: { _index: stm_num_luc, _id: "1" }
+          - { d: [ -0.25, 4.75 ], sf: 0.25 }
+          - index: { _index: stm_num_luc, _id: "2" }
+          - { n: -6 }
+          - index: { _index: stm_num_px, _id: "0" }
+          - { d: 1.5, sf: 2.5, n: 4 }
+          - index: { _index: stm_num_px, _id: "1" }
+          - { d: [ -0.25, 4.75 ], sf: 0.25 }
+          - index: { _index: stm_num_px, _id: "2" }
+          - { n: -6 }
+          - index: { _index: stm_num_def, _id: "0" }
+          - { d: 1.5, sf: 2.5, n: 4 }
+          - index: { _index: stm_num_def, _id: "1" }
+          - { d: [ -0.25, 4.75 ], sf: 0.25 }
+          - index: { _index: stm_num_def, _id: "2" }
+          - { n: -6 }
+  - do:
+      search:
+        index: stm_num_luc
+        body: { size: 0, aggs: { d: { stats: { field: d } }, sf: { stats: { field: sf } }, n: { stats: { field: n, missing: 10 } } } }
+  - match: { aggregations.d: { count: 3, min: -0.25, max: 4.75, avg: 2.0, sum: 6.0 } }
+  - match: { aggregations.sf: { count: 2, min: 0.25, max: 2.5, avg: 1.375, sum: 2.75 } }
+  - match: { aggregations.n: { count: 3, min: -6.0, max: 10.0, avg: 2.6666666666666665, sum: 8.0 } }
+  - do:
+      search:
+        index: stm_num_px
+        body: { size: 0, aggs: { d: { stats: { field: d } }, sf: { stats: { field: sf } }, n: { stats: { field: n, missing: 10 } } } }
+  - match: { aggregations.d: { count: 3, min: -0.25, max: 4.75, avg: 2.0, sum: 6.0 } }
+  - match: { aggregations.sf: { count: 2, min: 0.25, max: 2.5, avg: 1.375, sum: 2.75 } }
+  - match: { aggregations.n: { count: 3, min: -6.0, max: 10.0, avg: 2.6666666666666665, sum: 8.0 } }
+  - do:
+      search:
+        index: stm_num_def
+        body: { size: 0, aggs: { d: { stats: { field: d } }, sf: { stats: { field: sf } }, n: { stats: { field: n, missing: 10 } } } }
+  - match: { aggregations.d: { count: 3, min: -0.25, max: 4.75, avg: 2.0, sum: 6.0 } }
+  - match: { aggregations.sf: { count: 2, min: 0.25, max: 2.5, avg: 1.375, sum: 2.75 } }
+  - match: { aggregations.n: { count: 3, min: -6.0, max: 10.0, avg: 2.6666666666666665, sum: 8.0 } }
+
+---
+"Stats over a date and extended_stats are refused, not answered wrongly":
+  - do:
+      catch: bad_request
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { s: { stats: { field: t } } } }
+  - do:
+      catch: bad_request
+      search:
+        index: stm_def,stm_def2
+        body: { size: 0, aggs: { s: { stats: { field: t } } } }
+  - do:
+      catch: bad_request
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { s: { extended_stats: { field: v } } } }
+
+---
+"Stats under a date_histogram, its empty buckets and its buckets of no value null, as stock answers them":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1h }, aggs: { s: { stats: { field: v } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.s: { count: 1, min: 3.0, max: 3.0, avg: 3.0, sum: 3.0 } }
+  - match: { aggregations.h.buckets.1.s: { count: 1, min: 7.0, max: 7.0, avg: 7.0, sum: 7.0 } }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - match: { aggregations.h.buckets.3.s: { count: 3, min: 1.0, max: 11.0, avg: 7.0, sum: 21.0 } }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1h }, aggs: { s: { stats: { field: v } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.s: { count: 1, min: 3.0, max: 3.0, avg: 3.0, sum: 3.0 } }
+  - match: { aggregations.h.buckets.1.s: { count: 1, min: 7.0, max: 7.0, avg: 7.0, sum: 7.0 } }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - match: { aggregations.h.buckets.3.s: { count: 3, min: 1.0, max: 11.0, avg: 7.0, sum: 21.0 } }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_def,stm_def2
+        body: { size: 0, aggs: { h: { date_histogram: { field: t, fixed_interval: 1h }, aggs: { s: { stats: { field: v } } } } } }
+  - length: { aggregations.h.buckets: 5 }
+  - match: { aggregations.h.buckets.0.s: { count: 1, min: 3.0, max: 3.0, avg: 3.0, sum: 3.0 } }
+  - match: { aggregations.h.buckets.1.s: { count: 1, min: 7.0, max: 7.0, avg: 7.0, sum: 7.0 } }
+  - match: { aggregations.h.buckets.2.doc_count: 0 }
+  - match: { aggregations.h.buckets.2.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - match: { aggregations.h.buckets.3.s: { count: 3, min: 1.0, max: 11.0, avg: 7.0, sum: 21.0 } }
+  - match: { aggregations.h.buckets.4.doc_count: 2 }
+  - match: { aggregations.h.buckets.4.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+
+---
+"Stats over a query that matches nothing, as stock answers them":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, query: { term: { k: none } }, aggs: { s: { stats: { field: v } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, query: { term: { k: none } }, aggs: { s: { stats: { field: v } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+  - do:
+      search:
+        index: stm_def,stm_def2
+        body: { size: 0, query: { term: { k: none } }, aggs: { s: { stats: { field: v } } } }
+  - match: { hits.total.value: 0 }
+  - match: { aggregations.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }

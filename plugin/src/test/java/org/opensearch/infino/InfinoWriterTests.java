@@ -255,6 +255,10 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** A node's writer reads the account when an append starts: one set or forgotten after boot changes how many run. */
     public void testTheAppendLimitFollowsTheAccount() {
+        // A stand-in bridge, so switching the account opens nothing: a
+        // connection another test left open would otherwise make the switch
+        // reach for the made-up hosted address below.
+        InfinoNative.useLib(noRowsBridge());
         ThreadPool threadPool = new TestThreadPool(getTestName(), InfinoPlugin.appendPool(Settings.EMPTY));
         try {
             int pool = threadPool.info(InfinoPlugin.APPEND_POOL).getMax();
@@ -266,6 +270,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             assertEquals(InfinoWriter.defaultAppends(false, pool), writer.maxAppends());
         } finally {
             InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
             terminate(threadPool);
         }
     }

@@ -32,6 +32,7 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -978,8 +979,9 @@ public final class InfinoNative {
 
     /**
      * Note a write to {@code name}. On the hosted service a read may be
-     * answered from a snapshot taken before it, for up to the read window;
-     * the node's own storage answers every read with what was written.
+     * answered from a snapshot taken before it, for up to the read window.
+     * Over the node's own storage a refresh moves every node's view of the
+     * table to its latest commit instead ({@link InfinoViewRefresh}).
      */
     private static void wrote(String name) {
         if (hosted() && readWindowNanos > 0) {
@@ -1023,6 +1025,25 @@ public final class InfinoNative {
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * Move this node's view of {@code name} to the table's latest commit: a
+     * read of the table's pointer, and of its new manifest when it moved. A
+     * node reads another node's commit under the engine's staleness bound,
+     * up to its window after the commit; a refresh asks every node that
+     * answers searches of the table for this ({@link InfinoViewRefresh}), so
+     * the search after it finds the writes. Nothing to do on the hosted
+     * service, which {@link #awaitVisible} waits on instead. Whether the view
+     * moved, or had nothing to move to; false when the pointer could not be
+     * read, which leaves the view where it was.
+     */
+    static boolean refreshView(String name) {
+        if (hosted()) {
+            return true;
+        }
+        init();
+        return lib.infino_refresh_view(conn, name) == 0;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */
@@ -1847,7 +1868,7 @@ public final class InfinoNative {
                 out.putIfAbsent(sub.getKey(), scored);
             }
         }
-        Map<String, Column> view = Collections.unmodifiableMap(out);
+        Map<String, Column> view = new ColumnView(out);
         // Forgotten while this read the table: the view may be from before the change, so it is
         // not kept. The check and the keep are one step, as a forget's removal waits for it, so
         // no lookup ever finds a view a forget that is done has outdated.
@@ -1857,6 +1878,57 @@ public final class InfinoNative {
             return keep;
         });
         return view;
+    }
+
+    /**
+     * A table's columns by key, read-only, with the keys among them that name
+     * a column by an alias ({@link #isAlias}), found once when the table's
+     * columns are read: a table has hundreds of columns and few aliases, and
+     * every field of every hit looks its aliases up.
+     */
+    static final class ColumnView extends AbstractMap<String, Column> {
+        private final Map<String, Column> all;
+        private final List<Map.Entry<String, Column>> aliases;
+
+        ColumnView(Map<String, Column> columns) {
+            this.all = Collections.unmodifiableMap(columns);
+            this.aliases = List.copyOf(aliasesIn(all));
+        }
+
+        @Override
+        public Set<Map.Entry<String, Column>> entrySet() {
+            return all.entrySet();
+        }
+
+        @Override
+        public Column get(Object key) {
+            return all.get(key);
+        }
+
+        @Override
+        public boolean containsKey(Object key) {
+            return all.containsKey(key);
+        }
+
+        @Override
+        public int size() {
+            return all.size();
+        }
+    }
+
+    /** The entries of {@code cols} whose key names its column by an alias ({@link #isAlias}). */
+    static List<Map.Entry<String, Column>> aliases(Map<String, Column> cols) {
+        return cols instanceof ColumnView view ? view.aliases : aliasesIn(cols);
+    }
+
+    private static List<Map.Entry<String, Column>> aliasesIn(Map<String, Column> cols) {
+        List<Map.Entry<String, Column>> out = new ArrayList<>();
+        for (Map.Entry<String, Column> e : cols.entrySet()) {
+            if (isAlias(e.getKey(), e.getValue())) {
+                out.add(Map.entry(e.getKey(), e.getValue()));
+            }
+        }
+        return out;
     }
 
     /**
@@ -2949,6 +3021,19 @@ public final class InfinoNative {
         init();
         String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
+    }
+
+    /**
+     * Whether some row of table {@code n} may hold {@code predicate} (SQL over
+     * the table's columns), as the table's statistics tell it with no
+     * statement: false when they prove that no row does, so a statement under
+     * that WHERE would return no row. True otherwise, and for a predicate the
+     * engine cannot read that way (one that does not parse over the table's
+     * columns, or with a subquery) or an attached table.
+     */
+    public static boolean mayMatch(String n, String predicate) {
+        init();
+        return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(conn, n, predicate)).trim());
     }
 
     /** The bytes table {@code n}'s data takes on storage; null on a hosted connection, which has no storage of its own. */
