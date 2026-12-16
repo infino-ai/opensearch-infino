@@ -56,7 +56,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::slice;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,7 +80,7 @@ use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
     ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IdempotencyToken, IndexSpec,
     InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable,
-    TableSchema,
+    TableSchema, TokenStatus,
 };
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
@@ -247,6 +248,18 @@ const SERVICE_UNAVAILABLE: u16 = 503;
 /// the engine's error.
 const UNANSWERED: &str =
     "the hosted service could not be reached or did not answer in time; try again later";
+/// The key of an error object marking a write the table refused, or that
+/// this node cannot answer, because another node took over the table's
+/// writes ([`InfinoError::Fenced`]).
+const FENCED: &str = "fenced";
+/// Bits of a writer's sequence number below its epoch ([`WriterSeq`]): the
+/// commits one writer makes within one epoch. At a hundred commits a second
+/// they last over a year.
+const COUNTER_BITS: u32 = 32;
+/// The counter bits of a writer's sequence number ([`COUNTER_BITS`]). A
+/// writer never commits the counter's last value, so its next number never
+/// carries into the epoch above ([`Gate::tokened`]).
+const COUNTER_MASK: u64 = (1u64 << COUNTER_BITS) - 1;
 /// HTTP status of a caller's statement that is wrong: it does not parse or
 /// plan, or asks for what the engine does not do.
 const STATUS_BAD_REQUEST: u16 = 400;
@@ -1393,6 +1406,14 @@ fn err_json(e: &str) -> *mut c_char {
 /// 429, a 529 included, and so is one the engine refused for the
 /// connection's memory budget ([`refused_status`]).
 fn engine_error_value(e: &InfinoError) -> Value {
+    if matches!(e, InfinoError::Fenced(_)) {
+        // Another node took over the table's writes: the plugin answers the
+        // writes 503 and stops writing the table.
+        let mut v = error_value(&e.to_string());
+        v[FENCED] = json!(true);
+        v["status"] = json!(SERVICE_UNAVAILABLE);
+        return v;
+    }
     if rate_limited(e) || refused_status(e).is_some() {
         // A 529 is answered as the 429 a client sends a write again for.
         let mut v = error_value(&e.to_string());
@@ -5129,6 +5150,96 @@ fn waiting<T>(mut write: impl FnMut() -> Result<T, InfinoError>) -> Result<T, In
 struct Gate {
     state: Mutex<GateState>,
     changed: Condvar,
+    /// The sequence this node commits the table's writes under, once it
+    /// took the writes over ([`infino_take_over`]); none before, and its
+    /// writes then carry no token and check nothing. Held around each write
+    /// through it, so this node's writes to the table run one at a time, in
+    /// the order of their numbers.
+    writer: Mutex<Option<WriterSeq>>,
+    /// Set once this node tried to take the table's writes over, so
+    /// [`Gate::append_tokened`] can tell without waiting on `writer` (held
+    /// across every commit) whether appends may carry a token. Only a hint:
+    /// `writer` decides the token either way.
+    taking_over: AtomicBool,
+}
+
+/// The sequence one writer commits a table's writes under: a number per
+/// write, rising with each. A writer's numbers are its epoch in the bits
+/// above [`COUNTER_BITS`] and a counter below, and every write carries them
+/// as the token `Fence { scope, epoch, seq }` ([`fence_token`]). The table
+/// records the highest pair committed under the scope and refuses a write
+/// of an earlier epoch as [`InfinoError::Fenced`], whatever its counter; a
+/// counter at or below the one held in the same epoch is taken for a retry
+/// and skipped. So a node that took the writes over, at a later epoch, has
+/// every write of the nodes before it refused from its first commit on.
+struct WriterSeq {
+    scope: String,
+    /// The number the next append carries; every number below it is this
+    /// node's or a writer's before it. Always of this writer's epoch: the
+    /// last counter of an epoch is never committed ([`last_of_epoch`]).
+    next: u64,
+}
+
+/// The error of a node another took `scope`'s writes over from: the table
+/// holds `held`, past every number of this node's.
+fn taken_over(scope: &str, held: Option<u64>) -> InfinoError {
+    let held = held.unwrap_or_default();
+    InfinoError::Fenced(format!(
+        "another node took over the writes under {scope}: the table holds commit {held} of epoch {}",
+        epoch_of(held)
+    ))
+}
+
+/// The error of a node that has used up the counter of its epoch under
+/// `scope` ([`COUNTER_MASK`]): its next number would carry into the epoch
+/// above, which is another writer's. Marked fenced, so the plugin answers
+/// 503 and writes the table again only once it takes the writes over at a
+/// later epoch (a new allocation of the writer copy). At a hundred commits
+/// a second one epoch lasts over a year.
+fn used_up(scope: &str, epoch: u64) -> InfinoError {
+    InfinoError::Fenced(format!(
+        "this node has used up the commit numbers of epoch {epoch} under {scope}; it writes again once it takes the writes over at a later epoch"
+    ))
+}
+
+/// The epoch of sequence number `seq` ([`WriterSeq`]).
+fn epoch_of(seq: u64) -> u64 {
+    seq >> COUNTER_BITS
+}
+
+/// Whether `n` is the last number of its epoch, which no writer commits
+/// ([`COUNTER_MASK`]).
+fn last_of_epoch(n: u64) -> bool {
+    n & COUNTER_MASK == COUNTER_MASK
+}
+
+/// The fence token of sequence number `n` ([`WriterSeq`]): its epoch, and
+/// its counter as the token's `seq`. The engine holds the pair as this same
+/// number, and refuses a write of an earlier epoch whatever its counter.
+/// `None` for a number whose epoch or counter does not fit, which no
+/// writer of this bridge reaches: [`infino_take_over`] refuses such an
+/// epoch.
+fn fence_token(scope: &str, n: u64) -> Option<IdempotencyToken<'_>> {
+    Some(IdempotencyToken::Fence {
+        scope,
+        epoch: u32::try_from(epoch_of(n)).ok()?,
+        seq: u32::try_from(n & COUNTER_MASK).ok()?,
+    })
+}
+
+/// The first number a writer of `epoch` commits under, given the highest
+/// number `held` the table records for its scope (None when it records
+/// none): past `held` within the same epoch, as after a restart that kept
+/// the epoch, or as the target of a move the copy before it handed off;
+/// the epoch's own first number for a later epoch. None when `held` is of a
+/// later epoch than `epoch`: a writer took the table over after this one.
+fn first_seq(epoch: u64, held: Option<u64>) -> Option<u64> {
+    let start = epoch << COUNTER_BITS;
+    match held {
+        Some(h) if epoch_of(h) > epoch => None,
+        Some(h) if epoch_of(h) == epoch => Some(h + 1),
+        _ => Some(start),
+    }
 }
 
 #[derive(Default)]
@@ -5145,7 +5256,125 @@ struct Pass<'a> {
     whole: bool,
 }
 
+/// The highest number `table` records under `scope` within `epoch`, as of
+/// its latest commit; None when it records none of `epoch` (none at all, or
+/// only of earlier epochs). [`InfinoError::Fenced`] when it records a later
+/// epoch: a writer took the table over after this one. The table keeps
+/// fences apart from plain sequences, so it is asked with a fence token of
+/// `epoch`, which it answers with the number it holds when that is of the
+/// same epoch, and refuses when the epoch is behind.
+fn latest_of(table: &Supertable, scope: &str, epoch: u64) -> Result<Option<u64>, InfinoError> {
+    let Some(token) = fence_token(scope, epoch << COUNTER_BITS) else {
+        return Err(InfinoError::Config(format!(
+            "epoch {epoch} does not fit a fence token"
+        )));
+    };
+    match table.idempotency_token_status(token, 0)? {
+        TokenStatus::Committed { seq, .. } => Ok(seq),
+        _ => Ok(None),
+    }
+}
+
+/// [`Gate::check`] for the writer `seq`.
+fn check_seq(table: &Supertable, seq: &WriterSeq) -> Result<(), InfinoError> {
+    match latest_of(table, &seq.scope, epoch_of(seq.next))? {
+        Some(held) if held >= seq.next => Err(taken_over(&seq.scope, Some(held))),
+        _ => Ok(()),
+    }
+}
+
 impl Gate {
+    /// Run the engine write `write` with the token of this node's next
+    /// commit to the table ([`WriterSeq`]), or with none before this node
+    /// took the table's writes over. `write` keeps the token for its own
+    /// retries, so a retry of a write whose outcome it did not learn is
+    /// skipped when the first landed. The number is used up whatever `write`
+    /// returns: a later write never carries it, as the table would skip that
+    /// write for this one's retry. A writer whose next number is the last of
+    /// its epoch is refused without a call ([`used_up`]): past it, the
+    /// number would carry into the epoch above.
+    fn tokened<T>(
+        &self,
+        write: impl FnOnce(Option<IdempotencyToken<'_>>) -> Result<T, InfinoError>,
+    ) -> Result<T, InfinoError> {
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(seq) = writer.as_mut() else {
+            drop(writer);
+            return write(None);
+        };
+        let n = seq.next;
+        if last_of_epoch(n) {
+            return Err(used_up(&seq.scope, epoch_of(n)));
+        }
+        seq.next += 1;
+        write(fence_token(&seq.scope, n))
+    }
+
+    /// Append `batch` to `table` under this node's next number
+    /// ([`Self::tokened`]), building and writing its superfiles first,
+    /// beside this node's other appends to the table: the batch is staged
+    /// ([`Supertable::stage`]), and only the commit that publishes it holds
+    /// the writer. The number is still taken under the writer as the commit
+    /// begins, so the table records this node's commits in the order of
+    /// their numbers, and a retry within the commit keeps its number, as
+    /// with [`Self::tokened`]. Holding the writer across the build instead
+    /// made one node's appends to a table run one at a time.
+    ///
+    /// A batch the table refuses to stage (vector columns, or rows that add
+    /// a column), or whose staging the commit refuses (another write moved
+    /// the schema meanwhile; nothing of it landed), is appended whole under
+    /// the writer, under a new number. Before this node took the writes
+    /// over, the batch is appended at once, as without a writer. A node that
+    /// was taken over still builds its staged superfiles before its commit
+    /// is refused; the table lists none of them, and a gc removes them.
+    fn append_tokened(&self, table: &Supertable, batch: &RecordBatch) -> Result<(), InfinoError> {
+        let whole = || self.tokened(|t| waiting(|| table.append(batch, t)));
+        if !self.taking_over.load(Ordering::Acquire) {
+            return whole();
+        }
+        let staged = match waiting(|| table.stage(batch)) {
+            Ok(staged) => staged,
+            Err(InfinoError::Unsupported(_)) => return whole(),
+            Err(e) => return Err(e),
+        };
+        match self.tokened(|t| waiting(|| table.commit_staged(slice::from_ref(&staged), t))) {
+            Err(InfinoError::Unsupported(_)) => whole(),
+            other => other,
+        }
+    }
+
+    /// Whether this node still writes `table`: no writer has committed under
+    /// its scope past this node's own numbers; [`InfinoError::Fenced`] when
+    /// one has. Reads the table's latest commit and writes nothing. Ok
+    /// before this node took the writes over.
+    fn check(&self, table: &Supertable) -> Result<(), InfinoError> {
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        match writer.as_ref() {
+            Some(seq) => check_seq(table, seq),
+            None => Ok(()),
+        }
+    }
+
+    /// `e`, the failure of a write this node made, or the table's
+    /// [`InfinoError::Fenced`] when a later writer has committed under this
+    /// node's scope ([`Self::check`]). A write that loses a race to the node
+    /// that took the table over need not fail as fenced: a delete whose
+    /// plan document the new writer's recovery took over while this node
+    /// was paused loses that document's compare-and-set and fails as a
+    /// conflict. The node must still learn it was replaced, so the plugin
+    /// answers 503 and stops writing the table rather than answering 500
+    /// and writing on. A failure the check does not confirm as fenced (no
+    /// later writer, or the check itself fails) is returned as it was.
+    fn fenced_or(&self, table: &Supertable, e: InfinoError) -> InfinoError {
+        if matches!(e, InfinoError::Fenced(_)) {
+            return e;
+        }
+        match self.check(table) {
+            Err(fenced @ InfinoError::Fenced(_)) => fenced,
+            _ => e,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, GateState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -5319,9 +5548,11 @@ fn hosted_schema_refusal(e: &InfinoError) -> Option<&str> {
 /// ([`ends_the_write`]: it did not answer, or turned the call away for the
 /// account's request rate) says nothing of the rows, and every half would
 /// meet the same service: it ends the call with that error, so a stalled or
-/// throttled service costs one write rather than one per document. Every
-/// document not written is reported under the status a client sends it
-/// again for ([`untried`]); those an earlier call wrote are not.
+/// throttled service costs one write rather than one per document. A write
+/// the table refused because another node took over its writes
+/// ([`InfinoError::Fenced`]) ends the call the same way ([`stops_the_write`]).
+/// Every document not written is reported under the status a client sends
+/// it again for ([`untried`]); those an earlier call wrote are not.
 fn write_checked(
     rows: &[(usize, Value)],
     failed: &mut Vec<Value>,
@@ -5350,7 +5581,7 @@ fn write_halving(
     let values: Vec<Value> = rows.iter().map(|(_, v)| v.clone()).collect();
     match write(&values) {
         Ok(()) => {}
-        Err(e) if ends_the_write(&e) => {
+        Err(e) if stops_the_write(&e) => {
             untried(rows, &e, failed);
             return Err(e);
         }
@@ -5391,7 +5622,13 @@ fn append_checked(
 ) -> Result<(), InfinoError> {
     write_checked(rows, failed, &|values| {
         let _pass = gate.append();
-        waiting(|| append_typed(table, typed_by, values))
+        match typed_by {
+            Some(doc) => gate.append_tokened(
+                table,
+                &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
+            ),
+            None => gate.tokened(|t| waiting(|| append_typed(table, None, values, t))),
+        }
     })
 }
 
@@ -5409,13 +5646,14 @@ fn append_typed(
     table: &Supertable,
     typed_by: Option<&TableSchema>,
     values: &[Value],
+    token: Option<IdempotencyToken<'_>>,
 ) -> Result<(), InfinoError> {
     match typed_by {
         Some(doc) => table.append(
             &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
-            None,
+            token,
         ),
-        None => table.append_rows(values, None),
+        None => table.append_rows(values, token),
     }
 }
 
@@ -5426,13 +5664,15 @@ fn update_typed(
     typed_by: Option<&TableSchema>,
     predicate: Expr,
     values: &[Value],
+    token: Option<IdempotencyToken<'_>>,
 ) -> Result<MutationStats, InfinoError> {
     match typed_by {
-        Some(doc) => table.update(
+        Some(doc) => table.update_with_token(
             predicate,
             &rows_to_batch(values, doc).map_err(InfinoError::Schema)?,
+            token,
         ),
-        None => table.update_rows(predicate, values),
+        None => table.update_rows_with_token(predicate, values, token),
     }
 }
 
@@ -5514,11 +5754,11 @@ fn replace_halving(
     let pred = col(OSID).in_list(ids.iter().map(|s| lit(s.to_string())).collect(), false);
     let replace = {
         let _pass = gate.whole();
-        waiting(|| update_typed(table, typed_by, pred.clone(), &values))
+        gate.tokened(|t| waiting(|| update_typed(table, typed_by, pred.clone(), &values, t)))
     };
     let e = match replace {
         Ok(_) => return Ok(()),
-        Err(e) if ends_the_write(&e) => {
+        Err(e) if stops_the_write(&e) => {
             untried(rows, &e, failed);
             return Err(e);
         }
@@ -5727,22 +5967,36 @@ fn ends_the_write(e: &InfinoError) -> bool {
     matches!(e, InfinoError::Unavailable(_)) || rate_limited(e)
 }
 
-/// The status a document is answered with when a write ended by `stop`
-/// ([`ends_the_write`]) did not write it: 429 for a rate limit
+/// Whether a failed call stops a document-at-a-time write ([`write_halving`],
+/// [`replace_halving`], [`rewrite_rows`]) with no further call: it ends the
+/// write ([`ends_the_write`]), or the table refused it because another node
+/// took over its writes ([`InfinoError::Fenced`]). A fenced call is refused
+/// whatever rows it carries, so halving it would only cost a refused call
+/// per document; it is returned, and the caller reports every document not
+/// written before it as fenced, which the plugin answers 503 and notes so it
+/// stops writing the table.
+fn stops_the_write(e: &InfinoError) -> bool {
+    ends_the_write(e) || matches!(e, InfinoError::Fenced(_))
+}
+
+/// The status a document is answered with when a write stopped by `stop`
+/// ([`stops_the_write`]) did not write it: 429 for a rate limit
 /// ([`rate_limited`]), 503 for a service that could not be reached or did
-/// not answer; None for any other error.
+/// not answer, and 503 for a table another node took the writes over from,
+/// whose new writer takes the document when the client sends it again;
+/// None for any other error.
 fn untried_status(stop: &InfinoError) -> Option<u16> {
     if rate_limited(stop) {
         Some(STATUS_TOO_MANY_REQUESTS)
-    } else if matches!(stop, InfinoError::Unavailable(_)) {
+    } else if matches!(stop, InfinoError::Unavailable(_) | InfinoError::Fenced(_)) {
         Some(SERVICE_UNAVAILABLE)
     } else {
         None
     }
 }
 
-/// Report `rows`, which a write ended by `stop` ([`ends_the_write`]) did not
-/// write, each not taken, under [`untried_status`], so the plugin answers
+/// Report `rows`, which a write stopped by `stop` ([`stops_the_write`]) did
+/// not write, each not taken, under [`untried_status`], so the plugin answers
 /// that status for it and the client sends it again. The documents of the
 /// calls answered before `stop` are not reported: they are written, and a
 /// client that sent them again would store an auto-id document twice.
@@ -5751,22 +6005,25 @@ fn untried_status(stop: &InfinoError) -> Option<u16> {
 /// nothing of a call it turned away, so the retry stores each once. Under
 /// an unavailable service the call it did not answer may have landed: its
 /// documents are answered 503 all the same, as after any write that timed
-/// out, and the retry looks their ids up.
+/// out, and the retry looks their ids up. On a table another node took the
+/// writes over from, the call was refused before it committed anything.
 fn untried(rows: &[(usize, Value)], stop: &InfinoError, failed: &mut Vec<Value>) {
     let Some(status) = untried_status(stop) else {
         return;
     };
-    let reason = if status == SERVICE_UNAVAILABLE {
+    let reason = if matches!(stop, InfinoError::Unavailable(_)) {
         short_reason(format_args!("{UNANSWERED}: {stop}"))
     } else {
         short_reason(stop)
     };
+    let fenced = matches!(stop, InfinoError::Fenced(_));
     for (i, _) in rows {
         failed.push(json!({
             "i": i,
             "reason": reason,
             "permanent": false,
             "status": status,
+            FENCED: fenced,
         }));
     }
 }
@@ -6072,7 +6329,7 @@ fn rewrite_rows(
         }
         match delete_row_ids(table, gate, &stale, id_bytes) {
             Ok(()) => Ok(()),
-            Err(e) if ends_the_write(&e) => {
+            Err(e) if stops_the_write(&e) => {
                 untried(&landed, &e, failed);
                 Err(e)
             }
@@ -6106,11 +6363,12 @@ fn delete_then_append(
     let pred = col(OSID).in_list(run.iter().map(|id| lit(id.clone())).collect(), false);
     let deleted = {
         let _pass = gate.whole();
-        waiting(|| table.delete(pred.clone()))
-    };
+        gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
+    }
+    .map_err(|e| gate.fenced_or(table, e));
     match deleted {
         Ok(_) => append_checked(table, typed_by, gate, group, failed),
-        Err(e) if ends_the_write(&e) => {
+        Err(e) if stops_the_write(&e) => {
             untried(group, &e, failed);
             Err(e)
         }
@@ -6307,7 +6565,9 @@ fn row_id_lit(row: i128) -> Expr {
 
 /// Delete the rows whose row ids are `rows`, in runs whose
 /// [`row_id_cost`] sums to at most `budget`, each under the table's whole
-/// [`Gate`]. Stops at the first delete that fails, with its error.
+/// [`Gate`], under this node's fence token. Stops at the first delete that
+/// fails, with its error: [`InfinoError::Fenced`] when another node has
+/// taken over the table's writes ([`Gate::fenced_or`]).
 fn delete_row_ids(
     table: &Supertable,
     gate: &Gate,
@@ -6331,7 +6591,8 @@ fn delete_row_ids(
     for run in runs {
         let pred = col(ROW_ID).in_list(run.iter().map(|r| row_id_lit(*r)).collect(), false);
         let _pass = gate.whole();
-        waiting(|| table.delete(pred.clone()))?;
+        gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
+            .map_err(|e| gate.fenced_or(table, e))?;
     }
     Ok(())
 }
@@ -6428,18 +6689,23 @@ pub unsafe extern "C" fn infino_index_batch(
             .collect();
         // A write the service ended reports what it did not write
         // ([`untried`]); only a failure of no document fails the call.
-        let unanswered = match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed)
-        {
-            Err(e) if !ends_the_write(&e) => return engine_err_json(&e),
-            Err(e) => matches!(e, InfinoError::Unavailable(_)),
-            Ok(()) => false,
-        };
+        let (unanswered, fenced) =
+            match append_checked(&table, None, &conn.gate(name), &indexed, &mut failed) {
+                Err(e) if !stops_the_write(&e) => return engine_err_json(&e),
+                // Nothing of the write is in the table: it fails whole as fenced.
+                Err(e @ InfinoError::Fenced(_)) if failed.len() >= n => return engine_err_json(&e),
+                Err(e) => (
+                    matches!(e, InfinoError::Unavailable(_)),
+                    matches!(e, InfinoError::Fenced(_)),
+                ),
+                Ok(()) => (false, false),
+            };
         let ok = n - failed.len();
         // A service that stopped answering is not asked for the schema too.
         if adds_columns && ok > 0 && !unanswered {
             conn.reread_schema(name);
         }
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -6521,8 +6787,9 @@ pub unsafe extern "C" fn infino_index_batch_buf(
         if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
+        let fenced = failed.iter().any(|f| f.fenced);
         let failed: Vec<Value> = failed.iter().map(|f| f.to_json(false)).collect();
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -6870,6 +7137,9 @@ struct NotTaken {
     /// be deleted ([`not_deleted`]): its status ended nothing, and the
     /// others of the write went on.
     landed: bool,
+    /// Whether the table refused its call because another node took over its
+    /// writes ([`InfinoError::Fenced`]), which ended the write.
+    fenced: bool,
 }
 
 impl NotTaken {
@@ -6892,6 +7162,7 @@ impl NotTaken {
             over_budget: false,
             never_fits: false,
             landed: false,
+            fenced: false,
         }
     }
 
@@ -7163,19 +7434,21 @@ fn added_since(typed: &TableSchema, now: &TableSchema, column: &str) -> bool {
         .any(|f| f.name == column && f.id.0 > known)
 }
 
-/// Whether a write landed. One the hosted service ended ([`ends_the_write`]:
-/// it did not answer, or turned the call away for the account's request
-/// rate) did not land as far as this call knows, and is kept in `stop`: the
-/// caller makes no further call, and reports every document it has not
-/// written under it ([`untried`]).
+/// Whether a write landed. One that stops the write ([`stops_the_write`]:
+/// the hosted service did not answer or turned the call away for the
+/// account's request rate, or the table refused it because another node took
+/// over its writes) did not land as far as this call knows, and is kept in
+/// `stop`: the caller makes no further call, and reports every document it
+/// has not written under it ([`untried`]).
 fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> bool {
     match result {
         Ok(_) => true,
-        Err(e) if ends_the_write(&e) => {
-            *stop = Some(e);
+        Err(e) => {
+            if stops_the_write(&e) {
+                *stop = Some(e);
+            }
             false
         }
-        Err(_) => false,
     }
 }
 
@@ -7207,6 +7480,13 @@ fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> 
 /// answered 503, as after any write that timed out: a retry looks their ids
 /// up and replaces those rows, so they are not stored twice, and a retry
 /// with `op_type=create` is answered 409 for them, as they exist.
+///
+/// A write the table refuses because another node took over its writes
+/// ([`InfinoError::Fenced`]) ends the same way: what landed before it is
+/// taken, so an auto-id document is not stored twice by a client that sends
+/// the bulk again, and every other document is reported under 503 and marked
+/// fenced ([`NotTaken::fenced`]). The call fails with the error only when
+/// nothing of it is in the table.
 fn append_prepared(
     table: &Supertable,
     gate: &Gate,
@@ -7219,6 +7499,7 @@ fn append_prepared(
     recheck: &mut Recheck,
 ) -> Result<Vec<NotTaken>, InfinoError> {
     let mut failed: Vec<NotTaken> = Vec::new();
+    let documents: usize = prepared.iter().map(|p| p.n).sum();
     for (b, p) in prepared.iter_mut().enumerate() {
         // Refused by the columns before conversion, as every try would be;
         // except a document whose field the table's mapping does not hold
@@ -7279,7 +7560,7 @@ fn append_prepared(
         if replaced.is_empty() {
             let _pass = gate.append();
             fresh_landed = landed(
-                noting_mismatch(waiting(|| table.append(batch, None)), &mut mismatch),
+                noting_mismatch(gate.append_tokened(table, batch), &mut mismatch),
                 &mut stop,
             );
             replaced_landed = true;
@@ -7299,7 +7580,11 @@ fn append_prepared(
                             let _pass = gate.whole();
                             landed(
                                 noting_mismatch(
-                                    waiting(|| table.update(pred.clone(), &replacing)),
+                                    gate.tokened(|t| {
+                                        waiting(|| {
+                                            table.update_with_token(pred.clone(), &replacing, t)
+                                        })
+                                    }),
                                     &mut mismatch,
                                 ),
                                 &mut stop,
@@ -7310,10 +7595,7 @@ fn append_prepared(
                         || (stop.is_none() && {
                             let _pass = gate.append();
                             landed(
-                                noting_mismatch(
-                                    waiting(|| table.append(&fresh, None)),
-                                    &mut mismatch,
-                                ),
+                                noting_mismatch(gate.append_tokened(table, &fresh), &mut mismatch),
                                 &mut stop,
                             )
                         });
@@ -7430,7 +7712,7 @@ fn append_prepared(
             match wrote {
                 Ok(()) => {}
                 // Every document it did not write is reported ([`untried`]).
-                Err(e) if ends_the_write(&e) => stop = Some(e),
+                Err(e) if stops_the_write(&e) => stop = Some(e),
                 Err(e) => return Err(e),
             }
         }
@@ -7441,6 +7723,7 @@ fn append_prepared(
                 over_budget: r["over_budget"].as_bool().unwrap_or(false),
                 never_fits: r["never_fits"].as_bool().unwrap_or(false),
                 landed: r["landed"].as_bool().unwrap_or(false),
+                fenced: r[FENCED].as_bool().unwrap_or(false),
                 ..NotTaken::new(
                     b,
                     i,
@@ -7451,7 +7734,11 @@ fn append_prepared(
             });
         }
     }
-    Ok(failed)
+    match stop {
+        // Nothing of the write is in the table: it fails whole as fenced.
+        Some(e @ InfinoError::Fenced(_)) if failed.len() >= documents => Err(e),
+        _ => Ok(failed),
+    }
 }
 
 /// Parse and convert a batch ahead of its append; see [`Prepared`]. The
@@ -7609,8 +7896,10 @@ fn per_document(all: &[i64], owned: &[Prepared]) -> Vec<Vec<i64>> {
 /// `stale_schema` says the last, whose document the service did not store
 /// ([`Recheck`]), `over_budget` says the memory budget's
 /// ([`refused_status`]), and `never_fits` that of a document that asks more
-/// than the budget's whole limit ([`never_fits`]); or `{"error":..}` when
-/// nothing ran (the handles are released either way).
+/// than the budget's whole limit ([`never_fits`]). `"fenced": true` beside
+/// them says another node took over the table's writes partway: the
+/// documents not in `failed` are stored. Or `{"error":..}` when nothing was
+/// stored (the handles are released either way).
 #[no_mangle]
 pub unsafe extern "C" fn infino_append_prepared(
     h: *mut Bridge,
@@ -7698,8 +7987,9 @@ pub unsafe extern "C" fn infino_append_prepared(
         if adds_columns && ok > 0 && !unanswered(&failed) {
             conn.reread_schema(name);
         }
+        let fenced = failed.iter().any(|f| f.fenced);
         let failed: Vec<Value> = failed.iter().map(|f| f.to_json(true)).collect();
-        out_json(json!({ "ok": ok, "failed": failed }))
+        out_json(json!({ "ok": ok, "failed": failed, FENCED: fenced }))
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -7754,10 +8044,15 @@ const DELETE_UNAVAILABLE: c_int = -4;
 const DELETE_OVER_BUDGET: c_int = -5;
 /// What [`infino_delete_osids`] returns for any other failed delete.
 const DELETE_FAILED: c_int = -2;
+/// What [`infino_delete_osids`] returns for a delete the table refused
+/// because another node took over its writes ([`InfinoError::Fenced`]).
+const DELETE_FENCED: c_int = -6;
 
 /// The code [`infino_delete_osids`] returns for a delete that failed with `e`.
 fn delete_code(e: &InfinoError) -> c_int {
-    if rate_limited(e) {
+    if matches!(e, InfinoError::Fenced(_)) {
+        DELETE_FENCED
+    } else if rate_limited(e) {
         DELETE_RATE_LIMITED
     } else if refused_status(e).is_some() {
         DELETE_OVER_BUDGET
@@ -7772,8 +8067,12 @@ fn delete_code(e: &InfinoError) -> c_int {
 /// upsert path (translog replay, updates): delete the ids of a batch, then
 /// append the batch. Returns 0, or a negative code: -1 for a null argument,
 /// [`DELETE_RATE_LIMITED`], [`DELETE_OVER_BUDGET`] or [`DELETE_UNAVAILABLE`]
-/// for a delete the caller tries again later, and [`DELETE_FAILED`] for any
-/// other failure.
+/// for a delete the caller tries again later, [`DELETE_FENCED`] when another
+/// node has taken over the table's writes, whatever the engine failed the
+/// delete with ([`Gate::fenced_or`]), and [`DELETE_FAILED`] for any other
+/// failure. A fenced delete may have tombstoned some of the rows before the
+/// table refused it: the caller answers 503, and the client's retry on the
+/// new writer deletes the rest.
 #[no_mangle]
 pub unsafe extern "C" fn infino_delete_osids(
     h: *mut Bridge,
@@ -7812,11 +8111,11 @@ pub unsafe extern "C" fn infino_delete_osids(
             let pred = col(OSID).in_list(run.iter().map(|s| lit(s.to_string())).collect(), false);
             let deleted = {
                 let _pass = gate.whole();
-                waiting(|| table.delete(pred.clone()))
+                gate.tokened(|t| waiting(|| table.delete_with_token(pred.clone(), t)))
             };
             if let Err(e) = deleted {
                 note!("[capi] delete_osids: {}", short_reason(&e));
-                return delete_code(&e);
+                return delete_code(&gate.fenced_or(&table, e));
             }
         }
         0
@@ -8634,7 +8933,8 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
 }
 
 /// Compact the table's superfiles toward the engine's target size and collect
-/// what the merge superseded. Returns 0, or -2 with the reason on stderr.
+/// what the merge superseded. Returns 0, [`OPTIMIZE_FENCED`] when another
+/// node took over the table's writes, or -2 with the reason on stderr.
 #[no_mangle]
 pub unsafe extern "C" fn infino_optimize(h: *mut Bridge, name: *const c_char) -> c_int {
     unsafe { optimize_with(h, name, &OptimizeOptions::default()) }
@@ -8652,6 +8952,161 @@ pub unsafe extern "C" fn infino_optimize_edges(h: *mut Bridge, name: *const c_ch
     unsafe { optimize_with(h, name, &options) }
 }
 
+/// Take over the writes of table `name` as the writer of `epoch` under
+/// `scope` ([`WriterSeq`]): find the highest number the table holds for
+/// the scope, and commit no rows under this writer's first number
+/// ([`first_seq`]). That commit is the barrier: from it on the table refuses
+/// every commit of a writer before this one, whatever it had in flight, and
+/// every later write of this node carries the next number. Returns
+/// `{"seq": first}`; `{"unsupported": true}` for a table the engine keeps
+/// no tokens for (in memory, or hosted), whose writes then carry none; or
+/// an error object, marked [`FENCED`] when a writer of a later epoch has
+/// taken the table over, when this node already writes the scope at a
+/// later epoch, or when the epoch's numbers are used up ([`used_up`]). A
+/// takeover that fails leaves the node writing with a token all the same
+/// ([`fail_closed`]).
+#[no_mangle]
+pub unsafe extern "C" fn infino_take_over(
+    h: *mut Bridge,
+    name: *const c_char,
+    scope: *const c_char,
+    epoch: i64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(scope)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe { cstr(scope) })
+        else {
+            return err_json("null argument");
+        };
+        if let Err(refused) = conn.refuse_write(name) {
+            return err_json(&refused);
+        }
+        // The table keeps a writer's fence for good only once its epoch is
+        // above zero: an epoch-0 entry expires like any idempotency token, and
+        // the table would then take an old writer's commits again. Epoch 0 is
+        // also the plugin's "no writer" (`InfinoFence.NONE`).
+        if epoch <= 0 {
+            return err_json(&format!("epoch {epoch} cannot take the writes over: an epoch starts at 1"));
+        }
+        if epoch as u64 >= 1u64 << (u64::BITS - COUNTER_BITS) {
+            return err_json(&format!(
+                "epoch {epoch} does not fit a sequence number: the cluster state version has passed 2^{}, and no node can take the table's writes over again",
+                u64::BITS - COUNTER_BITS
+            ));
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return engine_err_json(&e),
+        };
+        let epoch = epoch as u64;
+        let gate = conn.gate(name);
+        // In the order every write takes them: its pass, then the sequence.
+        let _pass = gate.whole();
+        let mut writer = gate.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.taking_over.store(true, Ordering::Release);
+        // A takeover below the epoch this node already writes under is a
+        // flush that read an older cluster state: two allocations of the
+        // copy on this node, the later one taken over first. It is refused,
+        // as the table would refuse it after a later writer, and this node
+        // keeps its sequence.
+        if let Some(seq) = writer.as_ref().filter(|seq| seq.scope == scope) {
+            let mine = epoch_of(seq.next);
+            if mine > epoch {
+                return engine_err_json(&InfinoError::Fenced(format!(
+                    "this node writes under {scope} at epoch {mine}: a takeover at epoch {epoch} is refused"
+                )));
+            }
+        }
+        let held = match latest_of(&table, scope, epoch) {
+            Ok(held) => held,
+            // A later epoch holds the table: every number of `epoch` is refused.
+            Err(e @ InfinoError::Fenced(_)) => {
+                fail_closed(&mut writer, scope, epoch << COUNTER_BITS);
+                return engine_err_json(&e);
+            }
+            // The table keeps no tokens: its writes carry none, and the
+            // sequence (none, for such a table) is left as it is.
+            Err(InfinoError::Unsupported(_)) => return out_json(json!({ "unsupported": true })),
+            Err(e) => return engine_err_json(&e),
+        };
+        let Some(first) = first_seq(epoch, held) else {
+            // A later epoch holds the table: every number of `epoch` is refused.
+            fail_closed(&mut writer, scope, epoch << COUNTER_BITS);
+            return engine_err_json(&taken_over(scope, held));
+        };
+        if epoch_of(first) != epoch || last_of_epoch(first) {
+            // Every write is refused without a call ([`Gate::tokened`]).
+            fail_closed(&mut writer, scope, (epoch << COUNTER_BITS) | COUNTER_MASK);
+            return engine_err_json(&used_up(scope, epoch));
+        }
+        let barrier = fence_token(scope, first);
+        if let Err(e) = waiting(|| table.commit_staged(&[], barrier)) {
+            // The barrier may have landed: its number is used up.
+            fail_closed(&mut writer, scope, first + 1);
+            return engine_err_json(&e);
+        }
+        *writer = Some(WriterSeq {
+            scope: scope.to_string(),
+            next: first + 1,
+        });
+        out_json(json!({ "seq": first }))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// After a takeover of `scope` failed ([`infino_take_over`]): the sequence
+/// `writer` holds for the scope moves on to `next` if it is below it, and a
+/// node that holds none (or one of another scope) holds one at `next`. So a
+/// failed takeover never leaves the node writing with no token, which the
+/// table would take from a node it has fenced out: a node that took the
+/// writes over at epoch 8 and then failed a takeover still writes with a
+/// token, and is refused once a writer of 9 has committed. The sequence
+/// never moves back, so no number is carried twice: a barrier that failed
+/// may have landed, and a write under its number would be skipped as its
+/// retry.
+fn fail_closed(writer: &mut Option<WriterSeq>, scope: &str, next: u64) {
+    match writer.as_mut() {
+        Some(seq) if seq.scope == scope => seq.next = seq.next.max(next),
+        _ => {
+            *writer = Some(WriterSeq {
+                scope: scope.to_string(),
+                next,
+            })
+        }
+    }
+}
+
+/// Whether this node still writes table `name`: no writer has committed
+/// under its scope past this node's own commits. A node asks before it
+/// answers writes it did not commit (deletes of absent documents,
+/// conflicts), which it read from the table as it stood: a node that was
+/// paused, or cut off, may have read it before a later writer changed it.
+/// Reads the table's latest commit and writes nothing. Returns
+/// `{"writes": true}` (also before this node took the writes over, with
+/// nothing to check), or an error object, marked [`FENCED`] when a later
+/// writer has committed.
+#[no_mangle]
+pub unsafe extern "C" fn infino_check_writer(h: *mut Bridge, name: *const c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return err_json("null argument");
+        };
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return engine_err_json(&e),
+        };
+        match conn.gate(name).check(&table) {
+            Ok(()) => out_json(json!({ "writes": true })),
+            Err(e) => engine_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// What [`infino_optimize`] returns when the table refused the compaction
+/// because another node took over its writes.
+const OPTIMIZE_FENCED: c_int = -3;
+
 unsafe fn optimize_with(h: *mut Bridge, name: *const c_char, options: &OptimizeOptions) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let (Some(conn), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
@@ -8665,6 +9120,13 @@ unsafe fn optimize_with(h: *mut Bridge, name: *const c_char, options: &OptimizeO
             Ok(t) => t,
             Err(_) => return 0,
         };
+        // No token: only the writer compacts, and a merge commits through the
+        // manifest's compare-and-swap like any write, so a late merge loses
+        // nothing. The engine fences only writes that carry a token, so a
+        // node another took the writes over from stops here, before the work.
+        if matches!(conn.gate(name).check(&table), Err(InfinoError::Fenced(_))) {
+            return OPTIMIZE_FENCED;
+        }
         match table.optimize(options) {
             Ok(()) => 0,
             Err(e) => {
@@ -10223,6 +10685,739 @@ mod tests {
         let h = unsafe { infino_open(c(&uri).as_ptr()) };
         assert!(!h.is_null());
         h
+    }
+
+    /// A writer starts above every number of an earlier epoch, goes on past
+    /// its own epoch's last number (a restart that kept the epoch, or the
+    /// target of a hand-off), and refuses to start below a later epoch.
+    #[test]
+    fn a_writer_starts_above_every_earlier_writer_and_never_below_a_later_one() {
+        let at = |epoch: u64, counter: u64| (epoch << COUNTER_BITS) | counter;
+        assert_eq!(
+            first_seq(3, None),
+            Some(at(3, 0)),
+            "a table with no writer yet"
+        );
+        assert_eq!(
+            first_seq(3, Some(at(2, 900))),
+            Some(at(3, 0)),
+            "past an earlier epoch"
+        );
+        assert_eq!(
+            first_seq(3, Some(at(3, 41))),
+            Some(at(3, 42)),
+            "on from its own epoch"
+        );
+        assert_eq!(
+            first_seq(3, Some(at(4, 0))),
+            None,
+            "a later writer took over"
+        );
+        let top = (1u64 << (u64::BITS - COUNTER_BITS)) - 1;
+        assert_eq!(
+            epoch_of(first_seq(top, None).unwrap()),
+            top,
+            "the highest epoch fits"
+        );
+    }
+
+    /// Take over `logs` through `h` as the writer of `epoch` under `scope`, as the bridge answers it.
+    fn take_over(h: *mut Bridge, scope: &str, epoch: u64) -> Value {
+        let out = take(unsafe {
+            infino_take_over(h, c("logs").as_ptr(), c(scope).as_ptr(), epoch as i64)
+        });
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// Epoch 0 takes no writes over: the table keeps a fence for good only
+    /// above epoch 0, and 0 is the plugin's "no writer". The refusal commits
+    /// nothing, so epoch 1 still takes the table over at its first number.
+    #[test]
+    fn epoch_zero_cannot_take_the_writes_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-epoch-zero-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!h.is_null());
+        assert!(ensure(h, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+
+        let refused = take_over(h, scope, 0);
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("epoch 0")),
+            "{refused}"
+        );
+        assert_eq!(refused.get("seq"), None, "{refused}");
+        assert_eq!(take_over(h, scope, 1)["seq"], json!(1u64 << COUNTER_BITS));
+        close(h);
+    }
+
+    /// Whether `h` still writes `logs`, as the bridge answers it.
+    fn check_writer(h: *mut Bridge) -> Value {
+        let out = take(unsafe { infino_check_writer(h, c("logs").as_ptr()) });
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// Append `docs` to `logs` through `h` as one prepared batch, replacing
+    /// the rows of `replaced`: the bridge's answer.
+    fn append_through(h: *mut Bridge, docs: &[(&str, &str)], replaced: &[&str]) -> Value {
+        let p = prepared(h, docs);
+        let ids: Vec<CString> = replaced.iter().map(|id| c(id)).collect();
+        let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
+        let out = take(unsafe {
+            infino_append_prepared(
+                h,
+                c("logs").as_ptr(),
+                [p].as_ptr(),
+                1,
+                if idp.is_empty() {
+                    ptr::null()
+                } else {
+                    idp.as_ptr()
+                },
+                idp.len() as c_int,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+            )
+        });
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// Two connections to one table stand for two nodes. Once the second
+    /// takes the table's writes over, the first commits nothing more,
+    /// whatever it had in hand: its append, its replace, its delete and its
+    /// compaction are refused and marked fenced, so the plugin answers them
+    /// 503 and stops writing the table, and its check before answering
+    /// writes it did not commit fails. Taking over again at its old epoch
+    /// is refused too. The second writes on, and a node that never took the
+    /// writes over still declares a column (a schema change carries no
+    /// token).
+    #[test]
+    fn a_writer_another_node_took_over_from_commits_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-takeover-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null() && !reader.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+
+        assert_eq!(take_over(old, scope, 7)["seq"], json!(7u64 << COUNTER_BITS));
+        assert_eq!(
+            append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(check_writer(old)["writes"], true);
+        assert_eq!(take_over(new, scope, 8)["seq"], json!(8u64 << COUNTER_BITS));
+
+        let late = append_through(old, &[("b", r#"{"level":"late"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert_eq!(late["status"], SERVICE_UNAVAILABLE, "{late}");
+        let replaced = append_through(old, &[("a", r#"{"level":"late"}"#)], &["a"]);
+        assert_eq!(replaced[FENCED], true, "{replaced}");
+        let ids = [c("a")];
+        let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
+        assert_eq!(
+            unsafe { infino_delete_osids(old, c("logs").as_ptr(), idp.as_ptr(), 1) },
+            DELETE_FENCED
+        );
+        assert_eq!(
+            unsafe { infino_optimize(old, c("logs").as_ptr()) },
+            OPTIMIZE_FENCED
+        );
+        assert_eq!(
+            check_writer(old)[FENCED],
+            true,
+            "the old writer's check fails"
+        );
+        assert_eq!(
+            take_over(old, scope, 7)[FENCED],
+            true,
+            "an old epoch cannot take over again"
+        );
+        assert_eq!(
+            check_writer(new)["writes"],
+            true,
+            "the writer's own check passes"
+        );
+
+        let wider = MAPPING.replacen(
+            "{\"properties\":{",
+            "{\"properties\":{\"tier\":{\"type\":\"keyword\"},",
+            1,
+        );
+        assert!(ensure(reader, &wider).contains("\"added\":1"));
+        assert_eq!(
+            append_through(new, &[("c", r#"{"level":"two","tier":"x"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(new, &[("a", r#"{"level":"three"}"#)], &["a"])["ok"],
+            1
+        );
+        let ids = [c("c")];
+        let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
+        assert_eq!(
+            unsafe { infino_delete_osids(new, c("logs").as_ptr(), idp.as_ptr(), 1) },
+            0
+        );
+        assert_eq!(unsafe { infino_optimize(new, c("logs").as_ptr()) }, 0);
+
+        // Read through the writer: the reader's connection may answer from a
+        // commit before the last for up to the engine's staleness window.
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "three"}]),
+            "only the writer's rows: none of the old writer's late ones"
+        );
+        close(old);
+        close(new);
+        close(reader);
+    }
+
+    /// The epochs of the two nodes of [`fenced_out_pair`]: the node another
+    /// took the writes over from, and the node that took them.
+    const FENCED_OUT_EPOCH: u64 = 7;
+    const TAKER_EPOCH: u64 = 8;
+
+    /// Two connections to one fresh `logs` table, for two nodes: the first
+    /// took the writes over at [`FENCED_OUT_EPOCH`] and wrote `a`, then the
+    /// second took them over at [`TAKER_EPOCH`], which fences the first out.
+    fn fenced_out_pair(tag: &str) -> (*mut Bridge, *mut Bridge) {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-{tag}-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        assert!(take_over(old, "index-uuid", FENCED_OUT_EPOCH)["seq"].is_u64());
+        assert_eq!(
+            append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert!(take_over(new, "index-uuid", TAKER_EPOCH)["seq"].is_u64());
+        (old, new)
+    }
+
+    /// [`append_through`], with the batch left unconverted, as one the
+    /// bridge could not type as Arrow: its documents go a document at a
+    /// time ([`write_checked`], [`replace_rows_checked`]).
+    fn append_unconverted(h: *mut Bridge, docs: &[(&str, &str)], replaced: &[&str]) -> Value {
+        let p = prepared(h, docs);
+        unsafe { (*p).batch = None };
+        let ids: Vec<CString> = replaced.iter().map(|id| c(id)).collect();
+        let idp: Vec<*const c_char> = ids.iter().map(|x| x.as_ptr()).collect();
+        let out = take(unsafe {
+            infino_append_prepared(
+                h,
+                c("logs").as_ptr(),
+                [p].as_ptr(),
+                1,
+                if idp.is_empty() {
+                    ptr::null()
+                } else {
+                    idp.as_ptr()
+                },
+                idp.len() as c_int,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+            )
+        });
+        serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+    }
+
+    /// A node another took the writes over from has its documents refused
+    /// whole as fenced on the document-at-a-time path too, the append of
+    /// new ids and the replace of held ones alike: the call fails marked
+    /// fenced with a 503, so the plugin answers every document 503 and stops
+    /// writing the table. Before, each half was refused again down to single
+    /// documents, each reported with no status, which the plugin answered
+    /// 400 for good.
+    #[test]
+    fn a_fenced_write_a_document_at_a_time_fails_whole_as_fenced() {
+        let (old, new) = fenced_out_pair("fenced-halving");
+        let fresh = append_unconverted(
+            old,
+            &[("b", r#"{"level":"late"}"#), ("c", r#"{"level":"late"}"#)],
+            &[],
+        );
+        assert_eq!(fresh[FENCED], true, "{fresh}");
+        assert_eq!(fresh["status"], SERVICE_UNAVAILABLE, "{fresh}");
+        let replaced = append_unconverted(old, &[("a", r#"{"level":"late"}"#)], &["a"]);
+        assert_eq!(replaced[FENCED], true, "{replaced}");
+        assert_eq!(replaced["status"], SERVICE_UNAVAILABLE, "{replaced}");
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "one"}]),
+            "none of the old writer's late rows"
+        );
+        close(old);
+        close(new);
+    }
+
+    /// Another node takes the writes over partway through one call: the
+    /// joined batch has landed, and the document after it, which goes alone,
+    /// is refused. The call answers only that document, 503 and fenced, so a
+    /// client that sends it again does not store the landed one, which has an
+    /// auto id, a second time. Before, the whole call failed as fenced.
+    #[test]
+    fn a_write_fenced_partway_keeps_what_landed() {
+        let (old, new) = fenced_out_pair("fenced-partway");
+        // The first node writes again, at an epoch above the second's.
+        assert!(take_over(old, "index-uuid", TAKER_EPOCH + 1)["seq"].is_u64());
+        let conn = bridge_ref(old).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let landing = *unsafe { Box::from_raw(prepared(old, &[("auto", r#"{"level":"new"}"#)])) };
+        let mut alone = *unsafe { Box::from_raw(prepared(old, &[("x", r#"{"level":"late"}"#)])) };
+        alone.batch = None; // as one that could not be typed as Arrow
+        // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
+        let taken = std::cell::Cell::new(false);
+        let old_rows = |ids: &[String]| {
+            if !taken.replace(true) {
+                assert!(take_over(new, "index-uuid", TAKER_EPOCH + 2)["seq"].is_u64());
+            }
+            rows_under_ids(&conn.conn, "logs", &[], ids)
+        };
+        let failed = append_prepared(
+            &table,
+            &conn.gate("logs"),
+            Some(&old_rows),
+            vec![landing, alone],
+            &["x".to_string()],
+            &[],
+            &[],
+            usize::MAX,
+            &mut Recheck::none(),
+        )
+        .expect("what landed is kept, so the call does not fail whole");
+        assert!(taken.get(), "the second node took over during the call");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].batch, failed[0].index), (1, 0), "{failed:?}");
+        assert!(failed[0].fenced, "{failed:?}");
+        assert_eq!(failed[0].status, Some(SERVICE_UNAVAILABLE), "{failed:?}");
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "one"}, {"osid": "auto", "level": "new"}])
+        );
+        close(old);
+        close(new);
+    }
+
+    /// A fenced write stops the document-at-a-time write at its first call,
+    /// as a write the hosted service ended does: one call, not one per
+    /// document, and every document not written is reported 503 for a
+    /// later try ([`untried_status`]).
+    #[test]
+    fn a_fenced_call_stops_the_halving_at_once() {
+        let rows: Vec<(usize, Value)> = (0..8)
+            .map(|i| (i, json!({ OSID: i.to_string() })))
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let mut failed = Vec::new();
+        let out = write_checked(&rows, &mut failed, &|_| {
+            calls.set(calls.get() + 1);
+            Err(InfinoError::Fenced("another node took over".into()))
+        });
+        assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(failed.len(), rows.len(), "{failed:?}");
+        assert!(
+            failed.iter().all(|f| f["status"] == SERVICE_UNAVAILABLE),
+            "{failed:?}"
+        );
+        assert_eq!(
+            untried_status(&InfinoError::Fenced(String::new())),
+            Some(SERVICE_UNAVAILABLE)
+        );
+    }
+
+    /// The rewrite of ids that hold no row or several ([`rewrite_rows`]) on a
+    /// node another took the writes over from: on its own storage, by its
+    /// append, and without row ids, by its delete ([`delete_then_append`]).
+    /// Each fails as fenced and reports its documents 503, where before the
+    /// fenced arms reported nothing.
+    #[test]
+    fn a_fenced_rewrite_reports_its_documents_for_a_later_try() {
+        let (old, new) = fenced_out_pair("fenced-rewrite");
+        let conn = bridge_ref(old).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let gate = conn.gate("logs");
+        let old_rows = |ids: &[String]| rows_under_ids(&conn.conn, "logs", &[], ids);
+        let doc = (0, json!({ OSID: "a", "level": "late" }));
+        for rows in [Some(&old_rows as &OldRows), None] {
+            let mut failed = Vec::new();
+            let out = rewrite_rows(
+                &table,
+                None,
+                &gate,
+                rows,
+                &[doc.clone()],
+                &mut failed,
+                usize::MAX,
+            );
+            assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0]["status"], SERVICE_UNAVAILABLE, "{failed:?}");
+        }
+        close(old);
+        close(new);
+    }
+
+    /// A refused takeover leaves the node fenced, never writing with no
+    /// token. A node that took the writes over at 8 and then tries 7 (a
+    /// flush that read an older cluster state) is refused and keeps 8, so
+    /// once another node takes over at 9 its writes and its check fail as
+    /// fenced. A node that never took the writes over and is refused (the
+    /// table holds a later epoch) holds the refused epoch, so its writes
+    /// are refused too. Before, either went on with no token and the table
+    /// took its writes.
+    #[test]
+    fn a_refused_takeover_leaves_the_node_fenced() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-refused-takeover-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let a = unsafe { infino_open(uri.as_ptr()) };
+        let b = unsafe { infino_open(uri.as_ptr()) };
+        let never = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!a.is_null() && !b.is_null() && !never.is_null());
+        assert!(ensure(a, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+
+        assert_eq!(
+            take_over(a, scope, TAKER_EPOCH)["seq"],
+            json!(TAKER_EPOCH << COUNTER_BITS)
+        );
+        let lower = take_over(a, scope, FENCED_OUT_EPOCH);
+        assert_eq!(
+            lower[FENCED], true,
+            "a takeover below the node's own epoch: {lower}"
+        );
+        assert_eq!(
+            append_through(a, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1,
+            "still the writer at 8"
+        );
+        assert!(take_over(b, scope, TAKER_EPOCH + 1)["seq"].is_u64());
+        let late = append_through(a, &[("b", r#"{"level":"late"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert_eq!(check_writer(a)[FENCED], true);
+
+        let refused = take_over(never, scope, FENCED_OUT_EPOCH);
+        assert_eq!(refused[FENCED], true, "{refused}");
+        let late = append_through(never, &[("c", r#"{"level":"late"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert_eq!(check_writer(never)[FENCED], true);
+
+        let rows = sql(b, r#"SELECT osid FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a"}]),
+            "none of the fenced nodes' late rows"
+        );
+        close(a);
+        close(b);
+        close(never);
+    }
+
+    /// One node's appends to a table build and write their superfiles at
+    /// once; only their commits take the writer, one at a time. While the
+    /// writer is held, two appends both stage their superfiles; once it is
+    /// free, both commit, under rising numbers (out of order, the later
+    /// number would land first and the earlier be skipped as its retry).
+    /// While they wait, the table holds neither number: a number is taken
+    /// only as its commit begins. A retry of each under its number, as the
+    /// commit's own retry sends it after an answer it lost, is skipped:
+    /// neither written again nor refused. A node another took the table
+    /// over from has its staged append refused as fenced, and none of its
+    /// rows land.
+    #[test]
+    fn appends_stage_together_and_commit_in_turn() {
+        /// The epochs of the first writer and of the node that takes over from it.
+        const EPOCH: u64 = 3;
+        const NEXT_EPOCH: u64 = 4;
+        /// How long the two appends get to stage while the writer is held.
+        const STAGE_WAIT: Duration = Duration::from_secs(30);
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-staged-appends-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let a = unsafe { infino_open(uri.as_ptr()) };
+        let b = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!a.is_null() && !b.is_null());
+        assert!(ensure(a, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+        let first = EPOCH << COUNTER_BITS;
+        assert_eq!(take_over(a, scope, EPOCH)["seq"], json!(first));
+
+        // The superfiles written under the table's directory, listed or not.
+        fn superfiles(dir: &Path) -> usize {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| {
+                            let path = e.path();
+                            if path.is_dir() {
+                                superfiles(&path)
+                            } else {
+                                usize::from(path.to_string_lossy().ends_with(".sf.parquet"))
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        let before = superfiles(&dir);
+        let conn = bridge_ref(a).expect("an open bridge");
+        let gate = conn.gate("logs");
+        let held = gate.writer.lock().unwrap();
+        let node = a as usize;
+        std::thread::scope(|s| {
+            let one = s.spawn(move || {
+                append_through(node as *mut Bridge, &[("x", r#"{"level":"one"}"#)], &[])
+            });
+            let two = s.spawn(move || {
+                append_through(node as *mut Bridge, &[("y", r#"{"level":"two"}"#)], &[])
+            });
+            let deadline = Instant::now() + STAGE_WAIT;
+            while superfiles(&dir) < before + 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "both appends stage while the writer is held"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let table = conn.table("logs").expect("the table opens");
+            assert_eq!(
+                latest_of(&table, scope, EPOCH).unwrap(),
+                Some(first),
+                "only the barrier while the staged appends wait for the writer"
+            );
+            drop(held);
+            assert_eq!(one.join().unwrap()["ok"], 1);
+            assert_eq!(two.join().unwrap()["ok"], 1);
+        });
+        let table = conn.table("logs").expect("the table opens");
+        assert_eq!(
+            latest_of(&table, scope, EPOCH).unwrap(),
+            Some(first + 2),
+            "the two appends committed the two numbers after the barrier"
+        );
+        for n in [first + 1, first + 2] {
+            let row = json!({ "osid": "x", "level": "again" });
+            table
+                .append_rows(slice::from_ref(&row), fence_token(scope, n))
+                .unwrap_or_else(|e| panic!("the retry under {n} is skipped: {e}"));
+        }
+        assert_eq!(
+            sql(a, r#"SELECT osid, level FROM "logs" ORDER BY osid"#),
+            json!([{"osid": "x", "level": "one"}, {"osid": "y", "level": "two"}]),
+            "the retries wrote nothing"
+        );
+        assert!(take_over(b, scope, NEXT_EPOCH)["seq"].is_u64());
+        let late = append_through(a, &[("z", r#"{"level":"late"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert_eq!(
+            sql(b, r#"SELECT osid FROM "logs" ORDER BY osid"#),
+            json!([{"osid": "x"}, {"osid": "y"}]),
+            "none of the fenced node's rows"
+        );
+        close(a);
+        close(b);
+    }
+
+    /// A writer never commits the last counter of its epoch, so its numbers
+    /// never carry into the epoch above: the write past it is refused as
+    /// fenced without a call, and a takeover whose first number would be it
+    /// is refused, leaving that node's writes refused too.
+    #[test]
+    fn a_writer_never_carries_into_the_next_epoch() {
+        /// The epoch the counter runs out in.
+        const EPOCH: u64 = 5;
+        let gate = Gate::default();
+        *gate.writer.lock().unwrap() = Some(WriterSeq {
+            scope: "s".to_string(),
+            next: (EPOCH << COUNTER_BITS) | (COUNTER_MASK - 1),
+        });
+        let carried = gate.tokened(|t| match t {
+            Some(IdempotencyToken::Fence { epoch, seq, .. }) => Ok((epoch, seq)),
+            _ => Err(InfinoError::Backend("no fence token".into())),
+        });
+        assert_eq!(
+            carried.unwrap(),
+            (EPOCH as u32, u32::MAX - 1),
+            "the last number but one is written"
+        );
+        let calls = std::cell::Cell::new(0);
+        let past = gate.tokened(|_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(past, Err(InfinoError::Fenced(_))), "{past:?}");
+        assert_eq!(calls.get(), 0, "no call is made");
+
+        let h = open_logs();
+        let scope = "index-uuid";
+        let conn = bridge_ref(h).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let held = (EPOCH << COUNTER_BITS) | (COUNTER_MASK - 1);
+        table.commit_staged(&[], fence_token(scope, held)).unwrap();
+        let refused = take_over(h, scope, EPOCH);
+        assert_eq!(refused[FENCED], true, "{refused}");
+        let late = append_through(h, &[("a", r#"{"level":"one"}"#)], &[]);
+        assert_eq!(late[FENCED], true, "{late}");
+        assert!(
+            take_over(h, scope, EPOCH + 1)["seq"].is_u64(),
+            "a later epoch takes over"
+        );
+        assert_eq!(
+            append_through(h, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        close(h);
+    }
+
+    /// A delete of a node that was paused mid-delete while another node took
+    /// the table over can fail as a conflict rather than as fenced: the new
+    /// writer's recovery took over the delete's plan document, and the old
+    /// node's next step on it lost the compare-and-set. Such a failure is
+    /// still reported as fenced once a later writer has committed under the
+    /// scope, so the plugin answers 503 and stops writing the table; before,
+    /// it was [`DELETE_FAILED`], answered 500, and the node wrote on. The
+    /// same conflict on the node that still writes the table, or on one that
+    /// never took the writes over, stays a plain failure.
+    #[test]
+    fn a_delete_that_fails_after_another_node_took_over_is_fenced() {
+        /// The epoch of the node paused mid-delete, and of the node that took over from it.
+        const OLD_EPOCH: u64 = 7;
+        const NEW_EPOCH: u64 = 8;
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-fenced-delete-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null() && !reader.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid";
+        assert_eq!(
+            take_over(old, scope, OLD_EPOCH)["seq"],
+            json!(OLD_EPOCH << COUNTER_BITS)
+        );
+        assert_eq!(
+            append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            take_over(new, scope, NEW_EPOCH)["seq"],
+            json!(NEW_EPOCH << COUNTER_BITS)
+        );
+
+        // What the engine answered the paused node's delete with.
+        let lost_cas = || {
+            InfinoError::Conflict(
+                "WAL store error: CAS failed: storage etag has advanced past expected".into(),
+            )
+        };
+        let code = |h: *mut Bridge| {
+            let conn = bridge_ref(h).expect("an open bridge");
+            let table = conn.table("logs").expect("the table opens");
+            delete_code(&conn.gate("logs").fenced_or(&table, lost_cas()))
+        };
+        assert_eq!(
+            code(old),
+            DELETE_FENCED,
+            "the replaced node's conflict is fenced"
+        );
+        assert_eq!(
+            code(new),
+            DELETE_FAILED,
+            "the writer's own conflict stays a failure"
+        );
+        assert_eq!(
+            code(reader),
+            DELETE_FAILED,
+            "a node that never took the writes over has nothing to check"
+        );
+        close(old);
+        close(new);
+        close(reader);
+    }
+
+    /// A writer that starts again at its epoch (a node restarted while the
+    /// shard kept its primary term) goes on past its own last commit, so it
+    /// never commits a number the table holds already, which the engine
+    /// would skip as a retry.
+    #[test]
+    fn a_writer_restarted_at_its_epoch_goes_on_past_its_last_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-restart-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let before = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(before, MAPPING).contains("\"created\":true"));
+        let first = 5u64 << COUNTER_BITS;
+        assert_eq!(take_over(before, "s", 5)["seq"], json!(first));
+        assert_eq!(
+            append_through(before, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        close(before);
+        let after = unsafe { infino_open(uri.as_ptr()) };
+        assert_eq!(
+            take_over(after, "s", 5)["seq"],
+            json!(first + 2),
+            "past the barrier and the append"
+        );
+        assert_eq!(
+            append_through(after, &[("b", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        let rows = sql(after, r#"SELECT osid FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a"}, {"osid": "b"}]),
+            "the restarted writer's append landed"
+        );
+        close(after);
     }
 
     /// On a hosted connection the schema document a batch is prepared
