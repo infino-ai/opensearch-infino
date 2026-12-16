@@ -1024,7 +1024,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testThePatternOfAPhraseWithinOneValue() {
         // Java names the emoji property otherwise than the engine's regex does.
         Pattern standard = Pattern.compile(
-            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), null).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
             Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
         );
         assertTrue(standard.matcher("the Brown  Fox!").find());
@@ -1034,7 +1034,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(standard.matcher("brown fox.trot").find());
         assertFalse(standard.matcher("brownfox").find());
         assertFalse(standard.matcher("abrown fox").find());
-        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), InfinoPatternAnalyzer.Split.PATTERN));
         assertTrue(pattern.matcher("www.Google.com").find());
         assertTrue(pattern.matcher("google--com:443").find());
         assertFalse(pattern.matcher("google.community").find());
