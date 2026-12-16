@@ -2223,6 +2223,16 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             Translation t = translate(b);
             assertFalse(b.toString(), t.from().contains("'+") || t.from().contains(" -"));
         }
+        // Two of three clauses: a bare search of their words would keep the rows holding one, so they are counted.
+        Translation two = translate(
+            QueryBuilders.boolQuery()
+                .should(QueryBuilders.matchQuery("message", "a"))
+                .should(QueryBuilders.matchQuery("message", "b"))
+                .should(QueryBuilders.matchQuery("message", "c"))
+                .minimumShouldMatch(2)
+        );
+        assertTrue(two.where(), two.where().contains(">= 2)"));
+        assertFalse(two.from(), two.from().contains("a b c"));
     }
 
     /**
