@@ -1774,7 +1774,8 @@ public class InfinoEngine extends InternalEngine {
                         engine.fillAfterHandOff();
                     }
                 } catch (RuntimeException e) {
-                    log.debug("[infino] the history of {} was not written into {} for a waiting update", engine.shardId, table, e);
+                    // Loud: until the history is written, every update and realtime read of the shard here waits or answers 503.
+                    log.warn("[infino] the history of {} was not written into {} for a waiting update", engine.shardId, table, e);
                 } finally {
                     engine.handOffFillQueued.set(false);
                 }
