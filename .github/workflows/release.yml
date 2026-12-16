@@ -5,8 +5,9 @@ name: Release
 #   - a plugin zip per supported OpenSearch release, carrying both arches' bridges,
 #     attached to the GitHub release as infino-engine-<version>-os<release>.zip;
 #   - a multi-arch image per OpenSearch release on GHCR, smoke-tested before it is tagged.
-# Run it by hand (workflow_dispatch) for a dry run: it builds and smoke-tests
-# everything and publishes nothing.
+# Run by hand (workflow_dispatch), or on a pull request that changes what the
+# release is built from, it is a dry run: it builds and smoke-tests everything
+# and publishes nothing.
 #
 # Supported releases live in the zip, image and manifest matrices below (and the
 # README's compatibility table); NEWEST_OPENSEARCH is the one :latest points at.
@@ -16,14 +17,20 @@ name: Release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - docker/**
+      - scripts/smoke-image.sh
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its dry run; a tag's run is never cancelled.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The engine's toolchain, as ci.yml and the Dockerfile use it.
