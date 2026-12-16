@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A sort by {@code _score} beside a field, read through the engine. A
@@ -234,6 +235,41 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
         assertFalse(InfinoSearch.windowCutsPage(plan, List.of(row), 1));
         row.put(InfinoSearch.SCORE, 1.0);
         assertTrue(InfinoSearch.windowCutsPage(plan, List.of(row), 1));
+    }
+
+    /**
+     * A band no row of the table falls in returns no hit: the statement does
+     * not read it, and a full page that kept a row from every band it read
+     * is not read again for it. A band some row falls in is still read and
+     * waited for.
+     */
+    public void testABandNoRowFallsInIsNeitherReadNorWaitedFor() {
+        InfinoSearch.Plan none = plan(new SearchSourceBuilder().query(diskKept().should(QueryBuilders.termQuery("status", "none"))));
+        assertEquals(2, InfinoSearch.rankedBands(none.query()));
+        assertEquals(Set.of(0), InfinoSearch.heldBands(none));
+        String all = InfinoSearch.hitStatement(none, 3, false, InfinoSearch.Keyset.WHOLE, 4, true, null);
+        String held = InfinoSearch.hitStatement(none, 3, false, InfinoSearch.Keyset.WHOLE, 4, true, Set.of(0));
+        assertTrue(all, all.contains("1 AS infino_band"));
+        assertFalse(held, held.contains("1 AS infino_band"));
+        // Every hit the statement over both bands finds, the one over the held band finds too.
+        assertEquals(
+            InfinoNative.sqlRows(InfinoSearch.hitStatement(none, DOCS, false, InfinoSearch.Keyset.WHOLE, DOCS, true, null)).size(),
+            InfinoNative.sqlRows(InfinoSearch.hitStatement(none, DOCS, false, InfinoSearch.Keyset.WHOLE, DOCS, true, Set.of(0))).size()
+        );
+        Map<String, Object> row = new HashMap<>();
+        row.put(InfinoQueryTranslator.OSID, "4");
+        row.put(InfinoSearch.SCORE, 2.0);
+        row.put(InfinoSearch.SCORE_FLOOR, 1.0);
+        row.put(InfinoSearch.SCORE_BANDS, 1L);
+        assertTrue(InfinoSearch.windowCutsPage(none, List.of(row), 1));
+        assertFalse(InfinoSearch.windowCutsPage(none, List.of(row), 1, 1));
+        // A page left short still asks, whatever the bands hold.
+        assertTrue(InfinoSearch.windowCutsPage(none, List.of(row), 2, 1));
+        // Rows with status ok take the bonus: both bands are read.
+        InfinoSearch.Plan ok = plan(new SearchSourceBuilder().query(diskKept().should(QueryBuilders.termQuery("status", "ok"))));
+        assertEquals(Set.of(0, 1), InfinoSearch.heldBands(ok));
+        // A page read in one band has none to probe.
+        assertNull(InfinoSearch.heldBands(plan(disk().sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC))));
     }
 
     /**
