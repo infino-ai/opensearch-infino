@@ -181,6 +181,12 @@ On local or bucket storage, upgrading to this version is one way for any index t
 - **No downgrade.** A plugin build whose engine predates that release cannot open these tables. Rolling back leaves them unreadable, not only slower.
 - **No mixed-version cluster while such indices are written.** During a rolling upgrade, a primary on an upgraded node can declare a column that a node still on the old build cannot read. Upgrade every node, or stop writes to Infino-backed indices until every node runs the new build.
 
+**Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over, the table's manifest list moves to major 6, which engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) cannot read.
+
+- **When it happens.** Not while a node of an earlier version is in the cluster: until then writes carry no token, and a replaced writer is not cut off, as before. Once every node runs this version, each table's writer takes it over within seconds, even if nobody writes to the index. From then on, a node takes a table over as soon as it becomes its writer, which includes starting up. A node tells the others its version with the node attribute `infino_fence`.
+- **No downgrade after that,** and no node of an earlier version may join. Such a node does not always fail: if it already has a table open, `_search` and `_count` keep answering from before the move with a 200, while a get by id fails with a 503. Upgrade it.
+- **During the upgrade, do not leave the last node of an earlier version cut off or stopped for long.** A node that is out of the cluster is not seen, so the tables are taken over without it. One that kept running, as after a network cut, answers as above when it comes back, until it is upgraded. Nothing is lost: writes sent to it go to the node that writes the table.
+
 On a hosted account none of this applies: keyword fields don't take the analyzer there, so tables stay readable by older builds.
 
 Indices whose `keyword` fields were all declared before the upgrade keep their tables as they are, and terms aggregations on them run as before.
@@ -333,6 +339,7 @@ An index created before this release with a text field that uses the default pat
 - **Replace, delete, update.** Indexing an existing id replaces it, and a delete removes it. An update merges into the document (partial `doc`, `doc_as_upsert`, `upsert`); update scripts are refused. Updates apply in order, including two updates of one document in the same bulk.
 - **No lookup for new ids.** Which ids exist is answered by the id column's term index, so a stream of new documents pays no lookup.
 - **Several indices.** A bulk over several indices is applied index by index, and its items are answered in order.
+- **A new writer cuts off the old one.** When another copy of the index becomes the one that writes its table, its node first commits a marker to the table. From then on the table refuses every commit of the node that wrote it before, even one that was paused or cut off from the cluster and does not know it lost the role, and that node answers its writes 503 for the client to send again. On a hosted account the service keeps no such marker yet, so this cut-off does not apply there.
 
 In proxy mode, a batch's writes and deletes are two mutations, with the deletes after the append. If a node stops between them, the batch is not acknowledged; the client's retry applies both again, and both are idempotent. If a delete fails after its append committed, only the delete items fail (500).
 
