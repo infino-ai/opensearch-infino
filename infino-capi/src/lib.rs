@@ -75,8 +75,9 @@ use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use infino::serde_json::{self, json, Map, Value};
 use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
-    ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IndexSpec, InfinoError, Metric,
-    MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable, TableSchema,
+    ConnectOptions, Connection, Consistency, FieldPatch, FtsField, IdempotencyToken, IndexSpec,
+    InfinoError, Metric, MutationStats, OptimizeOptions, SchemaError, SchemaPatch, Supertable,
+    TableSchema,
 };
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
@@ -84,6 +85,10 @@ use rayon::prelude::*;
 
 /// The OpenSearch `_id` of a row.
 const OSID: &str = "osid";
+/// The idempotency token [`Bridge::refresh_view`] asks a table about: no
+/// write is ever made under it, as the plugin's writes carry no token. Only
+/// the asking matters, which reads the table's latest commit.
+const VIEW_PROBE_TOKEN: &str = "_infino_view_probe";
 /// The raw `_source` JSON of a row, served back by the fetch phase.
 const SOURCE: &str = "source";
 /// The row id column the engine keeps beside every row.
@@ -1242,6 +1247,33 @@ impl Bridge {
     /// for `conn`'s handles, which this bridge holds itself).
     fn forget_latest(&self) {
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Move `conn`'s view of `name` to the table's latest commit, for a
+    /// refresh: `conn` reads under the engine's staleness bound, so for up
+    /// to its window after another node commits a search here can answer
+    /// from the commit before. The engine moves a handle forward on demand
+    /// only where an answer must be read from the latest commit; asking the
+    /// table what it records about a write's token is such a read, and it
+    /// moves the handle every read of `name` on `conn` goes through. It
+    /// costs one read of the table's pointer (a conditional one, answered
+    /// without a body when the pointer has not moved) and, when it moved,
+    /// the read of the new manifest the next search would make anyway. A
+    /// table this node has not opened is opened, as its first search would
+    /// open it. Nothing to do where `conn` reads every commit already
+    /// (hosted, `memory://`), or for a table that does not exist.
+    fn refresh_view(&self, name: &str) -> Result<(), InfinoError> {
+        if self.latest_from.is_none() {
+            return Ok(());
+        }
+        let table = match self.table(name) {
+            Ok(table) => table,
+            Err(InfinoError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        table
+            .idempotency_token_status(IdempotencyToken::Key(VIEW_PROBE_TOKEN), 0)
+            .map(|_| ())
     }
 
     /// How many bytes of ids one mutation may name ([`HOSTED_ID_LIST_BYTES`]
@@ -8487,6 +8519,29 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     }
 }
 
+/// Move this node's view of table `name` to its latest commit
+/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the table, so a search after it finds the writes it
+/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
+/// the table's pointer could not be read (the view stays where it was, and
+/// the next read past the staleness bound tries again).
+#[no_mangle]
+pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return -1;
+        };
+        match bridge.refresh_view(name) {
+            Ok(()) => 0,
+            Err(e) => {
+                note!("[capi] refresh view of {name}: {e}");
+                -2
+            }
+        }
+    }))
+    .unwrap_or(-99)
+}
+
 /// The indices a caller's read-only statement reads, as
 /// `{"indices": [..]}`, for the plugin to have the caller authorized for
 /// before it runs ([`infino_sql_read`]); a statement the route does not
@@ -9045,6 +9100,64 @@ pub unsafe extern "C" fn infino_count_from_index(
                 Some(count) => out_string(json!(count).to_string()),
                 None => err_json("count_from_index: the engine gave no count"),
             },
+            Err(e) => query_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Whether some row of table `name` may hold `predicate` (SQL over its
+/// columns), as the table's statistics tell it with no statement planned:
+/// `false` when they prove that no row does, so a statement under that
+/// `WHERE` would return no row and the caller can skip it; `true`
+/// otherwise. The engine runs the prune a scan under the `WHERE` runs
+/// before it reads a file (`Supertable::may_match`). A predicate that does
+/// not parse as an expression of the table's columns, one with a subquery,
+/// and an attached table are `true`: the caller's statement runs as before.
+#[no_mangle]
+pub unsafe extern "C" fn infino_may_match(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let possible = || out_string(json!(true).to_string());
+        if conn.is_attached(name) {
+            return possible();
+        }
+        // Describe the table first, as infino_count_from_index does: over
+        // storage, that checks the open handle against the table's latest
+        // commit (within the connection's read window), so rows another
+        // connection wrote are seen and never ruled out. A false here skips a
+        // statement, so it must come from the snapshot that statement would
+        // read, not an older one. A hosted connection answers from the
+        // document it keeps, and its tables rule nothing out.
+        if let Err(e) = conn.table_schema(name) {
+            return query_err_json(&e);
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return query_err_json(&e),
+        };
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return possible();
+        };
+        if holds_subquery(&expr) {
+            return possible();
+        }
+        match table.may_match(&expr) {
+            Ok(may) => out_string(json!(may).to_string()),
             Err(e) => query_err_json(&e),
         }
     }))
@@ -10834,6 +10947,96 @@ mod tests {
             None
         );
         close(h);
+    }
+
+    /// A predicate the statistics rule out is `false`, and its statement
+    /// counts no row; one they cannot, or one the bridge does not hand
+    /// them, is `true`.
+    #[test]
+    fn may_match_is_false_only_for_a_predicate_the_statistics_rule_out() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+                ("c", r#"{"status":503,"level":"warn"}"#),
+            ],
+        );
+        let may = |predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let count = |predicate: &str| -> Value {
+            sql(
+                h,
+                &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {predicate}"#),
+            )[0]["c"]
+                .clone()
+        };
+        // Past every value the table holds, or none of an IN list.
+        for ruled_out in [
+            r#""status" > 600"#,
+            r#""status" < 100"#,
+            r#""status" IN (100, 150)"#,
+            r#""status" > 600 AND "level" = 'warn'"#,
+        ] {
+            assert!(!may(ruled_out), "{ruled_out}");
+            assert_eq!(count(ruled_out), json!(0), "{ruled_out}");
+        }
+        // In range, or nothing the statistics test.
+        assert!(may(r#""status" >= 400"#));
+        assert!(may(r#""level" LIKE 'w%'"#));
+        assert!(may(r#""status" % 7 = 3"#));
+        // A predicate the bridge cannot parse, and a subquery.
+        assert!(may(r#""no_such_column" = 1"#));
+        assert!(may(
+            r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
+        ));
+        // A full-text clause, which the statistics are not handed: the
+        // predicate parser knows no text_match, so every row stays possible.
+        assert!(may(r#"text_match("message", 'nothing', 'or')"#));
+        assert!(may(
+            r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
+        ));
+        close(h);
+    }
+
+    /// Rows another connection writes are not ruled out once the reader's
+    /// read window has passed, as its statements see them then.
+    #[test]
+    fn may_match_sees_another_connections_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-may-match-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        let may = |h: *mut Bridge, predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let high = r#""status" > 600"#;
+        index(writer, &[("a", r#"{"status":200}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!may(reader, high), "only a 200 is written");
+        index(writer, &[("b", r#"{"status":700}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(may(reader, high), "the writer's 700 is ruled out");
+        let counted = sql(
+            reader,
+            &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {high}"#),
+        );
+        assert_eq!(counted[0]["c"], json!(1));
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A table's size is the bytes its committed data takes on storage,
@@ -16864,6 +17067,65 @@ mod tests {
                 "the latest read went through the node's cache directory"
             );
         }
+
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A refresh moves a node's own view of a table to another node's latest
+    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// finds the rows that commit wrote, where before it may answer from the
+    /// commit it last read for up to the engine's staleness window. A table
+    /// that does not exist has no view to move.
+    #[test]
+    fn a_refreshed_view_reads_another_nodes_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-refresh-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let uri = c(&format!("file://{}", data.display()));
+        let cache_dir = c(&root.join("cache").display().to_string());
+
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!writer.is_null());
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        index(writer, &[("a", r#"{"level":"info"}"#)]);
+
+        let reader = unsafe { infino_open_with(uri.as_ptr(), ptr::null(), cache_dir.as_ptr()) };
+        assert!(!reader.is_null());
+        let count = "SELECT count(*) AS n FROM logs";
+        let read_at = Instant::now();
+        assert_eq!(sql(reader, count)[0]["n"], 1);
+
+        index(writer, &[("b", r#"{"level":"warn"}"#)]);
+        let stale = sql(reader, count)[0]["n"].clone();
+        if read_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                stale, 1,
+                "the default read answers from the commit it last read"
+            );
+        }
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
+            0
+        );
+        assert_eq!(
+            sql(reader, count)[0]["n"],
+            2,
+            "a read after the refresh finds the other node's commit"
+        );
+        assert_eq!(
+            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            0,
+            "a table that does not exist has nothing to refresh"
+        );
 
         close(reader);
         close(writer);
