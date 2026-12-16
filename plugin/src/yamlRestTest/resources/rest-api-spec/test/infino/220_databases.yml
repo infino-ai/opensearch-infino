@@ -1,0 +1,194 @@
+# The suite's cluster knows one database besides the node's own, tenant_a,
+# on storage of its own (infino.databases.tenant_a.uri; see build.gradle).
+---
+"An index in a database of its own is created in proxy mode and served from it":
+  - do:
+      indices.create:
+        index: dbx_logs
+        body:
+          settings: { index.infino.database: tenant_a, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              msg: { type: text }
+              n: { type: long }
+  # The cluster creates shard-mode indices, but an index in a database is stamped proxy mode.
+  - do:
+      indices.get_settings:
+        index: dbx_logs
+  - match: { dbx_logs.settings.index.infino.mode: proxy }
+  - match: { dbx_logs.settings.index.infino.database: tenant_a }
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "dbx_logs", "_id": "1"}}'
+          - '{"msg": "disk full on node a", "n": 1}'
+          - '{"index": {"_index": "dbx_logs", "_id": "2"}}'
+          - '{"msg": "node b restarted", "n": 2}'
+          - '{"index": {"_index": "dbx_logs", "_id": "3"}}'
+          - '{"msg": "all quiet", "n": 4}'
+  - match: { errors: false }
+
+  - do:
+      search:
+        index: dbx_logs
+        body: { query: { match: { msg: node } } }
+  - match: { hits.total.value: 2 }
+
+  - do:
+      get:
+        index: dbx_logs
+        id: "2"
+  - match: { _source.n: 2 }
+
+  - do:
+      search:
+        index: dbx_logs
+        body: { size: 0, aggs: { total: { sum: { field: n } } } }
+  - match: { aggregations.total.value: 7.0 }
+
+  - do:
+      update:
+        index: dbx_logs
+        id: "3"
+        refresh: true
+        body: { doc: { n: 5 } }
+  - do:
+      delete:
+        index: dbx_logs
+        id: "1"
+        refresh: true
+  - do:
+      count:
+        index: dbx_logs
+  - match: { count: 2 }
+  - do:
+      search:
+        index: dbx_logs
+        body: { size: 0, aggs: { total: { sum: { field: n } } } }
+  - match: { aggregations.total.value: 7.0 }
+
+  - do:
+      indices.delete:
+        index: dbx_logs
+
+---
+"One table name in two databases names two tables, each with its own rows":
+  # An index in tenant_a writes rows to a table it names; the named table stays when the index goes.
+  - do:
+      indices.create:
+        index: dbx_first
+        body:
+          settings: { index.infino.database: tenant_a, index.infino.table: dbx_shared_rows, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      index:
+        index: dbx_first
+        id: "t1"
+        refresh: true
+        body: { who: tenant }
+  - do:
+      indices.delete:
+        index: dbx_first
+
+  # An index of the node's own naming the same table reads the node's own table of that name: none of tenant_a's rows.
+  - do:
+      indices.create:
+        index: dbx_own
+        body:
+          settings: { index.infino.mode: proxy, index.infino.table: dbx_shared_rows, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      count:
+        index: dbx_own
+  - match: { count: 0 }
+  - do:
+      index:
+        index: dbx_own
+        id: "o1"
+        refresh: true
+        body: { who: own }
+  - do:
+      indices.delete:
+        index: dbx_own
+
+  # An index in tenant_a naming it again reads tenant_a's rows, and none of the node's own.
+  - do:
+      indices.create:
+        index: dbx_again
+        body:
+          settings: { index.infino.database: tenant_a, index.infino.table: dbx_shared_rows, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      search:
+        index: dbx_again
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: t1 }
+  - match: { hits.hits.0._source.who: tenant }
+  - do:
+      indices.delete:
+        index: dbx_again
+
+---
+"A search over indices of two databases merges each index's answer, and one statement over both is refused":
+  - do:
+      indices.create:
+        index: dbx_theirs
+        body:
+          settings: { index.infino.database: tenant_a, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: long } } }
+  - do:
+      indices.create:
+        index: dbx_mine
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "dbx_theirs", "_id": "a"}}'
+          - '{"n": 1}'
+          - '{"index": {"_index": "dbx_mine", "_id": "b"}}'
+          - '{"n": 2}'
+  - match: { errors: false }
+
+  # Each index's page is read from its own database, and the pages are merged.
+  - do:
+      search:
+        index: dbx_theirs,dbx_mine
+        body: { sort: [ { n: asc } ] }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: a }
+  - match: { hits.hits.1._id: b }
+
+  # A sum is reduced from each index's own.
+  - do:
+      search:
+        index: dbx_theirs,dbx_mine
+        body: { size: 0, aggs: { total: { sum: { field: n } } } }
+  - match: { aggregations.total.value: 3.0 }
+
+  # An exact cardinality reads every index's rows in one statement, which runs in one database.
+  - do:
+      catch: /different\sdatabases/
+      search:
+        index: dbx_theirs,dbx_mine
+        body: { size: 0, aggs: { distinct: { cardinality: { field: n } } } }
+
+  - do:
+      indices.delete:
+        index: dbx_theirs,dbx_mine
+
+---
+"An index naming a database the node does not know, or in shard mode, is refused":
+  - do:
+      catch: /infino\.databases\.tenant_b\.uri/
+      indices.create:
+        index: dbx_unknown
+        body:
+          settings: { index.infino.database: tenant_b }
+  - do:
+      catch: /proxy\smode\sonly/
+      indices.create:
+        index: dbx_shard
+        body:
+          settings: { index.infino.database: tenant_a, index.infino.mode: shard }

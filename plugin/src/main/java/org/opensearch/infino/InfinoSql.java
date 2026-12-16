@@ -199,6 +199,8 @@ final class InfinoSql {
         Map<String, UnaryOperator<String>> onOutput = new LinkedHashMap<>();
         Map<String, String> outputRules = new LinkedHashMap<>();
         Set<String> inSql = new LinkedHashSet<>();
+        // Every table the statement reads, for it to run in their database.
+        Set<String> tables = new LinkedHashSet<>();
         for (String name : named) {
             List<Part> parts = new ArrayList<>();
             boolean readWhole = true;
@@ -220,6 +222,7 @@ final class InfinoSql {
                     InfinoAccess read = access.filteredBy(InfinoAliasFilter.of(state, resolver, md, new String[] { name }, table, now));
                     Part part = part(table, columns, read, now);
                     parts.add(part);
+                    tables.add(table);
                     readWhole &= read.unrestricted();
                     for (Map.Entry<String, UnaryOperator<String>> e : part.onOutput().entrySet()) {
                         String rule = access.maskRuleOf().apply(e.getKey());
@@ -251,7 +254,7 @@ final class InfinoSql {
                 throw InfinoAccess.refused("[" + field + "] is masked for you by rules SQL reads two ways in the indices the statement reads");
             }
         }
-        String answer = InfinoNative.sqlRead(request.query(), readsJson(views, searches, unsearchable, onOutput.keySet(), whole));
+        String answer = InfinoNative.sqlRead(request.query(), readsJson(views, searches, unsearchable, onOutput.keySet(), whole), tables);
         return onOutput.isEmpty() ? answer : maskResult(answer, onOutput);
     }
 

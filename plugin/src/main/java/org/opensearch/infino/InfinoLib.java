@@ -213,6 +213,12 @@ public interface InfinoLib extends Library {
     /** The indices a caller's read-only statement reads, as {@code {"indices": [..]}}, or an error with its status. */
     Pointer infino_sql_indices(String sql);
 
+    /**
+     * The names a statement reads relations by, as {@code {"tables": [..]}}, or an error for one that does not parse:
+     * for a statement to go through the connection of the database its tables live in (see {@link InfinoNative}).
+     */
+    Pointer infino_sql_tables(String sql);
+
     /** A caller's read-only statement run through the views {@code views} gives each index it reads (see {@link InfinoSql}). */
     Pointer infino_sql_read(Pointer h, String sql, String views);
 

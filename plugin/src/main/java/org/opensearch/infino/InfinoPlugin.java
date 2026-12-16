@@ -57,8 +57,13 @@ import org.opensearch.threadpool.ThreadPool;
 import java.nio.file.Files;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Backs an index with an Infino table. Every index the cluster creates gets
@@ -230,6 +235,68 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         Setting.Property.IndexScope,
         Setting.Property.Final
     );
+
+    /**
+     * The database the index's table lives in, apart from the node's own: one
+     * of {@code infino.databases} on a node with its own storage, any name on
+     * the hosted service. Each database is a catalog of its own, opened on a
+     * connection of its own with its own storage (or hosted database), key,
+     * cache directory and memory budget, so the index's rows are kept apart
+     * from every other database's below the plugin, not only by the rules the
+     * plugin applies to a request. Unset (the default): the node's own. Set it
+     * from an index template per tenant's index pattern; it is fixed when the
+     * index is created, and only a proxy-mode index takes one.
+     */
+    public static final Setting<String> INFINO_DATABASE = Setting.simpleString(
+        "index.infino.database",
+        Setting.Property.IndexScope,
+        Setting.Property.Final
+    );
+
+    /** What a setting of {@code infino.databases.<name>} begins with. */
+    static final String DATABASES_PREFIX = "infino.databases.";
+
+    /**
+     * A database's storage on a node that keeps its tables on storage of its
+     * own: a URI as {@code -Dinfino.uri} is ({@code file:///abs/path},
+     * {@code s3://bucket/prefix}), other than the node's own, so the
+     * database's files sit under their own permissions and keys. Not set for a
+     * node on the hosted service, whose databases are the ones of that name on
+     * its service. Set the same on every node.
+     */
+    public static final Setting.AffixSetting<String> DATABASE_URI = Setting.affixKeySetting(
+        DATABASES_PREFIX,
+        "uri",
+        key -> Setting.simpleString(key, Setting.Property.NodeScope)
+    );
+
+    /**
+     * A database's own key on the hosted service, from the keystore
+     * ({@code opensearch-keystore add infino.databases.<name>.api_key}): the
+     * database is opened with it rather than the node's key.
+     */
+    public static final Setting.AffixSetting<SecureString> DATABASE_API_KEY = Setting.affixKeySetting(
+        DATABASES_PREFIX,
+        "api_key",
+        key -> SecureSetting.secureString(key, null)
+    );
+
+    /**
+     * The native memory a database's connection may hold at once, out of the
+     * node's {@link #MEMORY_BUDGET}: unset, an even share of it among the
+     * node's own connection and each configured database's. The node's own
+     * connection keeps what the databases leave, so the budgets together never
+     * pass the node's, and a database that runs out is refused (429) without
+     * taking memory from the others.
+     */
+    public static final Setting.AffixSetting<ByteSizeValue> DATABASE_MEMORY_BUDGET = Setting.affixKeySetting(
+        DATABASES_PREFIX,
+        "memory_budget",
+        key -> Setting.byteSizeSetting(key, ByteSizeValue.ZERO, Setting.Property.NodeScope)
+    );
+
+    /** The service's rule for a database name, which a database's cache directory is named by too. */
+    private static final Pattern DATABASE_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
 
     /**
      * Whether the index is attached to a table that existed before it,
@@ -518,6 +585,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             );
         }
         InfinoNative.memoryBudgetBytes(memoryBudget.getBytes());
+        configureDatabases(settings, memoryBudget.getBytes());
         InfinoRequestCache.configure(settings);
         InfinoSql.configure(settings);
         InfinoNative.readWindow(PLATFORM_READ_WINDOW.get(settings));
@@ -884,6 +952,145 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     }
 
     /**
+     * Refuse (400) a new index whose table is to live in {@code database}
+     * when it cannot: a name the service would not take, an index in shard
+     * mode (whose shards keep each document's id in Lucene on the node, and
+     * whose engine reads the node's own database), or a database this node,
+     * the cluster manager, cannot open.
+     */
+    static void checkDatabase(String indexName, String database, Settings index) {
+        String refused = databaseNameRefusal(database);
+        if (refused == null && !MODE_PROXY.equals(INFINO_MODE.get(index))) {
+            refused = "a database is served in proxy mode only, and the index is in shard mode";
+        }
+        if (refused == null) {
+            refused = InfinoNative.databaseRefusal(database);
+        }
+        if (refused != null) {
+            throw new IllegalArgumentException(
+                "[infino] index [" + indexName + "] cannot keep its table in database [" + database + "]: " + refused
+            );
+        }
+    }
+
+    /** Why {@code name} is not a database's name, or null when it is one. */
+    static String databaseNameRefusal(String name) {
+        if (DATABASE_NAME.matcher(name).matches()) {
+            return null;
+        }
+        return "a database name is 1 to 128 letters, digits, '_' and '-', starting with a letter or digit";
+    }
+
+    /**
+     * Take the databases {@code infino.databases.<name>} configures as the
+     * node's ({@link InfinoNative#databases}): each one's storage, key and
+     * memory budget. The node's {@link #MEMORY_BUDGET}, {@code nodeBudget},
+     * is shared out among them and the node's own connection
+     * ({@link #sharedBudgets}). A setting the node cannot serve fails the
+     * node's start, as a database misnamed or kept on the node's own storage
+     * would otherwise be found only when an index first uses it.
+     */
+    static void configureDatabases(Settings settings, long nodeBudget) {
+        Set<String> names = new TreeSet<>();
+        names.addAll(DATABASE_URI.getNamespaces(settings));
+        names.addAll(DATABASE_API_KEY.getNamespaces(settings));
+        names.addAll(DATABASE_MEMORY_BUDGET.getNamespaces(settings));
+        if (names.isEmpty()) {
+            InfinoNative.databases(Map.of());
+            return;
+        }
+        Map<String, String> uris = new TreeMap<>();
+        Map<String, String> keys = new TreeMap<>();
+        Map<String, Long> explicit = new TreeMap<>();
+        for (String name : names) {
+            String refused = databaseNameRefusal(name);
+            if (refused != null) {
+                throw new IllegalArgumentException("[infino] [" + DATABASES_PREFIX + name + "]: " + refused);
+            }
+            String uri = DATABASE_URI.getConcreteSettingForNamespace(name).get(settings);
+            if (!uri.isEmpty()) {
+                if (uri.startsWith("http://") || uri.startsWith("https://")) {
+                    throw new IllegalArgumentException(
+                        "[infino] ["
+                            + DATABASE_URI.getConcreteSettingForNamespace(name).getKey()
+                            + "] names the hosted service: a database there is the one of its name on the node's account, so leave the URI unset"
+                    );
+                }
+                if (uri.equals(InfinoNative.Target.node().uri())) {
+                    throw new IllegalArgumentException(
+                        "[infino] ["
+                            + DATABASE_URI.getConcreteSettingForNamespace(name).getKey()
+                            + "] is the node's own storage: a database keeps its tables apart from the node's, on storage of its own"
+                    );
+                }
+                uris.put(name, uri);
+            }
+            try (SecureString secure = DATABASE_API_KEY.getConcreteSettingForNamespace(name).get(settings)) {
+                if (secure != null && secure.length() > 0) {
+                    keys.put(name, secure.toString());
+                }
+            }
+            Setting<ByteSizeValue> budget = DATABASE_MEMORY_BUDGET.getConcreteSettingForNamespace(name);
+            if (budget.exists(settings)) {
+                explicit.put(name, budget.get(settings).getBytes());
+            }
+        }
+        Map<String, Long> budgets = sharedBudgets(nodeBudget, uris.keySet(), explicit);
+        Map<String, InfinoNative.Database> databases = new TreeMap<>();
+        for (String name : names) {
+            databases.put(name, new InfinoNative.Database(uris.get(name), keys.get(name), budgets.getOrDefault(name, nodeBudget)));
+        }
+        InfinoNative.databases(databases);
+        InfinoNative.memoryBudgetBytes(budgets.get(""));
+        log.info(
+            "[infino] databases besides the node's own: {}; the node's own connection holds at most {} at once",
+            names,
+            new ByteSizeValue(budgets.get(""))
+        );
+    }
+
+    /**
+     * Each database's memory budget among {@code local} (those on storage of
+     * the node's own, whose connections build rows on the node), and under
+     * {@code ""} the node's own connection's: a database's explicit budget,
+     * else an even share of {@code nodeBudget} among the node's connection and
+     * each of {@code local}; the node's own keeps the rest. A {@code nodeBudget}
+     * of 0 bounds nothing, so each database takes only its explicit budget. A
+     * set of explicit budgets that leaves the node's own connection nothing is
+     * refused.
+     */
+    static Map<String, Long> sharedBudgets(long nodeBudget, Collection<String> local, Map<String, Long> explicit) {
+        Map<String, Long> out = new TreeMap<>();
+        if (nodeBudget == 0) {
+            for (String name : local) {
+                out.put(name, explicit.getOrDefault(name, 0L));
+            }
+            out.put("", 0L);
+            return out;
+        }
+        long share = nodeBudget / (local.size() + 1);
+        long given = 0;
+        for (String name : local) {
+            long budget = explicit.getOrDefault(name, share);
+            out.put(name, budget);
+            given += budget;
+        }
+        if (given >= nodeBudget) {
+            throw new IllegalArgumentException(
+                "[infino] the databases' memory budgets ("
+                    + new ByteSizeValue(given)
+                    + ") leave the node's own connection none of ["
+                    + MEMORY_BUDGET_KEY
+                    + "] ("
+                    + new ByteSizeValue(nodeBudget)
+                    + ")"
+            );
+        }
+        out.put("", nodeBudget - given);
+        return out;
+    }
+
+    /**
      * Stamp {@code index.infino.enabled} on every index the cluster creates
      * unless the request or a template sets it (and {@link #INFINO_DEFAULT_ENABLED}
      * is on). A provider's settings sit below templates and requests, so an
@@ -922,14 +1129,24 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                         out.put(INFINO_ENABLED.getKey(), true);
                     }
                 }
+                String database = INFINO_DATABASE.get(templateAndRequestSettings);
                 if (enabled && !templateAndRequestSettings.hasValue(INFINO_MODE.getKey())) {
                     // An attached index has no shard writes to keep a Lucene skeleton of: it is served before any shard.
+                    // An index in a database of its own is too: only proxy mode keeps nothing of it on the node.
                     boolean attached = templateAndRequestSettings.getAsBoolean(INFINO_ATTACHED.getKey(), false);
-                    out.put(INFINO_MODE.getKey(), attached ? MODE_PROXY : stampedMode(newIndexMode));
+                    out.put(INFINO_MODE.getKey(), attached || !database.isEmpty() ? MODE_PROXY : stampedMode(newIndexMode));
+                }
+                if (!database.isEmpty() && !enabled) {
+                    throw new IllegalArgumentException(
+                        "[infino] index [" + indexName + "] names a database ([" + INFINO_DATABASE.getKey() + "]) but is not Infino-backed"
+                    );
                 }
                 if (enabled) {
                     // The index's tables as it will hold them: the request and its templates over the defaults above.
                     Settings index = Settings.builder().put(out.build()).put(templateAndRequestSettings).build();
+                    if (!database.isEmpty()) {
+                        checkDatabase(indexName, database, index);
+                    }
                     // Fails the create (400) rather than leaving an index whose shard never starts.
                     InfinoTables.refuseRegistryTable(indexName, index);
                     out.put(INFINO_TABLE_CLAIMED.getKey(), TABLES.claimable(indexName, index));
@@ -1017,6 +1234,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             InfinoSkeletonAdopter.PAUSED,
             INFINO_EDGES,
             INFINO_TABLE,
+            INFINO_DATABASE,
+            DATABASE_URI,
+            DATABASE_API_KEY,
+            DATABASE_MEMORY_BUDGET,
             INFINO_ATTACHED,
             InfinoSearchWindow.FIELD,
             InfinoSearchWindow.MAX,

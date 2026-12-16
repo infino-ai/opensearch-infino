@@ -240,6 +240,21 @@ An account is created only when the request says `"accept": true`. The trial cre
 
 The security plugin's index is Infino-backed too, so its roles, users and password hashes live in a table under the same credentials as the data, and a fresh node reads them from there without a `securityadmin` run. To keep that index in Lucene instead, put an index template on `.opendistro_security` with `index.infino.enabled: false`; such a node then needs `securityadmin` (or the demo initialization) after a restart with an empty data directory. Dashboards' saved objects come back the same way.
 
+## A database per tenant
+
+An index can keep its table in a database of its own, apart from the node's: set `index.infino.database` when the index is created, from an index template on each tenant's index pattern, say. Each database is a catalog of its own, opened on a connection of its own, so its rows are kept apart below the plugin, not only by the rules the plugin applies to each request.
+
+- **On the node's own storage**, a database is storage of its own: set `infino.databases.<name>.uri` on every node to a `file://`, `s3://` or `gs://` URI other than `infino.uri`, which every node can reach, as it can `infino.uri`. The database's files can then sit under a bucket policy, role and encryption key of their own, and removing the tenant is removing that storage. A URI of the hosted service, or the node's own `infino.uri`, fails the node's start.
+- **On the hosted service**, a database is the one of that name on the node's account, and needs no setting. Add `infino.databases.<name>.api_key` to the keystore to open it with a key of its own; that keeps the database apart at the service as far as the service limits the key to it.
+
+Each database's connection has a cache directory of its own, `<infino.cache.dir>-databases/<name>`, since two storages may hold files under the same paths, and a memory budget of its own: `infino.databases.<name>.memory_budget`, or, unset, an even share of `infino.connection.memory_budget` among the node's own connection and each database's. The node's own connection keeps what the databases leave, so the budgets together never pass the node's, and a database that runs out of room is answered 429 without taking memory from the others.
+
+Only a proxy-mode index takes a database, since in proxy mode the node keeps none of the index's documents. An index that names a database is created in proxy mode when its settings and templates name no mode, and one that asks for shard mode is refused. A new index that names a database the node cannot open (on the node's own storage, one with no URI; on the hosted service, the account's own database) is refused with a 400 that names the setting.
+
+A search, count, get, update or bulk reads and writes each index in its own database, so a search over indices of several databases merges each index's answer as over any several indices. One SQL statement runs in one database: a statement on the [SQL route](#sql) over indices of two databases is refused with a 400, as is an aggregation that reads the rows of several indices in one statement (an exact `cardinality` or `percentiles` over several indices).
+
+A database keeps the tables apart: each index's documents and rows. The rest is still shared by every tenant on the cluster: the cluster state with each index's name, mapping and settings, the registry of indices (in the node's own database), the JVM, its heap and thread pools, and the plugin's handling of each request. Who may read which index is still the security plugin's to decide, by index permissions and document rules.
+
 ## Settings
 
 None of the settings has to change for a default run: each has a default that works as it is, and the quick start and the [getting-started guide](docs/getting-started.md) don't ask you to set any. [Configuration](docs/configuration.md) lists every index setting, node setting and JVM property, and covers [attaching an index to an existing table](docs/configuration.md#attaching-to-an-existing-table) and [limits for very large tables](docs/configuration.md#very-large-tables).
