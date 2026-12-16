@@ -8067,11 +8067,18 @@ const STAMP_IDS_PER_STATEMENT: usize = 1_000;
 /// a thousand ids (`osid IN (..)`) plans the list against every superfile
 /// first, and the memory that planning takes, a few gigabytes over a load
 /// of a few million documents, stayed with the process: nodes were killed
-/// for memory under a load of documents with ids of their own. On a hosted
-/// connection or an attached table, where a statement is how the table is
-/// read, and wherever the lookup fails, the ids are read in statements
-/// ([`stamps_by_statement`]), so a failure is the statement's own and is
-/// never taken for an id the table does not hold.
+/// for memory under a load of documents with ids of their own.
+///
+/// Where the lookup cannot work the ids are read in statements
+/// ([`stamps_by_statement`]): on a hosted connection or an attached table,
+/// where a statement is how the table is read; on a table declared before
+/// its id column carried an index; and on a table this connection does not
+/// see, so the error names it as the planner does, which the writer reads.
+/// Any other failure, the lookup's own included (a memory refusal among
+/// them), fails the call as it is: read again in statements, it would plan
+/// the very lists the lookup replaces, under the memory pressure that may
+/// have refused it. A failure is never taken for an id the table does not
+/// hold.
 fn stamps_of(
     conn: &Bridge,
     name: &str,
@@ -8079,6 +8086,17 @@ fn stamps_of(
     latest: bool,
 ) -> Result<Vec<(String, Stamp)>, InfinoError> {
     if conn.hosted || conn.is_attached(name) {
+        return stamps_by_statement(conn, name, osids, latest);
+    }
+    let id_indexed = match conn.table_schema(name) {
+        Ok(schema) => schema
+            .fields()
+            .iter()
+            .any(|f| f.name == OSID && matches!(f.index, Some(ColumnIndex::Fts { .. }))),
+        Err(InfinoError::NotFound(_)) => false,
+        Err(e) => return Err(e),
+    };
+    if !id_indexed {
         return stamps_by_statement(conn, name, osids, latest);
     }
     let found = |table: &Supertable| {
@@ -8106,14 +8124,11 @@ fn stamps_of(
     } else {
         conn.on_latest(|latest| found(&latest.open_table(name)?))
     };
-    match stamps {
-        Ok(stamps) => Ok(osids
-            .iter()
-            .zip(stamps)
-            .filter_map(|(id, stamp)| stamp.map(|stamp| ((*id).to_owned(), stamp)))
-            .collect()),
-        Err(_) => stamps_by_statement(conn, name, osids, latest),
-    }
+    Ok(osids
+        .iter()
+        .zip(stamps?)
+        .filter_map(|(id, stamp)| stamp.map(|stamp| ((*id).to_owned(), stamp)))
+        .collect())
 }
 
 /// [`stamps_of`] read in statements, [`STAMP_IDS_PER_STATEMENT`] ids each,
@@ -13622,10 +13637,10 @@ mod tests {
     /// A mapping of numbers only, which a table with no text index takes.
     const NUMBERS_MAPPING: &str = r#"{"properties":{"status":{"type":"long"}}}"#;
 
-    /// A table declared before its id column carried an index refuses the
-    /// term lookup. The lookup ahead of an append then reads the ids in
-    /// statements, and answers as the index would: each id the table holds
-    /// with its numbers, never an id it does not hold.
+    /// A table declared before its id column carried an index has none to
+    /// look ids up through. The lookup ahead of an append reads the ids in
+    /// statements there, and answers as the index would: each id the table
+    /// holds with its numbers, never an id it does not hold.
     #[test]
     fn the_lookup_ahead_of_an_append_reads_a_table_without_an_id_index_by_statement() {
         let h = open_storage();
