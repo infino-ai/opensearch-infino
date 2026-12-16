@@ -77,7 +77,7 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         return Settings.builder()
             .put(super.indexSettings())
             .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
-            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_DEFAULT)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD)
             .build();
     }
 
