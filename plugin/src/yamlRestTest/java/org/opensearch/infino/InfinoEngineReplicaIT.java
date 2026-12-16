@@ -78,6 +78,10 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
     private static final int GETS_AFTER_TAKEOVER = 100;
     /** How many wrong answers a failure shows. */
     private static final int WRONG_SHOWN = 10;
+    /** Documents the writer sends while the primary moves, at most. */
+    private static final int MOVING_DOCS = 400;
+    /** How long a primary that moved may take to serve its documents and take updates. */
+    private static final long MOVED_SERVES_SECONDS = 60;
 
     public void testAReplicaAddedAfterUnflushedWritesRecoversFromThePrimarysHistory() throws IOException {
         String index = "eng_rep_recover";
@@ -589,6 +593,108 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
             }
         }
         return null;
+    }
+
+    /**
+     * A primary moved to the other node while documents are written and
+     * updated takes the shard's writes on there: once the move is done, it
+     * serves every acknowledged document by get, multi-get and count, and an
+     * update of a document merges there. It writes into the table the
+     * history its old primary may have left out before it serves them, so a
+     * read may be answered with a retryable 503 meanwhile, but not for long.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAPrimaryMovedToTheOtherNodeServesEveryWriteAndTakesUpdates() throws Exception {
+        String index = "eng_rep_move";
+        createIndex(index, 0, "");
+        assertGreen(index);
+        write(index, 0, DOCS);
+        String from = primaryNode(index);
+        String to = null;
+        for (Object node : callList("GET", "/_cat/nodes?format=json&h=name", null)) {
+            Object name = ((Map<String, Object>) node).get("name");
+            if (!from.equals(name)) {
+                to = name.toString();
+            }
+        }
+        assertNotNull("the other node", to);
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicInteger written = new AtomicInteger(DOCS);
+        List<String> wrong = new CopyOnWriteArrayList<>();
+        // Each document is written, then updated, until both are acknowledged;
+        // a write refused while the primary moves is sent again, as a client does.
+        Thread writer = new Thread(() -> {
+            while (!done.get() && written.get() < DOCS + MOVING_DOCS) {
+                int i = written.get();
+                try {
+                    call("PUT", "/" + index + "/_doc/d" + i, "{\"n\":" + i + "}");
+                    call("POST", "/" + index + "/_update/d" + (i - DOCS), "{\"doc\":{\"n\":" + (i - DOCS) + "},\"detect_noop\":false}");
+                    written.incrementAndGet();
+                } catch (ResponseException e) {
+                    int status = e.getResponse().getStatusLine().getStatusCode();
+                    if (status != UNAVAILABLE && status != RestStatus.TOO_MANY_REQUESTS.getStatus()) {
+                        wrong.add("d" + i + ": " + status);
+                        return;
+                    }
+                } catch (IOException e) {
+                    wrong.add("d" + i + ": " + e);
+                    return;
+                }
+            }
+        });
+        writer.start();
+        try {
+            call(
+                "POST",
+                "/_cluster/reroute",
+                "{\"commands\":[{\"move\":{\"index\":\"" + index + "\",\"shard\":0,\"from_node\":\"" + from + "\",\"to_node\":\"" + to + "\"}}]}"
+            );
+            Map<String, Object> health = call(
+                "GET",
+                "/_cluster/health/" + index + "?wait_for_status=green&wait_for_no_relocating_shards=true&timeout=" + GREEN_TIMEOUT,
+                null
+            );
+            assertEquals("moved: " + health, 0, ((Number) health.get("relocating_shards")).intValue());
+            assertEquals(to, primaryNode(index));
+        } finally {
+            done.set(true);
+            writer.join();
+        }
+        assertEquals(List.of(), wrong);
+        int docs = written.get();
+        String last = to;
+        assertBusy(() -> {
+            try {
+                call("POST", "/" + index + "/_update/d0", "{\"doc\":{\"n\":0},\"detect_noop\":false}");
+                for (int i = 0; i < docs; i++) {
+                    Map<String, Object> doc = call("GET", "/" + index + "/_doc/d" + i, null);
+                    assertEquals("d" + i + " on " + last, i, ((Map<String, Object>) doc.get("_source")).get("n"));
+                }
+                String idList = ids(0, docs).stream().map(id -> "\"" + id + "\"").collect(Collectors.joining(","));
+                List<Object> found = (List<Object>) call("POST", "/" + index + "/_mget", "{\"ids\":[" + idList + "]}").get("docs");
+                for (int i = 0; i < docs; i++) {
+                    Map<String, Object> doc = (Map<String, Object>) found.get(i);
+                    assertEquals("mget d" + i + ": " + doc, i, ((Map<String, Object>) doc.get("_source")).get("n"));
+                }
+                call("POST", "/" + index + "/_refresh", null);
+                assertEquals(docs, count(index));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }, MOVED_SERVES_SECONDS, TimeUnit.SECONDS);
+        call("DELETE", "/" + index, null);
+    }
+
+    /** The node that holds the primary of the index's shard 0. */
+    @SuppressWarnings("unchecked")
+    private String primaryNode(String index) throws IOException {
+        for (Object shard : callList("GET", "/_cat/shards/" + index + "?format=json&h=prirep,state,node", null)) {
+            Map<String, Object> s = (Map<String, Object>) shard;
+            if ("p".equals(s.get("prirep")) && "STARTED".equals(s.get("state"))) {
+                return s.get("node").toString();
+            }
+        }
+        throw new AssertionError("no started primary of " + index);
     }
 
     /** Take the primary away from its node, so the replica takes over. */
