@@ -202,7 +202,7 @@ final class InfinoPatternAnalyzer {
         }
     }
 
-    private static boolean text(Object type) {
+    static boolean text(Object type) {
         return TEXT.equals(type) || MATCH_ONLY_TEXT.equals(type);
     }
 
@@ -212,7 +212,7 @@ final class InfinoPatternAnalyzer {
      * the field's {@code analyzer}, and {@code default_search_quoted} over its
      * search analyzer, unless the field names its own.
      */
-    private static String[] analyzers(Map<String, Object> field, Settings settings) {
+    static String[] analyzers(Map<String, Object> field, Settings settings) {
         String index = field.get("analyzer") instanceof String a ? a : defined(settings, DEFAULT) ? DEFAULT : STANDARD;
         String search = field.get("search_analyzer") instanceof String s ? s
             : defined(settings, DEFAULT_SEARCH) ? DEFAULT_SEARCH

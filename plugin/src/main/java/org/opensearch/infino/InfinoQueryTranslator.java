@@ -230,6 +230,14 @@ final class InfinoQueryTranslator {
      * every matching id before the outer query starts nor joins on them.
      */
     private static final String TEXT_PREDICATE = "text_match(";
+    /**
+     * What {@link #wordsAtLeast} answers when the count asks for every word:
+     * the same hits and scores as operator AND, which the engine reads from
+     * the token index in one search.
+     */
+    private static final String EVERY_WORD = "every word";
+    /** How every id subquery over the token index reads it ({@link #TEXT_SUBQUERY}, {@link #idsOf}). */
+    private static final String TOKEN_LOOKUP = " FROM token_match(";
     /** {@link #groupKey} tag of clauses that are one term on one field each, read as one IN list. */
     private static final String IN_GROUP = "in";
     /** {@link #groupKey} tag of clauses that are a term on each of the same columns, read as one IN list of tuples. */
@@ -282,7 +290,9 @@ final class InfinoQueryTranslator {
      * by the query's tie_breaker: {@code best} (0) takes the greater,
      * otherwise (1) the sum, each value field that matches adding its own.
      * TODO(engine): one multi-column search with per-column scoring
-     * (infino-ai/infino#1540), see {@link #liveTargets}.
+     * (infino-ai/infino#1540), see {@link #liveTargets}. The reread when a
+     * value's band is empty beside a text ranking is tracked in
+     * https://github.com/infino-ai/opensearch-infino/issues/377.
      */
     record ValueRanking(TextClause text, List<String> values, List<Column> columns, String match, boolean best) {
         /**
@@ -1538,7 +1548,9 @@ final class InfinoQueryTranslator {
      * unless set), a multi_match's (its type's unless set: 0 for
      * best_fields and phrase, 1 for most_fields). Read here: tie_breaker 0
      * or 1, no boost on the query or its fields, and no option that changes
-     * which words it reads (minimum_should_match, an analyzer, slop).
+     * which words it reads (an analyzer, slop, and on a query string
+     * minimum_should_match; on a multi_match the count only narrows the hits,
+     * and each one left scores as it would without it).
      */
     private ValueRanking valueRanking(QueryBuilder qb) {
         Float tieBreaker = null;
@@ -1553,7 +1565,6 @@ final class InfinoQueryTranslator {
         } else if (qb instanceof MultiMatchQueryBuilder mm) {
             MultiMatchQueryBuilder.Type type = mm.type();
             if ((type == MultiMatchQueryBuilder.Type.BEST_FIELDS || type == MultiMatchQueryBuilder.Type.MOST_FIELDS || type == MultiMatchQueryBuilder.Type.PHRASE)
-                && mm.minimumShouldMatch() == null
                 && mm.analyzer() == null
                 && mm.slop() == 0
                 && mm.cutoffFrequency() == null
@@ -2529,18 +2540,27 @@ final class InfinoQueryTranslator {
         if (qb instanceof MatchQueryBuilder m) {
             refuseOwnAnalyzer(m.fieldName(), m.analyzer());
             String value = String.valueOf(m.value());
+            String atLeast = wordsAtLeast(List.of(m.fieldName()), value, m.operator(), m.minimumShouldMatch(), m.analyzer());
+            Operator op = m.operator();
+            if (EVERY_WORD.equals(atLeast)) {
+                op = Operator.AND;
+                atLeast = null;
+            }
             String fuzzy = fuzzyOnFields(
                 List.of(m.fieldName()),
                 value,
                 m.fuzziness(),
-                m.operator(),
+                op,
                 m.lenient(),
                 new FuzzyOptions(m.prefixLength(), m.maxExpansions(), m.fuzzyTranspositions(), m.fuzzyRewrite()),
                 "match on [" + m.fieldName() + "]",
                 "",
                 positive
             );
-            return fuzzy != null ? fuzzy : text(m.fieldName(), value, m.operator(), positive);
+            if (fuzzy != null) {
+                return fuzzyWordsAtLeast(fuzzy, atLeast, m.minimumShouldMatch());
+            }
+            return withWordsAtLeast(text(m.fieldName(), value, op, positive), atLeast);
         }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
             refuseOwnAnalyzer(mp.fieldName(), mp.analyzer());
@@ -2567,6 +2587,21 @@ final class InfinoQueryTranslator {
                 // Stock needs each word in some field; each field matching all of them keeps fewer rows.
                 throw crossFieldsRefused(mm);
             }
+            if (mm.type() == MultiMatchQueryBuilder.Type.CROSS_FIELDS
+                && mm.minimumShouldMatch() != null
+                && textColumns(mm) >= 2
+                && countNarrows(
+                    searchedFields(mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet()), mm.fields().isEmpty()),
+                    String.valueOf(mm.value()),
+                    mm.operator(),
+                    mm.minimumShouldMatch(),
+                    mm.analyzer()
+                )) {
+                // Stock counts each word once across the fields; the count here is per field.
+                throw new IllegalArgumentException(
+                    "[infino] multi_match of type [cross_fields] with minimum_should_match over several text fields is not served"
+                );
+            }
             boolean asPhrase = mm.type() == MultiMatchQueryBuilder.Type.PHRASE;
             // No fields: the index's default ones (index.query.default_field), as stock reads it.
             List<String> named = mm.fields().isEmpty() ? defaultFields() : new ArrayList<>(mm.fields().keySet());
@@ -2578,18 +2613,34 @@ final class InfinoQueryTranslator {
             boolean was = lenient;
             lenient = lenient(LENIENT_SET.matcher(mm.toString()).find() ? mm.lenient() : null, named, false);
             try {
+                String value = String.valueOf(mm.value());
+                // A phrase is one clause to stock, so minimum_should_match has nothing to count.
+                String atLeast = asPhrase ? null : wordsAtLeast(searched, value, mm.operator(), mm.minimumShouldMatch(), mm.analyzer());
+                Operator op = mm.operator();
+                if (EVERY_WORD.equals(atLeast)) {
+                    op = Operator.AND;
+                    atLeast = null;
+                }
                 String fuzzy = fuzzyOnFields(
                     searched,
-                    String.valueOf(mm.value()),
+                    value,
                     mm.fuzziness(),
-                    mm.operator(),
+                    op,
                     lenient,
                     new FuzzyOptions(mm.prefixLength(), mm.maxExpansions(), mm.fuzzyTranspositions(), mm.fuzzyRewrite()),
                     "multi_match on [" + String.join(", ", searched) + "]",
                     "",
                     positive
                 );
-                return fuzzy != null ? fuzzy : textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                if (fuzzy != null) {
+                    return fuzzyWordsAtLeast(fuzzy, atLeast, mm.minimumShouldMatch());
+                }
+                String matched = withWordsAtLeast(textOnFields(searched, value, op, positive, asPhrase, true), atLeast);
+                if (onFields != null && atLeast != null) {
+                    // The count only narrows the hits: each one left scores as it would without it.
+                    onFields = new ValueRanking(onFields.text(), onFields.values(), onFields.columns(), matched, onFields.best());
+                }
+                return matched;
             } finally {
                 lenient = was;
             }
@@ -3307,20 +3358,219 @@ final class InfinoQueryTranslator {
         return "NOT COALESCE((" + predicate + "), FALSE)";
     }
 
-    /** At least {@code required} of the predicates true: a plain OR for one, a count of the true ones past that. */
-    private static String atLeast(List<String> predicates, int required) {
-        if (required > predicates.size()) {
-            // Lucene matches nothing when more should clauses are required than there are.
-            return NONE;
-        }
+    /**
+     * At least {@code required} of the predicates true, and none when they are fewer, as stock reads it: an OR for
+     * one, an AND for all. A count over text predicates groups the ids each one's own lookup finds, because the token
+     * index answers a text predicate only as a scan's filter; inside a CASE the engine reads and splits every row's text.
+     */
+    private String atLeast(List<String> predicates, int required) {
         if (required <= 1) {
             return "(" + String.join(" OR ", predicates) + ")";
         }
-        List<String> counted = new ArrayList<>();
+        int needed = required;
+        List<String> open = new ArrayList<>();
         for (String p : predicates) {
-            counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
+            if (ALL.equals(p)) {
+                needed--;
+            } else if (!NONE.equals(p)) {
+                open.add(p);
+            }
         }
-        return "((" + String.join(" + ", counted) + ") >= " + required + ")";
+        if (needed <= 0) {
+            return ALL;
+        }
+        if (needed > open.size()) {
+            return NONE;
+        }
+        if (needed == 1 || needed == open.size()) {
+            return "(" + String.join(needed == 1 ? " OR " : " AND ", open) + ")";
+        }
+        List<String> counted = new ArrayList<>();
+        if (open.stream().noneMatch(InfinoQueryTranslator::readsTextIndex)) {
+            for (String p : open) {
+                counted.add("CASE WHEN " + p + " THEN 1 ELSE 0 END");
+            }
+            return "((" + String.join(" + ", counted) + ") >= " + needed + ")";
+        }
+        for (String p : open) {
+            counted.add(idsOf(p));
+        }
+        // The union is named so its ids stay apart from the outer statement's when the subquery sits under an OR.
+        return OSID
+            + ID_SUBQUERY
+            + "counted."
+            + OSID
+            + " FROM ("
+            + String.join(" UNION ALL ", counted)
+            + ") AS counted GROUP BY counted."
+            + OSID
+            + " HAVING count(*) >= "
+            + needed
+            + ")";
+    }
+
+    /**
+     * The rows holding minimum_should_match {@code spec} of {@code value}'s standard-analyzed words on some text
+     * field, as stock counts per field when the query has two or more words, or matching a field read whole, one
+     * term the count leaves alone. Null when the count changes nothing ({@link #countNarrows}), {@link #EVERY_WORD}
+     * when it asks for every word; refused where the table may count otherwise than stock.
+     */
+    private String wordsAtLeast(List<String> fields, String value, Operator op, String spec, String analyzer) {
+        if (spec == null) {
+            return null;
+        }
+        if (!countNarrows(fields, value, op, spec, analyzer)) {
+            return null;
+        }
+        String asked = "[infino] minimum_should_match [" + spec + "] on [" + value + "]";
+        List<String> text = new ArrayList<>();
+        List<String> whole = new ArrayList<>();
+        for (String f : fields) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c != null && c.fts()) {
+                if (pattern(c)) {
+                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's pattern analyzer splits words otherwise");
+                }
+                text.add(f);
+            } else if (c != null || InfinoIndexField.NAME.equals(f)) {
+                whole.add(f);
+            }
+        }
+        List<String> words = standardWords(value);
+        if (text.isEmpty() || words.size() <= 1) {
+            return null;
+        }
+        if (analyzer != null && !InfinoPatternAnalyzer.standardIndexed(analyzer, indexSettings())) {
+            throw new IllegalArgumentException(asked + " with analyzer [" + analyzer + "] is not served");
+        }
+        if (op != Operator.AND) {
+            for (String w : words) {
+                if (!oneToken(w)) {
+                    throw new IllegalArgumentException(asked + " is not served: the table may split the word [" + w + "] otherwise than stock counts it");
+                }
+            }
+        }
+        int required = asked(words.size(), op, spec);
+        if (required <= 1) {
+            return null;
+        }
+        for (String f : text) {
+            // The table indexes and searches the field with the standard analyzer; stock counts the words the
+            // field's index analyzer kept and its search analyzer reads, unless the query names its own.
+            String[] reads = InfinoNative.analyzers(table, fieldOf(column(f).name()), indexSettings());
+            for (int i = 0; i < Math.min(2, reads.length) && (i == 0 || analyzer == null); i++) {
+                if (!InfinoPatternAnalyzer.standardIndexed(reads[i], indexSettings())) {
+                    throw new IllegalArgumentException(asked + " is not served on [" + f + "]: the field's analyzer [" + reads[i] + "] may keep other words than the table counts");
+                }
+            }
+        }
+        if (required == words.size()) {
+            return EVERY_WORD;
+        }
+        List<String> perField = new ArrayList<>();
+        if (!whole.isEmpty()) {
+            perField.add(textOnFields(whole, value, op, false, false, true));
+        }
+        if (required <= words.size()) {
+            for (String f : text) {
+                List<String> each = new ArrayList<>();
+                for (String w : words) {
+                    each.add(text(f, w, Operator.OR, false));
+                }
+                perField.add(atLeast(each, required));
+            }
+        }
+        perField.removeIf(NONE::equals);
+        return perField.isEmpty() ? NONE : "(" + String.join(" OR ", perField) + ")";
+    }
+
+    /**
+     * Whether minimum_should_match {@code spec} may leave out a row the query keeps without it: on some text field
+     * of {@code fields} it asks for two or more of the words of {@code value}, as stock counts them there. Asked
+     * before any refusal, so a count that changes nothing is served whatever the field's analyzer. The words are
+     * those of the analyzer that reads the query on the field, when it is the built-in {@code standard} or the
+     * default pattern analyzer; another's number of words is not known here, so its count may narrow unless it
+     * asks for at most one of any number of them.
+     */
+    private boolean countNarrows(List<String> fields, String value, Operator op, String spec, String analyzer) {
+        for (String f : fields) {
+            Column c = InfinoIndexField.NAME.equals(f) ? null : column(f);
+            if (c == null || !c.fts()) {
+                continue; // one term, which the count leaves alone
+            }
+            String reads = analyzer != null ? analyzer : InfinoNative.analyzers(table, fieldOf(c.name()), indexSettings())[1];
+            int words;
+            if (InfinoPatternAnalyzer.servedPattern(reads, indexSettings())) {
+                words = InfinoPatternAnalyzer.tokens(value).size();
+            } else if (InfinoPatternAnalyzer.standardIndexed(reads, indexSettings())) {
+                words = standardWords(value).size();
+            } else if (asksForAtMostOne(op, spec)) {
+                continue;
+            } else {
+                return true;
+            }
+            if (words > 1 && asked(words, op, spec) > 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** How many of {@code words} words {@code spec} asks for under {@code op}: under {@code and} every word is required already, and stock counts the none that are optional. */
+    private static int asked(int words, Operator op, String spec) {
+        if (op == Operator.AND) {
+            return countedShouldMatch(0, spec) > 0 ? Integer.MAX_VALUE : 0;
+        }
+        return countedShouldMatch(words, spec);
+    }
+
+    /** The most words {@link #asksForAtMostOne} tries a count on. A bool holds no more clauses by default ({@code indices.query.bool.max_clause_count}). */
+    private static final int MAX_COUNTED_WORDS = 1024;
+
+    /** Whether {@code spec} asks for at most one word however many the query has: {@code 1}, {@code 0%} or {@code -100%}, not {@code 75%}. */
+    private static boolean asksForAtMostOne(Operator op, String spec) {
+        for (int words = 2; words <= MAX_COUNTED_WORDS; words++) {
+            if (asked(words, op, spec) > 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** {@code matched} narrowed to {@code atLeast} ({@link #wordsAtLeast}), when that is not null. */
+    private static String withWordsAtLeast(String matched, String atLeast) {
+        if (matched == null || atLeast == null) {
+            return matched;
+        }
+        return NONE.equals(atLeast) ? NONE : "(" + matched + " AND " + atLeast + ")";
+    }
+
+    /**
+     * Fuzzy match {@code fuzzy} under the count {@code atLeast} ({@link #wordsAtLeast}) of minimum_should_match
+     * {@code spec}. A count that changes nothing or asks for every word (read as operator {@code and}) leaves it as it
+     * is, and one no row can meet matches nothing. Any other count is refused: stock counts each word's near terms as
+     * one clause, while the count here reads the words as written.
+     */
+    private static String fuzzyWordsAtLeast(String fuzzy, String atLeast, String spec) {
+        if (atLeast == null) {
+            return fuzzy;
+        }
+        if (NONE.equals(atLeast)) {
+            return NONE;
+        }
+        throw new IllegalArgumentException(
+            "[infino] minimum_should_match [" + spec + "] with fuzziness is not served: the table counts the words as written, not their near terms"
+        );
+    }
+
+    /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
+    private static int countedShouldMatch(int optional, String spec) {
+        try {
+            return Queries.calculateMinShouldMatch(optional, spec);
+        } catch (RuntimeException e) {
+            // Stock fails on a malformed form such as "2<" or "two" when it builds the query.
+            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
+        }
     }
 
     /**
@@ -3338,16 +3588,6 @@ final class InfinoQueryTranslator {
         }
         int count = countedShouldMatch(n, msm);
         return nothingRequired ? Math.max(1, count) : count;
-    }
-
-    /** How many of {@code optional} clauses minimum_should_match {@code spec} asks for, as stock reads it; a form stock cannot read is its error. */
-    private static int countedShouldMatch(int optional, String spec) {
-        try {
-            return Queries.calculateMinShouldMatch(optional, spec);
-        } catch (RuntimeException e) {
-            // Stock fails on a malformed form such as "2<" or "two" when it builds the query.
-            throw new QueryShardException((Index) null, "failed to create query: {}", e, e.getMessage());
-        }
     }
 
     // ---- nested ----
@@ -4349,7 +4589,18 @@ final class InfinoQueryTranslator {
     static boolean readsTextIndex(String predicate) {
         // text_match is a predicate the scan answers from the index; inside an
         // aggregate's expression it would be evaluated row by row instead.
-        return predicate.contains(TEXT_SUBQUERY) || predicate.contains(TEXT_PREDICATE);
+        return predicate.contains(TOKEN_LOOKUP) || predicate.contains(TEXT_PREDICATE);
+    }
+
+    /** The ids of the rows {@code predicate} keeps: from the token index for one text lookup, else from a scan it filters. */
+    private String idsOf(String predicate) {
+        Matcher m = TEXT_MATCH_CALL.matcher(predicate);
+        if (!m.matches()) {
+            return "SELECT " + OSID + " FROM " + quoteIdent(table) + " WHERE " + predicate;
+        }
+        String column = m.group(1).replace("\"\"", "\"");
+        String words = m.group(2).replace("''", "'");
+        return "SELECT " + OSID + " FROM token_match(" + literal(table) + ", " + literal(column) + ", " + literal(words) + ", " + literal(m.group(3)) + ")";
     }
 
     /** One {@code text_match} call exactly as {@link #textPredicate} writes it: column, plain words, mode. */
