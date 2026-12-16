@@ -506,6 +506,11 @@ tasks.named('yamlRestTest').configure {
         fixtureRunner.execOps.exec {
             commandLine fixture, catalog, 'outside_pages', 'outside_pages_templated'
         }
+        // One that only tenant_a holds, so a create there checks the attach against the database
+        // the index names rather than the node's own.
+        fixtureRunner.execOps.exec {
+            commandLine fixture, "file://${databaseData}", 'outside_pages_tenant'
+        }
     }
 }
 

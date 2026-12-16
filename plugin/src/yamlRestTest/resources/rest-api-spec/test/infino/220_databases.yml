@@ -179,6 +179,23 @@
         index: dbx_theirs,dbx_mine
 
 ---
+"An attached index reads a table only its database holds":
+  # outside_pages_tenant is made before the node starts, in tenant_a alone.
+  - do:
+      indices.create:
+        index: dbx_attached
+        body:
+          settings: { index.infino.database: tenant_a, index.infino.table: outside_pages_tenant, index.infino.attached: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { title: { type: text } } }
+  - do:
+      count:
+        index: dbx_attached
+  - match: { count: 3 }
+  - do:
+      indices.delete:
+        index: dbx_attached
+
+---
 "An index naming a database the node does not know, or in shard mode, is refused":
   - do:
       catch: /infino\.databases\.tenant_b\.uri/

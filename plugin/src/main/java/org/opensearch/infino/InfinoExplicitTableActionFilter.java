@@ -275,8 +275,9 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
             chain.proceed(task, action, request, listener);
             return;
         }
+        String database = InfinoPlugin.INFINO_DATABASE.get(made.settings());
         InfinoServices.fork(ThreadPool.Names.GENERIC, listener::onFailure, () -> {
-            String refused = InfinoNative.attachRefusal(table, made.mapping());
+            String refused = InfinoNative.attachRefusal(database, table, made.mapping());
             if (refused != null) {
                 listener.onFailure(new IllegalArgumentException("[infino] " + refused));
                 return;
