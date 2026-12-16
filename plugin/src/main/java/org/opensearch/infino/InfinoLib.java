@@ -162,6 +162,15 @@ public interface InfinoLib extends Library {
     /** {@link #infino_get_docs} as of the table's latest commit. */
     Pointer infino_get_docs_latest(Pointer h, String name, String[] osids, int count);
 
+    /**
+     * The sequence number and version of each of several osids the table
+     * holds, as {@code {"stored": {id: {"seq": n, "version": n}}}} (each null
+     * where the row holds none); an id the table does not hold is absent. As
+     * of the table's latest commit when {@code latest} is not 0.
+     * {@code {"error": ..}} when a lookup fails.
+     */
+    Pointer infino_stored(Pointer h, String name, String[] osids, int count, int latest);
+
     int infino_drop(Pointer h, String name);
 
     int infino_optimize(Pointer h, String name);
