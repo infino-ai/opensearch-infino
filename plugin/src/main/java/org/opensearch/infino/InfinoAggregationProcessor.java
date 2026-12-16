@@ -318,6 +318,13 @@ public class InfinoAggregationProcessor {
      */
     private static final String DROPPED_SHARD = "_infino_dropped_shard";
     private static final String DROPPED_KEY = "_infino_dropped_k";
+    /**
+     * The most connectives a restriction to the parents' buckets may hold to
+     * be repeated in a cut. Buckets named by a range each, as dates are, take
+     * two apiece, and every later statement repeats the cut: with a few
+     * hundred of them it passed {@link InfinoNative#MAX_CONNECTIVES}.
+     */
+    private static final int MAX_REPEATED_CONNECTIVES = 64;
     /** The rows of the groups shards dropped under one parent ({@link #droppedRows}). */
     private static final String DROPPED_ROWS = "dropped_rows";
     private static final String FIGURES = "figures_";
@@ -6248,9 +6255,11 @@ public class InfinoAggregationProcessor {
                 // refuses a statement with too many connectives, which a deep
                 // chain's cuts on top of a long query come to.
                 if (!dropped.isEmpty()) {
-                    String groups = shardDropped(chain, i, shards, where, restriction);
-                    cutLevels.add(new CutLevel(i, groups));
-                    cut += " AND " + notDropped(chain, i, groups);
+                    int depth = i;
+                    // The parents' buckets only save ranking groups under others, which no row of the level is in.
+                    String under = connectives(restriction) > MAX_REPEATED_CONNECTIVES ? "" : restriction;
+                    cutLevels.add(new CutLevel(i, bucket -> shardDropped(chain, depth, shards, where, under + bucket)));
+                    cut += " AND " + notDropped(chain, i, shardDropped(chain, i, shards, where, under));
                 }
             }
             // A terms level has no bucket for the missing value, so rows without
@@ -6327,9 +6336,9 @@ public class InfinoAggregationProcessor {
         // document at a time: over a field some document gives several values
         // the cut names one value, not the document, so there each bucket
         // leaves out the shards that dropped it instead (shardsKeeping).
-        boolean wholeDocuments = !levelMultiKeys(chain, chain.size() - 1).isEmpty();
-        String leafWhere = wholeDocuments ? where : where + cut;
-        List<CutLevel> cutByBucket = wholeDocuments ? cutLevels : List.of();
+        boolean multiValued = !levelMultiKeys(chain, chain.size() - 1).isEmpty();
+        String leafWhere = multiValued ? where : where + cut;
+        List<CutLevel> cutByBucket = multiValued ? cutLevels : List.of();
         // One bucket reads its own foreground, unless it was read with the parent level's groups.
         if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
             prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, leafWhere);
@@ -6536,33 +6545,30 @@ public class InfinoAggregationProcessor {
         return "NOT EXISTS (SELECT 1 FROM (" + dropped + ") " + SHARD_DROPPED + " WHERE " + String.join(" AND ", same) + ")";
     }
 
-    /** A terms level of a chain some shard dropped groups of: its depth, and those groups ({@link #shardDropped}). */
-    private record CutLevel(int depth, String dropped) {}
+    /**
+     * A terms level of a chain some shard dropped groups of: its depth, and
+     * those groups ({@link #shardDropped}) under one more restriction, which
+     * may name only the level's parents, as any other changes the ranks.
+     */
+    private record CutLevel(int depth, Function<String, String> dropped) {}
 
     /**
      * {@code AND ..} restricting the documents of the bucket keyed
      * {@code keys} of {@code chain} to the shards that dropped it at no
      * level of {@code cutLevels}: read by document over a field some
      * document gives several values, where a row's key is not its document's.
-     * Empty when a level is a date's: its key compared here is one the
-     * engine's planner may rewrite wrongly ({@link Grouped#rowPredicate}), so
-     * such a bucket reads every shard's documents.
+     * The parents are each named by their own rows
+     * ({@link Grouped#rowPredicate}), not by their key beside a literal, which
+     * the engine's planner may rewrite wrongly for a date's.
      */
     private static String shardsKeeping(List<Grouped> chain, List<CutLevel> cutLevels, List<Object> keys) {
         StringBuilder sb = new StringBuilder();
         for (CutLevel c : cutLevels) {
-            List<String> same = new ArrayList<>();
-            for (int j = 0; j <= c.depth(); j++) {
-                Grouped g = chain.get(j);
-                if (g.date != null) {
-                    return "";
-                }
-                Object key = keys.get(j);
-                String column = SHARD_DROPPED + "." + DROPPED_KEY + j;
-                same.add(key == null ? column + " IS NULL" : column + " = " + Grouped.keyLiteral(g.keyKind, key));
-            }
+            int depth = c.depth();
+            String parents = depth == 0 ? "" : " AND " + tupleRestriction(chain, List.of(keys), depth, true, null, null);
             sb.append(" AND ").append(quoteIdent(SHARD_COLUMN)).append(" NOT IN (SELECT ").append(SHARD_DROPPED).append(".").append(DROPPED_SHARD);
-            sb.append(" FROM (").append(c.dropped()).append(") ").append(SHARD_DROPPED).append(" WHERE ").append(String.join(" AND ", same)).append(")");
+            sb.append(" FROM (").append(c.dropped().apply(parents)).append(") ").append(SHARD_DROPPED).append(" WHERE ").append(SHARD_DROPPED).append(".");
+            sb.append(DROPPED_KEY).append(depth).append(" = ").append(Grouped.keyLiteral(chain.get(depth).keyKind, keys.get(depth))).append(")");
         }
         return sb.toString();
     }
