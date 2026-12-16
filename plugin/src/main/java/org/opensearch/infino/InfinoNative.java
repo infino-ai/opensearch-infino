@@ -15,6 +15,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
+import org.opensearch.common.io.PathUtils;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -866,7 +867,9 @@ public final class InfinoNative {
      * blocks. Null when the node caches nothing.
      */
     static String databaseCacheDir(String name) {
-        return cacheDir == null ? null : cacheDir + "-databases" + org.opensearch.common.io.PathUtils.getDefaultFileSystem().getSeparator() + name;
+        return cacheDir == null
+            ? null
+            : cacheDir + "-databases" + PathUtils.getDefaultFileSystem().getSeparator() + name;
     }
 
     /**
