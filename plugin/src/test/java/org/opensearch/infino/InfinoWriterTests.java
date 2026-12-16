@@ -9,6 +9,7 @@ import org.apache.logging.log4j.LogManager;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.Version;
 import org.opensearch.action.DocWriteResponse;
+import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -1519,6 +1520,89 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             System.nanoTime(),
             ActionListener.wrap(answered::set, e -> fail("the bulk failed whole: " + e))
         );
+    }
+
+    /** {@link #takenIndex()}, Infino-backed in proxy mode, which a node takes over as soon as it is named the writer. */
+    private static IndexMetadata takenProxyIndex() {
+        return IndexMetadata.builder(takenIndex())
+            .settings(
+                Settings.builder()
+                    .put(takenIndex().getSettings())
+                    .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+                    .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY)
+            )
+            .build();
+    }
+
+    /** {@code state} with {@code md}'s primary started on node {@code primaryNode}, as a new copy, one version on. */
+    private static ClusterState primaryMovedTo(ClusterState state, IndexMetadata md, String primaryNode) {
+        ShardId shard = new ShardId(md.getIndex(), 0);
+        return ClusterState.builder(state)
+            .incrementVersion()
+            .routingTable(
+                RoutingTable.builder()
+                    .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, primaryNode, true, ShardRoutingState.STARTED)))
+                    .build()
+            )
+            .build();
+    }
+
+    /** The takeovers among the bridge calls, each as its call, scope and epoch. */
+    private static List<String> takeOvers(List<String> calls) {
+        return calls.stream().filter(c -> c.startsWith("infino_take_over")).toList();
+    }
+
+    /**
+     * A node the cluster state names a proxy-mode table's writer takes its
+     * writes over at once, at that state's version, not at its first write:
+     * the takeover is what settles an update the writer before it published
+     * and did not finish, so with no write to follow (a full-cluster restart
+     * after a kill), reads would otherwise see both versions of each updated
+     * document until that writer's lease ran out. Its first write then takes
+     * nothing over again.
+     */
+    public void testANodeNamedTheWriterTakesTheTableOverBeforeItsFirstWrite() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState named = InfinoServices.clusterService().state();
+            ClusterState before = ClusterState.builder(named).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", named, before), m -> "t");
+            String takeOver = "infino_take_over " + TAKEN_UUID + " " + named.version();
+            assertEquals(List.of(takeOver), takeOvers(calls));
+            // A state that leaves the writer where it was takes nothing over.
+            writer.onClusterChanged(new ClusterChangedEvent("test", named, named), m -> "t");
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g"), new InfinoWriter.Write("g", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertEquals("the first write took the table over again: " + calls, List.of(takeOver), takeOvers(calls));
+        });
+    }
+
+    /**
+     * A node named the writer in a later cluster state than the writer before
+     * it, as after a full-cluster restart, takes the writes over at that
+     * later state's version, which is above the epoch the writer before it
+     * took them over at: the cluster state version is persisted and only
+     * grows, so the table fences the writer before it out and settles its
+     * unfinished update. A node that is not the writer takes nothing over.
+     */
+    public void testANodeNamedTheWriterLaterTakesOverAboveTheWriterBeforeIt() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        withPrimaryOn("other", md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState elsewhere = InfinoServices.clusterService().state();
+            ClusterState none = ClusterState.builder(elsewhere).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", elsewhere, none), m -> "t");
+            assertEquals("took over as another node's copy: " + calls, List.of(), takeOvers(calls));
+            ClusterState here = primaryMovedTo(elsewhere, md, "node");
+            writer.onClusterChanged(new ClusterChangedEvent("test", here, elsewhere), m -> "t");
+            assertTrue(here.version() > elsewhere.version());
+            assertEquals(List.of("infino_take_over " + TAKEN_UUID + " " + here.version()), takeOvers(calls));
+        });
     }
 
     /**

@@ -18,6 +18,7 @@ import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
+import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
@@ -343,6 +344,15 @@ public final class InfinoWriter {
          */
         long epoch = InfinoFence.NONE;
         /**
+         * The copy this node last took the table's writes over as
+         * ({@link #takeOverAs}), and the epoch it took them over at: a copy
+         * takes the writes over once, whether at its first write or as soon
+         * as the cluster state names it ({@link #onClusterChanged}). Under
+         * {@link #seqLock}.
+         */
+        String takenFor;
+        long takenAt = InfinoFence.NONE;
+        /**
          * The copy this node wrote the table as when the table refused it
          * because another node took its writes over, and this node's cluster
          * state has not caught up. Its writes are refused without a call to
@@ -407,6 +417,82 @@ public final class InfinoWriter {
     }
 
     /**
+     * Take {@code table}'s writes over as {@code writer}'s copy
+     * ({@link InfinoNative#takeOver}), unless this node already took them
+     * over as that copy. A takeover the table refuses because a later writer
+     * holds it names the copy fenced out ({@link Batch#fencedOut}). Under
+     * {@link Batch#seqLock}.
+     */
+    private static void takeOverAs(Batch batch, String table, Writer writer, ShardId shard) {
+        String allocation = writer.allocation();
+        if (allocation != null && allocation.equals(batch.takenFor)) {
+            return;
+        }
+        try {
+            InfinoNative.takeOver(table, InfinoFence.scope(shard.getIndex()), writer.epoch());
+        } catch (InfinoNative.InfinoException e) {
+            if (e.fenced()) {
+                batch.fencedOut = allocation;
+            }
+            throw e;
+        }
+        batch.takenFor = allocation;
+        batch.takenAt = writer.epoch();
+    }
+
+    /**
+     * Take over the writes of each proxy-mode table whose writer copy this
+     * node has just become, as the cluster state names it (a new primary, a
+     * moved one, or this node starting as the writer), rather than at its
+     * first write. Past the takeover the engine settles an update the
+     * replaced writer published but did not finish, without waiting out that
+     * writer's lease: after a node is killed mid-update and no write follows,
+     * reads otherwise see both versions of each updated document until the
+     * lease runs out, about a minute. The takeover runs on the append pool;
+     * the first write takes the table over itself if it comes first or this
+     * one failed.
+     */
+    public void onClusterChanged(ClusterChangedEvent event) {
+        onClusterChanged(event, md -> InfinoPlugin.tables().ensure(md));
+    }
+
+    /** {@link #onClusterChanged(ClusterChangedEvent)}, naming (and declaring) each index's table with {@code tableOf}. */
+    void onClusterChanged(ClusterChangedEvent event, Function<IndexMetadata, String> tableOf) {
+        if (!event.routingTableChanged()) {
+            return;
+        }
+        ClusterState state = event.state();
+        String local = state.nodes().getLocalNodeId();
+        for (IndexMetadata md : state.metadata().indices().values()) {
+            if (md.getState() != IndexMetadata.State.OPEN || !InfinoPlugin.inProxyMode(md.getSettings())) {
+                continue;
+            }
+            Index index = md.getIndex();
+            Writer writer = writer(state, index);
+            if (writer.allocation() == null
+                || !Objects.equals(local, InfinoBulkActionFilter.writerNode(state, index))
+                || writer.allocation().equals(InfinoBulkActionFilter.writerAllocation(event.previousState(), index))) {
+                continue;
+            }
+            flushes.get().execute(() -> takeOverOnceNamed(md, tableOf, writer));
+        }
+    }
+
+    /** {@link #onClusterChanged(ClusterChangedEvent)}'s takeover of {@code md}'s table as {@code writer}'s copy; a failure is logged, and the first write tries again. */
+    private void takeOverOnceNamed(IndexMetadata md, Function<IndexMetadata, String> tableOf, Writer writer) {
+        ShardId shard = new ShardId(md.getIndex(), 0);
+        try {
+            String table = tableOf.apply(md);
+            Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+            synchronized (batch.seqLock) {
+                takeOverAs(batch, table, writer, shard);
+            }
+        } catch (RuntimeException e) {
+            log.warn("[infino] taking over the writes of {} as its new writer failed; its first write tries again", md.getIndex(), e);
+        }
+    }
+
+    /**
      * Settle the batch's sequence number and the reads an append starts
      * under. When the copy writing the table or the index changed, this node
      * first takes the writes over ({@link InfinoNative#takeOver}), then the
@@ -440,18 +526,17 @@ public final class InfinoWriter {
                     // the table was not found yet keeps the takeover it made.
                     if (!tookOver && writer.epoch() != InfinoFence.NONE) {
                         try {
-                            InfinoNative.takeOver(table, InfinoFence.scope(shard.getIndex()), writer.epoch());
+                            takeOverAs(batch, table, writer, shard);
                             tookOver = true;
                         } catch (InfinoNative.InfinoException e) {
                             if (e.fenced()) {
-                                batch.fencedOut = allocation;
                                 throw e;
                             }
                             failure = e;
                         }
                     }
                     if (failure == null) {
-                        batch.epoch = writer.epoch();
+                        batch.epoch = tookOver ? batch.takenAt : writer.epoch();
                         batch.fencedOut = null;
                         // Held from here, so the read below and the batch's lookups go
                         // through one connection; and no realtime read takes this node
