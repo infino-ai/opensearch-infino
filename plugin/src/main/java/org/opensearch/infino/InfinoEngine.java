@@ -2643,8 +2643,9 @@ public class InfinoEngine extends InternalEngine {
      */
     private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
-            if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites()) {
-                fillAfterHandOff();
+            if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites() && !fillAfterHandOff()) {
+                // Handing the shard off before it ever took the table over: the copy it moves to writes these.
+                return false;
             }
             synchronized (batchLock) {
                 if (batch.isEmpty()) {
@@ -3829,18 +3830,30 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * Take the table's writes over as this shard's primary of
-     * {@code primaryTerm} ({@link InfinoFence}): the table records a fence
-     * number above every number of the primaries before this one, and from
-     * then on refuses their commits and their compaction, whatever they had
-     * in flight. Every later write of this copy carries the next number. It
+     * Take the table's writes over as this shard's primary
+     * ({@link InfinoFence}), at the version of a cluster state that names
+     * this copy the shard's writer ({@link InfinoFence#shardEpoch}): the
+     * table records a fence number above every number of the primaries
+     * before this one, and from then on refuses their commits and their
+     * compaction, whatever they had in flight, a copy this one moved from
+     * included. Every later write of this copy carries the next number. It
      * runs before this copy reads the table or writes its history into it,
      * so no commit of a replaced primary lands after what this copy reads
-     * and writes. Throws when a primary of a later term took the table over
-     * already: this copy is not the shard's primary any more.
+     * and writes. False, with nothing taken over, when this copy is a
+     * primary handing the shard off to another node. Throws when a later
+     * primary took the table over already, or the cluster state does not
+     * name this copy: it is not the shard's primary any more.
+     * {@code primaryTerm} is the epoch only on a node without a cluster (an
+     * engine test).
      */
-    private void takeOverTable(long primaryTerm) {
-        InfinoNative.takeOver(table, InfinoFence.scope(shardId), primaryTerm);
+    private boolean takeOverTable(long primaryTerm) {
+        Copy copy = COPIES.get(shardId);
+        long epoch = InfinoFence.shardEpoch(shardId, copy == null ? null : copy.allocationId(), primaryTerm);
+        if (epoch == InfinoFence.NONE) {
+            return false;
+        }
+        InfinoNative.takeOver(table, InfinoFence.scope(shardId), epoch);
+        return true;
     }
 
     /** Whether {@code e}, or a cause of it, is the table refusing this copy because a later primary took its writes over. */
@@ -3875,7 +3888,9 @@ public class InfinoEngine extends InternalEngine {
             Copy copy = COPIES.get(shardId);
             COPIES.put(shardId, new Copy(true, copy == null ? null : copy.allocationId(), false, false));
             readsLatest = true;
-            takeOverTable(primaryTerm);
+            if (!takeOverTable(primaryTerm)) {
+                throw new IllegalStateException("[infino] " + shardId + " is promoted while the cluster state names it handing the shard off");
+            }
             fillTable(getSeqNoStats(SequenceNumbers.UNASSIGNED_SEQ_NO).getMaxSeqNo());
             filled = true;
             TOOK_OVER.add(shardId);
@@ -3906,20 +3921,26 @@ public class InfinoEngine extends InternalEngine {
      * promotion: the move has completed, so the copy that just became
      * primary fails, and the master picks another. Meanwhile every commit on
      * the shard waits behind it, and so every sync, refresh and flush. One a
-     * close or an interrupt stops does not fail the engine.
+     * close or an interrupt stops does not fail the engine. A copy already
+     * handing the shard off to another node takes nothing over and writes
+     * nothing: the copy it moves to writes the history; false then.
      */
-    private void fillAfterHandOff() {
+    private boolean fillAfterHandOff() {
         assert Thread.holdsLock(commitLock);
         if (filled || fillingAfterHandOff) {
-            return;
+            return filled;
         }
         fillingAfterHandOff = true;
         try {
             readsLatest = true;
-            takeOverTable(config().getPrimaryTermSupplier().getAsLong());
+            if (!takeOverTable(config().getPrimaryTermSupplier().getAsLong())) {
+                log.info("[infino] {} hands the shard off before it took {} over; the copy it moves to writes its history", shardId, table);
+                return false;
+            }
             fillTable(getProcessedLocalCheckpoint());
             filled = true;
             log.info("[infino] {} holds the history of {} after its move here; updates merge here", table, shardId);
+            return true;
         } catch (AlreadyClosedException | ThreadInterruptedException e) {
             throw e; // a close or an interrupt stopped the fill; the translog and the table's lease keep what the table lacks
         } catch (IOException | RuntimeException e) {

@@ -4,8 +4,16 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * How a node that starts writing an index's table cuts off the node that
@@ -45,20 +53,42 @@ import org.opensearch.core.index.shard.ShardId;
  * <p>A table on a hosted account keeps no tokens: its writes carry none and
  * are not fenced.
  *
- * <p>In default mode each shard writes its own table, through its primary
+ * <p>In shard mode each shard writes its own table, through its primary
  * ({@link InfinoEngine}). The primary takes the table over as it starts
  * taking the shard's writes: on a promotion and on a start from its store,
  * before it writes the history the table may lack, and on a copy that moved
- * here, before its first commit. The epoch is the shard's primary term,
- * which OpenSearch raises on every promotion, so a primary that was paused
- * and replaced holds a lower one; a move keeps the term, and the copy that
- * moved here goes on past the numbers of the copy it moved from. The scope
- * is the index's UUID and the shard's number.
+ * here, before its first commit. The epoch is a cluster state version, as
+ * in proxy mode: one that names this copy the shard's writer
+ * ({@link #shardEpoch(ClusterState, ShardId, String)}). The scope is the
+ * index's UUID and the shard's number.
+ *
+ * <p>Not the primary term: a move keeps the term, so the copy that moved
+ * here would take the table over at the epoch of the copy it moved from,
+ * and the two would share one run of numbers. A commit the old copy still
+ * made after the takeover would take a number the new copy's next commit
+ * then carries, and the table would skip that commit as a retry and answer
+ * it as taken: acknowledged writes that never land. Every cluster state
+ * names one copy the writer of a shard, or a copy and the target it is
+ * moving to, and a later writer is named only in later states, so its
+ * epoch is above every epoch of the writers before it, and their late
+ * commits are refused.
  */
 final class InfinoFence {
 
-    /** No epoch: a writer that does not know which copy writes the table, and takes nothing over. */
+    /** No epoch: a writer that does not know which copy writes the table, or a shard-mode primary handing its shard off, and takes nothing over. */
     static final long NONE = 0L;
+
+    /** What {@link #shardEpoch(ClusterState, ShardId, String)} answers for a copy the state still names a replica. */
+    static final long NOT_YET_NAMED = -1L;
+
+    /** How long a promoted copy waits for this node to apply the cluster state that promotes it. */
+    static final long NAMED_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+    /** The first pause between reads of the cluster state while a promoted copy waits; it doubles up to {@link #NAMED_POLL_MAX_NANOS}. */
+    private static final long NAMED_POLL_MIN_NANOS = TimeUnit.MILLISECONDS.toNanos(5);
+
+    /** The longest pause between reads of the cluster state while a promoted copy waits. */
+    private static final long NAMED_POLL_MAX_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
 
     private InfinoFence() {}
 
@@ -67,8 +97,87 @@ final class InfinoFence {
         return index.getUUID();
     }
 
-    /** The scope the primaries of default-mode {@code shard} commit to its table under. */
+    /** The scope the primaries of shard-mode {@code shard} commit to its table under. */
     static String scope(ShardId shard) {
         return shard.getIndex().getUUID() + "/" + shard.id();
+    }
+
+    /**
+     * The epoch the copy of {@code shard} under {@code allocation} takes its
+     * table over at, from this node's cluster state
+     * ({@link #shardEpoch(ClusterState, ShardId, String)}); {@code primaryTerm}
+     * on a node without a cluster (an engine test). A copy being promoted
+     * runs this as the state that promotes it is applied: it waits, up to
+     * {@link #NAMED_WAIT_NANOS}, for this node to apply a state that names
+     * it, and throws past that.
+     */
+    static long shardEpoch(ShardId shard, String allocation, long primaryTerm) {
+        ClusterService clusters = InfinoServices.clusterService();
+        if (clusters == null) {
+            return primaryTerm;
+        }
+        long deadline = System.nanoTime() + NAMED_WAIT_NANOS;
+        long pause = NAMED_POLL_MIN_NANOS;
+        while (true) {
+            ClusterState state = clusters.state();
+            long epoch = shardEpoch(state, shard, allocation);
+            if (epoch != NOT_YET_NAMED) {
+                return epoch;
+            }
+            if (System.nanoTime() - deadline >= 0) {
+                throw new IllegalStateException(
+                    "[infino] cluster state " + state.version() + " still names copy " + allocation + " of " + shard + " a replica"
+                );
+            }
+            LockSupport.parkNanos(pause);
+            pause = Math.min(pause * 2, NAMED_POLL_MAX_NANOS);
+        }
+    }
+
+    /**
+     * The epoch the copy of {@code shard} under {@code allocation} takes its
+     * table over at, read from {@code state}, this node's latest applied
+     * cluster state:
+     *
+     * <ul>
+     * <li>its version, when it names the copy the shard's primary and the
+     * primary is not moving, or names the copy the target the primary moves
+     * to. Every writer before this copy is named only in earlier states, and
+     * took the table over at one of those, so lower; every writer after it
+     * is named only in later ones.
+     * <li>{@link #NONE}, when it names the copy a primary that is moving to
+     * another node: the copy hands the shard off and takes nothing over (the
+     * target writes what the table lacks). An epoch it took now could reach
+     * the target's.
+     * <li>{@link #NOT_YET_NAMED}, when it names the copy a replica: the copy
+     * is being promoted in a state this node has not finished applying.
+     * </ul>
+     *
+     * Throws when {@code state} does not hold the copy: it is not the
+     * shard's any more, and must not take the table over from the copy that
+     * is.
+     */
+    static long shardEpoch(ClusterState state, ShardId shard, String allocation) {
+        IndexRoutingTable index = state.routingTable().index(shard.getIndex());
+        IndexShardRoutingTable copies = index == null ? null : index.shard(shard.id());
+        if (allocation != null && copies != null) {
+            ShardRouting primary = copies.primaryShard();
+            if (primary != null && primary.allocationId() != null) {
+                if (allocation.equals(primary.allocationId().getId())) {
+                    return primary.relocating() ? NONE : state.version();
+                }
+                if (primary.relocating() && allocation.equals(primary.allocationId().getRelocationId())) {
+                    return state.version();
+                }
+            }
+            for (ShardRouting replica : copies.replicaShards()) {
+                if (replica.allocationId() != null && allocation.equals(replica.allocationId().getId())) {
+                    return NOT_YET_NAMED;
+                }
+            }
+        }
+        throw new IllegalStateException(
+            "[infino] cluster state " + state.version() + " does not name copy " + allocation + " of " + shard + ": it does not take the table over"
+        );
     }
 }

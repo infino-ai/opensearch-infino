@@ -9,8 +9,15 @@ import com.sun.jna.Pointer;
 
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
+import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.TestShardRouting;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.engine.EngineConfig;
@@ -66,11 +73,22 @@ public class InfinoEngineFenceTests extends EngineTestCase {
     /** The sequence number through which the copies hold the moved copy's two writes ("a" at 0, "b" at 1). */
     private static final long MOVED_COPY_HELD_THROUGH = 1L;
 
+    /** The sequence number through which the copies hold the moved copy's writes in the late-commit test ("b" at 0, "c" at 1). */
+    private static final long MOVED_COPY_HELD_THROUGH_LATE = 1L;
+
+    /** The version of the cluster state in which the copy the primary moves from writes the shard. */
+    private static final long SOURCE_STATE_VERSION = 40L;
+
+    /** The version of a later cluster state, in which the primary moves to this node. */
+    private static final long MOVE_STATE_VERSION = 41L;
+
     private Recording lib;
     private Store store;
     private Path translog;
     private InfinoEngine infino;
     private String table;
+    /** The storage the table is on, which a second connection (another node) opens too. */
+    private String data;
 
     @Override
     protected Settings indexSettings() {
@@ -90,7 +108,7 @@ public class InfinoEngineFenceTests extends EngineTestCase {
         lib = new Recording(InfinoNative.lib());
         InfinoNative.useLib(lib.lib());
         // On disk: a table in memory keeps no fence numbers, and takes every writer's commit.
-        String data = "file://" + createTempDir().toAbsolutePath();
+        data = "file://" + createTempDir().toAbsolutePath();
         InfinoNative.configure(new InfinoNative.Target(data, null, false, data));
         InfinoEngine.copyOf(shardId, TestShardRouting.newShardRouting(shardId, "node", true, ShardRoutingState.STARTED));
         store = createStore();
@@ -115,6 +133,7 @@ public class InfinoEngineFenceTests extends EngineTestCase {
             }
         } finally {
             InfinoEngine.forgetCopy(shardId);
+            InfinoServices.bind(null, null);
             InfinoNative.configure(InfinoNative.Target.node());
             InfinoNative.useLib(null);
             super.tearDown();
@@ -189,6 +208,125 @@ public class InfinoEngineFenceTests extends EngineTestCase {
     }
 
     /**
+     * The copy a primary moved from may still commit after the copy that
+     * moved here took the table over (its hand-off commit failed, and it
+     * commits again before it learns it handed off). The move keeps the
+     * primary term, so the epoch is a cluster state version: the copy that
+     * moved here takes the table over above the copy it moved from, the old
+     * copy's late commits are refused as fenced, and every write of the new
+     * copy lands. At the primary term both copies took the table over at one
+     * epoch and shared its numbers: the old copy's late commits took the
+     * numbers the new copy's next commits then carried, the table skipped
+     * those as retries, and the new copy acknowledged writes that never
+     * landed.
+     */
+    public void testACopyThatMovedHereRefusesTheLateCommitsOfTheCopyItMovedFrom() throws Exception {
+        infino.close();
+        ShardRouting source = TestShardRouting.newShardRouting(shardId, "other", true, ShardRoutingState.STARTED);
+        ShardRouting moving = source.relocate("node", 0L);
+        ShardRouting target = moving.getTargetRelocatingShard();
+        ClusterService clusters = mock(ClusterService.class);
+        InfinoServices.bind(clusters, null);
+
+        // The copy the primary moves from, on another node (a connection of its own), took the table over and wrote "a".
+        when(clusters.state()).thenReturn(state(SOURCE_STATE_VERSION, source));
+        long sourceEpoch = InfinoFence.shardEpoch(shardId, source.allocationId().getId(), primaryTerm.get());
+        InfinoLib real = lib.real;
+        Pointer other = real.infino_open(data);
+        try {
+            String declared = answer(real, real.infino_ensure_table(other, table, "{}"));
+            assertFalse(declared, declared.contains("\"error\""));
+            String took = answer(real, real.infino_take_over(other, table, InfinoFence.scope(shardId), sourceEpoch));
+            assertFalse(took, took.contains("\"error\""));
+            String first = append(real, other, "a");
+            assertFalse(first, first.contains("\"error\""));
+
+            // The primary moves here. As this copy takes the table over, the old copy commits twice more.
+            when(clusters.state()).thenReturn(state(MOVE_STATE_VERSION, moving));
+            InfinoEngine.copyOf(shardId, target);
+            List<String> late = new CopyOnWriteArrayList<>();
+            lib.afterTakeOver = () -> {
+                late.add(append(real, other, "x"));
+                late.add(append(real, other, "y"));
+            };
+            infino = new InfinoEngine(config(defaultSettings, store, translog, NoMergePolicy.INSTANCE, null, null, primaryCheckpoints(MOVED_COPY_HELD_THROUGH_LATE)));
+            infino.translogManager().recoverFromTranslog(createTranslogHandler(defaultSettings, infino), infino.getProcessedLocalCheckpoint(), Long.MAX_VALUE);
+            write("b");
+            write("c");
+
+            assertEquals("the old copy committed late twice: " + late, 2, late.size());
+            assertEquals(
+                "every acknowledged write of this copy landed, and none of the old copy's late ones: " + late,
+                Set.of("a", "b", "c"),
+                InfinoNative.existingOsidsLatest(table, List.of("a", "b", "c", "x", "y"))
+            );
+            for (String answer : late) {
+                assertTrue("the old copy's late commit is refused as fenced: " + answer, answer.contains("\"fenced\":true"));
+            }
+            String takeOver = "infino_take_over " + table + " " + InfinoFence.scope(shardId) + " " + MOVE_STATE_VERSION;
+            assertTrue("took the table over at the version of the state that moves the primary here: " + lib.calls, lib.calls.contains(takeOver));
+        } finally {
+            real.infino_close(other);
+        }
+    }
+
+    /**
+     * A shard-mode copy's epoch is the version of a cluster state that names
+     * it the shard's writer: its primary, or the target its primary moves
+     * to. A primary moving away takes nothing over, a replica waits for the
+     * state that promotes it, and a copy the state does not hold is refused.
+     */
+    public void testAShardCopysEpochIsTheVersionOfAStateThatNamesItTheWriter() {
+        ShardRouting primary = TestShardRouting.newShardRouting(shardId, "a", true, ShardRoutingState.STARTED);
+        ShardRouting replica = TestShardRouting.newShardRouting(shardId, "b", false, ShardRoutingState.STARTED);
+        String id = primary.allocationId().getId();
+        assertEquals(SOURCE_STATE_VERSION, InfinoFence.shardEpoch(state(SOURCE_STATE_VERSION, primary, replica), shardId, id));
+        ShardRouting moving = primary.relocate("c", 0L);
+        ClusterState moves = state(MOVE_STATE_VERSION, moving, replica);
+        assertEquals(InfinoFence.NONE, InfinoFence.shardEpoch(moves, shardId, id));
+        assertEquals(MOVE_STATE_VERSION, InfinoFence.shardEpoch(moves, shardId, moving.getTargetRelocatingShard().allocationId().getId()));
+        assertEquals(InfinoFence.NOT_YET_NAMED, InfinoFence.shardEpoch(moves, shardId, replica.allocationId().getId()));
+        expectThrows(IllegalStateException.class, () -> InfinoFence.shardEpoch(moves, shardId, "gone"));
+    }
+
+    /** A cluster state of {@code version} whose routing holds {@code copies} of the shard, the first its primary. */
+    private ClusterState state(long version, ShardRouting... copies) {
+        IndexShardRoutingTable.Builder shard = new IndexShardRoutingTable.Builder(shardId);
+        for (ShardRouting copy : copies) {
+            shard.addShard(copy);
+        }
+        RoutingTable routing = RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addIndexShard(shard.build())).build();
+        return ClusterState.builder(ClusterName.DEFAULT).version(version).routingTable(routing).build();
+    }
+
+    /** Checkpoints of a copy that takes the shard's writes: in primary mode, not handed off, the copies holding {@code heldThrough}. */
+    private static ReplicationTracker primaryCheckpoints(long heldThrough) {
+        ReplicationTracker tracker = mock(ReplicationTracker.class);
+        when(tracker.isPrimaryMode()).thenReturn(true);
+        when(tracker.isRelocated()).thenReturn(false);
+        when(tracker.getAsLong()).thenReturn(Long.MAX_VALUE);
+        when(tracker.getGlobalCheckpoint()).thenReturn(heldThrough);
+        when(tracker.getRetentionLeases()).thenReturn(RetentionLeases.EMPTY);
+        return tracker;
+    }
+
+    /** Append document {@code id} to the table through connection {@code h} (another node), as the bridge answers it. */
+    private String append(InfinoLib real, Pointer h, String id) {
+        return answer(real, real.infino_index_batch(h, table, new String[] { id }, new String[] { "{\"n\":1}" }, 1));
+    }
+
+    /** The text of a bridge answer, freed. */
+    private static String answer(InfinoLib real, Pointer p) {
+        try {
+            return p == null ? "null" : p.getString(0);
+        } finally {
+            if (p != null) {
+                real.infino_free_string(p);
+            }
+        }
+    }
+
+    /**
      * A commit the table refuses because a later primary took its writes
      * over fails the engine: this copy was replaced (it was paused, or cut
      * off) and writes the table no more. Its writes stay in its translog,
@@ -215,9 +353,11 @@ public class InfinoEngineFenceTests extends EngineTestCase {
      * answers every append as the table refusing a replaced writer.
      */
     static final class Recording implements InvocationHandler {
-        private final InfinoLib real;
+        final InfinoLib real;
         final List<String> calls = new CopyOnWriteArrayList<>();
         volatile boolean fenced;
+        /** Run once, right after the next takeover this stand-in forwards: what another node does meanwhile. */
+        volatile Runnable afterTakeOver;
 
         Recording(InfinoLib real) {
             this.real = real;
@@ -244,11 +384,18 @@ public class InfinoEngineFenceTests extends EngineTestCase {
                 }
                 return answer(FENCED);
             }
+            Object out;
             try {
-                return method.invoke(real, args);
+                out = method.invoke(real, args);
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
+            Runnable after = afterTakeOver;
+            if (after != null && "infino_take_over".equals(name)) {
+                afterTakeOver = null;
+                after.run();
+            }
+            return out;
         }
 
         private static Memory answer(String json) {

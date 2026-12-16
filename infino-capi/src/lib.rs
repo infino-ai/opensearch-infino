@@ -11222,6 +11222,94 @@ mod tests {
         close(after);
     }
 
+    /// Why a primary that moved to another node must take the table over at
+    /// a later epoch than the copy it moved from, not at the same one (a
+    /// move keeps the primary term). Two connections stand for the two
+    /// nodes. At one epoch they share one run of numbers: the old copy's
+    /// late commits take numbers the new copy's appends then carry, so the
+    /// table skips those appends as retries and answers them as taken, and
+    /// they never land. At a later epoch the old copy's late commit is
+    /// refused as fenced, and every append of the new copy lands.
+    #[test]
+    fn a_moved_writer_at_the_old_writers_epoch_loses_its_appends_and_at_a_later_one_keeps_them() {
+        /// The epoch of the copy the writes moved from, and of the one they moved to under the fix.
+        const SOURCE_EPOCH: u64 = 5;
+        const TARGET_EPOCH: u64 = 6;
+        let open = |what: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "infino-capi-test-moved-{what}-{}-{}",
+                std::process::id(),
+                OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let uri = c(&format!("file://{}", dir.display()));
+            let source = unsafe { infino_open(uri.as_ptr()) };
+            let target = unsafe { infino_open(uri.as_ptr()) };
+            assert!(!source.is_null() && !target.is_null());
+            assert!(ensure(source, MAPPING).contains("\"created\":true"));
+            (source, target)
+        };
+        let ids = |h| sql(h, r#"SELECT osid FROM "logs" ORDER BY osid"#);
+
+        // One epoch for both: the target's acknowledged appends are lost.
+        let (source, target) = open("same-epoch");
+        take_over(source, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        take_over(target, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("b", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(source, &[("c", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("d", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("e", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            ids(target),
+            json!([{"osid": "a"}, {"osid": "b"}, {"osid": "c"}]),
+            "d and e were answered as taken but skipped as retries"
+        );
+        close(source);
+        close(target);
+
+        // A later epoch for the target: the source's late commit is refused, and the target's appends land.
+        let (source, target) = open("later-epoch");
+        take_over(source, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        take_over(target, "s", TARGET_EPOCH);
+        let late = append_through(source, &[("b", r#"{"level":"one"}"#)], &[]);
+        assert_eq!(late["fenced"], json!(true), "{late}");
+        assert_eq!(
+            append_through(target, &[("d", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("e", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            ids(target),
+            json!([{"osid": "a"}, {"osid": "d"}, {"osid": "e"}]),
+            "every append of the target landed, and none of the source's late ones"
+        );
+        close(source);
+        close(target);
+    }
+
     /// On a hosted connection the schema document a batch is prepared
     /// against is kept with the table's handle, so preparing batch after
     /// batch asks the service nothing; a declaration that changes the table
