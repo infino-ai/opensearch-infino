@@ -2888,3 +2888,215 @@ teardown:
   - match: { hits.hits.1._id: "1" }
   - gt: { hits.hits.1._score: 1.1845 }
   - lt: { hits.hits.1._score: 1.1885 }
+
+---
+"minimum_should_match beside fuzziness, and beside a phrase with slop":
+  # Over two text fields the count leaves every hit the same score, with or without a slop, so only the totals are compared there.
+  - do:
+      search: { index: sp_luc, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - match: { hits.hits.2._id: "11" }
+  - gt: { hits.hits.2._score: 0.8999 }
+  - lt: { hits.hits.2._score: 0.9039 }
+  - match: { hits.hits.3._id: "9" }
+  - gt: { hits.hits.3._score: 0.6621 }
+  - lt: { hits.hits.3._score: 0.6661 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - match: { hits.hits.2._id: "11" }
+  - gt: { hits.hits.2._score: 0.8999 }
+  - lt: { hits.hits.2._score: 0.9039 }
+  - match: { hits.hits.3._id: "9" }
+  - gt: { hits.hits.3._score: 0.6621 }
+  - lt: { hits.hits.3._score: 0.6661 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 1}}} } }
+  - match: { hits.total.value: 4 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - match: { hits.hits.2._id: "11" }
+  - gt: { hits.hits.2._score: 0.8999 }
+  - lt: { hits.hits.2._score: 0.9039 }
+  - match: { hits.hits.3._id: "9" }
+  - gt: { hits.hits.3._score: 0.6621 }
+  - lt: { hits.hits.3._score: 0.6661 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 3}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 3}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 3}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": "100%"}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": "100%"}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": "100%"}}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 0, "minimum_should_match": 2}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.4698 }
+  - lt: { hits.hits.0._score: 1.4738 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - do:
+      search: { index: sp_prx, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 0, "minimum_should_match": 2}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.4698 }
+  - lt: { hits.hits.0._score: 1.4738 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - do:
+      search: { index: sp_shard, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 0, "minimum_should_match": 2}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.4698 }
+  - lt: { hits.hits.0._score: 1.4738 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - do:
+      search: { index: sp_luc, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 3}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: sp_prx, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 3}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: sp_shard, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 3}} } }
+  - match: { hits.total.value: 1 }
+  - do:
+      search: { index: sp_luc, body: { query: {"multi_match": {"query": "failed order", "fields": ["t"], "type": "phrase", "slop": 2, "minimum_should_match": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"multi_match": {"query": "failed order", "fields": ["t"], "type": "phrase", "slop": 2, "minimum_should_match": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"multi_match": {"query": "failed order", "fields": ["t"], "type": "phrase", "slop": 2, "minimum_should_match": 2}} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "7" }
+  - gt: { hits.hits.0._score: 0.9753 }
+  - lt: { hits.hits.0._score: 0.9793 }
+  - match: { hits.hits.1._id: "5" }
+  - gt: { hits.hits.1._score: 0.5899 }
+  - lt: { hits.hits.1._score: 0.5939 }
+  - match: { hits.hits.2._id: "4" }
+  - gt: { hits.hits.2._score: 0.4129 }
+  - lt: { hits.hits.2._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"multi_match": {"query": "failed order", "fields": ["t", "u"], "type": "phrase", "slop": 2, "minimum_should_match": "75%"}} } }
+  - match: { hits.total.value: 4 }
+  - do:
+      search: { index: sp_prx, body: { query: {"multi_match": {"query": "failed order", "fields": ["t", "u"], "type": "phrase", "slop": 2, "minimum_should_match": "75%"}} } }
+  - match: { hits.total.value: 4 }
+  - do:
+      search: { index: sp_shard, body: { query: {"multi_match": {"query": "failed order", "fields": ["t", "u"], "type": "phrase", "slop": 2, "minimum_should_match": "75%"}} } }
+  - match: { hits.total.value: 4 }
+  - do:
+      search: { index: sp_luc, body: { query: {"bool": {"must": [{"match_phrase": {"t": {"query": "failed order", "slop": 2}}}], "filter": [{"match": {"t": {"query": "failed order place", "minimum_should_match": 3}}}]}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - gt: { hits.hits.0._score: 0.4129 }
+  - lt: { hits.hits.0._score: 0.4169 }
+  - do:
+      search: { index: sp_prx, body: { query: {"bool": {"must": [{"match_phrase": {"t": {"query": "failed order", "slop": 2}}}], "filter": [{"match": {"t": {"query": "failed order place", "minimum_should_match": 3}}}]}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - gt: { hits.hits.0._score: 0.4129 }
+  - lt: { hits.hits.0._score: 0.4169 }
+  - do:
+      search: { index: sp_shard, body: { query: {"bool": {"must": [{"match_phrase": {"t": {"query": "failed order", "slop": 2}}}], "filter": [{"match": {"t": {"query": "failed order place", "minimum_should_match": 3}}}]}} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "4" }
+  - gt: { hits.hits.0._score: 0.4129 }
+  - lt: { hits.hits.0._score: 0.4169 }
+  - do:
+      search: { index: sp_luc, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 2}}} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "10" }
+  - gt: { hits.hits.0._score: 1.9445 }
+  - lt: { hits.hits.0._score: 1.9485 }
+  - match: { hits.hits.1._id: "8" }
+  - gt: { hits.hits.1._score: 1.3968 }
+  - lt: { hits.hits.1._score: 1.4008 }
+  - do:
+      catch: bad_request
+      search: { index: sp_prx, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 2}}} } }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*with.fuzziness.is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: sp_shard, body: { query: {"match": {"t": {"query": "disk node error", "fuzziness": 1, "minimum_should_match": 2}}} } }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*with.fuzziness.is.not.served.*/" }
+  - do:
+      search: { index: sp_luc, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 2}} } }
+  - match: { hits.total.value: 2 }
+  - do:
+      catch: bad_request
+      search: { index: sp_prx, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 2}} } }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*with.fuzziness.is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: sp_shard, body: { query: {"multi_match": {"query": "disk node error", "fields": ["t", "u"], "fuzziness": 1, "minimum_should_match": 2}} } }
+  - match: { error.root_cause.0.reason: "/.*minimum_should_match.*with.fuzziness.is.not.served.*/" }
