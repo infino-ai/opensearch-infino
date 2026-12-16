@@ -1042,10 +1042,13 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         return List.of(new InfinoStorageDecider());
     }
 
-    /** The plugin's own action: a caller's SQL over Infino-backed indices, authorized as a read of each (see {@link InfinoSql}). */
+    /** The plugin's own actions: a caller's SQL, and a call of the Infino API, over Infino-backed indices, each authorized as a read of them (see {@link InfinoSql}, {@link InfinoApi}). */
     @Override
     public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
-        return List.of(new ActionHandler<>(InfinoSqlAction.INSTANCE, TransportInfinoSqlAction.class));
+        return List.of(
+            new ActionHandler<>(InfinoSqlAction.INSTANCE, TransportInfinoSqlAction.class),
+            new ActionHandler<>(InfinoApiAction.INSTANCE, TransportInfinoApiAction.class)
+        );
     }
 
     /**
@@ -1064,7 +1067,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     ) {
         // Registered cluster state is applied through the node's own REST API.
         InfinoClusterState.bind(restController);
-        return List.of(new InfinoAccountRestHandler(account), new InfinoSqlRestHandler());
+        return List.of(new InfinoAccountRestHandler(account), new InfinoSqlRestHandler(), new InfinoApiRestHandler());
     }
 
     @Override

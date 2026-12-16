@@ -1,0 +1,153 @@
+---
+"The Infino API reads an index as the caller may read it":
+  - skip:
+      features: [ headers, contains ]
+  - do:
+      indices.create:
+        index: sec_api1
+        body:
+          settings: { number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              tag: { type: keyword }
+              secret: { type: keyword }
+              n: { type: long }
+              title: { type: text }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: sec_api1, _id: "a1" }
+          - { tag: x, secret: alpha, n: 1, title: "wool coat" }
+          - index: { _index: sec_api1, _id: "a2" }
+          - { tag: y, secret: beta, n: 2, title: "silk scarf" }
+          - index: { _index: sec_api1, _id: "a3" }
+          - { tag: x, secret: gamma, n: 3, title: "wool hat" }
+  - match: { errors: false }
+
+  # A statement answers its rows, as the hosted API's query_sql does.
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      infino.api:
+        op: query_sql
+        database: any
+        body: { query: "SELECT osid, n FROM sec_api1 ORDER BY n" }
+  - length: { $body: 3 }
+  - match: { 0.osid: a1 }
+  - match: { 2.n: 3 }
+
+  # The document rule (tag is x) narrows a statement, a count and a search alike.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: query_sql
+        database: any
+        body: { query: "SELECT count(*) AS c FROM sec_api1" }
+  - match: { 0.c: 2 }
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      infino.api:
+        op: count
+        database: any
+        body: { table_name: sec_api1, field_name: title, query: scarf, mode: Or }
+  - match: { count: 1 }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: count
+        database: any
+        body: { table_name: sec_api1, field_name: title, query: scarf, mode: Or }
+  - match: { count: 0 }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: bm25_search
+        database: any
+        body: { table_name: sec_api1, field_name: title, query: "wool scarf", k: 10, mode: Or, projection: [ osid, tag ] }
+  - length: { $body: 2 }
+  - match: { 0.tag: x }
+  - match: { 1.tag: x }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: token_match
+        database: any
+        body: { table_name: sec_api1, field_name: title, query: silk, mode: Or }
+  - length: { $body: 0 }
+
+  # The field rule (no secret): the schema leaves it out, and a search may not name it.
+  - do:
+      headers: { Authorization: "Basic ZmxzX3VzZXI6YWRtaW4=" }
+      infino.api:
+        op: schema
+        database: any
+        body: { table_name: sec_api1 }
+  - contains: { $body: { name: tag, type: utf8, nullable: true } }
+  - do:
+      headers: { Authorization: "Basic ZmxzX3VzZXI6YWRtaW4=" }
+      catch: forbidden
+      infino.api:
+        op: exact_match
+        database: any
+        body: { table_name: sec_api1, field_name: secret, value: alpha }
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      infino.api:
+        op: token_match
+        database: any
+        body: { table_name: sec_api1, field_name: title, query: coat, mode: Or, projection: [ osid ] }
+  - length: { $body: 1 }
+  - match: { 0.osid: a1 }
+
+  # The admin lists the index among the tables.
+  - do:
+      infino.api:
+        op: list_tables
+        database: any
+  - contains: { $body: sec_api1 }
+
+  # A call over an index the caller may not read is refused before anything runs.
+  - do:
+      indices.create:
+        index: other_api1
+        body:
+          settings: { number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      catch: forbidden
+      infino.api:
+        op: query_sql
+        database: any
+        body: { query: "SELECT count(*) FROM other_api1" }
+
+---
+"The Infino API refuses what it does not serve":
+  - do:
+      indices.create:
+        index: api_refused1
+        body:
+          settings: { number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              title: { type: text }
+  # A context call is the service's to answer; a node whose tables are in storage of its own has none.
+  - do:
+      catch: bad_request
+      infino.api:
+        op: find
+        database: any
+        body: { table_name: api_refused1, field_name: title, literal: "x" }
+  # The views are the plugin's to send.
+  - do:
+      catch: bad_request
+      infino.api:
+        op: count
+        database: any
+        body: { table_name: api_refused1, field_name: title, query: x, mode: Or, views: {} }
+  # Writes go through the bulk API.
+  - do:
+      catch: bad_request
+      infino.api:
+        op: drop_table
+        database: any
+        body: { table_name: api_refused1 }

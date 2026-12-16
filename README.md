@@ -257,6 +257,27 @@ curl -XPOST localhost:9200/_plugins/_infino/sql -H 'Content-Type: application/js
 
 An index with `index.infino.edges: true` holds a graph's edges: each document is one edge, `{src_table, src_id, dst_table, dst_id}`, naming two rows by the `_table` and `_id` a SQL read gives each row. `graph_walk` and `graph_rank` walk the edges; each compaction (and, in shard mode, a force merge) builds the index they read.
 
+## The Infino Cloud API
+
+`/_plugins/_infino/v1/<op>/<database>` takes the requests Infino Cloud's `/v1/<op>/<database>` takes and answers them the same way, with each index the caller may read as a table. A client built for the hosted API, such as an agent's tools, can point at the cluster instead: it sends the cluster's credentials rather than an Infino key, and reads only what the caller's roles allow. The database segment is part of the hosted API's URL shape; here the tables are the cluster's indices whatever it names.
+
+```bash
+curl -XPOST localhost:9200/_plugins/_infino/v1/bm25_search/logs -H 'Content-Type: application/json' -d '{
+  "table_name": "errors", "field_name": "message", "query": "disk full", "k": 10, "mode": "Or",
+  "projection": ["service", "message"]}'
+```
+
+Security works the same way as for SQL. Each call names the indices it reads (its `table_name`, its `tables`, the indices its statement reads), and the security plugin authorizes the caller for each one as it would for a search. Each index is then read through the caller's view of it, the same view a SQL read gets. A call that names no index (`list_tables`, `graph_facts`, or `sub_agent` without tables) reads every Infino-backed index the security plugin allows. When a caller may read only some indices, that requires the security plugin's `do_not_fail_on_forbidden`, just as a search over `*` does.
+
+- **Answered by the plugin on any node:** `list_tables`, `schema`, `query_sql`, `count`, `bm25_search`, `token_match`, `exact_match`, `vector_search` and `hybrid_search`. They run as SQL over the caller's views.
+- **Answered by the service, on a node on Infino Cloud:**
+  - The context calls: `table_card`, `join_keys`, `find`, `validate`, `cite`, `graph_expand`, `graph_facts`, `sub_agent` and `page`.
+  - A search or statement that asks for something only the service has: `rerank`, a `validate` check, a query the service embeds (`query_text`, `vector_text`), BM25's `k1` and `b`, a filter on a vector search, or a hybrid search in `And` mode.
+
+  The plugin sends the call to the node's hosted database. Under `views` it adds the caller's view of each index the call names: the rows and columns the caller may read, the same for an engine search, the columns a search may not name, and the tables behind the index. The service is to read every table through those views, including its own statements and searches and any statement its model writes. The plugin sends a call only when the account's features (`GET /v1/account/features`) say `"views": true`. Otherwise it answers 501, because a service that does not read the views would read the tables whole. A field masked by a rule SQL cannot compute, such as the security plugin's default salted BLAKE2b, is masked in a SQL result by the plugin. The service's answers are not the plugin's to mask, so such a field is left out of the views, as a hidden field is.
+
+A call that would write (`append`, `delete`, `create_table`, `drop_table`, `hydrate`) is not served here. An index is written through the bulk API.
+
 ## What is supported
 
 **Queries:** `match_all`, `term`, `terms`, `range` (numbers and dates, with date math and time zones), `exists`, `prefix`, `wildcard`, `regexp`, `ids`, `match`, `match_phrase`, `match_phrase_prefix` (on text fields, with words of ASCII letters and digits, which may hold `_` and the `.` `'` `:` `,` `;` Lucene's standard tokenizer keeps inside a word, as in `filebeat-7.10` or `o'reilly`; a word with any other character, a `slop` over several words or an `analyzer` other than `standard` is refused, and the last word reads every word that starts with it, not only the first `max_expansions`; see below for where it differs from stock), `multi_match`, `query_string` (Lucene's classic syntax; proximity is refused), `simple_query_string` (its own syntax, read by Lucene's simple parser with the query's `flags`; proximity is refused; see below for where it differs from stock), `bool` (with `minimum_should_match`), `nested` (see below), `script` (an expression subset of Painless), `infino_knn`, `infino_hybrid`, and the k-NN plugin's `knn`. A field named `x.keyword` reads the string column `x` by its whole value. A `match` or `multi_match` with `fuzziness`, and a `word~N` in `query_string` or `simple_query_string`, finds the words of a text field within the edits stock gives each: `AUTO` none for a word of one or two characters, one for three to five and two past that, a number that many, at most 2. A word whose edits are at least half its length (`fuzziness: 2` on `disk`, `1` on `ab`) is refused: stock also matches, with a score of 0, terms as many edits away as the shorter word is long, which the table leaves out; `AUTO` never asks that many. A fuzzy term on a keyword field, a `prefix_length` other than 0, a `max_expansions` other than 50, `fuzzy_transpositions: false` and a `fuzzy_rewrite` are refused; so is a request read by its score where the fuzzy terms cannot be scored as stock sums them (a required fuzzy term beside other clauses under OR, or beside a phrase), while the same request sorted by a field is served.
