@@ -1705,6 +1705,32 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertEquals(List.of(3L, 8L), batch.entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
     }
 
+    /**
+     * A write that goes ahead of an id's waiting writes leaves what the table
+     * holds before it unknown: the entry's base was read for a later write,
+     * and trusting it (an absent row, say) would append a second row where
+     * the table already holds one. The commit looks the row up instead. A
+     * write that goes after them keeps the base.
+     */
+    public void testAWriteGoingAheadOfAnIdsWritesLeavesItsBaseUnknown() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.ABSENT, gated(8, "{}"));
+        batch.add("a", InfinoEngine.Base.PRESENT, write(3, "{}"));
+        assertEquals(InfinoEngine.Base.UNKNOWN, batch.entries.get("a").base);
+
+        batch.add("b", InfinoEngine.Base.ABSENT, gated(4, "{}"));
+        batch.add("b", InfinoEngine.Base.PRESENT, gated(9, "{}"));
+        assertEquals(InfinoEngine.Base.ABSENT, batch.entries.get("b").base);
+
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        open.add("c", InfinoEngine.Base.PRESENT, gated(5, "{}"));
+        InfinoEngine.Batch failed = new InfinoEngine.Batch();
+        failed.add("c", InfinoEngine.Base.ABSENT, gated(7, "{}"));
+        open.putBack(failed, false);
+        assertEquals(List.of(5L, 7L), open.entries.get("c").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertEquals(InfinoEngine.Base.UNKNOWN, open.entries.get("c").base);
+    }
+
     /** A take stops once it carries about the bytes asked for, with one write at least. */
     public void testATakeIsCappedAtItsBytes() {
         InfinoEngine.Batch batch = new InfinoEngine.Batch();
