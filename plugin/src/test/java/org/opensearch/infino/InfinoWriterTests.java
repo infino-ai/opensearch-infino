@@ -1028,7 +1028,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed" -> nativeString("[]");
             case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
-                case "infino_stored" -> nativeString(OLD_STORED);
+            case "infino_stored" -> nativeString(OLD_STORED);
             case "infino_append_prepared" -> nativeString("{\"ok\":1,\"failed\":[]}");
             case "infino_delete_osids" -> 0;
             default -> null; // the latest hold and its release, and the frees

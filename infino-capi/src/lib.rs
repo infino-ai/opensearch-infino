@@ -40,6 +40,8 @@ mod range_field;
 mod read_sql;
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -291,6 +293,15 @@ thread_local! {
     /// The tag of the request this thread's calls serve, as the plugin sent it
     /// ([`infino_set_request_id`]): what every line [`note!`] writes leads with.
     static REQUEST_TAG: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`stamps_by_statement`] ran on this thread, so a test
+    /// can tell whether the lookup ahead of an append read its ids in
+    /// statements or through the id column's index. Per thread, as the
+    /// lookup runs on its caller's thread and tests run side by side.
+    static STAMP_STATEMENT_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The most characters of a request tag kept: the plugin's tag is two ids
@@ -8114,6 +8125,8 @@ fn stamps_by_statement(
     osids: &[&str],
     latest: bool,
 ) -> Result<Vec<(String, Stamp)>, InfinoError> {
+    #[cfg(test)]
+    STAMP_STATEMENT_READS.with(|reads| reads.set(reads.get() + 1));
     // A table made before the plugin kept versions has no version column.
     let versions = conn
         .table(name)
@@ -11556,6 +11569,42 @@ mod tests {
 
     const PLAIN_MAPPING: &str = r#"{"properties":{"title":{"type":"text"},"status":{"type":"keyword"},"hits":{"type":"long"}}}"#;
 
+    /// On an attached table, which holds none of the plugin's columns, the
+    /// lookup ahead of an append reads the ids in statements through the
+    /// table's view: each row id the table holds is found, with no sequence
+    /// number or version, and an id it does not hold is absent.
+    #[test]
+    fn the_lookup_ahead_of_an_append_reads_an_attached_table_by_statement() {
+        let h = open_logs();
+        plain_table(bridge_ref(h).unwrap());
+        let out = attach_plain(h, PLAIN_MAPPING);
+        assert!(!out.contains("error"), "{out}");
+        let rows = sql(h, r#"SELECT osid FROM "plain""#);
+        let ids: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["osid"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!ids.is_empty(), "{rows}");
+        let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
+        asked.push("missing");
+        let want: Map<String, Value> = ids
+            .iter()
+            .map(|id| (id.clone(), json!({"seq": null, "version": null})))
+            .collect();
+        for latest in [false, true] {
+            let before = stamp_statement_reads();
+            assert_eq!(
+                stored_in(h, "plain", &asked, latest),
+                Value::Object(want.clone()),
+                "latest {latest}"
+            );
+            assert!(stamp_statement_reads() > before, "latest {latest}");
+        }
+        close(h);
+    }
+
     #[test]
     fn nothing_is_written_to_an_attached_table_through_the_bridge() {
         let h = open_logs();
@@ -13414,15 +13463,20 @@ mod tests {
         }
     }
 
-    /// The lookup ahead of an append ([`infino_stored`]): `{id: {"seq",
-    /// "version"}}` for each of `ids` the table holds.
+    /// The lookup ahead of an append ([`infino_stored`]) on table `logs`.
     fn stored(h: *mut Bridge, ids: &[&str], latest: bool) -> Value {
+        stored_in(h, "logs", ids, latest)
+    }
+
+    /// The lookup ahead of an append ([`infino_stored`]) on `table`:
+    /// `{id: {"seq", "version"}}` for each of `ids` the table holds.
+    fn stored_in(h: *mut Bridge, table: &str, ids: &[&str], latest: bool) -> Value {
         let owned: Vec<CString> = ids.iter().map(|id| c(id)).collect();
         let ptrs: Vec<*const c_char> = owned.iter().map(|id| id.as_ptr()).collect();
         let out = take(unsafe {
             infino_stored(
                 h,
-                c("logs").as_ptr(),
+                c(table).as_ptr(),
                 ptrs.as_ptr(),
                 ptrs.len() as c_int,
                 c_int::from(latest),
@@ -13430,6 +13484,12 @@ mod tests {
         });
         let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
         v.get("stored").cloned().unwrap_or_else(|| panic!("{out}"))
+    }
+
+    /// How many times this thread's lookups ahead of an append read their
+    /// ids in statements ([`stamps_by_statement`]).
+    fn stamp_statement_reads() -> usize {
+        STAMP_STATEMENT_READS.with(Cell::get)
     }
 
     /// The lookup ahead of an append finds each id the table holds whole,
@@ -13549,11 +13609,73 @@ mod tests {
             r#"SELECT osid FROM token_match('logs', 'note', 'world', 'or')"#,
         );
         assert_eq!(hits, json!([{"osid": "n"}]), "{hits}");
-        // A row written without a sequence number or a version reads both as null.
+        // A row written without a sequence number or a version reads both as
+        // null, and is read through the id column's index, not a statement.
+        let before = stamp_statement_reads();
         assert_eq!(
             stored(h, &["n"], false),
             json!({"n": {"seq": null, "version": null}})
         );
+        assert_eq!(stamp_statement_reads(), before);
+    }
+
+    /// A mapping of numbers only, which a table with no text index takes.
+    const NUMBERS_MAPPING: &str = r#"{"properties":{"status":{"type":"long"}}}"#;
+
+    /// A table declared before its id column carried an index refuses the
+    /// term lookup. The lookup ahead of an append then reads the ids in
+    /// statements, and answers as the index would: each id the table holds
+    /// with its numbers, never an id it does not hold.
+    #[test]
+    fn the_lookup_ahead_of_an_append_reads_a_table_without_an_id_index_by_statement() {
+        let h = open_storage();
+        let bridge = bridge_ref(h).unwrap();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+            Field::new(VER, DataType::Int64, true),
+        ];
+        bridge
+            .conn
+            .create_table("logs", Arc::new(Schema::new(fields)), IndexSpec::new())
+            .unwrap();
+        // No text field: a table with no text index has none to model one on.
+        let out = ensure(h, NUMBERS_MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        assert!(
+            bridge
+                .conn
+                .open_table("logs")
+                .unwrap()
+                .exact_match(OSID, UUID_ID, None)
+                .is_err(),
+            "the id column has no index"
+        );
+        let out = append_with_versions(
+            h,
+            &[prepared(
+                h,
+                &[(UUID_ID, r#"{"status":1}"#), ("Doc 1", r#"{"status":2}"#)],
+            )],
+            &[],
+            &[1, 2],
+            &[1, 3],
+        );
+        assert_eq!(out["ok"], 2, "{out}");
+        for latest in [false, true] {
+            let before = stamp_statement_reads();
+            assert_eq!(
+                stored(h, &[UUID_ID, "Doc 1", "doc 1", "missing"], latest),
+                json!({
+                    UUID_ID: {"seq": 1, "version": 1},
+                    "Doc 1": {"seq": 2, "version": 3},
+                }),
+                "latest {latest}"
+            );
+            assert!(stamp_statement_reads() > before, "latest {latest}");
+        }
+        close(h);
     }
 
     /// The lookup ahead of an append on a table the connection does not
