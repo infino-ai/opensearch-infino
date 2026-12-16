@@ -157,7 +157,7 @@ public class InfinoAccessTests extends OpenSearchTestCase {
 
     public void testDocumentRuleOverAVectorQueryIsAColumnPredicate() {
         Map<String, Column> cols = cols();
-        InfinoAccess either = new InfinoAccess(List.of(QueryBuilders.termQuery("tag", "x"), QueryBuilders.termsQuery("n", 3, 4)), null, null);
+        InfinoAccess either = new InfinoAccess(List.of(QueryBuilders.termQuery("tag", "x"), QueryBuilders.termsQuery("n", new int[] { 3, 4 })), null, null);
         assertEquals("(\"tag\" = 'x' OR \"n\" IN (3, 4))", either.documentsWhere(cols, "t", 0, true));
         assertEquals(either.documentsWhere(cols, "t", 0), either.documentsWhere(cols, "t", 0, true));
         assertNull(InfinoAccess.NONE.documentsWhere(cols, "t", 0, true));
