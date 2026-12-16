@@ -319,6 +319,19 @@ fn with_positions(mut index: ColumnIndex, on: bool) -> ColumnIndex {
     index
 }
 
+/// `index` with the `standard` analyzer in place of `keyword`, which indexes
+/// each value whole and so cannot serve a text field; any other index as it
+/// is. The id column of a table made since it takes `keyword` gives a text
+/// field added later its index ([`declare_table`]) this way.
+fn text_analyzed(mut index: ColumnIndex) -> ColumnIndex {
+    if let ColumnIndex::Fts { analyzer, .. } = &mut index {
+        if matches!(analyzer, Analyzer::Keyword) {
+            *analyzer = Analyzer::Standard;
+        }
+    }
+    index
+}
+
 fn date_type() -> DataType {
     DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
 }
@@ -3171,14 +3184,16 @@ fn declare_table(
             let table_schema = conn.schema(name).map_err(|e| e.to_string())?;
             // The text index a field added now gets: the one creation gives a
             // text field, the engine's defaults (as the id column's index
-            // carries them) with positions.
+            // carries them) with positions. A table made since the id column
+            // takes the `keyword` analyzer carries the default analyzer no
+            // more, so the analyzer is the default one whatever the id's is.
             let text_index = table_schema
                 .fields()
                 .iter()
                 .find(|c| c.name == OSID)
                 .and_then(|c| match &c.index {
                     Some(index @ ColumnIndex::Fts { .. }) => {
-                        Some(with_positions(index.clone(), true))
+                        Some(with_positions(text_analyzed(index.clone()), true))
                     }
                     _ => None,
                 });
@@ -3450,7 +3465,21 @@ fn declare_table(
             // lookup (`exact_match`) instead of a scan of the column, and the
             // manifest's per-superfile term bloom skips the files that cannot
             // hold the id. Scalar columns have only min/max per superfile.
-            let mut spec = IndexSpec::new().fts(FtsField::new(OSID.to_string()));
+            //
+            // Each id is one term (the `keyword` analyzer) where the
+            // connection can declare it ([`Bridge::keyword_analyzer`]). The
+            // lookup ahead of each append asks for a thousand ids in one
+            // statement; under the default analyzer an id such as a uuid is
+            // five terms, each looked up and intersected, and the dictionary
+            // holds five terms a row. A table made before keeps the default
+            // analyzer and is read the same way: a lookup compares whole ids
+            // under either.
+            let id_field = FtsField::new(OSID.to_string());
+            let mut spec = IndexSpec::new().fts(if bridge.keyword_analyzer() {
+                id_field.analyzer("keyword")
+            } else {
+                id_field
+            });
             for f in &mapped {
                 fields.push(Field::new(&f.path, f.data_type.clone(), true));
                 if f.fts {
@@ -7937,35 +7966,168 @@ fn rows_of(
         .collect())
 }
 
-/// `lookup` of each of `ids`, in their order, run at most
-/// [`GET_MANY_THREADS`] at once: a page of lookups costs about what its
-/// slowest one does. The first that fails fails the whole call.
+/// `lookup` of each of `ids`, in their order, on at most
+/// [`GET_MANY_THREADS`] threads at once, each looking up its own run of the
+/// ids one after another: a page of lookups costs about what its slowest
+/// run does. A thread per run rather than per id, so the few thousand ids
+/// ahead of an append start a few threads, not a few thousand. The first
+/// that fails fails the whole call.
 fn side_by_side<T: Send, E: Send>(
     ids: &[&str],
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
+    let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
+    let runs: Vec<Result<Vec<T>, E>> = std::thread::scope(|scope| {
+        let lookup = &lookup;
+        let running: Vec<_> = ids
+            .chunks(run)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(|id| lookup(id)).collect()))
+            .collect();
+        running
+            .into_iter()
+            .map(|r| {
+                r.join()
+                    .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
+            })
+            .collect()
+    });
     let mut out = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(GET_MANY_THREADS) {
-        let results: Vec<Result<T, E>> = std::thread::scope(|scope| {
-            let lookup = &lookup;
-            let running: Vec<_> = chunk
-                .iter()
-                .map(|id| scope.spawn(move || lookup(id)))
-                .collect();
-            running
-                .into_iter()
-                .map(|r| {
-                    r.join()
-                        .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
-                })
-                .collect()
-        });
-        for result in results {
-            out.push(result?);
-        }
+    for run in runs {
+        out.extend(run?);
     }
     Ok(out)
+}
+
+/// The sequence number and version a row stores ([`SEQ`], [`VER`]), each
+/// None where the row holds none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stamp {
+    seq: Option<i64>,
+    version: Option<i64>,
+}
+
+/// Most ids one statement of [`stamps_by_statement`] names: the size of a
+/// batch of ids the plugin looked up in one statement before it asked the
+/// bridge for them.
+const STAMP_IDS_PER_STATEMENT: usize = 1_000;
+
+/// The [`Stamp`] of each of `osids` the table holds, by id, in the order of
+/// `osids` (an id the table does not hold is absent), for the lookup ahead
+/// of an append: which ids the batch replaces, and the sequence number and
+/// version each stands at. As of the table's latest commit when `latest`,
+/// as [`rows_of`] reads.
+///
+/// Each id is a term lookup through the id column's index
+/// ([`Supertable::exact_match`]), as a get is, run side by side
+/// ([`side_by_side`]), and reads only these two columns. One statement for
+/// a thousand ids (`osid IN (..)`) plans the list against every superfile
+/// first, and the memory that planning takes, a few gigabytes over a load
+/// of a few million documents, stayed with the process: nodes were killed
+/// for memory under a load of documents with ids of their own. On a hosted
+/// connection or an attached table, where a statement is how the table is
+/// read, and wherever the lookup fails, the ids are read in statements
+/// ([`stamps_by_statement`]), so a failure is the statement's own and is
+/// never taken for an id the table does not hold.
+fn stamps_of(
+    conn: &Bridge,
+    name: &str,
+    osids: &[&str],
+    latest: bool,
+) -> Result<Vec<(String, Stamp)>, InfinoError> {
+    if conn.hosted || conn.is_attached(name) {
+        return stamps_by_statement(conn, name, osids, latest);
+    }
+    let found = |table: &Supertable| {
+        let columns: &[&str] = if table.schema().field_with_name(VER).is_ok() {
+            &[SEQ, VER]
+        } else {
+            &[SEQ]
+        };
+        side_by_side(
+            osids,
+            |id| {
+                let batches = table.exact_match(OSID, id, Some(columns))?;
+                Ok(batches
+                    .iter()
+                    .find(|b| b.num_rows() > 0)
+                    .map(|b| stamp_at(b, 0)))
+            },
+            InfinoError::Query,
+        )
+    };
+    let stamps = if !latest || conn.latest_from.is_none() {
+        // As in [`get_row_latest`]: where `conn` reads every commit already,
+        // its cached handle serves.
+        conn.table(name).and_then(|table| found(&table))
+    } else {
+        conn.on_latest(|latest| found(&latest.open_table(name)?))
+    };
+    match stamps {
+        Ok(stamps) => Ok(osids
+            .iter()
+            .zip(stamps)
+            .filter_map(|(id, stamp)| stamp.map(|stamp| ((*id).to_owned(), stamp)))
+            .collect()),
+        Err(_) => stamps_by_statement(conn, name, osids, latest),
+    }
+}
+
+/// [`stamps_of`] read in statements, [`STAMP_IDS_PER_STATEMENT`] ids each,
+/// through `conn` (each attached table read through its view), or through
+/// [`Bridge::latest`] when `latest`. A statement that fails fails the call.
+fn stamps_by_statement(
+    conn: &Bridge,
+    name: &str,
+    osids: &[&str],
+    latest: bool,
+) -> Result<Vec<(String, Stamp)>, InfinoError> {
+    // A table made before the plugin kept versions has no version column.
+    let versions = conn
+        .table(name)
+        .is_ok_and(|table| table.schema().field_with_name(VER).is_ok());
+    let columns: &[&str] = if versions {
+        &[OSID, SEQ, VER]
+    } else {
+        &[OSID, SEQ]
+    };
+    let mut found = HashMap::new();
+    for chunk in osids.chunks(STAMP_IDS_PER_STATEMENT) {
+        let sql = rows_by_osids_sql(name, chunk, columns);
+        let batches = if latest {
+            conn.query_latest(&sql)?
+        } else {
+            conn.query_viewed(&sql)?
+        };
+        for b in &batches {
+            let Some(ids) = b.column_by_name(OSID) else {
+                continue;
+            };
+            for r in 0..b.num_rows() {
+                if let Some(id) = string_at(ids.as_ref(), r) {
+                    found.insert(id, stamp_at(b, r));
+                }
+            }
+        }
+    }
+    Ok(osids
+        .iter()
+        .filter_map(|id| found.remove(*id).map(|stamp| ((*id).to_owned(), stamp)))
+        .collect())
+}
+
+/// The [`Stamp`] of row `r` of `b`, from its [`SEQ`] and [`VER`] columns.
+fn stamp_at(b: &RecordBatch, r: usize) -> Stamp {
+    let number = |column: &str| {
+        b.column_by_name(column)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .filter(|a| !a.is_null(r))
+            .map(|a| a.value(r))
+    };
+    Stamp {
+        seq: number(SEQ),
+        version: number(VER),
+    }
 }
 
 /// The row under `osid` in `table` ([`Row`]), which `sql` (the connection
@@ -8305,6 +8467,42 @@ pub unsafe extern "C" fn infino_get_docs_latest(
     count: c_int,
 ) -> *mut c_char {
     unsafe { get_docs(h, name, osids, count, true) }
+}
+
+/// The sequence number and version of each of several osids the table
+/// holds ([`stamps_of`]), as `{"stored": {id: {"seq": n, "version": n}}}`,
+/// each number null where the row holds none; an id the table does not hold
+/// is absent. As of the table's latest commit when `latest` is not 0. For
+/// the lookup ahead of an append, which reads only these two columns. A
+/// lookup that fails answers `{"error":..}` for the whole call, never an
+/// answer missing ids, so a failed read is never taken for a missing
+/// document. The ids sit one level down, so no id, `error` included, can
+/// make the answer read as an error.
+#[no_mangle]
+pub unsafe extern "C" fn infino_stored(
+    h: *mut Bridge,
+    name: *const c_char,
+    osids: *const *const c_char,
+    count: c_int,
+    latest: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+            return ptr::null_mut();
+        };
+        let ids = unsafe { cstrs(osids, count) };
+        match stamps_of(conn, name, &ids, latest != 0) {
+            Ok(stamps) => {
+                let stored: serde_json::Map<String, Value> = stamps
+                    .into_iter()
+                    .map(|(id, s)| (id, json!({ "seq": s.seq, "version": s.version })))
+                    .collect();
+                out_json(json!({ "stored": stored }))
+            }
+            Err(e) => read_err_json("stored", name, &e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// [`infino_get_docs`], as of the table's latest commit when `latest`.
@@ -12975,6 +13173,253 @@ mod tests {
         close(h);
     }
 
+    /// The index of column `name` of table `logs`.
+    fn index_of(h: *mut Bridge, name: &str) -> Option<ColumnIndex> {
+        bridge_ref(h)
+            .unwrap()
+            .conn
+            .schema("logs")
+            .unwrap()
+            .fields()
+            .iter()
+            .find(|f| f.name == name)
+            .and_then(|f| f.index.clone())
+    }
+
+    /// The ids a uuid-style lookup is tried with: whole ids, ids that differ
+    /// from one only in case, and pieces a text analyzer would make of one.
+    const UUID_ID: &str = "5a4c0e7e-1b2c-4d3e-8f90-a1b2c3d4e5f6";
+    const URN_ID: &str = "<urn:uuid:5a4c0e7e-1b2c-4d3e-8f90-a1b2c3d4e5f6>";
+
+    /// The statement the plugin looks a batch's ids up with ahead of an
+    /// append (`InfinoNative.probe`): the id, sequence number and version
+    /// of each row under one of `ids`, as rows sorted by id.
+    fn probe_rows(h: *mut Bridge, ids: &[&str], latest: bool) -> Value {
+        let listed: Vec<String> = ids
+            .iter()
+            .map(|id| format!("'{}'", id.replace('\'', "''")))
+            .collect();
+        let q = format!(
+            r#"SELECT osid, osseq, osver FROM "logs" WHERE osid IN ({}) ORDER BY osid"#,
+            listed.join(", ")
+        );
+        if latest {
+            let out = take(unsafe { infino_sql_latest(h, c(&q).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        } else {
+            sql(h, &q)
+        }
+    }
+
+    /// The lookup ahead of an append ([`infino_stored`]): `{id: {"seq",
+    /// "version"}}` for each of `ids` the table holds.
+    fn stored(h: *mut Bridge, ids: &[&str], latest: bool) -> Value {
+        let owned: Vec<CString> = ids.iter().map(|id| c(id)).collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|id| id.as_ptr()).collect();
+        let out = take(unsafe {
+            infino_stored(
+                h,
+                c("logs").as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len() as c_int,
+                c_int::from(latest),
+            )
+        });
+        let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+        v.get("stored").cloned().unwrap_or_else(|| panic!("{out}"))
+    }
+
+    /// The lookup ahead of an append finds each id the table holds whole,
+    /// with its sequence number and version, on either connection, and
+    /// nothing for an id that only shares a piece or differs in case; a
+    /// write that replaces an id it found leaves one row under it.
+    fn ids_are_looked_up_whole(h: *mut Bridge) {
+        let docs = [
+            (UUID_ID, r#"{"message":"a"}"#),
+            (URN_ID, r#"{"message":"b"}"#),
+            ("Doc 1", r#"{"message":"c"}"#),
+            ("42", r#"{"message":"d"}"#),
+            ("it's", r#"{"message":"e"}"#),
+        ];
+        let out = append_with_versions(
+            h,
+            &[prepared(h, &docs)],
+            &[],
+            &[1, 2, 3, 4, 5],
+            &[1, 1, 1, 1, 1],
+        );
+        assert_eq!(out["ok"], 5, "{out}");
+        let asked = [
+            UUID_ID, URN_ID, "Doc 1", "42", "it's", "doc 1", "DOC 1", "5a4c0e7e", "urn", "uuid",
+            "doc", "4", "missing",
+        ];
+        let want = json!([
+            {"osid": "42", "osseq": 4, "osver": 1},
+            {"osid": UUID_ID, "osseq": 1, "osver": 1},
+            {"osid": URN_ID, "osseq": 2, "osver": 1},
+            {"osid": "Doc 1", "osseq": 3, "osver": 1},
+            {"osid": "it's", "osseq": 5, "osver": 1},
+        ]);
+        let want_stored = json!({
+            UUID_ID: {"seq": 1, "version": 1},
+            URN_ID: {"seq": 2, "version": 1},
+            "Doc 1": {"seq": 3, "version": 1},
+            "42": {"seq": 4, "version": 1},
+            "it's": {"seq": 5, "version": 1},
+        });
+        for latest in [false, true] {
+            assert_eq!(probe_rows(h, &asked, latest), want, "latest {latest}");
+            assert_eq!(stored(h, &asked, latest), want_stored, "latest {latest}");
+        }
+
+        // An id found is replaced: one row under it, at the new numbers.
+        let out = append_with_versions(
+            h,
+            &[prepared(h, &[(UUID_ID, r#"{"message":"again"}"#)])],
+            &[UUID_ID],
+            &[6],
+            &[2],
+        );
+        assert_eq!(out["ok"], 1, "{out}");
+        for latest in [false, true] {
+            assert_eq!(
+                probe_rows(h, &[UUID_ID], latest),
+                json!([{"osid": UUID_ID, "osseq": 6, "osver": 2}]),
+                "latest {latest}"
+            );
+            assert_eq!(
+                stored(h, &[UUID_ID, "missing"], latest),
+                json!({UUID_ID: {"seq": 6, "version": 2}}),
+                "latest {latest}"
+            );
+        }
+        assert_eq!(get_doc(h, UUID_ID)["source"], r#"{"message":"again"}"#);
+        assert_eq!(get_doc(h, "doc 1"), Value::Null);
+    }
+
+    /// A table made now holds each document id as one term (the `keyword`
+    /// analyzer), so the lookup ahead of each append reads one term per id
+    /// rather than every piece a text analyzer makes of a uuid; a text field
+    /// added later still gets a text index. Before, the id column took the
+    /// default analyzer, and a text field added later took the id column's.
+    #[test]
+    fn a_new_table_holds_each_id_as_one_term() {
+        let h = open_logs();
+        let id_index = index_of(h, OSID);
+        assert!(
+            matches!(
+                id_index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    positions: false,
+                    ..
+                })
+            ),
+            "{id_index:?}"
+        );
+        ids_are_looked_up_whole(h);
+
+        let out = ensure(h, r#"{"properties":{"note":{"type":"text"}}}"#);
+        assert!(out.contains("\"added\":1"), "{out}");
+        let note = index_of(h, "note");
+        assert!(
+            matches!(
+                note,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Standard,
+                    positions: true,
+                    ..
+                })
+            ),
+            "{note:?}"
+        );
+        let out = append_with_versions(
+            h,
+            &[prepared(h, &[("n", r#"{"note":"Hello World"}"#)])],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(out["ok"], 1, "{out}");
+        let hits = sql(
+            h,
+            r#"SELECT osid FROM token_match('logs', 'note', 'world', 'or')"#,
+        );
+        assert_eq!(hits, json!([{"osid": "n"}]), "{hits}");
+        // A row written without a sequence number or a version reads both as null.
+        assert_eq!(
+            stored(h, &["n"], false),
+            json!({"n": {"seq": null, "version": null}})
+        );
+    }
+
+    /// The lookup ahead of an append on a table the connection does not
+    /// hold fails, naming the table as the planner does, so the writer can
+    /// tell a table this node declared and does not see yet; it never
+    /// answers that the table holds none of the ids.
+    #[test]
+    fn the_lookup_ahead_of_an_append_fails_for_a_missing_table() {
+        let h = open_storage();
+        for latest in [0, 1] {
+            let id = c("a");
+            let out = take(unsafe {
+                infino_stored(h, c("nosuch").as_ptr(), [id.as_ptr()].as_ptr(), 1, latest)
+            });
+            let v: Value = serde_json::from_str(&out).unwrap();
+            let error = v["error"].as_str().unwrap_or_else(|| panic!("{out}"));
+            assert!(error.contains("nosuch' not found"), "{out}");
+        }
+    }
+
+    /// A table made before the id column took the `keyword` analyzer keeps
+    /// its default analyzer, and the lookup ahead of an append still finds
+    /// each id whole there.
+    #[test]
+    fn an_older_table_s_ids_are_still_looked_up_whole() {
+        let h = open_storage();
+        let fields = vec![
+            Field::new(OSID, DataType::LargeUtf8, false),
+            Field::new(SOURCE, DataType::LargeUtf8, true),
+            Field::new(SEQ, DataType::Int64, true),
+            Field::new(VER, DataType::Int64, true),
+        ];
+        bridge_ref(h)
+            .unwrap()
+            .conn
+            .create_table(
+                "logs",
+                Arc::new(Schema::new(fields)),
+                IndexSpec::new().fts(FtsField::new(OSID.to_string())),
+            )
+            .unwrap();
+        let out = ensure(h, MAPPING);
+        assert!(out.contains("\"created\":false"), "{out}");
+        let id_index = index_of(h, OSID);
+        assert!(
+            matches!(
+                id_index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Standard,
+                    ..
+                })
+            ),
+            "{id_index:?}"
+        );
+        let message = index_of(h, "message");
+        assert!(
+            matches!(
+                message,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Standard,
+                    positions: true,
+                    ..
+                })
+            ),
+            "{message:?}"
+        );
+        ids_are_looked_up_whole(h);
+    }
+
     /// A table made before `score` was reserved holds the documents' field
     /// of that name in a column named `score`. Declared again, it keeps the
     /// field there, so a query on the field finds the rows written before
@@ -16893,11 +17338,12 @@ mod tests {
             serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
         };
         let latest = |h: *mut Bridge| sql(h, "SELECT count(*) AS n FROM logs");
-        // The probe for ids a write may replace reads through a search.
+        // A search, which reads through the table's handle. Over a field
+        // every row holds the same value of, so each finds every row.
         let probe = |h: *mut Bridge| {
             sql(
                 h,
-                "SELECT osid FROM token_match('logs', 'osid', 'a b', 'or')",
+                "SELECT osid FROM token_match('logs', 'level', 'info', 'or')",
             )
         };
         let node = open();
