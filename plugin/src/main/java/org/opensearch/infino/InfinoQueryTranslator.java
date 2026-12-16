@@ -8290,7 +8290,7 @@ final class InfinoQueryTranslator {
         if (!c.fts()) {
             return null;
         }
-        boolean oneTerm = pattern(c) ? InfinoPatternAnalyzer.tokens(value).equals(List.of(value)) : standardTerm(value, false);
+        boolean oneTerm = pattern(c) ? split(c).token(value) : standardTerm(value, false);
         if (!oneTerm) {
             throw new IllegalArgumentException(
                 "[infino] "

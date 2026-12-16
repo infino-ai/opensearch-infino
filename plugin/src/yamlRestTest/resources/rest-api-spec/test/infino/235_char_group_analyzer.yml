@@ -585,6 +585,70 @@ teardown:
       count: { index: cg_def, body: {"query": {"match": {"Body": {"query": "send_email", "minimum_should_match": 2}}}} }
   - match: { error.root_cause.0.reason: "/.*minimum_should_match.*char_group.analyzer.splits.words.otherwise.*/" }
 ---
+"A phrase with slop and a fuzzy query read the field's own words":
+  - do: { search: { index: cg_luc, body: {"query": {"match_phrase": {"Body": {"query": "send confirmation", "slop": 1}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_prx, body: {"query": {"match_phrase": {"Body": {"query": "send confirmation", "slop": 1}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_def, body: {"query": {"match_phrase": {"Body": {"query": "send confirmation", "slop": 1}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_luc, body: {"query": {"match_phrase": {"Body": "send confirmation"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: cg_prx, body: {"query": {"match_phrase": {"Body": "send confirmation"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: cg_def, body: {"query": {"match_phrase": {"Body": "send confirmation"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 0 }
+  - do: { search: { index: cg_luc, body: {"query": {"match_phrase": {"Body": {"query": "email_send", "slop": 2}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: cg_prx, body: {"query": {"match_phrase": {"Body": {"query": "email_send", "slop": 2}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: cg_def, body: {"query": {"match_phrase": {"Body": {"query": "email_send", "slop": 2}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - do: { search: { index: cg_luc, body: {"query": {"query_string": {"query": "\"send confirmation\"", "default_field": "Body", "phrase_slop": 1}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_prx, body: {"query": {"query_string": {"query": "\"send confirmation\"", "default_field": "Body", "phrase_slop": 1}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_def, body: {"query": {"query_string": {"query": "\"send confirmation\"", "default_field": "Body", "phrase_slop": 1}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_luc, body: {"query": {"fuzzy": {"Body": "confirmaton"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_prx, body: {"query": {"fuzzy": {"Body": "confirmaton"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_def, body: {"query": {"fuzzy": {"Body": "confirmaton"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "2" }
+  - do: { search: { index: cg_luc, body: {"query": {"fuzzy": {"Body": "emial"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: cg_prx, body: {"query": {"fuzzy": {"Body": "emial"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "5" }
+  - do: { search: { index: cg_def, body: {"query": {"fuzzy": {"Body": "emial"}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.1._id: "5" }
+  - do:
+      catch: bad_request
+      search: { index: cg_prx, body: {"query": {"fuzzy": {"Body": "send_email"}}} }
+  - match: { error.root_cause.0.reason: "/.*fuzzy.on.\\[Body\\].for.\\[send_email\\].is.not.served.*/" }
+  - do:
+      catch: bad_request
+      search: { index: cg_def, body: {"query": {"fuzzy": {"Body": "send_email"}}} }
+  - match: { error.root_cause.0.reason: "/.*fuzzy.on.\\[Body\\].for.\\[send_email\\].is.not.served.*/" }
+---
 "A word holds a character outside ASCII, and a class escape does not, as on stock":
   - do:
       bulk:
@@ -810,6 +874,21 @@ teardown:
   - match: { hits.total.value: 0 }
   - do: { search: { index: cg_def, body: {"query": {"bool": {"must": {"regexp": {"Body": "caf\\s"}}, "filter": {"range": {"n": {"gte": 100}}}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
   - match: { hits.total.value: 0 }
+  - do: { search: { index: cg_luc, body: {"query": {"bool": {"must": {"fuzzy": {"Body": "café"}}, "filter": {"range": {"n": {"gte": 100}}}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "u4" }
+  - match: { hits.hits.1._id: "u5" }
+  - match: { hits.hits.2._id: "u6" }
+  - do: { search: { index: cg_prx, body: {"query": {"bool": {"must": {"fuzzy": {"Body": "café"}}, "filter": {"range": {"n": {"gte": 100}}}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "u4" }
+  - match: { hits.hits.1._id: "u5" }
+  - match: { hits.hits.2._id: "u6" }
+  - do: { search: { index: cg_def, body: {"query": {"bool": {"must": {"fuzzy": {"Body": "café"}}, "filter": {"range": {"n": {"gte": 100}}}}}, "size": 20, "sort": [{"n": "asc"}], "track_total_hits": true, "_source": false} } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "u4" }
+  - match: { hits.hits.1._id: "u5" }
+  - match: { hits.hits.2._id: "u6" }
   - do: { count: { index: cg_luc, body: {"query": {"prefix": {"Body": "ord"}}} } }
   - match: { count: 3 }
   - do: { count: { index: cg_prx, body: {"query": {"prefix": {"Body": "ord"}}} } }
