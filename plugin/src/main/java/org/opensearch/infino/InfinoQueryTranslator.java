@@ -29,6 +29,7 @@ import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.ExistsQueryBuilder;
+import org.opensearch.index.query.FuzzyQueryBuilder;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
@@ -746,6 +747,7 @@ final class InfinoQueryTranslator {
         }
         if (!(qb instanceof MatchQueryBuilder
             || qb instanceof MatchPhraseQueryBuilder
+            || qb instanceof FuzzyQueryBuilder
             || qb instanceof MultiMatchQueryBuilder
             || qb instanceof QueryStringQueryBuilder
             || qb instanceof SimpleQueryStringBuilder)) {
@@ -778,6 +780,7 @@ final class InfinoQueryTranslator {
         if (!(qb instanceof MatchQueryBuilder
             || qb instanceof MatchPhraseQueryBuilder
             || qb instanceof MatchPhrasePrefixQueryBuilder
+            || qb instanceof FuzzyQueryBuilder
             || qb instanceof MultiMatchQueryBuilder
             || qb instanceof QueryStringQueryBuilder
             || qb instanceof SimpleQueryStringBuilder)) {
@@ -1168,7 +1171,6 @@ final class InfinoQueryTranslator {
             && type != MultiMatchQueryBuilder.Type.PHRASE)
             || mm.minimumShouldMatch() != null
             || mm.analyzer() != null
-            || mm.slop() != 0
             || mm.cutoffFrequency() != null) {
             return null;
         }
@@ -1229,7 +1231,7 @@ final class InfinoQueryTranslator {
         if (columns.size() > 1 && ((!summed && tieBreaker != 0f) || (summed && all))) {
             return null;
         }
-        String query = type == MultiMatchQueryBuilder.Type.PHRASE ? phrase(value) : plainTerms(value);
+        String query = type == MultiMatchQueryBuilder.Type.PHRASE ? phrase(value, mm.slop()) : plainTerms(value);
         if (fuzzy != null && fuzzyQuery(String.join(" ", fuzzy))) {
             if (all && fuzzy.size() > 1) {
                 // All of several words, one of them fuzzy: the engine's search refuses it (unsearchable).
@@ -1528,7 +1530,7 @@ final class InfinoQueryTranslator {
      * unless set), a multi_match's (its type's unless set: 0 for
      * best_fields and phrase, 1 for most_fields). Read here: tie_breaker 0
      * or 1, no boost on the query or its fields, and no option that changes
-     * which words it reads (minimum_should_match, an analyzer, slop).
+     * which words it reads (minimum_should_match, an analyzer).
      */
     private ValueRanking valueRanking(QueryBuilder qb) {
         Float tieBreaker = null;
@@ -1545,7 +1547,6 @@ final class InfinoQueryTranslator {
             if ((type == MultiMatchQueryBuilder.Type.BEST_FIELDS || type == MultiMatchQueryBuilder.Type.MOST_FIELDS || type == MultiMatchQueryBuilder.Type.PHRASE)
                 && mm.minimumShouldMatch() == null
                 && mm.analyzer() == null
-                && mm.slop() == 0
                 && mm.cutoffFrequency() == null
                 && mm.boost() == 1f
                 && unboosted(weighted(mm.fields()))) {
@@ -1940,11 +1941,11 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * The text clause {@code qb} is when it is one alone (a match or a
-     * match_phrase on a text field), as it would rank: null for any other clause.
+     * The text clause {@code qb} is when it is one alone (a match, a
+     * match_phrase or a fuzzy query on a text field), as it would rank: null for any other clause.
      */
     private TextClause textOnly(QueryBuilder qb) {
-        if (!(qb instanceof MatchQueryBuilder || qb instanceof MatchPhraseQueryBuilder)) {
+        if (!(qb instanceof MatchQueryBuilder || qb instanceof MatchPhraseQueryBuilder || qb instanceof FuzzyQueryBuilder)) {
             return null;
         }
         InfinoQueryTranslator alone = alone();
@@ -2532,10 +2533,13 @@ final class InfinoQueryTranslator {
             );
             return fuzzy != null ? fuzzy : text(m.fieldName(), value, m.operator(), positive);
         }
+        if (qb instanceof FuzzyQueryBuilder fz) {
+            return fuzzy(fz, positive);
+        }
         if (qb instanceof MatchPhraseQueryBuilder mp) {
             refuseOwnAnalyzer(mp.fieldName(), mp.analyzer());
-            // A quoted query is a phrase to the engine: the terms adjacent, in order.
-            return text(mp.fieldName(), String.valueOf(mp.value()), Operator.AND, positive, true);
+            // A quoted query is a phrase to the engine: the terms adjacent and in order, or within the slop.
+            return text(mp.fieldName(), String.valueOf(mp.value()), Operator.AND, positive, true, mp.slop());
         }
         if (qb instanceof MatchPhrasePrefixQueryBuilder mpp) {
             return phrasePrefix(mpp);
@@ -2579,7 +2583,9 @@ final class InfinoQueryTranslator {
                     "",
                     positive
                 );
-                return fuzzy != null ? fuzzy : textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, true);
+                return fuzzy != null
+                    ? fuzzy
+                    : textOnFields(searched, String.valueOf(mm.value()), mm.operator(), positive, asPhrase, asPhrase ? mm.slop() : 0, true, false);
             } finally {
                 lenient = was;
             }
@@ -3693,16 +3699,17 @@ final class InfinoQueryTranslator {
     // ---- full text ----
 
     private String text(String field, String value, Operator op, boolean positive) {
-        return text(field, value, op, positive, false);
+        return text(field, value, op, positive, false, 0);
     }
 
     /**
      * A match or, with {@code asPhrase}, a match_phrase on one field: on a
      * text column the engine's token query (the phrase quoted, so its terms
-     * match adjacent and in order), on an exact column an equality of the
-     * value as given, which is what a phrase over a keyword means.
+     * match adjacent and in order, or within {@code slop}, {@link #phrase(String, int)}),
+     * on an exact column an equality of the value as given, which is what a
+     * phrase over a keyword means, whatever its slop.
      */
-    private String text(String field, String value, Operator op, boolean positive, boolean asPhrase) {
+    private String text(String field, String value, Operator op, boolean positive, boolean asPhrase, int slop) {
         Column c = column(field);
         if (c == null) {
             return NONE;
@@ -3711,7 +3718,7 @@ final class InfinoQueryTranslator {
             // A match on an exact column is an equality, whatever the column's type.
             return equality(field, value);
         }
-        String query = asPhrase ? phrase(value) : plainTerms(value);
+        String query = asPhrase ? phrase(value, slop) : plainTerms(value);
         return query.isEmpty() ? NONE : textClause(c.name(), query, op == Operator.AND ? "and" : "or", positive);
     }
 
@@ -3846,6 +3853,15 @@ final class InfinoQueryTranslator {
             return null;
         }
         String field = fieldOf(column);
+        if (SLOPPY_PHRASE.matcher(query).find()) {
+            // Stock's gap keeps a sloppy phrase within one value too, and no
+            // pattern over the values says where its words may move to.
+            throw new IllegalArgumentException(
+                "[infino] a phrase with slop on ["
+                    + field
+                    + "] is not served: some documents give the field several values, and the table cannot keep a sloppy phrase's words within one of them"
+            );
+        }
         if (several || !query.trim().equals(phrase(query.trim().substring(1, query.trim().length() - 1)))) {
             throw new IllegalArgumentException(
                 "[infino] a phrase among other clauses on ["
@@ -3861,6 +3877,9 @@ final class InfinoQueryTranslator {
 
     /** A double-quoted run of a query the engine reads, with the text inside it. */
     private static final Pattern QUOTED_RUN = Pattern.compile("\"([^\"]*)\"");
+
+    /** A phrase's slop of 1 or more in a query the engine reads ({@link #phrase(String, int)}): its closing quote, the mark and the number. */
+    private static final Pattern SLOPPY_PHRASE = Pattern.compile("\"~0*[1-9]");
 
     /**
      * A pattern that finds {@code words} as adjacent tokens of one value: the
@@ -4255,6 +4274,23 @@ final class InfinoQueryTranslator {
      * built itself (a query string's clauses with their sigils), sent as it is.
      */
     private String textOnFields(List<String> fields, String value, Operator op, boolean positive, boolean asPhrase, boolean exactToo, boolean composed) {
+        return textOnFields(fields, value, op, positive, asPhrase, 0, exactToo, composed);
+    }
+
+    /**
+     * As {@link #textOnFields(List, String, Operator, boolean, boolean, boolean, boolean)},
+     * a phrase ({@code asPhrase}) matching within {@code slop} ({@link #phrase(String, int)}).
+     */
+    private String textOnFields(
+        List<String> fields,
+        String value,
+        Operator op,
+        boolean positive,
+        boolean asPhrase,
+        int slop,
+        boolean exactToo,
+        boolean composed
+    ) {
         onFields = null;
         List<String> indexed = new ArrayList<>();
         List<String> exact = new ArrayList<>();
@@ -4296,7 +4332,7 @@ final class InfinoQueryTranslator {
             return NONE;
         }
         String mode = op == Operator.AND ? "and" : "or";
-        String query = composed ? value : asPhrase ? phrase(value) : plainTerms(value);
+        String query = composed ? value : asPhrase ? phrase(value, slop) : plainTerms(value);
         if (query.isEmpty()) {
             // No term to match on a text column: only an exact column's equality can.
             indexed.clear();
@@ -4322,6 +4358,19 @@ final class InfinoQueryTranslator {
     /** The query that matches {@code value} as a phrase: the engine reads a quoted run as adjacent terms in order. */
     static String phrase(String value) {
         return "\"" + value.replace("\"", " ") + "\"";
+    }
+
+    /**
+     * The query that matches {@code value} as a phrase within {@code slop}:
+     * the quoted run followed by {@link #FUZZY_MARK} and the slop
+     * ({@code "failed order"~2}), which the engine reads as Lucene's sloppy
+     * phrase. The slop is how far the words may move from where the phrase
+     * puts them, summed, so a match may have words between them or, at a
+     * slop of 2 or more, in another order; it is scored by its sloppy
+     * frequency, as stock scores it. Slop 0 is the plain phrase.
+     */
+    static String phrase(String value, int slop) {
+        return slop > 0 ? phrase(value) + FUZZY_MARK + slop : phrase(value);
     }
 
     /** The analyzer whose words a phrase prefix reads its query in: the one a text column's index is built with. */
@@ -7192,9 +7241,10 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether engine text query {@code query} holds a fuzzy term: a
-     * {@link #FUZZY_MARK} outside double quotes. Such a query is read through
-     * the token index ({@link #plainQuery}), whose search expands each fuzzy
-     * term over the whole table.
+     * {@link #FUZZY_MARK} outside double quotes, other than one right after
+     * a closing quote, which is a phrase's slop ({@link #phrase(String, int)}).
+     * Such a query is read through the token index ({@link #plainQuery}),
+     * whose search expands each fuzzy term over the whole table.
      */
     static boolean fuzzyQuery(String query) {
         boolean quoted = false;
@@ -7202,7 +7252,7 @@ final class InfinoQueryTranslator {
             char ch = query.charAt(i);
             if (ch == '"') {
                 quoted = !quoted;
-            } else if (ch == FUZZY_MARK && !quoted) {
+            } else if (ch == FUZZY_MARK && !quoted && (i == 0 || query.charAt(i - 1) != '"')) {
                 return true;
             }
         }
@@ -7321,6 +7371,56 @@ final class InfinoQueryTranslator {
             runs.add(edits > 0 ? fuzzyTerm(word, edits, what) : word);
         }
         return runs;
+    }
+
+    /**
+     * A fuzzy query: the terms of {@code fz}'s field within the edits its
+     * fuzziness gives its value ({@link #fuzzyOnFields}, as a match with that
+     * fuzziness reads one word), scored as stock scores them. Stock reads the
+     * value as written, not through the field's analyzer, while the engine's
+     * fuzzy term reads it as the analyzer does: on a text field the value is
+     * served where the analyzer reads it as that one token unchanged (one
+     * lowercase word), and refused otherwise. So is a boost where the query
+     * scores: the table's BM25 does not weigh it. Null on a field that is no
+     * text field, whose near terms the table does not find and which stock
+     * scores even for the value itself by BM25, not by a constant.
+     */
+    private String fuzzy(FuzzyQueryBuilder fz, boolean positive) {
+        String field = fz.fieldName();
+        String value = String.valueOf(fz.value());
+        String what = "fuzzy on [" + field + "]";
+        Column c = InfinoIndexField.NAME.equals(field) ? null : column(field);
+        if (c == null) {
+            return InfinoIndexField.NAME.equals(field) ? null : NONE;
+        }
+        if (!c.fts()) {
+            return null;
+        }
+        boolean oneTerm = pattern(c) ? InfinoPatternAnalyzer.tokens(value).equals(List.of(value)) : standardTerm(value, false);
+        if (!oneTerm) {
+            throw new IllegalArgumentException(
+                "[infino] "
+                    + what
+                    + " for ["
+                    + value
+                    + "] is not served: stock reads the value as written, and the table reads it as the field's analyzer does; a value that is one lowercase word is served"
+            );
+        }
+        if (filtering == 0 && fz.boost() != 1f && fz.boost() != 0f) {
+            throw new IllegalArgumentException("[infino] " + what + " sets boost [" + fz.boost() + "], which is not served: the table's score does not weigh it");
+        }
+        String p = fuzzyOnFields(
+            List.of(field),
+            value,
+            fz.fuzziness(),
+            Operator.OR,
+            false,
+            new FuzzyOptions(fz.prefixLength(), fz.maxExpansions(), fz.transpositions(), fz.rewrite()),
+            what,
+            "",
+            positive
+        );
+        return p != null ? p : text(field, value, Operator.OR, positive);
     }
 
     /** The text column named {@code name} ({@link Column#name}), or null when the table has none. */

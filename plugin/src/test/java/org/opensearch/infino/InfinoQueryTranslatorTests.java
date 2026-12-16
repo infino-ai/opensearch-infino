@@ -1399,7 +1399,6 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         for (MultiMatchQueryBuilder unranked : List.of(
             QueryBuilders.multiMatchQuery("disk error", "title", "message", "level"),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").minimumShouldMatch("2"),
-            QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.PHRASE).slop(1),
             QueryBuilders.multiMatchQuery("disk error", "title", "message").type(MultiMatchQueryBuilder.Type.MOST_FIELDS).operator(Operator.AND)
         )) {
             assertNull(unranked.toString(), InfinoQueryTranslator.translate(unranked, cols, TABLE, NOW).scoring().across());
@@ -3546,7 +3545,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     public void testUnknownFieldMatchesNothingAndUnknownShapeIsNull() {
         assertEquals("1=0", translate(QueryBuilders.termQuery("nope", 1)).where());
-        assertNull(translate(QueryBuilders.fuzzyQuery("message", "dsk")));
+        assertNull(translate(QueryBuilders.spanTermQuery("message", "dsk")));
     }
 
     // ---- scoring ----
@@ -5379,6 +5378,74 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             () -> translate(QueryBuilders.multiMatchQuery("dsk", "message").type(MultiMatchQueryBuilder.Type.PHRASE).fuzziness(Fuzziness.ONE))
         );
         assertEquals("Fuzziness not allowed for type [phrase]", e.getMessage());
+    }
+
+    /**
+     * A fuzzy query is the engine's fuzzy term on a text field, within the
+     * edits its fuzziness gives the value, as a match with that fuzziness
+     * reads one word. Stock reads the value as written, so a value the
+     * field's analyzer would change (capitals, several words) is refused;
+     * options the engine's fuzzy terms do not read are refused, naming them.
+     */
+    public void testFuzzyQuery() {
+        Translation t = translate(QueryBuilders.fuzzyQuery("message", "dsk"));
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("dsk~1", "or"), t.from());
+        assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.fuzzyQuery("message", "disks").fuzziness(Fuzziness.TWO)).from());
+        // Within no edits it is the word itself.
+        assertEquals(translate(QueryBuilders.matchQuery("message", "ab")).from(), translate(QueryBuilders.fuzzyQuery("message", "ab")).from());
+        // On a keyword field it has no counterpart, not even within no edits; a field no document has matches nothing.
+        assertNull(translate(QueryBuilders.fuzzyQuery("level", "er")));
+        assertNull(translate(QueryBuilders.fuzzyQuery("level", "errr")));
+        assertEquals("1=0", translate(QueryBuilders.fuzzyQuery("nope", "dsk")).where());
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "Dsk")));
+        assertEquals(
+            "[infino] fuzzy on [message] for [Dsk] is not served: stock reads the value as written, and the table reads it as the field's analyzer does; a value that is one lowercase word is served",
+            e.getMessage()
+        );
+        expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "disk full")));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f)));
+        assertEquals("[infino] fuzzy on [message] sets boost [2.0], which is not served: the table's score does not weigh it", e.getMessage());
+        assertNotNull(translate(QueryBuilders.boolQuery().filter(QueryBuilders.fuzzyQuery("message", "dsk").boost(2f))));
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").prefixLength(1)));
+        assertEquals("[infino] fuzzy on [message] sets prefix_length [1], which is not served: the table's fuzzy terms require no common prefix", e.getMessage());
+        e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.fuzzyQuery("message", "dsk").maxExpansions(10)));
+        assertTrue(e.getMessage(), e.getMessage().contains("sets max_expansions [10], which is not served"));
+    }
+
+    /**
+     * match_phrase with a slop is the engine's sloppy phrase: the quoted
+     * words, {@code ~} and the slop, which the engine matches and scores as
+     * stock's sloppy phrase. The mark after a closing quote is no fuzzy term.
+     * On a keyword field a phrase is the value whatever its slop; on a text
+     * field some documents give several values, a sloppy phrase is refused,
+     * as the table cannot keep its words within one value.
+     */
+    public void testMatchPhraseSlop() {
+        Translation t = translate(QueryBuilders.matchPhraseQuery("message", "failed order").slop(2));
+        assertEquals("1=1", t.where());
+        assertEquals(messageSearch("\"failed order\"~2", "and"), t.from());
+        assertEquals(messageSearch("\"failed order\"", "and"), translate(QueryBuilders.matchPhraseQuery("message", "failed order")).from());
+        assertEquals(messageSearch("\"failed order\"~10", "and"), translate(QueryBuilders.matchPhraseQuery("message", "failed order").slop(10)).from());
+        assertFalse(InfinoQueryTranslator.fuzzyQuery("\"failed order\"~2"));
+        assertTrue(InfinoQueryTranslator.fuzzyQuery("\"failed order\"~2 dsk~1"));
+        assertEquals(
+            messageSearch("\"failed order\"~3", "or"),
+            translate(QueryBuilders.multiMatchQuery("failed order", "message").type(MultiMatchQueryBuilder.Type.PHRASE).slop(3)).from()
+        );
+        assertEquals("\"level\" = 'error'", translate(QueryBuilders.matchPhraseQuery("level", "error").slop(3)).where());
+        Map<String, Column> cols = columns();
+        cols.put("message[]", Column.list("message[]", "str"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "failed order").slop(2), cols, TABLE, NOW)
+        );
+        assertEquals(
+            "[infino] a phrase with slop on [message] is not served: some documents give the field several values, and the table cannot keep a sloppy phrase's words within one of them",
+            e.getMessage()
+        );
+        // One word is no phrase across values, slop or not.
+        assertNotNull(InfinoQueryTranslator.translate(QueryBuilders.matchPhraseQuery("message", "failed").slop(2), cols, TABLE, NOW));
     }
 
     /**
