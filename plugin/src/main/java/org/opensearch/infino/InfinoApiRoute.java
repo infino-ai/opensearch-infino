@@ -8,6 +8,7 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.rest.BytesRestResponse;
 import org.opensearch.rest.RestChannel;
 import org.opensearch.rest.RestRequest;
@@ -41,6 +42,17 @@ final class InfinoApiRoute {
 
     private InfinoApiRoute() {}
 
+    /**
+     * Read the request's parameters before the handler checks for unconsumed
+     * ones: a parameter counts as recognised only when it is read before the
+     * consumer runs.
+     */
+    static void consumeParameters(RestRequest request) {
+        for (String name : List.copyOf(request.params().keySet())) {
+            request.param(name);
+        }
+    }
+
     /** Answer {@code request} on {@code channel}, sending the call through {@code execute} (the node client's). */
     static void handle(RestRequest request, RestChannel channel, BiConsumer<InfinoApiRequest, ActionListener<InfinoApiResponse>> execute) {
         InfinoApiRequest call;
@@ -68,7 +80,14 @@ final class InfinoApiRoute {
                 query.put(name, request.param(name));
             }
         }
-        String body = request.hasContent() ? request.content().utf8ToString() : null;
+        String body = null;
+        if (request.hasContent()) {
+            try {
+                body = XContentHelper.convertToJson(request.content(), false);
+            } catch (IOException e) {
+                throw new IllegalArgumentException("[infino] the body is not JSON: " + e.getMessage(), e);
+            }
+        }
         List<String> indices = InfinoApi.indices(op, query, InfinoApi.object(body));
         return new InfinoApiRequest(op, method, query, body, indices.toArray(new String[0]));
     }

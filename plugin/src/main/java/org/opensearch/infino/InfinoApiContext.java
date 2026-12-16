@@ -627,9 +627,9 @@ final class InfinoApiContext {
         return rows.isEmpty() || !(rows.get(0).get(ROWS) instanceof Number n) ? 0 : n.longValue();
     }
 
-    /** Text as a full-text query reads it as words: its grammar characters as spaces. */
+    /** Text as a full-text query reads it as words: its grammar characters as spaces, quotes dropped. */
     static String searchable(String text) {
-        return text.replaceAll("[\"+\\-()~*:\\\\]", " ").trim();
+        return text.replace("\"", "").replaceAll("[+\\-()~*:\\\\]", " ").trim();
     }
 
     // --- validate ------------------------------------------------------------------------------

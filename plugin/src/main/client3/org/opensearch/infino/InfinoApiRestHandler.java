@@ -29,6 +29,7 @@ public final class InfinoApiRestHandler extends BaseRestHandler {
 
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+        InfinoApiRoute.consumeParameters(request);
         return channel -> InfinoApiRoute.handle(request, channel, (call, listener) -> client.execute(InfinoApiAction.INSTANCE, call, listener));
     }
 }
