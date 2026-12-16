@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.apache.lucene.search.join.ScoreMode;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.Fuzziness;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
@@ -3306,6 +3307,28 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         }
         // The standard field reads words: web-03 is two of them.
         assertEquals("1=0", translate(QueryBuilders.termQuery("message", "web-03")).where());
+    }
+
+    /**
+     * A text field the kept mapping does not declare names no analyzer of
+     * its own, so it reads the index's default and default_search analyzers,
+     * as stock resolves them; before, it read none, and minimum_should_match
+     * counted it with the standard analyzer whatever the index's default.
+     */
+    public void testAnUndeclaredTextFieldReadsTheIndexDefaultAnalyzers() {
+        Settings stop = Settings.builder().put("index.analysis.analyzer.default.type", "stop").build();
+        Settings stopSearch = Settings.builder().put("index.analysis.analyzer.default_search.type", "stop").build();
+        String table = "os_undeclared_text_0";
+        InfinoNative.keepMapping(table, "{\"properties\":{\"title\":{\"type\":\"text\"}}}", true);
+        try {
+            assertArrayEquals(new String[] { "default", "default", "default" }, InfinoNative.analyzers(table, "body", stop));
+            assertArrayEquals(new String[] { "standard", "default_search", "default_search" }, InfinoNative.analyzers(table, "body", stopSearch));
+            assertArrayEquals(new String[] { "standard", "standard", "standard" }, InfinoNative.analyzers(table, "body", Settings.EMPTY));
+        } finally {
+            InfinoNative.forgetMapping(table);
+        }
+        // A table with no kept mapping reads them too.
+        assertArrayEquals(new String[] { "default", "default", "default" }, InfinoNative.analyzers("os_unmapped_text_0", "body", stop));
     }
 
     /**
