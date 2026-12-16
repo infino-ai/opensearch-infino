@@ -2,7 +2,7 @@
 # The plugin's full check (precommit, unit tests, the REST suites on a test
 # cluster) on every OpenSearch release it supports.
 #
-# `gradle check` alone builds against one release, 3.9.0 by default. The
+# `gradle check` alone builds against one release, 3.10.1 by default. The
 # security integration takes a different path on 2.x, on 3.0 through 3.5
 # and from 3.6 on, and a path is exercised only by a check built against a
 # release that takes it. Run this before relying on any release other than
@@ -15,13 +15,13 @@
 #   JAVA_HOME    a JDK 21
 #   INFINO_LIB   the native bridge to test with (default: the one
 #                scripts/build.sh builds)
-#   RELEASES     the releases to check, space-separated (default: all seven)
+#   RELEASES     the releases to check, space-separated (default: both supported)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GRADLE="${GRADLE:-gradle}"
 GRADLE_8_12="${GRADLE_8_12:-gradle}"
 GRADLE_8_14="${GRADLE_8_14:-gradle}"
-RELEASES="${RELEASES:-3.10.1 3.9.0 3.6.0 3.3.2 3.0.0 2.19.9 2.19.6}"
+RELEASES="${RELEASES:-3.10.1 3.9.0}"
 LIB_ARG=()
 if [ -n "${INFINO_LIB:-}" ]; then
   LIB_ARG=("-Dinfino.lib=$INFINO_LIB")

@@ -3,7 +3,7 @@
 # OpenSearch with the Infino engine plugin, built from this checkout.
 #
 #   docker compose build                                   # see docker-compose.yml
-#   docker build -f docker/Dockerfile --build-arg OPENSEARCH_VERSION=3.6.0 .   # any supported release
+#   docker build -f docker/Dockerfile --build-arg OPENSEARCH_VERSION=3.9.0 .   # any supported release
 #
 # The published images (ghcr.io/infino-ai/opensearch-infino) come from this file
 # too: the release workflow builds the zip once, with both arches' bridges, and
@@ -11,12 +11,12 @@
 #
 # The plugin zip installs only into the release it was built for, so one
 # OPENSEARCH_VERSION drives the base image, the Gradle build and the install.
-# The plugin supports 2.19.6, 2.19.9, 3.0.0, 3.3.2, 3.6.0, 3.9.0 and 3.10.1; env.example says
+# The plugin supports 3.9.0 and 3.10.1; env.example says
 # which of them this image has been tested on. Each wants its own Gradle
 # (README "Build and test"): set GRADLE_IMAGE to match.
 #   2.19.x -> gradle:8.12.1-jdk21    3.0.x -> gradle:8.14-jdk21    3.3+ -> gradle:9-jdk21
 
-ARG OPENSEARCH_VERSION=3.9.0
+ARG OPENSEARCH_VERSION=3.10.1
 ARG GRADLE_IMAGE=gradle:9-jdk21
 # The engine's toolchain (the infino crate's rust-version), pinned so the
 # native build is reproducible.

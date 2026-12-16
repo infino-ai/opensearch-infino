@@ -22,7 +22,7 @@ named by `OPENSEARCH_VERSION`, pulled from Maven.
 ```bash
 git clone git@github.com:infino-ai/opensearch-infino.git
 cd opensearch-infino
-./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.9.0)
+./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.10.1)
 cd plugin && gradle check   # precommit, unit tests, and the REST suites on a test cluster with the bridge
 ```
 

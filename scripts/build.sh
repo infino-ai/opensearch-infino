@@ -6,12 +6,12 @@
 # into that exact version.
 #
 # Env you may override:
-#   OPENSEARCH_VERSION  release to build against (default 3.9.0)
+#   OPENSEARCH_VERSION  release to build against (default 3.10.1)
 #   JAVA_HOME           a JDK 21
 #   GRADLE              gradle launcher (default: gradle on PATH)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-OPENSEARCH_VERSION="${OPENSEARCH_VERSION:-3.9.0}"
+OPENSEARCH_VERSION="${OPENSEARCH_VERSION:-3.10.1}"
 GRADLE="${GRADLE:-gradle}"
 
 echo "==> building the native bridge (infino-capi)"

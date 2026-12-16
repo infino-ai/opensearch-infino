@@ -35,7 +35,7 @@ APP_BUILD_CMD=${APP_BUILD_CMD:?set APP_BUILD_CMD to the application build and in
 APP_TEST_CMD=${APP_TEST_CMD:?set APP_TEST_CMD to the application test command}
 INFINO_URI_BASE=${INFINO_URI_BASE:?set INFINO_URI_BASE, e.g. az://container/prefix}
 INFINO_AZURE_ACCOUNT=${INFINO_AZURE_ACCOUNT:-}
-OPENSEARCH_VERSION=${OPENSEARCH_VERSION:-3.9.0}
+OPENSEARCH_VERSION=${OPENSEARCH_VERSION:-3.10.1}
 HEAP=${HEAP:-4g}
 APP_TEST_TIMEOUT=${APP_TEST_TIMEOUT:-3h}
 # Compose reads OPENSEARCH_PORT from the environment for the published port.
