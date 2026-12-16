@@ -3302,7 +3302,7 @@ public class InfinoAggregationProcessor {
             if (order == null) {
                 throw new Unsupported("aggregation [" + t.getName() + "] has an order the table cannot sort by: " + t.order());
             }
-            long minDocCount = shardOfMany ? Math.min(t.shardMinDocCount(), t.minDocCount()) : t.minDocCount();
+            long minDocCount = shardOfMany ? shardMinDocCount(t) : t.minDocCount();
             return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, null, null, filtering, null);
         }
 
@@ -6388,7 +6388,12 @@ public class InfinoAggregationProcessor {
      * {@code level}; the request's own minimum applies to the groups' sums.
      */
     private static long shardMinDocCount(Grouped level) {
-        return level.builder instanceof TermsAggregationBuilder t ? t.shardMinDocCount() : 0;
+        return level.builder instanceof TermsAggregationBuilder t ? shardMinDocCount(t) : 0;
+    }
+
+    /** The minimum count at which a shard keeps a term of {@code t}: stock lowers one above the request's own minimum to it. */
+    private static long shardMinDocCount(TermsAggregationBuilder t) {
+        return Math.min(t.shardMinDocCount(), t.minDocCount());
     }
 
     /**

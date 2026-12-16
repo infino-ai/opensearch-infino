@@ -28,6 +28,10 @@
 # its shard size too: of p's children each index holds `0` once, so it is in no
 # bucket, though all three indices' rows hold it three times.
 #
+# Stock lowers a shard minimum count above min_doc_count to it. m holds x once
+# on tso_*_0, and x once and y five times on tso_*_1: at a shard minimum count
+# of 2 and the default min_doc_count of 1, both indices still return x.
+#
 # g holds r and s in one document and r and s in one more each on tso_*_0,
 # s twice and r once on tso_*_1. With size 1 and shard_size 1, tso_*_0 keeps
 # r and tso_*_1 s: the reduce keeps r 2, and what is under it reads only the
@@ -42,55 +46,55 @@ setup:
           # shard_min_doc_count is applied per shard below, so keep the stock
           # Lucene twin off concurrent segment search, which would ignore it.
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_1
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_2
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_px_2
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       indices.create:
         index: tso_def_2
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword } } }
+          mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword }, g: { type: keyword }, m: { type: keyword } } }
   - do:
       bulk:
         refresh: true
@@ -175,6 +179,20 @@ setup:
           - { g: s, u: g4 }
           - index: { _index: tso_luc_1, _id: "32" }
           - { g: [s, r], u: g5 }
+          - index: { _index: tso_luc_0, _id: "41" }
+          - { m: x, u: m1 }
+          - index: { _index: tso_luc_1, _id: "41" }
+          - { m: x, u: m2 }
+          - index: { _index: tso_luc_1, _id: "42" }
+          - { m: y, u: m3 }
+          - index: { _index: tso_luc_1, _id: "43" }
+          - { m: y, u: m3 }
+          - index: { _index: tso_luc_1, _id: "44" }
+          - { m: y, u: m3 }
+          - index: { _index: tso_luc_1, _id: "45" }
+          - { m: y, u: m3 }
+          - index: { _index: tso_luc_1, _id: "46" }
+          - { m: y, u: m3 }
   - do:
       reindex:
         refresh: true
@@ -566,3 +584,48 @@ teardown:
   - match: { aggregations.g.buckets.0.doc_count: 2 }
   - match: { aggregations.g.buckets.0.users.value: 2 }
   - match: { aggregations.g.buckets.0.held.doc_count: 2 }
+
+---
+"A shard minimum count above min_doc_count is lowered to it, on a Lucene twin":
+  - do:
+      search:
+        index: tso_luc_*
+        body: { size: 0, aggs: { m: { terms: { field: m, size: 10, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } } }
+  - length: { aggregations.m.buckets: 2 }
+  - match: { aggregations.m.buckets.0.key: y }
+  - match: { aggregations.m.buckets.0.doc_count: 5 }
+  - match: { aggregations.m.buckets.0.users.value: 1 }
+  - match: { aggregations.m.buckets.1.key: x }
+  - match: { aggregations.m.buckets.1.doc_count: 2 }
+  - match: { aggregations.m.buckets.1.users.value: 2 }
+  - match: { aggregations.m.sum_other_doc_count: 0 }
+
+---
+"A shard minimum count above min_doc_count is lowered to it, proxy mode":
+  - do:
+      search:
+        index: tso_px_*
+        body: { size: 0, aggs: { m: { terms: { field: m, size: 10, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } } }
+  - length: { aggregations.m.buckets: 2 }
+  - match: { aggregations.m.buckets.0.key: y }
+  - match: { aggregations.m.buckets.0.doc_count: 5 }
+  - match: { aggregations.m.buckets.0.users.value: 1 }
+  - match: { aggregations.m.buckets.1.key: x }
+  - match: { aggregations.m.buckets.1.doc_count: 2 }
+  - match: { aggregations.m.buckets.1.users.value: 2 }
+  - match: { aggregations.m.sum_other_doc_count: 0 }
+
+---
+"A shard minimum count above min_doc_count is lowered to it, shard mode":
+  - do:
+      search:
+        index: tso_def_*
+        body: { size: 0, aggs: { m: { terms: { field: m, size: 10, shard_min_doc_count: 2 }, aggs: { users: { cardinality: { field: u } } } } } }
+  - length: { aggregations.m.buckets: 2 }
+  - match: { aggregations.m.buckets.0.key: y }
+  - match: { aggregations.m.buckets.0.doc_count: 5 }
+  - match: { aggregations.m.buckets.0.users.value: 1 }
+  - match: { aggregations.m.buckets.1.key: x }
+  - match: { aggregations.m.buckets.1.doc_count: 2 }
+  - match: { aggregations.m.buckets.1.users.value: 2 }
+  - match: { aggregations.m.sum_other_doc_count: 0 }
