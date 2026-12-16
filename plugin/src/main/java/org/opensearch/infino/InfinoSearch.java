@@ -1264,13 +1264,17 @@ public final class InfinoSearch {
      * the rows are the ones stock returns.
      */
     private static List<Map<String, Object>> windowedRows(Plan plan, int fetch, boolean withSeq, boolean withSource) {
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, RANK_WINDOW, withSource));
-        if (windowCutsPage(plan, rows, fetch)) {
+        // A band no row falls in (a keyword value no row holds, beside the
+        // text) is neither read nor waited for: its window cuts nothing off.
+        Set<Integer> held = heldBands(plan);
+        int bands = held == null ? rankedBands(plan.query()) : held.size();
+        List<Map<String, Object>> rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, RANK_WINDOW, withSource, held));
+        if (windowCutsPage(plan, rows, fetch, bands)) {
             TextClause text = rankedText(plan);
             long candidates = InfinoNative.count(plan.table(), text.column(), text.query(), text.mode());
             if (candidates > RANK_WINDOW) {
                 int window = (int) Math.min(Integer.MAX_VALUE, candidates);
-                rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, window, withSource));
+                rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, window, withSource, held));
             }
         }
         return rows;
@@ -1766,6 +1770,75 @@ public final class InfinoSearch {
     }
 
     /**
+     * The ranked bands of {@code plan}'s scored statement ({@link #rankedBands})
+     * that some row of the table falls in, whether or not the query keeps
+     * it: a band no row falls in returns no hit, so the statement need not
+     * read it. One read, at most one row per band. Null, for every band,
+     * when the page is not read by {@link #scoredStatement} in more than
+     * one band, or no band holds a row.
+     */
+    static Set<Integer> heldBands(Plan plan) {
+        Translation q = plan.query();
+        if (!(scoredPage(plan) || plan.ranksByScore()) || ranksAcross(plan) || rankedText(q) == null) {
+            return null;
+        }
+        List<Double> sums = bonusSums(q.scoring().bonuses());
+        if (sums == null || sums.size() == 1) {
+            return null;
+        }
+        String bonus = bonusOf(q.scoring());
+        String joins = bonusJoins(q.scoring());
+        List<String> probes = new ArrayList<>();
+        for (int i = 0; i < sums.size(); i++) {
+            probes.add(
+                "SELECT " + i + " AS infino_band FROM (SELECT 1 AS one FROM " + q.from() + joins + " WHERE " + String.join(" AND ", bandBounds(bonus, sums, i))
+                    + " LIMIT 1) AS infino_probe" + i
+            );
+        }
+        Set<Integer> held = new HashSet<>();
+        for (Map<String, Object> row : InfinoNative.sqlRows(String.join(" UNION ALL ", probes))) {
+            held.add(((Number) row.get("infino_band")).intValue());
+        }
+        return held.isEmpty() ? null : held;
+    }
+
+    /** What {@code scoring}'s bonuses add to a row, a SQL number ({@code infino_bonus}). */
+    private static String bonusOf(Scoring scoring) {
+        List<String> parts = new ArrayList<>();
+        for (Bonus b : scoring.bonuses()) {
+            parts.add("(" + b.expr() + ")");
+        }
+        return parts.isEmpty() ? "0.0" : String.join(" + ", parts);
+    }
+
+    /** The relations {@code scoring}'s bonuses read, joined to a row by id. */
+    private static String bonusJoins(Scoring scoring) {
+        StringBuilder joins = new StringBuilder();
+        for (Bonus b : scoring.bonuses()) {
+            if (b.join() != null) {
+                joins.append(b.join());
+            }
+        }
+        return joins.toString();
+    }
+
+    /**
+     * The bounds of band {@code i} of the ascending {@code sums} on
+     * {@code bonus}: from halfway to the sum below, to halfway to the one
+     * above. Empty for the only band.
+     */
+    private static List<String> bandBounds(String bonus, List<Double> sums, int i) {
+        List<String> bounds = new ArrayList<>();
+        if (i > 0) {
+            bounds.add("(" + bonus + ") >= " + InfinoQueryTranslator.scoreLiteral((sums.get(i - 1) + sums.get(i)) / 2));
+        }
+        if (i < sums.size() - 1) {
+            bounds.add("(" + bonus + ") < " + InfinoQueryTranslator.scoreLiteral((sums.get(i) + sums.get(i + 1)) / 2));
+        }
+        return bounds;
+    }
+
+    /**
      * Whether the page's ranked reads may have cut off a hit that belongs on
      * it. A page ranked in the window before a step removes rows
      * ({@link #rankedInWindow}) may when that step leaves it short. A page
@@ -1779,6 +1852,14 @@ public final class InfinoSearch {
      * those its window cut off are bounded by nothing it kept.
      */
     static boolean windowCutsPage(Plan plan, List<Map<String, Object>> rows, int fetch) {
+        return windowCutsPage(plan, rows, fetch, rankedBands(plan.query()));
+    }
+
+    /**
+     * As {@link #windowCutsPage(Plan, List, int)}, for a statement that read
+     * {@code bands} of its ranked bands ({@link #heldBands}).
+     */
+    static boolean windowCutsPage(Plan plan, List<Map<String, Object>> rows, int fetch, int bands) {
         if (rankedInWindow(plan)) {
             return rows.size() < fetch;
         }
@@ -1787,7 +1868,7 @@ public final class InfinoSearch {
         }
         Translation q = plan.query();
         if (narrowsAfterRanking(q, plan.hitWhere())) {
-            if (rows.size() < fetch || !rows.isEmpty() && (!(rows.get(0).get(SCORE_BANDS) instanceof Number bands) || bands.intValue() < rankedBands(q))) {
+            if (rows.size() < fetch || !rows.isEmpty() && (!(rows.get(0).get(SCORE_BANDS) instanceof Number kept) || kept.intValue() < bands)) {
                 return true;
             }
         }
@@ -2249,6 +2330,15 @@ public final class InfinoSearch {
      * with its source when {@code withSource}.
      */
     static String hitStatement(Plan plan, int fetch, boolean withSeq, Keyset part, int window, boolean withSource) {
+        return hitStatement(plan, fetch, withSeq, part, window, withSource, null);
+    }
+
+    /**
+     * As {@link #hitStatement(Plan, int, boolean, Keyset, int, boolean)},
+     * a scored statement reading only the ranked bands {@code held}
+     * ({@link #heldBands}; null for every band).
+     */
+    static String hitStatement(Plan plan, int fetch, boolean withSeq, Keyset part, int window, boolean withSource, Set<Integer> held) {
         Translation q = plan.query();
         StringBuilder hit = new StringBuilder(InfinoQueryTranslator.OSID);
         if (withSource) {
@@ -2282,7 +2372,7 @@ public final class InfinoSearch {
             return acrossStatement(plan, fetch, withSeq);
         }
         if (scoredPage(plan) || plan.ranksByScore()) {
-            return scoredStatement(plan, hit.toString(), where, fetch, withSeq, window, withSource);
+            return scoredStatement(plan, hit.toString(), where, fetch, withSeq, window, withSource, held);
         }
         boolean ranked = !sorted && q.ranked() != null;
         String from;
@@ -2460,6 +2550,15 @@ public final class InfinoSearch {
 
     /** As {@link #scoredStatement(Plan, String, String, int, boolean, int)}, {@code hit} selecting each hit's source when {@code withSource}. */
     static String scoredStatement(Plan plan, String hit, String where, int fetch, boolean withSeq, int window, boolean withSource) {
+        return scoredStatement(plan, hit, where, fetch, withSeq, window, withSource, null);
+    }
+
+    /**
+     * As {@link #scoredStatement(Plan, String, String, int, boolean, int, boolean)},
+     * reading only the ranked bands {@code held} ({@link #heldBands}; null
+     * for every band): a band no row falls in adds no hit.
+     */
+    static String scoredStatement(Plan plan, String hit, String where, int fetch, boolean withSeq, int window, boolean withSource, Set<Integer> held) {
         Translation q = plan.query();
         Scoring scoring = q.scoring();
         boolean sorted = !plan.sorts().isEmpty();
@@ -2491,16 +2590,9 @@ public final class InfinoSearch {
             names.add(sf.alias());
         }
         String tieOrder = sorted ? String.join(", ", fieldOrder) : "infino_row ASC";
-        List<String> parts = new ArrayList<>();
         // The relations the bonuses read, joined to each branch's rows by id.
-        StringBuilder joins = new StringBuilder();
-        for (Bonus b : scoring.bonuses()) {
-            parts.add("(" + b.expr() + ")");
-            if (b.join() != null) {
-                joins.append(b.join());
-            }
-        }
-        String bonus = parts.isEmpty() ? "0.0" : String.join(" + ", parts);
+        String joins = bonusJoins(scoring);
+        String bonus = bonusOf(scoring);
         TextClause text = rankedText(q);
         // A band whose rows a step removes after its ranked read may have
         // used up its window while candidates remain past it.
@@ -2547,17 +2639,15 @@ public final class InfinoSearch {
             } else {
                 k = banded ? window : fetch;
                 for (int i = 0; i < sums.size(); i++) {
+                    if (held != null && !held.contains(i)) {
+                        continue;
+                    }
                     // The band around this sum: from halfway to the one below, to halfway to the one above.
                     List<String> band = new ArrayList<>();
                     if (!InfinoQueryTranslator.ALL.equals(ranked)) {
                         band.add("(" + ranked + ")");
                     }
-                    if (i > 0) {
-                        band.add("(" + bonus + ") >= " + InfinoQueryTranslator.scoreLiteral((sums.get(i - 1) + sums.get(i)) / 2));
-                    }
-                    if (i < sums.size() - 1) {
-                        band.add("(" + bonus + ") < " + InfinoQueryTranslator.scoreLiteral((sums.get(i) + sums.get(i + 1)) / 2));
-                    }
+                    band.addAll(bandBounds(bonus, sums, i));
                     branches.add(
                         "SELECT " + hit + ", score AS infino_bm25, " + bonus + " AS infino_bonus, " + rowId + " AS infino_row" + (banded ? ", " + i + " AS infino_band" : "")
                             + " FROM " + q.rankedFrom(text, k) + joins + (band.isEmpty() ? "" : " WHERE " + String.join(" AND ", band))
