@@ -72,9 +72,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# The binding at 0.1.49 bundles mimalloc 3.3.2, which aborts the process once
-# the heap passes 120 GiB. This is the same crate with mimalloc's own fix, the
-# one the engine builds with; drop it once a release bundles mimalloc 3.4.0 or
-# later.
+# The binding at 0.1.49 bundles mimalloc 3.3.2, which can crash on the first
+# allocation of a thread it did not see start, as every JVM thread calling into
+# this library is, and aborts once the heap passes 120 GiB. This is the same
+# crate bundling mimalloc 3.7.2, which fixes both; drop it once a release
+# bundles mimalloc 3.5.3 or later.
 [patch.crates-io]
-libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "25a9fc5de321105cd48501374bfc6021a4ddc100" }
+libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "1b59194d49e8e5e1b76ed30e8f3422055f07e853" }
