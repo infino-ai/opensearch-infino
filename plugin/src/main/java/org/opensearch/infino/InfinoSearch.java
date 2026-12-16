@@ -560,12 +560,19 @@ public final class InfinoSearch {
      * SQL. {@code stock} marks the k-NN plugin's own {@code knn} query, which
      * keeps that query's meaning: the engine returns its k nearest and the
      * page is a window over them, so the total is how many came back.
-     * {@code filter} is that query's filter as a predicate the engine narrows
-     * the search with (null when it has none).
+     * {@code filter} is the predicate the engine narrows the search with:
+     * that query's filter and the user's document rule (null when there is
+     * neither).
      */
     record VectorRequest(boolean hybrid, String textColumn, String textQuery, String vectorColumn, float[] vector, int k, boolean stock, String filter) {
         static VectorRequest of(boolean hybrid, String textColumn, String textQuery, String vectorColumn, float[] vector, int k) {
             return new VectorRequest(hybrid, textColumn, textQuery, vectorColumn, vector, k, false, null);
+        }
+
+        /** This request, its search narrowed to the rows {@code where} keeps as well. */
+        VectorRequest narrowedBy(String where) {
+            String both = filter == null ? where : "(" + filter + ") AND " + where;
+            return new VectorRequest(hybrid, textColumn, textQuery, vectorColumn, vector, k, stock, both);
         }
     }
 
@@ -653,11 +660,13 @@ public final class InfinoSearch {
         // The document-level rule is one more required predicate: hits, total
         // and aggregations all run over the same relation, so one clause covers
         // them. The rule may name fields the request may not, so it is read
-        // over the table's full columns.
-        String rule = access.documentsWhere(fullCols, table, nowMillis);
+        // over the table's full columns. A vector search is narrowed by it too,
+        // as by a knn filter: the engine ranks the k nearest among the rows the
+        // rule keeps, never cutting them from a top k over every row.
+        String rule = access.documentsWhere(fullCols, table, nowMillis, vector != null);
         if (rule != null) {
-            if (vector != null) {
-                throw InfinoAccess.refused("a vector query under document-level security is not served; the engine's vector search takes no predicate");
+            if (vector != null && !InfinoQueryTranslator.ALL.equals(rule)) {
+                vector = vector.narrowedBy(rule);
             }
             String where = InfinoQueryTranslator.ALL.equals(query.where()) ? rule : "(" + query.where() + ") AND " + rule;
             query = query.withWhere(where);
@@ -866,27 +875,39 @@ public final class InfinoSearch {
     }
 
     /**
-     * The statement a filtered {@code knn} query runs: the engine's
-     * {@code vector_search} table function with the filter as its
-     * {@code WHERE}, which the engine pushes into the search, so the k
-     * nearest are ranked among the rows the filter keeps rather than cut
-     * from an unfiltered top k.
+     * The statement a filtered vector query runs: the engine's
+     * {@code vector_search} table function (for a hybrid query its
+     * {@code hybrid_search}) with the filter as its {@code WHERE}, which the
+     * engine pushes into the search, so the {@code k} best are ranked among
+     * the rows the filter keeps rather than cut from an unfiltered top k.
+     * Each hit comes back with its id, source and score, best first: the
+     * nearest by distance, or the highest fused score.
      */
-    static String filteredKnnStatement(String table, VectorRequest v) {
+    static String filteredVectorStatement(String table, VectorRequest v, int k) {
         String csv = floatsToJson(v.vector());
         csv = csv.substring(1, csv.length() - 1);
-        return "SELECT " + InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SOURCE + ", score FROM vector_search("
-            + InfinoQueryTranslator.literal(table)
-            + ", "
-            + InfinoQueryTranslator.literal(v.vectorColumn())
-            + ", "
+        String search = v.hybrid()
+            ? "hybrid_search("
+                + InfinoQueryTranslator.literal(table)
+                + ", "
+                + InfinoQueryTranslator.literal(v.textColumn())
+                + ", "
+                + InfinoQueryTranslator.literal(v.textQuery())
+                + ", "
+                + InfinoQueryTranslator.literal(v.vectorColumn())
+                + ", "
+            : "vector_search(" + InfinoQueryTranslator.literal(table) + ", " + InfinoQueryTranslator.literal(v.vectorColumn()) + ", ";
+        return "SELECT " + InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SOURCE + ", score FROM "
+            + search
             + InfinoQueryTranslator.literal(csv)
             + ", "
-            + v.k()
+            + k
             + ") WHERE "
             + v.filter()
-            + " ORDER BY score ASC LIMIT "
-            + v.k();
+            + " ORDER BY score "
+            + (v.hybrid() ? "DESC" : "ASC")
+            + " LIMIT "
+            + k;
     }
 
     /**
@@ -1456,7 +1477,7 @@ public final class InfinoSearch {
                 // back with its id, score and source.
                 int want = stockKnn ? v.k() : Math.max(fetch, 1);
                 if (v.filter() != null) {
-                    rows = InfinoNative.sqlRows(filteredKnnStatement(plan.table(), v));
+                    rows = InfinoNative.sqlRows(filteredVectorStatement(plan.table(), v, want));
                 } else {
                     String json = v.hybrid()
                         ? InfinoNative.hybrid(plan.table(), v.textColumn(), v.textQuery(), v.vectorColumn(), emb, want)

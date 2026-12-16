@@ -597,8 +597,9 @@ final class InfinoQueryTranslator {
     private final boolean trusted;
     /**
      * Whether the predicate may compare column values only: true for a knn
-     * query's filter, which the engine pushes into its vector search, where
-     * a text clause's subquery over the token index cannot go.
+     * query's filter and a security rule over a vector query, which the
+     * engine pushes into its vector search, where a text clause's subquery
+     * over the token index cannot go.
      */
     private final boolean columnValuesOnly;
     /** How the translator reads rows of the table: a nested query's candidates, with their sources. */
@@ -2023,6 +2024,17 @@ final class InfinoQueryTranslator {
     /** A security plugin rule as a predicate: as {@link #predicate}, with a terms lookup read from its table. */
     static String rulePredicate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis) {
         InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, true);
+        return t.predicate(qb, false);
+    }
+
+    /**
+     * A security plugin rule as a predicate a vector search narrows by: as
+     * {@link #rulePredicate}, comparing column values only, as
+     * {@link #vectorFilter} does, so the engine applies it inside the search.
+     * A text match in it is refused, as in a knn filter.
+     */
+    static String vectorRulePredicate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis) {
+        InfinoQueryTranslator t = new InfinoQueryTranslator(cols, table, nowMillis, true, true);
         return t.predicate(qb, false);
     }
 
@@ -3795,7 +3807,11 @@ final class InfinoQueryTranslator {
     private String textClause(String column, String query, String mode, boolean positive) {
         if (columnValuesOnly) {
             throw new IllegalArgumentException(
-                "[infino] a knn filter matching text on [" + column + "] (" + query + ") is not served: the engine narrows its vector search by column values, and a text match is a search of its own"
+                "[infino] a filter matching text on ["
+                    + column
+                    + "] ("
+                    + query
+                    + ") is not served with a vector query: the engine narrows its vector search by column values, and a text match is a search of its own"
             );
         }
         String inOneValue = phraseInOneValue(column, query);
