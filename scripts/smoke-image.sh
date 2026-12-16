@@ -18,7 +18,8 @@ NAME="infino-smoke-$$"
 PASSWORD="Smoke-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')-Aa1!"
 URL="https://localhost:$PORT"
 
-api() { curl -sk -u "admin:$PASSWORD" -H 'Content-Type: application/json' "$@"; }
+api() { curl -sk -u "admin:$PASSWORD" "$@"; }
+json() { api -H 'Content-Type: application/json' "$@"; }
 fail() {
   echo "smoke: FAILED: $*" >&2
   docker logs "$NAME" 2>&1 | tail -200 >&2 || true
@@ -52,7 +53,7 @@ bridge="$(docker logs "$NAME" 2>&1 | grep -m1 'loading the native bridge' || tru
 echo "$bridge" | grep -q 'bundled with the plugin for linux-' || fail "the node did not load the bundled bridge: ${bridge:-no line}"
 echo "smoke: ${bridge##*\[infino\] }"
 
-api -X PUT "$URL/smoke" -d '{"mappings":{"properties":{"msg":{"type":"text"},"n":{"type":"long"}}}}' \
+json -X PUT "$URL/smoke" -d '{"mappings":{"properties":{"msg":{"type":"text"},"n":{"type":"long"}}}}' \
   | grep -q '"acknowledged":true' || fail "could not create an index"
 bulk="$(printf '%s\n' \
   '{"index":{"_id":"1"}}' '{"msg":"hello infino","n":1}' \
@@ -60,7 +61,7 @@ bulk="$(printf '%s\n' \
   '{"index":{"_id":"3"}}' '{"msg":"goodbye","n":3}' \
   | api -X POST "$URL/smoke/_bulk?refresh=true" -H 'Content-Type: application/x-ndjson' --data-binary @-)"
 echo "$bulk" | grep -q '"errors":false' || fail "the bulk write failed: $bulk"
-hits="$(api "$URL/smoke/_search" -d '{"query":{"match":{"msg":"hello"}}}')"
+hits="$(json "$URL/smoke/_search" -d '{"query":{"match":{"msg":"hello"}}}')"
 echo "$hits" | grep -qE '"total":\{"value":2,' || fail "a match query did not find the 2 documents: $hits"
 count="$(api "$URL/smoke/_count")"
 echo "$count" | grep -q '"count":3' || fail "_count is not 3: $count"
