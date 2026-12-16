@@ -184,8 +184,12 @@ public final class InfinoNative {
     private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
-    /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
-    private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
+    /**
+     * Each table's text fields indexed with the engine's {@code pattern} or
+     * {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}), as
+     * its mapping lists them, each with its analyzer.
+     */
+    private static final Map<String, Map<String, InfinoPatternAnalyzer.Split>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
     /** A text field's mapping parameter: the positions between two of a document's values. */
@@ -1262,13 +1266,16 @@ public final class InfinoNative {
      */
     static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
-        Set<String> pattern = new HashSet<>();
-        if (object(mappingJson).get(InfinoPatternAnalyzer.KEY) instanceof List<?> listed) {
-            for (Object f : listed) {
-                pattern.add(String.valueOf(f));
+        Map<String, Object> declared = object(mappingJson);
+        Map<String, InfinoPatternAnalyzer.Split> pattern = new HashMap<>();
+        for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
+            if (declared.get(split.key) instanceof List<?> listed) {
+                for (Object f : listed) {
+                    pattern.put(String.valueOf(f), split);
+                }
             }
         }
-        PATTERNS.put(name, Set.copyOf(pattern));
+        PATTERNS.put(name, Map.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         forgetColumns(name);
     }
@@ -1282,26 +1289,31 @@ public final class InfinoNative {
         return mapping == null || field == null ? null : mapping.analyzers().get(field);
     }
 
-    /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
-    static Set<String> patternFields(String table) {
-        return PATTERNS.getOrDefault(table, Set.of());
+    /**
+     * The text fields of {@code table} indexed with the engine's {@code pattern}
+     * or {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}),
+     * each with its analyzer; empty for none.
+     */
+    static Map<String, InfinoPatternAnalyzer.Split> patternFields(String table) {
+        return PATTERNS.getOrDefault(table, Map.of());
     }
 
     /**
-     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
-     * directly or through a field alias, which OpenSearch analyzes as the
-     * field it names.
+     * The analyzer {@code field} of {@code table} is listed with among its
+     * {@link #patternFields}, directly or through a field alias, which
+     * OpenSearch analyzes as the field it names; null when it is not listed.
      */
-    static boolean patternField(String table, String field) {
+    static InfinoPatternAnalyzer.Split patternField(String table, String field) {
         if (table == null || field == null) {
-            return false;
+            return null;
         }
-        Set<String> fields = patternFields(table);
-        if (fields.contains(field)) {
-            return true;
+        Map<String, InfinoPatternAnalyzer.Split> fields = patternFields(table);
+        InfinoPatternAnalyzer.Split split = fields.get(field);
+        if (split != null) {
+            return split;
         }
         Mapping mapping = MAPPINGS.get(table);
-        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
+        return mapping != null && mapping.aliases().get(field) instanceof String target ? fields.get(target) : null;
     }
 
     /**

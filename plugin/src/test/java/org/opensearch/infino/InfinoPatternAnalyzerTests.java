@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -74,6 +75,99 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
         assertFalse(InfinoPatternAnalyzer.servedPattern("upper", settings));
         assertFalse(InfinoPatternAnalyzer.servedPattern("standard", settings));
         assertFalse(InfinoPatternAnalyzer.servedPattern(null, settings));
+    }
+
+    /** The issue's analysis: a char_group tokenizer on whitespace, punctuation and symbol, and only lowercase. */
+    private static Settings charGroup(String... on) {
+        return Settings.builder()
+            .put("index.analysis.tokenizer.t.type", "char_group")
+            .putList("index.analysis.tokenizer.t.tokenize_on_chars", on)
+            .put("index.analysis.analyzer.body.type", "custom")
+            .put("index.analysis.analyzer.body.tokenizer", "t")
+            .putList("index.analysis.analyzer.body.filter", "lowercase")
+            .build();
+    }
+
+    private static final Map<String, Object> BODY = mapping("{\"properties\":{\"Body\":{\"type\":\"text\",\"analyzer\":\"body\"}}}");
+
+    /**
+     * A custom analyzer with a char_group tokenizer that splits ASCII text at
+     * exactly the characters outside [A-Za-z0-9], in any spelling, and only
+     * lowercase is served with the engine's split_by_non_alpha analyzer.
+     */
+    public void testACharGroupAnalyzerOnPunctuationIsServedWithSplitByNonAlpha() {
+        StringBuilder each = new StringBuilder();
+        for (char ch = '!'; ch <= '~'; ch++) {
+            if (!Character.isLetterOrDigit(ch)) {
+                each.append(ch);
+            }
+        }
+        List<String> eachChar = new ArrayList<>(List.of("whitespace"));
+        each.chars().forEach(ch -> eachChar.add(String.valueOf((char) ch)));
+        for (Settings settings : List.of(
+            charGroup("whitespace", "punctuation", "symbol"),
+            charGroup("symbol", "whitespace", "punctuation", "-", "\\n"),
+            charGroup(eachChar.toArray(String[]::new))
+        )) {
+            assertNull(InfinoPatternAnalyzer.refusal(BODY, settings));
+            assertEquals(List.of("Body"), InfinoPatternAnalyzer.fields(propertiesOf(BODY), settings, InfinoPatternAnalyzer.Split.NON_ALPHA));
+            assertEquals(List.of(), InfinoPatternAnalyzer.fields(propertiesOf(BODY), settings));
+            assertTrue(InfinoPatternAnalyzer.served("body", settings, InfinoPatternAnalyzer.Split.NON_ALPHA));
+        }
+        assertEquals(
+            "[infino] field [Body] uses a char_group analyzer, which tables on the hosted service do not serve yet",
+            InfinoPatternAnalyzer.hostedRefusal(BODY, charGroup("whitespace", "punctuation", "symbol"))
+        );
+    }
+
+    /** Any other char_group tokenizer, and any other custom analyzer, is refused, naming the field and the analyzer. */
+    public void testOtherCustomAnalyzersAreRefused() {
+        for (Settings settings : List.of(
+            charGroup("whitespace"),
+            charGroup("whitespace", "punctuation"),
+            charGroup("whitespace", "punctuation", "symbol", "letter"),
+            charGroup("whitespace", "punctuation", "symbol", "nonsense"),
+            Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).put("index.analysis.tokenizer.t.max_token_length", 100).build(),
+            Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).putList("index.analysis.analyzer.body.filter", "lowercase", "asciifolding").build(),
+            Settings.builder().put(charGroup("whitespace", "punctuation", "symbol")).putList("index.analysis.analyzer.body.char_filter", "html_strip").build(),
+            Settings.builder().put("index.analysis.analyzer.body.tokenizer", "whitespace").putList("index.analysis.analyzer.body.filter", "lowercase").build(),
+            Settings.builder().put("index.analysis.analyzer.body.type", "custom").put("index.analysis.analyzer.body.tokenizer", "keyword").build()
+        )) {
+            String why = InfinoPatternAnalyzer.refusal(BODY, settings);
+            assertNotNull(settings.toString(), why);
+            assertTrue(why, why.startsWith("[infino] field [Body] uses analyzer [body], a custom analyzer with tokenizer ["));
+        }
+        // The standard tokenizer with only lowercase is the standard analyzer, and a built-in analyzer is kept as it is.
+        Settings standard = Settings.builder()
+            .put("index.analysis.analyzer.body.type", "custom")
+            .put("index.analysis.analyzer.body.tokenizer", "standard")
+            .putList("index.analysis.analyzer.body.filter", "lowercase")
+            .build();
+        assertNull(InfinoPatternAnalyzer.refusal(BODY, standard));
+        assertNull(InfinoPatternAnalyzer.refusal(mapping("{\"properties\":{\"Body\":{\"type\":\"text\",\"analyzer\":\"whitespace\"}}}"), Settings.EMPTY));
+        // A field indexed with the char_group analyzer and searched with another is refused.
+        String why = InfinoPatternAnalyzer.refusal(
+            mapping("{\"properties\":{\"Body\":{\"type\":\"text\",\"analyzer\":\"body\",\"search_analyzer\":\"standard\"}}}"),
+            charGroup("whitespace", "punctuation", "symbol")
+        );
+        assertNotNull(why);
+        assertTrue(why, why.endsWith("a char_group analyzer is served only when it both indexes and searches the field"));
+    }
+
+    /** The split_by_non_alpha analyzer's tokens, as the engine makes them. */
+    public void testSplitByNonAlphaTokens() {
+        InfinoPatternAnalyzer.Split split = InfinoPatternAnalyzer.Split.NON_ALPHA;
+        assertEquals(List.of("email", "server", "rb", "38", "in", "send", "email"), split.tokens("email_server.rb:38:in 'send_email'"));
+        assertEquals(List.of("vusers", "failed", "0"), split.tokens("vusers.failed: ....... 0"));
+        assertEquals(List.of("café", "example"), split.tokens("Café.example"));
+        assertEquals(List.of("cafÉ"), split.tokens("CAFÉ"));
+        assertEquals(List.of("kelvin"), split.tokens("\u212Aelvin"));
+        assertEquals(List.of("a".repeat(255), "a".repeat(45)), split.tokens("A".repeat(300)));
+        assertTrue(split.token("send"));
+        assertFalse(split.token("send_email"));
+        assertFalse(split.token("Send"));
+        assertFalse(split.token("a".repeat(256)));
+        assertEquals(List.of("send_email"), InfinoPatternAnalyzer.Split.PATTERN.tokens("Send_Email"));
     }
 
     @SuppressWarnings("unchecked")

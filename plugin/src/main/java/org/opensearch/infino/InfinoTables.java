@@ -559,15 +559,21 @@ public final class InfinoTables {
 
     /**
      * Name, at the root of a table mapping, the text fields the table indexes
-     * with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer});
-     * none, no key.
+     * with the engine's {@code pattern} or {@code split_by_non_alpha} analyzer
+     * ({@link InfinoPatternAnalyzer}), under each one's key; none, no key.
      */
     @SuppressWarnings("unchecked")
     private static void patternFields(Map<String, Object> table, Settings settings) {
         Object properties = table.get(PROPERTIES);
-        List<String> fields = InfinoPatternAnalyzer.fields(properties instanceof Map<?, ?> m ? (Map<String, Object>) m : null, settings);
-        if (!fields.isEmpty()) {
-            table.put(InfinoPatternAnalyzer.KEY, fields);
+        for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
+            List<String> fields = InfinoPatternAnalyzer.fields(
+                properties instanceof Map<?, ?> m ? (Map<String, Object>) m : null,
+                settings,
+                split
+            );
+            if (!fields.isEmpty()) {
+                table.put(split.key, fields);
+            }
         }
     }
 

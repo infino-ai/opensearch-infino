@@ -9,6 +9,7 @@ import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.util.automaton.RegExp;
+import org.opensearch.infino.InfinoPatternAnalyzer.Split;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchParseException;
 import org.opensearch.OpenSearchSecurityException;
@@ -2399,9 +2400,9 @@ final class InfinoQueryTranslator {
             // A term on a text column is one indexed term, as in Lucene; on an exact column the value.
             Column c = column(t.fieldName());
             if (c != null && c.fts() && pattern(c) && t.value() != null) {
-                // The field's terms are lowercase runs of [a-z0-9_] (InfinoPatternAnalyzer): no other value is one of them.
+                // The field's terms are its analyzer's lowercase tokens (InfinoPatternAnalyzer): no other value is one of them.
                 String value = String.valueOf(t.value());
-                if (!InfinoPatternAnalyzer.token(t.caseInsensitive() ? value.toLowerCase(Locale.ROOT) : value)) {
+                if (!split(c).token(t.caseInsensitive() ? value.toLowerCase(Locale.ROOT) : value)) {
                     return NONE;
                 }
             } else if (c != null && c.fts() && t.value() != null && standardText(c) && !standardTerm(String.valueOf(t.value()), t.caseInsensitive())) {
@@ -2425,7 +2426,7 @@ final class InfinoQueryTranslator {
                 // Each value is one term of the field, as in Lucene: those that are one of its tokens, under OR.
                 List<String> tokens = new ArrayList<>();
                 for (Object v : values) {
-                    if (v != null && InfinoPatternAnalyzer.token(String.valueOf(v))) {
+                    if (v != null && split(tc).token(String.valueOf(v))) {
                         tokens.add(String.valueOf(v));
                     }
                 }
@@ -2458,7 +2459,7 @@ final class InfinoQueryTranslator {
             // On a text column a prefix is a term's prefix; on an exact column the value's.
             Column c = column(p.fieldName());
             if (pattern(c)) {
-                return patternTerm(c, p.value(), false, p.caseInsensitive());
+                return patternTerm(c, split(c), p.value(), false, p.caseInsensitive());
             }
             if (c != null && c.fts()) {
                 // A prefix is literal: its * and ? are characters, which no word holds.
@@ -2475,7 +2476,7 @@ final class InfinoQueryTranslator {
         if (qb instanceof WildcardQueryBuilder w) {
             Column c = column(w.fieldName());
             if (pattern(c)) {
-                return patternTerm(c, w.value(), true, w.caseInsensitive());
+                return patternTerm(c, split(c), w.value(), true, w.caseInsensitive());
             }
             if (c != null && c.fts()) {
                 Wildcard dsl = new Wildcard(w.fieldName(), w.value(), true);
@@ -2496,7 +2497,7 @@ final class InfinoQueryTranslator {
                 return c == null ? NONE : null;
             }
             if (pattern(c)) {
-                return patternRegexp(c, re.value(), re.caseInsensitive(), re.flags());
+                return patternRegexp(c, split(c), re.value(), re.caseInsensitive(), re.flags());
             }
             if (c.fts()) {
                 return wordRegexp(c, re.value(), re.caseInsensitive(), re.flags());
@@ -3717,34 +3718,51 @@ final class InfinoQueryTranslator {
 
     /**
      * Whether field {@code field}, or the field it is an alias of, is listed as indexed with the engine's
-     * {@code pattern} analyzer, read without resolving its column (which refuses some fields).
+     * {@code pattern} or {@code split_by_non_alpha} analyzer, read without resolving its column (which refuses some
+     * fields).
      */
     private boolean patternField(String field) {
-        return InfinoNative.patternField(table, field);
+        return InfinoNative.patternField(table, field) != null;
     }
 
     /**
-     * Whether column {@code c} is indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}).
-     * The listed names are the mapping's fields, so a field named like a reserved column is looked up by its field
-     * name, not its column's ({@link #keyOf}).
+     * Whether column {@code c} is indexed with the engine's {@code pattern} or {@code split_by_non_alpha} analyzer
+     * ({@link InfinoPatternAnalyzer}): whether {@link #split} names one.
      */
     private boolean pattern(Column c) {
-        return c != null && c.fts() && InfinoNative.patternFields(table).contains(keyOf(c.name()));
+        return split(c) != null;
     }
 
     /**
-     * Refuses a query on a {@code pattern} field that names an analyzer of its
-     * own: the table reads the field's words with the analyzer its index was
-     * built with. An analyzer that is the default pattern analyzer too (the
-     * built-in {@code pattern}, or one the index declares with its defaults)
-     * reads them as the field's does, so it is served.
+     * The engine analyzer text column {@code c} is indexed with when it is {@code pattern} or
+     * {@code split_by_non_alpha} ({@link InfinoPatternAnalyzer}), and null for any other column. The listed names are
+     * the mapping's fields, so a field named like a reserved column is looked up by its field name, not its column's
+     * ({@link #keyOf}).
+     */
+    private Split split(Column c) {
+        return c != null && c.fts() ? InfinoNative.patternFields(table).get(keyOf(c.name())) : null;
+    }
+
+    /**
+     * Refuses a query on a {@code pattern} or {@code char_group} field that
+     * names an analyzer of its own: the table reads the field's words with
+     * the analyzer its index was built with. An analyzer served with the same
+     * engine analyzer (the built-in {@code pattern}, or one the index declares
+     * like the field's) reads them as the field's does, so it is served.
      */
     private void refuseOwnAnalyzer(String field, String analyzer) {
-        if (analyzer == null || !patternField(field) || !pattern(column(field)) || InfinoPatternAnalyzer.servedPattern(analyzer, indexSettings())) {
+        Split split = patternField(field) ? split(column(field)) : null;
+        if (analyzer == null || split == null || InfinoPatternAnalyzer.served(analyzer, indexSettings(), split)) {
             return;
         }
         throw new IllegalArgumentException(
-            "[infino] a query on [" + field + "] with analyzer [" + analyzer + "] is not served: the table reads the field's words with its mapping's pattern analyzer"
+            "[infino] a query on ["
+                + field
+                + "] with analyzer ["
+                + analyzer
+                + "] is not served: the table reads the field's words with its mapping's "
+                + split.label
+                + " analyzer"
         );
     }
 
@@ -3836,7 +3854,7 @@ final class InfinoQueryTranslator {
         List<String> phrase = null;
         boolean several = false;
         while (quoted.find()) {
-            List<String> words = pattern(c) ? InfinoPatternAnalyzer.tokens(quoted.group(1)) : standardWords(quoted.group(1));
+            List<String> words = pattern(c) ? split(c).tokens(quoted.group(1)) : standardWords(quoted.group(1));
             if (words.size() > 1) {
                 several = phrase != null;
                 phrase = words;
@@ -3854,7 +3872,7 @@ final class InfinoQueryTranslator {
             );
         }
         boolean exact = pattern(c) || phrase.stream().allMatch(InfinoQueryTranslator::phrasePrefixWord);
-        String regex = exact ? phraseInValuePattern(phrase, pattern(c)) : phraseLooselyInValuePattern(phrase);
+        String regex = exact ? phraseInValuePattern(phrase, split(c)) : phraseLooselyInValuePattern(phrase);
         String each = anyValue(table, null, quoteIdent(list.name()), v -> regexpMatches(v, regex));
         return "(" + quoteIdent(list.name()) + " IS NULL OR " + each + ")";
     }
@@ -3865,25 +3883,34 @@ final class InfinoQueryTranslator {
     /**
      * A pattern that finds {@code words} as adjacent tokens of one value: the
      * standard analyzer's ({@link #phrasePrefixPattern}, its last word a whole
-     * token, {@link #tokenEnd}), or with {@code pattern} the default pattern
-     * analyzer's, each a run of ASCII letters, digits and {@code _} between
-     * runs of any other characters.
+     * token, {@link #tokenEnd}), or with {@code split} set the tokens of that
+     * engine analyzer, each a run of its token characters between runs of
+     * the characters that part them ({@link Split#gap}).
      */
-    static String phraseInValuePattern(List<String> words, boolean pattern) {
-        if (!pattern) {
+    static String phraseInValuePattern(List<String> words, Split split) {
+        if (split == null) {
             String last = words.get(words.size() - 1);
             return phrasePrefixPattern(words) + tokenEnd(wordClass(last.charAt(last.length() - 1)));
         }
-        StringBuilder out = new StringBuilder("(?:^|" + PATTERN_GAP + ")");
+        StringBuilder out = new StringBuilder("(?:^|" + split.gap + ")");
         for (int i = 0; i < words.size(); i++) {
             if (i > 0) {
-                out.append(PATTERN_GAP).append('+');
+                out.append(split.gap).append('+');
             }
-            for (char ch : words.get(i).toCharArray()) {
-                out.append(ch >= 'a' && ch <= 'z' ? "[" + ch + Character.toUpperCase(ch) + "]" : String.valueOf(ch));
-            }
+            words.get(i).codePoints().forEach(ch -> {
+                if (ch >= 'a' && ch <= 'z') {
+                    // Every character the analyzer lowercases to this letter: its capital, and under split_by_non_alpha the Kelvin sign too.
+                    out.append('[').appendCodePoint(ch).appendCodePoint(Character.toUpperCase(ch));
+                    if (split == Split.NON_ALPHA && ch == 'k') {
+                        out.append(classChar(InfinoPatternAnalyzer.KELVIN_SIGN));
+                    }
+                    out.append(']');
+                } else {
+                    out.append(ch < 0x80 ? Character.toString(ch) : classChar(ch));
+                }
+            });
         }
-        return out.append("(?:$|").append(PATTERN_GAP).append(')').toString();
+        return out.append("(?:$|").append(split.gap).append(')').toString();
     }
 
     /**
@@ -4399,7 +4426,11 @@ final class InfinoQueryTranslator {
         }
         if (pattern(c)) {
             throw new IllegalArgumentException(
-                "[infino] match_phrase_prefix on [" + field + "] is not served: the field's pattern analyzer splits its words where the table's phrase prefix does not"
+                "[infino] match_phrase_prefix on ["
+                    + field
+                    + "] is not served: the field's "
+                    + split(c).label
+                    + " analyzer splits its words where the table's phrase prefix does not"
             );
         }
         if (q.analyzer() != null && !STANDARD_ANALYZER.equals(q.analyzer())) {
@@ -5684,7 +5715,7 @@ final class InfinoQueryTranslator {
             if (w.field() == null) {
                 return anyOf(
                     targets,
-                    c -> pattern(c) ? patternWildcard(c, w.pattern(), op, positive, query) : wildcardOnText(c, w, op, positive, query),
+                    c -> pattern(c) ? patternWildcard(c, split(c), w.pattern(), op, positive, query) : wildcardOnText(c, w, op, positive, query),
                     c -> like(c, wildcardLike(w)),
                     "the wildcard [" + shown(w) + "]",
                     () -> wildcardOnIndex(w)
@@ -5698,7 +5729,7 @@ final class InfinoQueryTranslator {
                 return NONE;
             }
             if (pattern(c)) {
-                return patternWildcard(c, w.pattern(), op, positive, query);
+                return patternWildcard(c, split(c), w.pattern(), op, positive, query);
             }
             if (c.fts()) {
                 return wildcardOnText(c, w, op, positive, query);
@@ -5710,7 +5741,7 @@ final class InfinoQueryTranslator {
             if (r.field() == null) {
                 return anyOf(
                     targets,
-                    c -> queryStringRegexp(c, r.pattern(), pattern(c)),
+                    c -> queryStringRegexp(c, r.pattern(), split(c)),
                     c -> wholeValueMatches(c, r.pattern()),
                     "the regular expression [/" + r.pattern() + "/]",
                     null
@@ -5721,7 +5752,7 @@ final class InfinoQueryTranslator {
                 return NONE;
             }
             if (c.fts()) {
-                return queryStringRegexp(c, r.pattern(), pattern(c));
+                return queryStringRegexp(c, r.pattern(), split(c));
             }
             return c.element().isString() ? wholeValueMatches(c, r.pattern()) : null;
         }
@@ -5799,11 +5830,14 @@ final class InfinoQueryTranslator {
      * is none.
      */
     private String splitWord(Bool b, List<String> targets, Operator op) {
-        boolean any = false;
+        List<Split> splits = new ArrayList<>();
         for (String f : targets) {
-            any |= patternField(f) && pattern(column(f));
+            Split split = patternField(f) ? split(column(f)) : null;
+            if (split != null && !splits.contains(split)) {
+                splits.add(split);
+            }
         }
-        if (!any) {
+        if (splits.isEmpty()) {
             return null;
         }
         boolean oneColumn = onlyTextColumn(targets) != null;
@@ -5812,8 +5846,12 @@ final class InfinoQueryTranslator {
                 continue; // the engine's sigil reads the word's tokens as stock's default operator does
             }
             for (Node n : group) {
-                if (n instanceof Term t && !t.quoted() && InfinoPatternAnalyzer.tokens(plainTerms(t.text())).size() > 1) {
-                    return t.text();
+                if (n instanceof Term t && !t.quoted()) {
+                    for (Split split : splits) {
+                        if (split.tokens(plainTerms(t.text())).size() > 1) {
+                            return t.text();
+                        }
+                    }
                 }
             }
         }
@@ -5838,7 +5876,7 @@ final class InfinoQueryTranslator {
                 + query
                 + "] read by its score is not served: its word ["
                 + word
-                + "] is several tokens on a pattern field, so the table matches its clauses one by one and cannot score them as stock sums them;"
+                + "] is several tokens on a pattern or char_group field, so the table matches its clauses one by one and cannot score them as stock sums them;"
                 + " a request sorted by a field is served";
         }
     }
@@ -5861,7 +5899,7 @@ final class InfinoQueryTranslator {
             for (List<Node> group : List.of(b.must(), b.should(), b.mustNot())) {
                 for (Node n : group) {
                     if (n instanceof Term t && t.quoted() && t.field() == null
-                        && (pattern(c) ? InfinoPatternAnalyzer.tokens(t.text()) : standardWords(t.text())).size() > 1) {
+                        && (pattern(c) ? split(c).tokens(t.text()) : standardWords(t.text())).size() > 1) {
                         return true;
                     }
                 }
@@ -6398,10 +6436,6 @@ final class InfinoQueryTranslator {
         return Character.isAlphabetic(last) ? END_LETTER : Character.isDigit(last) ? END_DIGIT : END_OTHER;
     }
 
-    /** A character class of the pattern analyzer's word characters, and of the others, which part its tokens. */
-    private static final String PATTERN_WORD = "[A-Za-z0-9_]";
-    private static final String PATTERN_GAP = "[^A-Za-z0-9_]";
-
     /**
      * The characters a field's analyzer may keep inside one of its words: as
      * a regex character class, as a test on one character, and how a refusal
@@ -6409,44 +6443,78 @@ final class InfinoQueryTranslator {
      */
     private record WordChars(String any, IntPredicate holds, String field) {}
 
-    /** The pattern analyzer's word characters ({@link #PATTERN_WORD}). */
-    private static final WordChars PATTERN_CHARS = new WordChars(PATTERN_WORD, ch -> ch < 0x80 && InfinoPatternAnalyzer.word((char) ch), "a pattern field");
+    /** The pattern analyzer's word characters ({@link Split#PATTERN}). */
+    private static final WordChars PATTERN_CHARS = new WordChars(Split.PATTERN.word, Split.PATTERN::word, Split.PATTERN.field);
+    /** The {@code split_by_non_alpha} analyzer's token characters ({@link Split#NON_ALPHA}). */
+    private static final WordChars NON_ALPHA_CHARS = new WordChars(Split.NON_ALPHA.word, Split.NON_ALPHA::word, Split.NON_ALPHA.field);
     /** The standard analyzer's word characters ({@link #TEXT_WORD}). */
     private static final WordChars TEXT_CHARS = new WordChars(TEXT_WORD, InfinoQueryTranslator::textWordChar, "a text field");
 
+    /** The token characters of engine analyzer {@code split}. */
+    private static WordChars wordChars(Split split) {
+        return split == Split.PATTERN ? PATTERN_CHARS : NON_ALPHA_CHARS;
+    }
+
+    /**
+     * Where a word of a {@code split_by_non_alpha} column starts and ends in
+     * its lowercased text, in the one spelling the engine reads off a
+     * {@code regexp_like(lower(column), pattern)} and answers from the
+     * column's terms: a character outside {@code [a-z0-9]}, or the text's
+     * start or end.
+     */
+    private static final String NON_ALPHA_START = "(^|[^a-z0-9])";
+    private static final String NON_ALPHA_END = "([^a-z0-9]|$)";
+    /** Any one token character of a {@code split_by_non_alpha} word pattern's core: an ASCII letter or digit, lowercased. */
+    private static final String NON_ALPHA_ANY = "[a-z0-9]";
+
     /**
      * A prefix ({@code wildcard} false) or a wildcard on a column indexed with
-     * the {@code pattern} analyzer: a match within one of its tokens, each a
-     * lowercase run of {@code [a-z0-9_]}. A character outside that run, or an
-     * upper-case letter unless {@code caseInsensitive}, is in no token, so
+     * engine analyzer {@code split} ({@code pattern} or
+     * {@code split_by_non_alpha}): a match within one of its tokens, each a
+     * lowercase run of its token characters. A character outside them, or
+     * an upper-case letter unless {@code caseInsensitive}, is in no token, so
      * nothing matches, as stock matches nothing against the lowercase terms.
      * A token is never empty: a pattern of only {@code *}, or an empty
      * prefix, matches a value holding at least one token, and an empty
-     * wildcard matches none, as no value indexes the empty term. The match
-     * reads the value's tokens ({@link #patternTokens}), with no case
-     * folding of its own: under Unicode case folding {@code [A-Za-z0-9_]}
-     * would also take U+017F (long s) and U+212A (Kelvin sign), which the
-     * analyzer, reading {@code \W} as Java does, splits on.
+     * wildcard matches none, as no value indexes the empty term.
+     *
+     * <p>On a {@code split_by_non_alpha} column a pattern that is a run of
+     * ASCII letters, digits and {@code ?}, with {@code *} only at its ends,
+     * is a word pattern the engine answers from the column's terms
+     * ({@link #nonAlphaWordPattern}). Any other reads the value's tokens
+     * ({@link #patternTokens}), with no case folding of its own: under
+     * Unicode case folding {@code [A-Za-z0-9_]} would also take U+017F (long
+     * s) and U+212A (Kelvin sign), which the pattern analyzer, reading
+     * {@code \W} as Java does, splits on.
      */
-    private static String patternTerm(Column c, String value, boolean wildcard, boolean caseInsensitive) {
+    private static String patternTerm(Column c, Split split, String value, boolean wildcard, boolean caseInsensitive) {
+        if (split == Split.NON_ALPHA) {
+            String words = nonAlphaWordPattern(c, value, wildcard, caseInsensitive);
+            if (words != null) {
+                return words;
+            }
+        }
         StringBuilder body = new StringBuilder();
         boolean consumes = false;
-        for (int i = 0; i < value.length(); i++) {
-            char ch = value.charAt(i);
-            if (wildcard && ch == '\\' && i + 1 < value.length()) {
-                ch = value.charAt(++i);
+        for (int i = 0; i < value.length();) {
+            int ch = value.codePointAt(i);
+            i += Character.charCount(ch);
+            if (wildcard && ch == '\\' && i < value.length()) {
+                ch = value.codePointAt(i);
+                i += Character.charCount(ch);
             } else if (wildcard && ch == '*') {
-                body.append(PATTERN_WORD).append('*');
+                body.append(split.word).append('*');
                 continue;
             } else if (wildcard && ch == '?') {
-                body.append(PATTERN_WORD);
+                body.append(split.word);
                 consumes = true;
                 continue;
             }
-            if (!InfinoPatternAnalyzer.word(ch) || (!caseInsensitive && ch >= 'A' && ch <= 'Z')) {
+            if (!split.word(ch) || (!caseInsensitive && split.fold(ch) != ch)) {
                 return NONE;
             }
-            body.append(Character.toLowerCase(ch));
+            int folded = split.fold(ch);
+            body.append(folded < 0x80 ? Character.toString(folded) : classChar(folded));
             consumes = true;
         }
         if (!consumes) {
@@ -6454,37 +6522,134 @@ final class InfinoQueryTranslator {
                 return NONE;
             }
             body.setLength(0);
-            body.append(PATTERN_WORD).append('+');
+            body.append(split.word).append('+');
         } else if (!wildcard) {
-            body.append(PATTERN_WORD).append('*');
+            body.append(split.word).append('*');
         }
-        return "regexp_like(" + patternTokens(c) + ", " + literal("(^| )" + body + "($| )") + ")";
+        return "regexp_like(" + patternTokens(c, split) + ", " + literal("(^| )" + body + "($| )") + ")";
     }
 
     /**
-     * The tokens of a {@code pattern} column's value, lowercased and joined by
-     * single spaces: each run of characters outside {@code [A-Za-z0-9_]} is a
-     * space, then the whole is lowercased. Only ASCII word characters are
-     * left by then, so lowercasing changes no character into another word
+     * A prefix ({@code wildcard} false) or a wildcard on a
+     * {@code split_by_non_alpha} column as a word pattern over its lowercased
+     * text, which the engine answers from the column's terms: the pattern's
+     * letters, digits and {@code ?} its core, bounded at a word's start unless
+     * the pattern starts with {@code *} and at its end unless it ends with
+     * one (a prefix never is). So {@code ord*} finds a word starting
+     * {@code ord} and {@code *tion} one ending {@code tion}, as stock finds
+     * the terms. Null for any other pattern: a {@code *} inside it, a
+     * character other than an ASCII letter or digit, an upper-case letter
+     * unless {@code caseInsensitive}, or no core at all.
+     *
+     * <p>A word of the text is a maximal run of {@code [a-z0-9]} there, as the
+     * analyzer's token is on ASCII text; a token holding a non-ASCII
+     * character is read as words parted at it.
+     */
+    private static String nonAlphaWordPattern(Column c, String value, boolean wildcard, boolean caseInsensitive) {
+        StringBuilder core = new StringBuilder();
+        boolean leadingAny = false;
+        boolean trailingAny = false;
+        for (int i = 0; i < value.length();) {
+            int ch = value.codePointAt(i);
+            i += Character.charCount(ch);
+            boolean escaped = false;
+            if (wildcard && ch == '\\' && i < value.length()) {
+                ch = value.codePointAt(i);
+                i += Character.charCount(ch);
+                escaped = true;
+            }
+            if (wildcard && !escaped && ch == '*') {
+                if (core.isEmpty()) {
+                    leadingAny = true;
+                } else {
+                    trailingAny = true;
+                }
+                continue;
+            }
+            if (trailingAny) {
+                return null;
+            }
+            if (wildcard && !escaped && ch == '?') {
+                core.append(NON_ALPHA_ANY);
+                continue;
+            }
+            int folded = caseInsensitive ? Split.NON_ALPHA.fold(ch) : ch;
+            if (!((folded >= 'a' && folded <= 'z') || (folded >= '0' && folded <= '9'))) {
+                return null;
+            }
+            core.appendCodePoint(folded);
+        }
+        return core.isEmpty() ? null : nonAlphaWords(c, !leadingAny, core.toString(), wildcard && !trailingAny);
+    }
+
+    /** A word pattern over {@code split_by_non_alpha} column {@code c}'s lowercased text ({@link #NON_ALPHA_START}): {@code core}, bounded as {@code start} and {@code end} say. */
+    private static String nonAlphaWords(Column c, boolean start, String core, boolean end) {
+        String pattern = (start ? NON_ALPHA_START : "") + core + (end ? NON_ALPHA_END : "");
+        return "regexp_like(lower(" + quoteIdent(c.name()) + "), " + literal(pattern) + ")";
+    }
+
+    /**
+     * A regexp on a {@code split_by_non_alpha} column as a word pattern
+     * ({@link #nonAlphaWordPattern}), for an expression of ASCII letters,
+     * digits and {@code .}, starting or ending with {@code .*} or neither:
+     * {@code ord.*} finds a word starting {@code ord}. Null for any other
+     * expression, an upper-case letter unless {@code caseInsensitive}
+     * included.
+     */
+    private static String nonAlphaWordRegexp(Column c, String regex, boolean caseInsensitive) {
+        String core = regex;
+        boolean start = true;
+        boolean end = true;
+        if (core.startsWith(".*")) {
+            start = false;
+            core = core.substring(2);
+        }
+        if (core.endsWith(".*")) {
+            end = false;
+            core = core.substring(0, core.length() - 2);
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < core.length();) {
+            int ch = core.codePointAt(i);
+            i += Character.charCount(ch);
+            if (ch == '.') {
+                out.append(NON_ALPHA_ANY);
+                continue;
+            }
+            int folded = caseInsensitive ? Split.NON_ALPHA.fold(ch) : ch;
+            if (!((folded >= 'a' && folded <= 'z') || (folded >= '0' && folded <= '9'))) {
+                return null;
+            }
+            out.appendCodePoint(folded);
+        }
+        return out.isEmpty() ? null : nonAlphaWords(c, start, out.toString(), end);
+    }
+
+    /**
+     * The tokens of a column indexed with engine analyzer {@code split},
+     * lowercased and joined by single spaces: each run of characters that
+     * parts two tokens ({@link Split#gap}) is a space, then the whole is
+     * lowercased. Under {@code pattern} only ASCII word characters are left
+     * by then, so lowercasing changes no character into another word
      * character.
      */
-    private static String patternTokens(Column c) {
-        return "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(PATTERN_GAP + "+") + ", ' ', 'g')))";
+    private static String patternTokens(Column c, Split split) {
+        return "lower(btrim(regexp_replace(" + quoteIdent(c.name()) + ", " + literal(split.gap + "+") + ", ' ', 'g')))";
     }
 
     /**
-     * A query string's wildcard on a {@code pattern} column: a match within
-     * one of its tokens ({@link #patternTerm}), without regard to case, as
-     * stock lowercases the pattern with the field's analyzer. The query
-     * string's own escapes are already read, so a backslash left in the
-     * pattern is a literal one, which no token holds.
+     * A query string's wildcard on a column indexed with engine analyzer
+     * {@code split}: a match within one of its tokens ({@link #patternTerm}),
+     * without regard to case, as stock lowercases the pattern with the
+     * field's analyzer. The query string's own escapes are already read, so
+     * a backslash left in the pattern is a literal one, which no token holds.
      */
-    private static String patternWildcard(Column c, String pattern) {
-        return pattern.indexOf('\\') >= 0 ? NONE : patternTerm(c, pattern, true, true);
+    private static String patternWildcard(Column c, Split split, String pattern) {
+        return pattern.indexOf('\\') >= 0 ? NONE : patternTerm(c, split, pattern, true, true);
     }
 
     /**
-     * {@link #patternWildcard(Column, String)}, or, under
+     * {@link #patternWildcard(Column, Split, String)}, or, under
      * {@code analyze_wildcard}, a prefix term read as stock reads it: a word
      * with one {@code *} at its end and no other wildcard has its text split
      * by the field's analyzer, every token but the last is a term and the
@@ -6495,12 +6660,12 @@ final class InfinoQueryTranslator {
      * prefix's constant, which the table does not, so such a clause read by
      * its score is refused ({@link #splitScored}).
      */
-    private String patternWildcard(Column c, String pattern, Operator op, boolean positive, String query) {
+    private String patternWildcard(Column c, Split split, String pattern, Operator op, boolean positive, String query) {
         if (!queryAnalysis.analyzeWildcard() || !prefixTerm(pattern)) {
-            return patternWildcard(c, pattern);
+            return patternWildcard(c, split, pattern);
         }
-        List<String> tokens = InfinoPatternAnalyzer.tokens(pattern.substring(0, pattern.length() - 1));
-        return splitPrefix(c, tokens, t -> patternTerm(c, t, false, false), op, positive, query, pattern, "a pattern field");
+        List<String> tokens = split.tokens(pattern.substring(0, pattern.length() - 1));
+        return splitPrefix(c, tokens, t -> patternTerm(c, split, t, false, false), op, positive, query, pattern, split.field);
     }
 
     /**
@@ -6555,25 +6720,34 @@ final class InfinoQueryTranslator {
     }
 
     /**
-     * A regexp on a {@code pattern} column: the rows where one of its tokens
-     * matches the whole expression, as stock matches it against each term.
-     * The value's tokens, lowercased, are joined by single spaces, and the
-     * expression reads token characters only ({@link #tokenRegex}), so a
-     * match bounded by spaces is one whole token and never runs over the
-     * characters between two. A value with no token joins to the empty
-     * string, which an expression matching the empty string would match, as
-     * no term does. The terms are lowercase: the expression reads them as
-     * written unless {@code caseInsensitive}.
+     * A regexp on a column indexed with engine analyzer {@code split}: the
+     * rows where one of its tokens matches the whole expression, as stock
+     * matches it against each term. On a {@code split_by_non_alpha} column
+     * an expression the engine answers as a word pattern is read so
+     * ({@link #nonAlphaWordRegexp}). Otherwise the value's tokens,
+     * lowercased, are joined by single spaces, and the expression reads
+     * token characters only ({@link #tokenRegex}), so a match bounded by
+     * spaces is one whole token and never runs over the characters between
+     * two. A value with no token joins to the empty string, which an
+     * expression matching the empty string would match, as no term does. The
+     * terms are lowercase: the expression reads them as written unless
+     * {@code caseInsensitive}.
      */
-    private static String patternRegexp(Column c, String regex, boolean caseInsensitive, int flags) {
-        String tokens = patternTokens(c);
-        String bounded = "(^| )(?:" + tokenRegex(regex, PATTERN_CHARS, flags) + ")($| )";
+    private static String patternRegexp(Column c, Split split, String regex, boolean caseInsensitive, int flags) {
+        if (split == Split.NON_ALPHA) {
+            String words = nonAlphaWordRegexp(c, regex, caseInsensitive);
+            if (words != null) {
+                return words;
+            }
+        }
+        String tokens = patternTokens(c, split);
+        String bounded = "(^| )(?:" + tokenRegex(regex, wordChars(split), flags) + ")($| )";
         return "(" + tokens + " <> '' AND regexp_like(" + tokens + ", " + literal(bounded) + (caseInsensitive ? ", 'i'" : "") + "))";
     }
 
     /**
-     * A query string's regexp on a {@code pattern} column, or on another
-     * text column when not {@code patternField}. Stock first
+     * A query string's regexp on a column indexed with engine analyzer
+     * {@code split}, or on another text column when it is null. Stock first
      * normalizes the whole expression with the field's analyzer, which
      * lowercases it character by character, escapes included, so
      * {@code \W} reads as {@code \w} and {@code FOO} as {@code foo}; it then
@@ -6582,14 +6756,14 @@ final class InfinoQueryTranslator {
      * nothing there, as stock's query string reads the clause it cannot
      * build, the query's other clauses still matching.
      */
-    private String queryStringRegexp(Column c, String regex, boolean patternField) {
-        if (!patternField && !standardText(c)) {
+    private String queryStringRegexp(Column c, String regex, Split split) {
+        if (split == null && !standardText(c)) {
             return termPattern(c, "(?:" + regex + ")", false);
         }
         StringBuilder lower = new StringBuilder(regex.length());
         regex.codePoints().map(Character::toLowerCase).forEach(lower::appendCodePoint);
         try {
-            return patternField ? patternRegexp(c, lower.toString(), false, RegExp.ALL) : textWordRegexp(c, lower.toString(), false, RegExp.ALL);
+            return split != null ? patternRegexp(c, split, lower.toString(), false, RegExp.ALL) : textWordRegexp(c, lower.toString(), false, RegExp.ALL);
         } catch (IllegalArgumentException e) {
             if (e.getMessage().startsWith(INVALID_ESCAPE)) {
                 return NONE;
@@ -7314,7 +7488,7 @@ final class InfinoQueryTranslator {
      * term itself; any other is a fuzzy term ({@link #fuzzyTerm}).
      */
     private List<String> fuzzyRuns(Column c, String value, Fuzziness fuzziness, String what) {
-        List<String> words = pattern(c) ? InfinoPatternAnalyzer.tokens(value) : standardWords(value);
+        List<String> words = pattern(c) ? split(c).tokens(value) : standardWords(value);
         List<String> runs = new ArrayList<>(words.size());
         for (String word : words) {
             int edits = fuzziness.asDistance(word);
@@ -7566,7 +7740,7 @@ final class InfinoQueryTranslator {
         if (!pattern(c)) {
             return oneStandardToken(text);
         }
-        List<String> tokens = InfinoPatternAnalyzer.tokens(text);
+        List<String> tokens = split(c).tokens(text);
         return tokens.size() == 1 && tokens.get(0).length() == text.length();
     }
 

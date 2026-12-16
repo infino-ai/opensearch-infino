@@ -163,6 +163,12 @@ const MAPPED_FIRST: &str = "_mapped_first";
 /// indexes with the engine's `pattern` analyzer: those OpenSearch analyzes
 /// with its default pattern analyzer (the plugin's `InfinoPatternAnalyzer`).
 const PATTERN_FIELDS: &str = "_pattern_analyzer";
+/// The key at a table mapping's root that lists the text fields the table
+/// indexes with the engine's `split_by_non_alpha` analyzer: those OpenSearch
+/// analyzes with a `char_group` analyzer that splits ASCII text at every
+/// character outside `[A-Za-z0-9]` and lowercases (the plugin's
+/// `InfinoPatternAnalyzer`).
+const SPLIT_FIELDS: &str = "_split_by_non_alpha_analyzer";
 /// Separator used when a multi-valued string field lands in a scalar string
 /// column: the values are joined so a text index sees every token. A
 /// `keyword` field's values are never joined ([`LIST_SUFFIX`]). The
@@ -1322,9 +1328,10 @@ impl Bridge {
         !self.hosted
     }
 
-    /// Whether a text field may be indexed with the engine's `pattern`
-    /// analyzer ([`PATTERN_FIELDS`]). Not on the hosted service, which
-    /// refuses a table that declares it, so such a mapping is refused there.
+    /// Whether a text field may be indexed with the engine's `pattern` or
+    /// `split_by_non_alpha` analyzer ([`PATTERN_FIELDS`], [`SPLIT_FIELDS`]).
+    /// Not on the hosted service, which refuses a table that declares one,
+    /// so such a mapping is refused there.
     fn pattern_analyzer(&self) -> bool {
         !self.hosted
     }
@@ -2453,19 +2460,45 @@ fn no_timestamp(field: &str) -> String {
     format!("documents must contain a single-valued timestamp field '{field}' of date type")
 }
 
-/// The fields a table mapping lists under [`PATTERN_FIELDS`].
-fn pattern_fields(mapping: &Value) -> HashSet<String> {
-    mapping
-        .get(PATTERN_FIELDS)
-        .and_then(Value::as_array)
-        .map(|fields| {
-            fields
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+/// The fields a table mapping lists under [`PATTERN_FIELDS`] and
+/// [`SPLIT_FIELDS`], each with the analyzer its key names. A field listed
+/// under both (which the plugin never writes) takes the later key's.
+fn pattern_fields(mapping: &Value) -> HashMap<String, Analyzer> {
+    let mut out = HashMap::new();
+    for (key, analyzer) in [
+        (PATTERN_FIELDS, Analyzer::Pattern),
+        (SPLIT_FIELDS, Analyzer::SplitByNonAlpha),
+    ] {
+        let listed = mapping.get(key).and_then(Value::as_array);
+        for field in listed.into_iter().flatten().filter_map(Value::as_str) {
+            out.insert(field.to_string(), analyzer);
+        }
+    }
+    out
+}
+
+/// The name a table declares `analyzer` by, for one of the analyzers
+/// [`pattern_fields`] lists; and how a message names the analyzer.
+fn analyzer_name(analyzer: Analyzer) -> &'static str {
+    match analyzer {
+        Analyzer::Pattern => "pattern",
+        Analyzer::SplitByNonAlpha => "split_by_non_alpha",
+        Analyzer::Keyword => "keyword",
+        _ => "standard",
+    }
+}
+
+/// The analyzer of a column's full-text index when it is one
+/// [`pattern_fields`] lists: `pattern` or `split_by_non_alpha`.
+fn listed_analyzer(index: &Option<ColumnIndex>) -> Option<Analyzer> {
+    match index {
+        Some(ColumnIndex::Fts { analyzer, .. })
+            if matches!(analyzer, Analyzer::Pattern | Analyzer::SplitByNonAlpha) =>
+        {
+            Some(*analyzer)
+        }
+        _ => None,
+    }
 }
 
 /// The `properties` object of a mapping, whether the caller passed the
@@ -3184,29 +3217,39 @@ fn declare_table(
         walk_properties(props, "", &mut engine);
     }
     let engine_columns: Vec<String> = engine.iter().map(|f| f.path.clone()).collect();
-    // The text fields the `pattern` analyzer indexes, by their columns.
+    // The text fields the `pattern` and `split_by_non_alpha` analyzers
+    // index, by their columns, each with its analyzer; and those of the
+    // `pattern` analyzer alone, whose runs are refused past one term.
     let listed = pattern_fields(mapping);
-    let mut pattern: HashSet<String> = HashSet::new();
+    let mut analyzed: HashMap<String, Analyzer> = HashMap::new();
     let conn = &bridge.conn;
     let opened = conn.open_table(name);
     let holds_score = opened
         .as_ref()
         .is_ok_and(|table| table.schema().field_with_name(SCORE).is_ok());
     for f in &mut mapped {
-        let in_pattern = f.fts && listed.contains(&f.path);
+        let in_listed = listed.get(&f.path).copied().filter(|_| f.fts);
         if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
             f.path = format!("{OWN_COLUMN_PREFIX}{}", f.path);
         }
-        if in_pattern {
-            pattern.insert(f.path.clone());
+        if let Some(analyzer) = in_listed {
+            analyzed.insert(f.path.clone(), analyzer);
         }
     }
+    let pattern: HashSet<String> = analyzed
+        .iter()
+        .filter(|(_, a)| matches!(a, Analyzer::Pattern))
+        .map(|(path, _)| path.clone())
+        .collect();
     mapped.extend(engine);
-    if !pattern.is_empty() && !bridge.pattern_analyzer() {
-        let mut fields: Vec<&str> = pattern.iter().map(String::as_str).collect();
+    if !analyzed.is_empty() && !bridge.pattern_analyzer() {
+        let mut fields: Vec<String> = analyzed
+            .iter()
+            .map(|(path, a)| format!("{path} ({})", analyzer_name(*a)))
+            .collect();
         fields.sort_unstable();
         return Err(format!(
-            "the mapping of {name} indexes [{}] with the pattern analyzer, which hosted tables do not serve yet",
+            "the mapping of {name} indexes [{}] with an analyzer other than standard, which hosted tables do not serve yet",
             fields.join(", ")
         ));
     }
@@ -3265,24 +3308,27 @@ fn declare_table(
                 }
                 exact
             });
-            // The index a text field the `pattern` analyzer indexes gets when
-            // it is added now: the text index above, under that analyzer.
-            let pattern_index = text_index.as_ref().map(|index| {
-                let mut split = with_positions(ColumnIndex::fts(Analyzer::Pattern), true);
-                if let (
-                    ColumnIndex::Fts { stored, bm25, .. },
-                    ColumnIndex::Fts {
-                        stored: from_stored,
-                        bm25: from_bm25,
-                        ..
-                    },
-                ) = (&mut split, index)
-                {
-                    *stored = *from_stored;
-                    *bm25 = *from_bm25;
-                }
-                split
-            });
+            // The index a text field the `pattern` or `split_by_non_alpha`
+            // analyzer indexes gets when it is added now: the text index
+            // above, under that analyzer.
+            let analyzed_index = |analyzer: Analyzer| {
+                text_index.as_ref().map(|index| {
+                    let mut split = with_positions(ColumnIndex::fts(analyzer), true);
+                    if let (
+                        ColumnIndex::Fts { stored, bm25, .. },
+                        ColumnIndex::Fts {
+                            stored: from_stored,
+                            bm25: from_bm25,
+                            ..
+                        },
+                    ) = (&mut split, index)
+                    {
+                        *stored = *from_stored;
+                        *bm25 = *from_bm25;
+                    }
+                    split
+                })
+            };
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
                 let present = schema.field_with_name(&f.path).is_ok();
@@ -3304,33 +3350,31 @@ fn declare_table(
                     ));
                 }
                 // The analyzer is part of the index too, both ways: a field
-                // the `pattern` analyzer now reads that the table indexed
-                // under another (as a build before pattern fields did), or a
-                // column the `pattern` analyzer indexed that the mapping now
-                // reads as plain text (an attached index, or a second index
-                // on an explicit table), would match other terms than the
-                // query reads. A table indexed one way is not re-indexed the
-                // other: its rows must be written again, into a new index.
-                let split = table_schema.fields().iter().any(|c| {
-                    c.name == f.path
-                        && matches!(
-                            c.index,
-                            Some(ColumnIndex::Fts {
-                                analyzer: Analyzer::Pattern,
-                                ..
-                            })
-                        )
-                });
-                if present && pattern.contains(&f.path) && !split {
+                // the `pattern` or `split_by_non_alpha` analyzer now reads
+                // that the table indexed under another (as a build before
+                // such fields did), or a column one of them indexed that the
+                // mapping now reads otherwise (an attached index, or a second
+                // index on an explicit table), would match other terms than
+                // the query reads. A table indexed one way is not re-indexed
+                // the other: its rows must be written again, into a new index.
+                let held = table_schema
+                    .fields()
+                    .iter()
+                    .find(|c| c.name == f.path)
+                    .and_then(|c| listed_analyzer(&c.index));
+                let wanted = analyzed.get(&f.path).copied();
+                if let Some(want) = wanted.filter(|w| present && held != Some(*w)) {
                     conflicts.push(format!(
-                        "[{}] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
-                        f.path
+                        "[{}] is mapped with the {} analyzer but the table indexes it with another analyzer; reindex into a new index to serve it",
+                        f.path,
+                        analyzer_name(want)
                     ));
                 }
-                if present && f.fts && split && !pattern.contains(&f.path) {
+                if let Some(held) = held.filter(|_| present && f.fts && wanted.is_none()) {
                     conflicts.push(format!(
-                        "[{}] is mapped with an analyzer other than the pattern analyzer but the table indexes it with the pattern analyzer; reindex into a new index to serve it",
-                        f.path
+                        "[{}] is mapped with an analyzer other than the {held} analyzer but the table indexes it with the {held} analyzer; reindex into a new index to serve it",
+                        f.path,
+                        held = analyzer_name(held)
                     ));
                 }
                 if f.fts && !present && text_index.is_none() {
@@ -3448,11 +3492,11 @@ fn declare_table(
                     let patch = FieldPatch::named(f.path.clone())
                         .with_type(f.data_type.clone())
                         .with_nullable(true);
-                    let split = pattern_index.as_ref().filter(|_| pattern.contains(&f.path));
+                    let split = analyzed.get(&f.path).and_then(|a| analyzed_index(*a));
                     if f.range {
                         patch.with_index(ColumnIndex::Range)
                     } else if let Some(index) = split {
-                        patch.with_index(index.clone())
+                        patch.with_index(index)
                     } else {
                         match (&text_index, &exact_index, f.fts, f.exact) {
                             (Some(index), _, true, _) => patch.with_index(index.clone()),
@@ -3529,10 +3573,9 @@ fn declare_table(
                     // Positions let a quoted phrase match adjacent terms in
                     // order (match_phrase, quoted atoms of a query_string).
                     let field = FtsField::new(f.path.clone()).positions(true);
-                    spec = spec.fts(if pattern.contains(&f.path) {
-                        field.analyzer("pattern")
-                    } else {
-                        field
+                    spec = spec.fts(match analyzed.get(&f.path) {
+                        Some(analyzer) => field.analyzer(analyzer_name(*analyzer)),
+                        None => field,
                     });
                 } else if f.exact {
                     // One term per value where the connection can declare
@@ -12358,6 +12401,95 @@ mod tests {
         );
         let out = ensure(h, pattern);
         assert!(out.contains("\"added\":0"), "{out}");
+        close(h);
+    }
+
+    /// The rows of `logs` an SQL condition keeps, by id, in order.
+    fn ids_where(h: *mut Bridge, condition: &str) -> Vec<String> {
+        let bridge = bridge_ref(h).unwrap();
+        let batches = bridge
+            .conn
+            .query_sql(&format!(
+                "SELECT {OSID} FROM logs WHERE {condition} ORDER BY {OSID}"
+            ))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let column = batch.column(0).as_any();
+            if let Some(large) = column.downcast_ref::<LargeStringArray>() {
+                ids.extend(large.iter().flatten().map(str::to_string));
+            } else {
+                let small = column.downcast_ref::<StringArray>().unwrap();
+                ids.extend(small.iter().flatten().map(str::to_string));
+            }
+        }
+        ids
+    }
+
+    /// A text field the mapping lists under [`SPLIT_FIELDS`] is indexed with
+    /// the `split_by_non_alpha` analyzer, at creation and when added later:
+    /// `_`, `.` and `:` part words, so `send_email` holds `email`, and a
+    /// word pattern over the lowercased text finds a word by its start or
+    /// end. A field the plain mapping indexed with `standard` is refused
+    /// when the mapping lists it, and the other way round.
+    #[test]
+    fn a_split_by_non_alpha_field_splits_at_every_ascii_non_alphanumeric() {
+        let h = open_storage();
+        let out = ensure(
+            h,
+            r#"{"_split_by_non_alpha_analyzer":["body"],"properties":{"body":{"type":"text"},"note":{"type":"text"}}}"#,
+        );
+        assert!(out.contains("\"created\":true"), "{out}");
+        index(
+            h,
+            &[
+                ("s1", r#"{"body":"email_server.rb:38:in 'send_email'"}"#),
+                ("s2", r#"{"body":"POST /send_order_confirmation HTTP/1.1"}"#),
+                ("s3", r#"{"body":"vusers.failed: 0"}"#),
+                ("s4", r#"{"body":"payment (transaction_id: e403)"}"#),
+            ],
+        );
+        for (word, id) in [("email", "s1"), ("order", "s2"), ("failed", "s3"), ("transaction", "s4")] {
+            let hits = bm25(h, "body", word);
+            assert!(hits.contains(&format!("\"{id}\"")), "{word}: {hits}");
+        }
+        assert_eq!(
+            ids_where(h, "regexp_like(lower(body), '(^|[^a-z0-9])ord')"),
+            ["s2"]
+        );
+        assert_eq!(
+            ids_where(h, "regexp_like(lower(body), 'tion([^a-z0-9]|$)')"),
+            ["s2", "s4"]
+        );
+        let out = ensure(
+            h,
+            r#"{"_split_by_non_alpha_analyzer":["body","late"],"properties":{"body":{"type":"text"},"note":{"type":"text"},"late":{"type":"text"}}}"#,
+        );
+        assert!(out.contains("\"added\":1"), "{out}");
+        index(h, &[("s5", r#"{"late":"k8s.pod_name"}"#)]);
+        let hits = bm25(h, "late", "pod");
+        assert!(hits.contains("\"s5\""), "{hits}");
+        let out = ensure(
+            h,
+            r#"{"_split_by_non_alpha_analyzer":["body","late","note"],"properties":{"body":{"type":"text"},"note":{"type":"text"},"late":{"type":"text"}}}"#,
+        );
+        assert!(
+            out.contains("[note] is mapped with the split_by_non_alpha analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(
+            h,
+            r#"{"_pattern_analyzer":["body"],"properties":{"body":{"type":"text"}}}"#,
+        );
+        assert!(
+            out.contains("[body] is mapped with the pattern analyzer but the table indexes it with another analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
+        let out = ensure(h, r#"{"properties":{"body":{"type":"text"}}}"#);
+        assert!(
+            out.contains("[body] is mapped with an analyzer other than the split_by_non_alpha analyzer but the table indexes it with the split_by_non_alpha analyzer; reindex into a new index to serve it"),
+            "{out}"
+        );
         close(h);
     }
 
