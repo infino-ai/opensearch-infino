@@ -239,6 +239,8 @@ public class InfinoEngine extends InternalEngine {
     private static final long MAX_RECENT_BYTES = Long.getLong("infino.engine.read_window.bytes", MAX_BATCH_BYTES);
     /** {@link #MAX_RECENT_BYTES}, which a test may lower. */
     private static volatile long maxRecentBytes = MAX_RECENT_BYTES;
+    /** The writes that may wait for a commit before a write is refused, {@link #MAX_PENDING_BATCHES} batches' worth, which a test may lower. */
+    private static volatile long maxPendingWrites = (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS;
     /** Locks over ids that order each id's skeleton write with its record in the batch. */
     private static final int ID_LOCK_STRIPES = 1024;
     /** Skeleton readers whose covered sequence number is remembered; a search on an older one sees no stamped row. */
@@ -621,7 +623,7 @@ public class InfinoEngine extends InternalEngine {
      *
      * <p>A replay (a translog recovery, or a peer recovery's operations) is
      * not refused write by write as a client's write is (see
-     * {@link InfinoEngine#refuseWhileBacklogged}); this holds it instead. The
+     * {@link InfinoEngine#refusalWhileBacklogged}); this holds it instead. The
      * history a copy writes into the table on becoming primary is not held
      * here: its commits back off, and it waits on its own, for a bounded
      * time, while the writes waiting are past the bound, and stops as
@@ -787,7 +789,7 @@ public class InfinoEngine extends InternalEngine {
      * clears it. Until the pause ends, a commit makes no call: the writes
      * wait in the batch, which the translog and the table's hold on the
      * shard's history keep, and new writes are refused once too many wait
-     * (see {@link #refuseWhileBacklogged}). The engine's hosted client does
+     * (see {@link #refusalWhileBacklogged}). The engine's hosted client does
      * not pass the service's {@code Retry-After} on, so the pause is this
      * backoff alone.
      */
@@ -2253,21 +2255,32 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * Refuse a new write while more than {@link #MAX_PENDING_BATCHES}
-     * batches' worth wait for a commit: the commits are failing, and the
-     * writes would otherwise pile up in memory. A replay is not refused; it
-     * restores writes the shard acknowledged.
+     * The refusal of a new write while more than {@link #MAX_PENDING_BATCHES}
+     * batches' worth wait for a commit, else null: the commits are failing,
+     * and the writes would otherwise pile up in memory. A replay is not
+     * refused; it restores writes the shard acknowledged.
+     * <p>
+     * The caller returns the refusal as the operation's failed result, before
+     * the operation is given a sequence number or reaches Lucene, the
+     * translog or the batch, and never throws it. A bulk answers a failed
+     * result on its own item alone. A thrown exception fails the whole
+     * shard-level bulk request instead: every item of it is answered with
+     * the 429, while the items applied before the refused one stay in the
+     * skeleton, the translog and the batch, and the next commit writes them
+     * to the table. A client that sends the refused items again then stores
+     * them twice, and the copies never receive them.
      */
-    private void refuseWhileBacklogged(Operation.Origin origin) {
+    private OpenSearchRejectedExecutionException refusalWhileBacklogged(Operation.Origin origin) {
         if (origin.isRecovery()) {
-            return;
+            return null;
         }
         String backlog = backlog();
-        if (backlog != null) {
-            throw new OpenSearchRejectedExecutionException(
-                "[infino] " + backlog + " to table " + table + " are waiting for a commit; the write is refused until the table takes them"
-            );
+        if (backlog == null) {
+            return null;
         }
+        return new OpenSearchRejectedExecutionException(
+            "[infino] " + backlog + " to table " + table + " are waiting for a commit; the write is refused until the table takes them"
+        );
     }
 
     /**
@@ -2316,7 +2329,10 @@ public class InfinoEngine extends InternalEngine {
         }
         boolean toTable = writesRow(index.origin(), primaryCopy(), kind);
         if (toTable) {
-            refuseWhileBacklogged(index.origin());
+            OpenSearchRejectedExecutionException refused = refusalWhileBacklogged(index.origin());
+            if (refused != null) {
+                return new IndexResult(refused, index.version());
+            }
         }
         String source = !toTable || index.source() == null
             ? null
@@ -2442,7 +2458,16 @@ public class InfinoEngine extends InternalEngine {
             holdReplay();
         }
         if (full && fullBatchMayCommit()) {
-            commitBatch();
+            // The write is applied: a failure of this commit is not its own,
+            // and thrown it would fail the whole bulk request, every item of
+            // it answered with the failure though applied (see
+            // refusalWhileBacklogged). The commit put its writes back; the
+            // request's sync commits them again.
+            try {
+                commitBatch();
+            } catch (RuntimeException e) {
+                log.debug("[infino] a commit to {} at a full batch failed; the writes wait for the next one", table, e);
+            }
         }
         return result;
     }
@@ -2470,7 +2495,10 @@ public class InfinoEngine extends InternalEngine {
         if (!writesTable(delete.origin())) {
             return super.delete(delete);
         }
-        refuseWhileBacklogged(delete.origin());
+        OpenSearchRejectedExecutionException refused = refusalWhileBacklogged(delete.origin());
+        if (refused != null) {
+            return new DeleteResult(refused, delete.version(), SequenceNumbers.UNASSIGNED_PRIMARY_TERM);
+        }
         String id = delete.id();
         boolean recovery = delete.origin().isRecovery();
         DeleteResult result;
@@ -3014,7 +3042,12 @@ public class InfinoEngine extends InternalEngine {
      * batches' worth.
      */
     static boolean pastBound(long waiting, long bytes) {
-        return waiting >= (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS || bytes >= MAX_PENDING_BATCHES * MAX_BATCH_BYTES;
+        return waiting >= maxPendingWrites || bytes >= MAX_PENDING_BATCHES * MAX_BATCH_BYTES;
+    }
+
+    /** For tests: refuse a write once {@code writes} wait for a commit ({@link #pastBound}); a negative value restores the default. */
+    static void maxPendingWrites(long writes) {
+        maxPendingWrites = writes < 0 ? (long) MAX_PENDING_BATCHES * MAX_BATCH_DOCS : writes;
     }
 
     /**
