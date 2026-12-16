@@ -25,13 +25,15 @@ setup:
       indices.create:
         index: tso_luc_0
         body:
-          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          # shard_min_doc_count is applied per shard below, so keep the stock
+          # Lucene twin off concurrent segment search, which would ignore it.
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
           mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
         index: tso_luc_1
         body:
-          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
           mappings: { properties: { k: { type: keyword }, u: { type: keyword }, p: { type: keyword }, c: { type: keyword } } }
   - do:
       indices.create:
@@ -242,21 +244,21 @@ teardown:
               terms: { field: p, size: 2, shard_size: 2 }
               aggs:
                 children:
-                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, order: { _key: asc }, shard_min_doc_count: 2 }
                   aggs: { users: { cardinality: { field: u } } }
   - length: { aggregations.groups.buckets: 2 }
   - match: { aggregations.groups.buckets.0.key: p }
   - length: { aggregations.groups.buckets.0.children.buckets: 1 }
   - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 7 }
   - match: { aggregations.groups.buckets.1.key: q }
   - length: { aggregations.groups.buckets.1.children.buckets: 1 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 7 }
 
 ---
 "A second terms level is cut on each index, with a cardinality under it, proxy mode":
@@ -298,21 +300,21 @@ teardown:
               terms: { field: p, size: 2, shard_size: 2 }
               aggs:
                 children:
-                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, order: { _key: asc }, shard_min_doc_count: 2 }
                   aggs: { users: { cardinality: { field: u } } }
   - length: { aggregations.groups.buckets: 2 }
   - match: { aggregations.groups.buckets.0.key: p }
   - length: { aggregations.groups.buckets.0.children.buckets: 1 }
   - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 7 }
   - match: { aggregations.groups.buckets.1.key: q }
   - length: { aggregations.groups.buckets.1.children.buckets: 1 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 7 }
 
 ---
 "A second terms level is cut on each index, with a cardinality under it, shard mode":
@@ -354,18 +356,18 @@ teardown:
               terms: { field: p, size: 2, shard_size: 2 }
               aggs:
                 children:
-                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, shard_min_doc_count: 2 }
+                  terms: { field: c, size: 1, shard_size: 1, min_doc_count: 2, order: { _key: asc }, shard_min_doc_count: 2 }
                   aggs: { users: { cardinality: { field: u } } }
   - length: { aggregations.groups.buckets: 2 }
   - match: { aggregations.groups.buckets.0.key: p }
   - length: { aggregations.groups.buckets.0.children.buckets: 1 }
   - match: { aggregations.groups.buckets.0.children.buckets.0.key: a }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.0.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.0.children.sum_other_doc_count: 7 }
   - match: { aggregations.groups.buckets.1.key: q }
   - length: { aggregations.groups.buckets.1.children.buckets: 1 }
   - match: { aggregations.groups.buckets.1.children.buckets.0.key: c }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 3 }
-  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 1 }
-  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 9 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.doc_count: 5 }
+  - match: { aggregations.groups.buckets.1.children.buckets.0.users.value: 2 }
+  - match: { aggregations.groups.buckets.1.children.sum_other_doc_count: 7 }
