@@ -1882,8 +1882,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
             ClusterState fencing = InfinoServices.clusterService().state();
             assertFalse(wrote(writer, md, "g").hasFailures());
-            ClusterState again = primaryMovedTo(withAnEarlierNode(fencing), md, "node");
-            ClusterServiceUtils.setState(InfinoServices.clusterService(), again);
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), primaryMovedTo(withAnEarlierNode(fencing), md, "node"));
+            ClusterState again = InfinoServices.clusterService().state(); // publishing it raised its version
             assertFalse(wrote(writer, md, "h").hasFailures());
             assertEquals(
                 List.of("infino_take_over " + TAKEN_UUID + " " + fencing.version(), "infino_take_over " + TAKEN_UUID + " " + again.version()),
