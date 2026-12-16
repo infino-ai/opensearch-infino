@@ -2957,6 +2957,19 @@ public final class InfinoNative {
         return "null".equals(out) ? null : Long.parseLong(out);
     }
 
+    /**
+     * Whether some row of table {@code n} may hold {@code predicate} (SQL over
+     * the table's columns), as the table's statistics tell it with no
+     * statement: false when they prove that no row does, so a statement under
+     * that WHERE would return no row. True otherwise, and for a predicate the
+     * engine cannot read that way (one that does not parse over the table's
+     * columns, or with a subquery) or an attached table.
+     */
+    public static boolean mayMatch(String n, String predicate) {
+        init();
+        return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(conn, n, predicate)).trim());
+    }
+
     /** The bytes table {@code n}'s data takes on storage; null on a hosted connection, which has no storage of its own. */
     public static Long storageBytes(String n) {
         init();

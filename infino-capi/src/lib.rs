@@ -9106,6 +9106,64 @@ pub unsafe extern "C" fn infino_count_from_index(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Whether some row of table `name` may hold `predicate` (SQL over its
+/// columns), as the table's statistics tell it with no statement planned:
+/// `false` when they prove that no row does, so a statement under that
+/// `WHERE` would return no row and the caller can skip it; `true`
+/// otherwise. The engine runs the prune a scan under the `WHERE` runs
+/// before it reads a file (`Supertable::may_match`). A predicate that does
+/// not parse as an expression of the table's columns, one with a subquery,
+/// and an attached table are `true`: the caller's statement runs as before.
+#[no_mangle]
+pub unsafe extern "C" fn infino_may_match(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let possible = || out_string(json!(true).to_string());
+        if conn.is_attached(name) {
+            return possible();
+        }
+        // Describe the table first, as infino_count_from_index does: over
+        // storage, that checks the open handle against the table's latest
+        // commit (within the connection's read window), so rows another
+        // connection wrote are seen and never ruled out. A false here skips a
+        // statement, so it must come from the snapshot that statement would
+        // read, not an older one. A hosted connection answers from the
+        // document it keeps, and its tables rule nothing out.
+        if let Err(e) = conn.table_schema(name) {
+            return query_err_json(&e);
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return query_err_json(&e),
+        };
+        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return possible();
+        };
+        if holds_subquery(&expr) {
+            return possible();
+        }
+        match table.may_match(&expr) {
+            Ok(may) => out_string(json!(may).to_string()),
+            Err(e) => query_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Whether the engine counts `predicate` from a range index with no row
 /// read, as it counts one interval of a column: a conjunction of
 /// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
@@ -10889,6 +10947,96 @@ mod tests {
             None
         );
         close(h);
+    }
+
+    /// A predicate the statistics rule out is `false`, and its statement
+    /// counts no row; one they cannot, or one the bridge does not hand
+    /// them, is `true`.
+    #[test]
+    fn may_match_is_false_only_for_a_predicate_the_statistics_rule_out() {
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+                ("c", r#"{"status":503,"level":"warn"}"#),
+            ],
+        );
+        let may = |predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let count = |predicate: &str| -> Value {
+            sql(
+                h,
+                &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {predicate}"#),
+            )[0]["c"]
+                .clone()
+        };
+        // Past every value the table holds, or none of an IN list.
+        for ruled_out in [
+            r#""status" > 600"#,
+            r#""status" < 100"#,
+            r#""status" IN (100, 150)"#,
+            r#""status" > 600 AND "level" = 'warn'"#,
+        ] {
+            assert!(!may(ruled_out), "{ruled_out}");
+            assert_eq!(count(ruled_out), json!(0), "{ruled_out}");
+        }
+        // In range, or nothing the statistics test.
+        assert!(may(r#""status" >= 400"#));
+        assert!(may(r#""level" LIKE 'w%'"#));
+        assert!(may(r#""status" % 7 = 3"#));
+        // A predicate the bridge cannot parse, and a subquery.
+        assert!(may(r#""no_such_column" = 1"#));
+        assert!(may(
+            r#""osid" IN (SELECT "osid" FROM token_match('logs', 'message', 'status', 'or'))"#
+        ));
+        // A full-text clause, which the statistics are not handed: the
+        // predicate parser knows no text_match, so every row stays possible.
+        assert!(may(r#"text_match("message", 'nothing', 'or')"#));
+        assert!(may(
+            r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
+        ));
+        close(h);
+    }
+
+    /// Rows another connection writes are not ruled out once the reader's
+    /// read window has passed, as its statements see them then.
+    #[test]
+    fn may_match_sees_another_connections_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-may-match-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let writer = unsafe { infino_open(uri.as_ptr()) };
+        let reader = unsafe { infino_open(uri.as_ptr()) };
+        assert!(ensure(writer, MAPPING).contains("\"created\":true"));
+        let may = |h: *mut Bridge, predicate: &str| -> bool {
+            let out =
+                take(unsafe { infino_may_match(h, c("logs").as_ptr(), c(predicate).as_ptr()) });
+            serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"))
+        };
+        let high = r#""status" > 600"#;
+        index(writer, &[("a", r#"{"status":200}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!may(reader, high), "only a 200 is written");
+        index(writer, &[("b", r#"{"status":700}"#)]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(may(reader, high), "the writer's 700 is ruled out");
+        let counted = sql(
+            reader,
+            &format!(r#"SELECT COUNT(*) AS c FROM "logs" WHERE {high}"#),
+        );
+        assert_eq!(counted[0]["c"], json!(1));
+        close(reader);
+        close(writer);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A table's size is the bytes its committed data takes on storage,

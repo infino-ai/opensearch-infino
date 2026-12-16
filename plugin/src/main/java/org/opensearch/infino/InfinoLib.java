@@ -219,6 +219,8 @@ public interface InfinoLib extends Library {
 
     Pointer infino_count_from_index(Pointer h, String name, String predicate);
 
+    Pointer infino_may_match(Pointer h, String name, String predicate);
+
     Pointer infino_storage_bytes(Pointer h, String name);
 
     Pointer infino_value_counts(Pointer h, String name, String column, int maxRows);
