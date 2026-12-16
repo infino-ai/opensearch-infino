@@ -116,6 +116,9 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         // How a refresh has the other nodes read a table's latest commit (see InfinoViewRefresh).
         InfinoViewRefresh.register(InfinoServices.transportService);
         clusterService.addListener(InfinoStorageIdentity::onClusterChanged);
+        // A node that becomes a proxy-mode table's writer takes its writes over at once (see InfinoWriter#onClusterChanged).
+        InfinoWriter proxyWriter = InfinoServices.writer;
+        clusterService.addListener(proxyWriter::onClusterChanged);
     }
 
     /** The node's snapshot repositories, or null before the services are injected. */
