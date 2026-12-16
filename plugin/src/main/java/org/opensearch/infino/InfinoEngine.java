@@ -417,7 +417,20 @@ public class InfinoEngine extends InternalEngine {
 
         /** Whether a commit through {@code through} takes any of these writes. */
         boolean anyTakenBy(long through) {
-            return ungated > 0 || lowestGated <= through;
+            if (ungated == 0 && lowestGated > through) {
+                return false;
+            }
+            // A take carries an id's writes oldest first and stops at the first one
+            // it may not take yet, so a write it may take but that waits behind
+            // such a one is not taken. Answering from the counts alone would call
+            // that batch takeable while every take of it comes back empty, and the
+            // commit loop would take it again for good, holding the commit lock.
+            for (Entry e : entries.values()) {
+                if (e.versions.get(0).takenBy(through)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Whether a commit through {@code through} takes every one of these writes. */
@@ -427,7 +440,22 @@ public class InfinoEngine extends InternalEngine {
 
         /** Record a write of {@code id}; {@code base} is what the table holds when the batch has no write of it yet. */
         void add(String id, Base base, Version v) {
-            entries.computeIfAbsent(id, k -> new Entry(base)).versions.add(v);
+            Entry e = entries.computeIfAbsent(id, k -> new Entry(base));
+            List<Version> versions = e.versions;
+            // An id's writes stay in operation order, whatever order they arrive in:
+            // a recovery replays operations a newer live write of the id may have
+            // overtaken, and the newest operation is the one the table must hold.
+            int at = versions.size();
+            while (at > 0 && versions.get(at - 1).seq() > v.seq()) {
+                at--;
+            }
+            if (at == 0 && !versions.isEmpty()) {
+                // It goes ahead of the id's waiting writes, and the entry's base was read
+                // for a later one of them: what the table holds before this write is not
+                // known, so the commit looks the row up rather than trust either base.
+                e.base = Base.UNKNOWN;
+            }
+            versions.add(at, v);
             count(v);
         }
 
@@ -582,7 +610,12 @@ public class InfinoEngine extends InternalEngine {
                 }
                 Entry newer = entries.get(me.getKey());
                 if (newer != null) {
+                    Version first = older.versions.get(0);
                     older.versions.addAll(newer.versions);
+                    older.versions.sort(Comparator.comparingLong(Version::seq)); // operation order, as add keeps it
+                    if (older.versions.get(0) != first) {
+                        older.base = Base.UNKNOWN; // a newer-arriving write went first: see add
+                    }
                 }
                 merged.put(me.getKey(), older);
             }
