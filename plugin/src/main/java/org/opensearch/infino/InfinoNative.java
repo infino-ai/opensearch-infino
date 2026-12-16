@@ -2283,8 +2283,13 @@ public final class InfinoNative {
         return reason != null && reason.startsWith(NOT_MAPPED_YET);
     }
 
-    /** Outcome of appending prepared batches. */
-    public record PreparedResult(int ok, List<PreparedFailure> failed) {}
+    /**
+     * Outcome of appending prepared batches. {@code fenced} says another node
+     * took the table's writes over partway: the documents not in
+     * {@code failed} are stored, and the others were refused
+     * ({@link InfinoFence}).
+     */
+    public record PreparedResult(int ok, List<PreparedFailure> failed, boolean fenced) {}
 
     /**
      * Parse and convert a batch ahead of its append, so the work overlaps the
@@ -2440,7 +2445,7 @@ public final class InfinoNative {
                 )
             );
         }
-        return new PreparedResult(((Number) out.get("ok")).intValue(), failed);
+        return new PreparedResult(((Number) out.get("ok")).intValue(), failed, Boolean.TRUE.equals(out.get("fenced")));
     }
 
     public static void freePrepared(Pointer prepared) {

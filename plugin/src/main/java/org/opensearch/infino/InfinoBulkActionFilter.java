@@ -1075,6 +1075,25 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         ClusterService clusters,
         ActionListener<BulkResponse> listener
     ) {
+        dispatch(bulk, concrete, infino, answered, writes, tables, clusters, System.nanoTime() + bulk.timeout().nanos(), listener);
+    }
+
+    /**
+     * {@link #dispatch(BulkRequest, List, Map, BulkItemResponse[], InfinoWriter, InfinoTables, ClusterService, ActionListener)},
+     * every wait of the bulk together ending at {@code deadline}: one sent
+     * again after a wait waits only for what is left of its timeout.
+     */
+    private static void dispatch(
+        BulkRequest bulk,
+        List<String> concrete,
+        Map<String, IndexMetadata> infino,
+        BulkItemResponse[] answered,
+        InfinoWriter writes,
+        InfinoTables tables,
+        ClusterService clusters,
+        long deadline,
+        ActionListener<BulkResponse> listener
+    ) {
         int forwards = forwards();
         ClusterState state = clusters.state();
         // Again where every bulk is served from, past its pipelines: one of them may have sent a
@@ -1090,14 +1109,14 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         // back; a block that may lift is waited out for the bulk's timeout.
         ClusterBlockException blocked = state.blocks().globalBlockedException(ClusterBlockLevel.WRITE);
         if (blocked != null) {
-            if (blocked.retryable() && bulk.timeout().nanos() > 0) {
+            if (blocked.retryable() && timeLeft(deadline).nanos() > 0) {
                 awaitUnblocked(
                     state,
                     blocked,
-                    bulk.timeout(),
+                    timeLeft(deadline),
                     clusters,
                     listener,
-                    () -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener)
+                    () -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, deadline, listener)
                 );
             } else {
                 listener.onFailure(blocked);
@@ -1172,10 +1191,10 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 // Its index has no active primary: once one is, the part goes where it is.
                 awaitWriter(
                     destination.waitingFor(),
-                    part.timeout(),
+                    timeLeft(deadline),
                     clusters,
                     partListener,
-                    () -> dispatch(part, partConcrete, partInfino, new BulkItemResponse[slots.size()], writes, tables, clusters, partListener)
+                    () -> dispatch(part, partConcrete, partInfino, new BulkItemResponse[slots.size()], writes, tables, clusters, deadline, partListener)
                 );
             } else if (STOCK.equals(destination.node())) {
                 InfinoClient.bulk(part, partListener);
