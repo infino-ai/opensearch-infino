@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
-use datafusion::sql::sqlparser::ast::{ObjectNamePart, TableFactor, Visit, Visitor};
+use datafusion::sql::sqlparser::ast::{ObjectNamePart, Select, TableFactor, Visit, Visitor};
 
 use crate::read_sql::{folded, string_arg};
 
@@ -29,29 +29,43 @@ const FIRST: [usize; 1] = [0];
 /// names it knows as tables. A statement that does not parse is an error.
 pub(crate) fn tables(sql: &str) -> Result<Vec<String>, String> {
     let statements = DFParser::parse_sql(sql).map_err(|e| e.to_string())?;
-    let mut names = Names(Vec::new());
+    let mut names = Names::default();
     for statement in &statements {
         let DFStatement::Statement(statement) = statement else {
             return Err("only a SQL statement names the tables it reads".to_string());
         };
         let _ = Visit::visit(statement.as_ref(), &mut names);
     }
-    Ok(names.0)
+    if names.empty_projection {
+        return Err("a SELECT must name at least one result column".to_string());
+    }
+    Ok(names.tables)
 }
 
-/// The names found so far, each once.
-struct Names(Vec<String>);
+/// The names found so far, each once, and whether a SELECT has no projection.
+#[derive(Default)]
+struct Names {
+    tables: Vec<String>,
+    empty_projection: bool,
+}
 
 impl Names {
     fn add(&mut self, name: String) {
-        if !self.0.contains(&name) {
-            self.0.push(name);
+        if !self.tables.contains(&name) {
+            self.tables.push(name);
         }
     }
 }
 
 impl Visitor for Names {
     type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.projection.is_empty() {
+            self.empty_projection = true;
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
         let TableFactor::Table { name, args, .. } = factor else {
