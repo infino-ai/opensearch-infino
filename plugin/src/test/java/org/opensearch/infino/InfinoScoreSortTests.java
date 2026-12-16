@@ -307,11 +307,11 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
                 .should(QueryBuilders.termQuery("status", "ok"))
         );
         assertRefused(unrankable.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "whose score the table does not rank");
-        // Two match clauses sum their BM25 only on an unsorted page.
+        // Two match clauses on one field are one search, whose score a sort reads as a lone match's.
         SearchSourceBuilder summed = new SearchSourceBuilder().query(
             QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("message", "full"))
         );
-        assertRefused(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "ranked across several text fields");
+        assertTrue(plan(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC)).ranksByScore());
         // So does a multi_match whose one other field weighs 0: one column ranks, through the same search.
         SearchSourceBuilder zero = new SearchSourceBuilder().query(QueryBuilders.multiMatchQuery("disk").field("note", 0f).field("message"));
         assertNotNull(plan(zero).query().scoring().across());
