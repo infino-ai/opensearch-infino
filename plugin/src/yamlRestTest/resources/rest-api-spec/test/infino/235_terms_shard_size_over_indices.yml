@@ -474,12 +474,12 @@ teardown:
           aggs:
             g:
               terms: { field: g, size: 1, shard_size: 1 }
-              aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.g.buckets: 1 }
   - match: { aggregations.g.buckets.0.key: r }
   - match: { aggregations.g.buckets.0.doc_count: 2 }
   - match: { aggregations.g.buckets.0.users.value: 2 }
-  - match: { aggregations.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A shard minimum count on a second terms level counts the same without a cardinality, proxy mode":
@@ -526,12 +526,12 @@ teardown:
           aggs:
             g:
               terms: { field: g, size: 1, shard_size: 1 }
-              aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.g.buckets: 1 }
   - match: { aggregations.g.buckets.0.key: r }
   - match: { aggregations.g.buckets.0.doc_count: 2 }
   - match: { aggregations.g.buckets.0.users.value: 2 }
-  - match: { aggregations.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A shard minimum count on a second terms level counts the same without a cardinality, shard mode":
@@ -578,12 +578,12 @@ teardown:
           aggs:
             g:
               terms: { field: g, size: 1, shard_size: 1 }
-              aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+              aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.g.buckets: 1 }
   - match: { aggregations.g.buckets.0.key: r }
   - match: { aggregations.g.buckets.0.doc_count: 2 }
   - match: { aggregations.g.buckets.0.users.value: 2 }
-  - match: { aggregations.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A shard minimum count above min_doc_count is lowered to it, on a Lucene twin":

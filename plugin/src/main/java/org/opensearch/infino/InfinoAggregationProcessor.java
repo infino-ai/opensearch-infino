@@ -6557,6 +6557,8 @@ public class InfinoAggregationProcessor {
      * {@code keys} of {@code chain} to the shards that dropped it at no
      * level of {@code cutLevels}: read by document over a field some
      * document gives several values, where a row's key is not its document's.
+     * Over several shards that is a histogram of a range field, as a bucket
+     * over any other such field is refused there ({@link Source#anyValue}).
      * The parents are each named by their own rows
      * ({@link Grouped#rowPredicate}), not by their key beside a literal, which
      * the engine's planner may rewrite wrongly for a date's.

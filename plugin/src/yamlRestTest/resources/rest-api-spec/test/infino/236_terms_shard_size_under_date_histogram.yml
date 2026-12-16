@@ -16,6 +16,11 @@
 # and tsd_*_1 keeps s: r counts 2, and what is under it reads tsd_*_0 only.
 # On the second day both keep r, so tsd_*_1's document is read there.
 #
+# w is a date range, so a document stands in each day it reaches, and what is
+# under a terms bucket is read by document, not by value. On the first day
+# tsd_*_0 keeps e t and drops hot, which tsd_*_1 keeps: hot counts 2, and the
+# filters under it read the 2 documents of tsd_*_1, not the third.
+#
 # One document an hour for 20 days from November 3 on tsd_*_0 (field h) makes
 # more date buckets than one statement can name twice. Its first hour holds w
 # twice and v once there, and v once on tsd_*_1. tsd_*_0 keeps w, so w comes
@@ -28,37 +33,37 @@ setup:
         index: tsd_luc_0
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       indices.create:
         index: tsd_luc_1
         body:
           settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       indices.create:
         index: tsd_px_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       indices.create:
         index: tsd_px_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       indices.create:
         index: tsd_def_0
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       indices.create:
         index: tsd_def_1
         body:
           settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
-          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword } } }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
   - do:
       bulk:
         refresh: true
@@ -1067,6 +1072,16 @@ setup:
           - { d: "2026-11-03T00:20:00Z", h: v, u: h702 }
           - index: { _index: tsd_luc_1, _id: "701" }
           - { d: "2026-11-03T00:30:00Z", h: v, u: h701 }
+          - index: { _index: tsd_luc_0, _id: "801" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-11-01T15:00:00Z" }, e: t, u: w801 }
+          - index: { _index: tsd_luc_0, _id: "802" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: t, u: w802 }
+          - index: { _index: tsd_luc_0, _id: "803" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: hot, u: w803 }
+          - index: { _index: tsd_luc_1, _id: "801" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-11-01T15:00:00Z" }, e: hot, u: w801 }
+          - index: { _index: tsd_luc_1, _id: "802" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: hot, u: w802 }
   - do:
       reindex:
         refresh: true
@@ -1131,15 +1146,15 @@ teardown:
               aggs:
                 g:
                   terms: { field: g, size: 1, shard_size: 1 }
-                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.day.buckets: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
-  - match: { aggregations.day.buckets.0.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
   - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
-  - match: { aggregations.day.buckets.1.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A terms level under a date histogram counts each index's kept terms, proxy mode":
@@ -1181,15 +1196,15 @@ teardown:
               aggs:
                 g:
                   terms: { field: g, size: 1, shard_size: 1 }
-                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.day.buckets: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
-  - match: { aggregations.day.buckets.0.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
   - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
-  - match: { aggregations.day.buckets.1.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A terms level under a date histogram counts each index's kept terms, shard mode":
@@ -1231,15 +1246,15 @@ teardown:
               aggs:
                 g:
                   terms: { field: g, size: 1, shard_size: 1 }
-                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
   - length: { aggregations.day.buckets: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
   - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
-  - match: { aggregations.day.buckets.0.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
   - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
   - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
-  - match: { aggregations.day.buckets.1.g.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
 
 ---
 "A terms level under hundreds of date buckets counts each index's kept terms, on a Lucene twin":
@@ -1303,3 +1318,81 @@ teardown:
   - match: { aggregations.hour.buckets.0.h.buckets.0.users.value: 2 }
   - match: { aggregations.hour.buckets.0.h.sum_other_doc_count: 2 }
   - match: { aggregations.hour.buckets.479.h.buckets.0.key: w }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, on a Lucene twin":
+  - do:
+      search:
+        index: tsd_luc_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, proxy mode":
+  - do:
+      search:
+        index: tsd_px_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, shard mode":
+  - do:
+      search:
+        index: tsd_def_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }
