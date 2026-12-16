@@ -208,12 +208,10 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .must(QueryBuilders.matchPhraseQuery("message", "node 3"))
             .filter(QueryBuilders.termQuery("level", "error"));
         t = translate(b);
-        assertEquals("token_match('os_logs_0', 'message', 'disk', 'or')", t.from());
-        // A phrase goes to the engine quoted: adjacent terms in order, through its positions.
-        assertEquals(
-            "(1=1 AND osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"node 3\"', 'and')) AND \"level\" = 'error')",
-            t.where()
-        );
+        // A phrase goes to the engine quoted: adjacent terms in order, through its positions. Beside
+        // the word on its column the two are one search, which scores both.
+        assertEquals("token_match('os_logs_0', 'message', '+disk +\"node 3\"', 'or')", t.from());
+        assertEquals("(\"level\" = 'error')", t.where());
     }
 
     /**
@@ -1456,13 +1454,11 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         cols.put("title", new Column("title", "str", true, false));
         BoolQueryBuilder two = QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("message", "full"));
         Translation alone = InfinoQueryTranslator.translate(two, cols, TABLE, NOW);
-        InfinoQueryTranslator.Across across = alone.scoring().across();
-        assertNotNull(across);
+        // Clauses on one column are one search of their words, which ranks by the same sum.
+        assertNull(alone.scoring().across());
         assertFalse(alone.scoring().unrankable());
-        // Clauses on one column are one search of their words, which scores the same sum.
-        assertEquals(List.of(List.of(new InfinoQueryTranslator.TextClause("message", "disk full", "or"))), across.clauses());
-        assertEquals("or", across.mode());
-        assertTrue(alone.where() + " / " + across.match(), alone.where().contains(across.match()));
+        assertEquals(new InfinoQueryTranslator.TextClause("message", "disk full", "or"), alone.ranked());
+        assertEquals(InfinoQueryTranslator.ALL, alone.where());
 
         org.opensearch.index.query.QueryBuilder level = QueryBuilders.termQuery("level", "error");
         Translation filtered = InfinoQueryTranslator.translate(
@@ -2067,6 +2063,217 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
                 .should(QueryBuilders.termQuery("level", "error"))
         ).where();
         assertTrue(where, where.contains("osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '\"disk full\"', 'and'))"));
+    }
+
+    /** The subquery a text clause beside one engine search is, over {@code message}. */
+    private static String messageIds(String words, String mode) {
+        return "osid IN (SELECT osid FROM token_match('os_logs_0', 'message', '" + words + "', '" + mode + "'))";
+    }
+
+    /** {@code b} translates to one ranked engine search of {@code search} on message, keeping {@code where}, scored by that search alone. */
+    private static void assertOneSearch(BoolQueryBuilder b, String search, String where) {
+        Translation t = translate(b);
+        assertEquals(b.toString(), "token_match('os_logs_0', 'message', '" + search + "', 'or')", t.from());
+        assertEquals(b.toString(), where, t.where());
+        assertEquals(t.principal(), t.ranked());
+        assertNull(t.scoring().across());
+        assertNull(t.scoring().text());
+        assertNull(t.scoring().refused());
+        assertTrue(t.scoring().bonuses().isEmpty());
+    }
+
+    /**
+     * A bool beside another scoring clause is not read as one search: that
+     * search would rank the hits by the bool's clauses alone, and drop what
+     * the clause beside it adds. One that filters and excluded clauses alone
+     * stand around still is.
+     */
+    public void testABoolBesideAnotherScoringClauseIsNotOneSearch() {
+        QueryBuilder inner = QueryBuilders.boolQuery()
+            .must(QueryBuilders.matchQuery("message", "python"))
+            .mustNot(QueryBuilders.matchQuery("message", "snake"));
+        for (QueryBuilder around : List.of(
+            QueryBuilders.boolQuery().must(inner).should(QueryBuilders.matchQuery("message", "code")),
+            QueryBuilders.boolQuery().must(inner).must(QueryBuilders.matchQuery("message", "code"))
+        )) {
+            Translation t = translate(around);
+            assertFalse(around + " ranked by the nested bool alone: " + t.from(), t.from().contains("-snake"));
+            assertNotNull(around + " sums both clauses", t.scoring().across());
+            assertEquals(2, t.scoring().across().clauses().size());
+        }
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(inner).filter(QueryBuilders.termQuery("level", "error")),
+            "+python -snake",
+            "(" + InfinoQueryTranslator.ALL + " AND \"level\" = 'error')"
+        );
+    }
+
+    /**
+     * A bool's text clauses on one text column are one engine search: required
+     * with +, excluded with -, optional bare, so no clause is a text_match read
+     * on each of another clause's rows. A clause of any of several words that
+     * is required goes bare, for its score, and a subquery keeps its rows.
+     */
+    public void testABoolsTextClausesOnOneColumnAreOneSearch() {
+        // must + must_not
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "python")).mustNot(QueryBuilders.matchQuery("message", "snake")),
+            "+python -snake",
+            InfinoQueryTranslator.ALL
+        );
+        // A must of any of two words is the search's own rows.
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk full")).mustNot(QueryBuilders.matchQuery("message", "warn error")),
+            "disk full -warn -error",
+            InfinoQueryTranslator.ALL
+        );
+        // must + should, one of which must match: the shoulds score bare, a subquery keeps their rows.
+        assertOneSearch(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "election"))
+                .should(QueryBuilders.matchQuery("message", "vote"))
+                .should(QueryBuilders.matchQuery("message", "ballot"))
+                .minimumShouldMatch(1),
+            "+election vote ballot",
+            "(" + messageIds("vote ballot", "or") + ")"
+        );
+        // Without minimum_should_match the shoulds only score.
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "election")).should(QueryBuilders.matchQuery("message", "vote")),
+            "+election vote",
+            InfinoQueryTranslator.ALL
+        );
+        // A phrase or a term.
+        assertOneSearch(
+            QueryBuilders.boolQuery().should(QueryBuilders.matchPhraseQuery("message", "disk full")).should(QueryBuilders.matchQuery("message", "timeout")),
+            "\"disk full\" timeout",
+            InfinoQueryTranslator.ALL
+        );
+        // A phrase and a term.
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchPhraseQuery("message", "disk full")).must(QueryBuilders.matchQuery("message", "timeout")),
+            "+\"disk full\" +timeout",
+            InfinoQueryTranslator.ALL
+        );
+        // A must of all its words requires each.
+        assertOneSearch(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "disk full").operator(Operator.AND))
+                .mustNot(QueryBuilders.matchPhraseQuery("message", "no space")),
+            "+disk +full -\"no space\"",
+            InfinoQueryTranslator.ALL
+        );
+        // A nested bool of should clauses is a required group.
+        assertOneSearch(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "policy"))
+                .must(QueryBuilders.boolQuery().should(QueryBuilders.matchQuery("message", "climate")).should(QueryBuilders.matchQuery("message", "weather"))),
+            "+policy climate weather",
+            "(" + messageIds("climate weather", "or") + ")"
+        );
+        // Two must clauses of any of their words: each keeps its rows.
+        assertOneSearch(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk full")).must(QueryBuilders.matchQuery("message", "slow timeout")),
+            "disk full slow timeout",
+            "(" + messageIds("disk full", "or") + " AND " + messageIds("slow timeout", "or") + ")"
+        );
+        // A text filter scores nothing: a subquery; another filter and must_not are read as before.
+        assertOneSearch(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "disk full"))
+                .filter(QueryBuilders.matchQuery("message", "policy"))
+                .filter(QueryBuilders.termQuery("level", "error"))
+                .mustNot(QueryBuilders.termQuery("status", 500)),
+            "disk full",
+            "(" + messageIds("policy", "or") + " AND \"level\" = 'error' AND NOT COALESCE((\"status\" = 500), FALSE))"
+        );
+    }
+
+    /**
+     * A bool whose clauses one engine search does not read as stock's bool
+     * reads them stays clause by clause: one text clause alone, a should
+     * clause needing all of several words, two should clauses required, a
+     * boost, fuzziness, a scoring clause on a value column, or text on a
+     * second column beside the ranked one.
+     */
+    public void testABoolOneSearchCannotReadStaysClauseByClause() {
+        List<BoolQueryBuilder> apart = List.of(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "python")),
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "python"))
+                .should(QueryBuilders.matchQuery("message", "disk full").operator(Operator.AND)),
+            QueryBuilders.boolQuery()
+                .should(QueryBuilders.matchQuery("message", "a"))
+                .should(QueryBuilders.matchQuery("message", "b"))
+                .should(QueryBuilders.matchQuery("message", "c"))
+                .minimumShouldMatch(2),
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "python")).mustNot(QueryBuilders.matchQuery("message", "snake")).boost(2f),
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "python").boost(2f))
+                .mustNot(QueryBuilders.matchQuery("message", "snake")),
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "python").fuzziness(Fuzziness.ONE))
+                .mustNot(QueryBuilders.matchQuery("message", "snake")),
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "python")).must(QueryBuilders.termQuery("level", "error")),
+            QueryBuilders.boolQuery().filter(QueryBuilders.matchQuery("message", "python")).should(QueryBuilders.matchQuery("message", "snake")),
+            // No token: it matches nothing, where one search would drop it.
+            QueryBuilders.boolQuery().must(QueryBuilders.matchPhraseQuery("message", "...")).must(QueryBuilders.matchQuery("message", "python"))
+        );
+        for (BoolQueryBuilder b : apart) {
+            Translation t = translate(b);
+            assertFalse(b.toString(), t.from().contains("'+") || t.from().contains(" -"));
+        }
+    }
+
+    /**
+     * A query string's required group of words over one text column is one
+     * search too: the group's words score bare, a subquery keeps its rows.
+     */
+    public void testAQueryStringsRequiredGroupIsOneSearch() {
+        Translation t = translate(QueryBuilders.queryStringQuery("(climate OR weather) AND policy").defaultField("message"));
+        assertEquals("token_match('os_logs_0', 'message', '+policy climate weather', 'or')", t.from());
+        assertEquals(messageIds("climate weather", "or"), t.where());
+        assertEquals(t.principal(), t.ranked());
+        assertNull(t.scoring().across());
+        // The one group alone is the search's own rows.
+        Translation alone = translate(QueryBuilders.queryStringQuery("(climate OR weather) AND NOT policy").defaultField("message"));
+        assertEquals("token_match('os_logs_0', 'message', 'climate weather -policy', 'or')", alone.from());
+        assertEquals(InfinoQueryTranslator.ALL, alone.where());
+    }
+
+    /**
+     * A ranked page whose candidates a subquery narrows after the ranking
+     * reads its sources by id, for the hits alone: in the statement, the
+     * source of every candidate in the window would be read.
+     */
+    public void testAPageNarrowedAfterRankingReadsItsSourcesById() {
+        Translation narrowed = translate(
+            QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "election")).filter(QueryBuilders.matchQuery("message", "vote"))
+        );
+        InfinoSearch.Plan plan = unsortedPlan(narrowed, columns());
+        assertTrue(InfinoSearch.sourcesById(plan));
+        String sql = InfinoSearch.hitStatement(plan, 10, false, InfinoSearch.Keyset.WHOLE);
+        assertTrue(sql, sql.startsWith("SELECT osid, score FROM bm25_search("));
+        // With nothing to narrow it, the search ranks the page's rows alone and their sources come with them.
+        assertFalse(InfinoSearch.sourcesById(unsortedPlan(translate(QueryBuilders.matchQuery("message", "election")), columns())));
+    }
+
+    /** An excluded text clause on another column beside one search is a subquery over its token index, not a text_match. */
+    public void testAnExcludedTextClauseOnAnotherColumnIsASubquery() {
+        Map<String, Column> cols = columns();
+        cols.put("title", new Column("title", "str", true, false));
+        Translation t = InfinoQueryTranslator.translate(
+            QueryBuilders.boolQuery()
+                .must(QueryBuilders.matchQuery("message", "python"))
+                .mustNot(QueryBuilders.matchQuery("message", "snake"))
+                .mustNot(QueryBuilders.matchQuery("title", "draft")),
+            cols,
+            TABLE,
+            NOW,
+            InfinoQueryTranslatorTests::aRowMatches
+        );
+        assertEquals("token_match('os_logs_0', 'message', '+python -snake', 'or')", t.from());
+        assertEquals("(NOT COALESCE((osid IN (SELECT osid FROM token_match('os_logs_0', 'title', 'draft', 'or'))), FALSE))", t.where());
     }
 
     public void testShouldIsOptionalBesideMust() {
@@ -5062,25 +5269,13 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // Stock sums a bool's scoring clauses: two matches on one field each add their BM25.
         Map<String, Column> cols = columns();
         cols.put("title", new Column("title", "str", true, false));
+        // On one field the two are one engine search, which requires both and sums their BM25.
         BoolQueryBuilder same = QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("message", "full"));
         Translation t = InfinoQueryTranslator.translate(same, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
-        assertEquals(new InfinoQueryTranslator.TextClause("message", "disk", "or"), t.ranked());
-        InfinoQueryTranslator.Across across = t.scoring().across();
-        assertNotNull(across);
-        assertNull(across.match());
-        assertEquals(List.of(clause("message", "disk"), clause("message", "full")), across.clauses());
-        assertFalse(t.scoring().reorders());
-        // One engine search sums both; the principal's predicate and the second clause's keep the rows both match.
-        assertEquals(
-            "SELECT osid, score, \"_id\" AS infino_row FROM bm25_search_fields('os_logs_0', "
-                + "'[{\"query\":\"disk\",\"fields\":[\"message\"]},{\"query\":\"full\",\"fields\":[\"message\"]}]', 10, 'or')"
-                + " WHERE (text_match(\"message\", 'disk', 'or')) AND ((1=1 AND text_match(\"message\", 'full', 'or')))"
-                + " ORDER BY score DESC, infino_row ASC LIMIT 10",
-            hits(t, null, 10)
-        );
-        // The engine's own BM25 call alone would rank by the principal: the page is no bare ranking.
-        assertFalse(InfinoSearch.bareRanked(unsortedPlan(t, cols)));
-        assertTrue(InfinoSearch.ranksAcross(unsortedPlan(t, cols)));
+        assertEquals(new InfinoQueryTranslator.TextClause("message", "+disk +full", "or"), t.ranked());
+        assertNull(t.scoring().across());
+        assertEquals(InfinoQueryTranslator.ALL, t.where());
+        assertFalse(hits(t, null, 10), hits(t, null, 10).contains("text_match"));
 
         // On different fields each clause scores its own column.
         BoolQueryBuilder apart = QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("title", "full"));
@@ -5096,7 +5291,10 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
         // A clause repeated scores twice, as stock sums each.
         BoolQueryBuilder twice = QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("message", "disk"));
-        assertEquals(List.of(clause("message", "disk"), clause("message", "disk")), InfinoQueryTranslator.translate(twice, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches).scoring().across().clauses());
+        assertEquals(
+            new InfinoQueryTranslator.TextClause("message", "+disk +disk", "or"),
+            InfinoQueryTranslator.translate(twice, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches).ranked()
+        );
 
         // An all-words clause scores in or: its own predicate, still all-words, keeps only the rows with every word.
         BoolQueryBuilder all = QueryBuilders.boolQuery()

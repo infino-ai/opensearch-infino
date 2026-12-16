@@ -52,6 +52,10 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** How long a test waits for a step that should take moments. */
     private static final long WAIT_SECONDS = 5;
+    /** The bridge's answer to the lookup ahead of an append when the table holds none of the ids. */
+    private static final String NONE_STORED = "{\"stored\":{}}";
+    /** The bridge's answer to the lookup ahead of an append when the table holds a row under "old", none under any other id. */
+    private static final String OLD_STORED = "{\"stored\":{\"old\":{\"seq\":null,\"version\":null}}}";
     /** How many times a test runs a narrow race between two threads. */
     private static final int RACE_ROUNDS = 2_000;
 
@@ -366,6 +370,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
                     case "infino_sql", "infino_sql_latest" -> nativeString("[]"); // the table is empty
+                    case "infino_stored" -> nativeString(NONE_STORED);
                     default -> null;
                 }
             )
@@ -756,6 +761,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_stored" -> nativeString(NONE_STORED);
             case "infino_append_prepared" -> nativeString(append);
             default -> null; // the latest hold and its release, and the frees
         }));
@@ -979,6 +985,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
                 case "infino_prepared_failed" -> nativeString("[]");
                 case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+                case "infino_stored" -> nativeString(OLD_STORED);
                 case "infino_append_prepared" -> nativeString(append);
                 case "infino_delete_osids" -> {
                     deletes.incrementAndGet();
@@ -1021,6 +1028,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed" -> nativeString("[]");
             case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+            case "infino_stored" -> nativeString(OLD_STORED);
             case "infino_append_prepared" -> nativeString("{\"ok\":1,\"failed\":[]}");
             case "infino_delete_osids" -> 0;
             default -> null; // the latest hold and its release, and the frees
@@ -1082,6 +1090,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed", "infino_sql", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_stored" -> nativeString(NONE_STORED);
             case "infino_check_doc" -> {
                 String document = (String) args[2];
                 checked.add(document);
