@@ -32,7 +32,7 @@ import java.util.function.Supplier;
  * bulk here and served the same way as an update inside a bulk, its item's
  * response handed back as the update's. An index the update names before
  * it exists is created first, and its upsert goes through its ingest
- * pipelines, as for a bulk. An update to an index in default mode goes to
+ * pipelines, as for a bulk. An update to an index in shard mode goes to
  * the cluster as that one-item bulk, which the bulk filter merges on the node
  * holding its shard's primary and hands to the shard as a write of the whole
  * document.
@@ -105,9 +105,9 @@ public class InfinoUpdateActionFilter extends InfinoActionFilter {
         InfinoBulkActionFilter.route(bulk, clusters, writes, tables, answer, () -> {
             List<String> concrete = InfinoBulkActionFilter.concreteIndices(clusters.state(), bulk);
             IndexMetadata md = concrete.get(0) == null ? null : clusters.state().metadata().index(concrete.get(0));
-            if (md != null && InfinoPlugin.inDefaultMode(md.getSettings())) {
+            if (md != null && InfinoPlugin.inShardMode(md.getSettings())) {
                 // The stock update reads the document's source from Lucene, which a
-                // default-mode index keeps no copy of: as a one-item bulk, the bulk
+                // shard-mode index keeps no copy of: as a one-item bulk, the bulk
                 // path sends it to the node holding its shard's primary, which
                 // merges it and writes it whole through the shard. The bulk carries
                 // the update's refresh policy (which a bulk's item may not), timeout

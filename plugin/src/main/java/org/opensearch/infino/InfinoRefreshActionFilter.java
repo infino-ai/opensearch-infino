@@ -52,8 +52,12 @@ import java.util.function.Supplier;
  * moved on is sent once more, marked forwarded again, so the new writer waits
  * for its writes too. A node that still is not the writer after two forwards
  * fails the refresh rather than return before writes it cannot wait for. A
- * refresh sent on that fails fails this one. The refresh itself then goes on to
- * the shards as it came.
+ * refresh sent on that fails fails this one. The node the refresh came to then
+ * has every node move its view of the tables to their latest commit
+ * ({@link InfinoViewRefresh}): each node reads another node's commit up to the
+ * engine's staleness window after it lands, so without it a search answered on
+ * a node other than the writer could miss the writes. The refresh itself then
+ * goes on to the shards as it came.
  */
 public class InfinoRefreshActionFilter implements ActionFilter {
 
@@ -141,15 +145,25 @@ public class InfinoRefreshActionFilter implements ActionFilter {
         Runnable proceed = context.preserveContext(() -> chain.proceed(task, action, request, listener));
         AtomicInteger pending = new AtomicInteger(tables.size() + elsewhere.size());
         AtomicBoolean failed = new AtomicBoolean();
+        Runnable goOn = () -> {
+            try {
+                proceed.run();
+            } catch (Exception e) {
+                if (failed.compareAndSet(false, true)) {
+                    listener.onFailure(e);
+                }
+            }
+        };
+        // The node the refresh came to has every node read the tables' latest
+        // commit once the writes are in; a refresh sent on to a writer leaves
+        // that to the node that sent it. On the hosted service a node's view
+        // moves by the read window alone, as for a refreshed bulk.
+        boolean forwarded = context.getHeader(InfinoBulkActionFilter.FORWARDED) != null;
+        List<String> refreshed = List.copyOf(tables);
+        Runnable afterWrites = forwarded || InfinoNative.hosted() ? goOn : () -> InfinoViewRefresh.everywhere(refreshed, true, goOn);
         Runnable oneDone = () -> {
             if (pending.decrementAndGet() == 0 && !failed.get()) {
-                try {
-                    proceed.run();
-                } catch (Exception e) {
-                    if (failed.compareAndSet(false, true)) {
-                        listener.onFailure(e);
-                    }
-                }
+                afterWrites.run();
             }
         };
         for (String table : tables) {

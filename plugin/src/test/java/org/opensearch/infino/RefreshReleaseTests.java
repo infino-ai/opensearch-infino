@@ -79,6 +79,50 @@ public class RefreshReleaseTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A scheduled refresh's release holds no thread: it returns before the
+     * copies have answered, and its wait_for requests go once they have, from
+     * the thread that learns it.
+     */
+    public void testALaterReleaseHoldsNoThreadAndReleasesOnTheAnswer() {
+        RefreshListeners waiting = listeners();
+        AtomicReference<Runnable> answered = new AtomicReference<>();
+        RefreshRelease release = new RefreshRelease("release_later", waiting, () -> at(100), () -> {
+            throw new AssertionError("a scheduled refresh does not wait for the copies");
+        }, answered::set);
+        AtomicBoolean covered = new AtomicBoolean();
+        assertFalse(waiting.addOrNotify(at(50), forced -> covered.set(true)));
+
+        release.beforeRefresh();
+        release.afterRefresh(true);
+        release.releaseLater();
+        assertNotNull("the copies were asked", answered.get());
+        assertFalse("nothing is released before the copies answer", covered.get());
+
+        answered.get().run();
+        assertTrue("the answer releases the request the refresh covers", covered.get());
+    }
+
+    /** A later release that finishes after a release past it keeps the further location. */
+    public void testALaterReleaseAnsweredLateDoesNotUndoAFurtherOne() {
+        RefreshListeners waiting = listeners();
+        AtomicReference<Translog.Location> end = new AtomicReference<>(at(100));
+        AtomicReference<Runnable> answered = new AtomicReference<>();
+        RefreshRelease release = new RefreshRelease("release_later_order", waiting, end::get, () -> {}, answered::set);
+        release.beforeRefresh();
+        release.afterRefresh(true);
+        release.releaseLater();
+        Runnable late = answered.get();
+        end.set(at(200));
+        release.beforeRefresh();
+        release.afterRefresh(true);
+        release.release();
+        late.run();
+        AtomicBoolean covered = new AtomicBoolean();
+        assertTrue("the release through 200 stands", waiting.addOrNotify(at(150), forced -> covered.set(true)));
+        assertTrue(covered.get());
+    }
+
     /** A release that finishes after a later one does not take the shard's location back. */
     public void testAnEarlierReleaseDoesNotUndoALaterOne() throws Exception {
         RefreshListeners waiting = listeners();

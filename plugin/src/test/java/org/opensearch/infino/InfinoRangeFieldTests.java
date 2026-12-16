@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A range field is read from its two hidden columns, each range's lowest
@@ -227,6 +228,50 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         assertTrue(relation, relation.contains("WHERE \"value_layer_0_low\" IS NOT NULL AND \"value_layer_0_high\" IS NOT NULL AND "));
         // The documents in a bucket are those whose range reaches it.
         assertEquals("(\"r.from\" < 1400000 AND \"r.to\" >= 1200000)", g.docPredicate(1200000.0, null, null));
+    }
+
+    /**
+     * A range histogram's values layer reads only the ends of the field's
+     * ranges and the columns the statement names, not every column of the
+     * table; the keys read the values the layer writes under the field's name.
+     */
+    public void testARangeHistogramReadsOnlyTheColumnsNamed() {
+        HistogramAggregationBuilder h = new HistogramAggregationBuilder("h").field("r").interval(200000);
+        Grouped g = Grouped.histogram(h, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        String from = "\"" + TABLE + "\"";
+        List<String> keys = List.of(g.keyExpr + " AS k0");
+        Set<String> names = columns(false).keySet();
+        assertEquals(Set.of("osid", "n", "r.from", "r.to"), Set.copyOf(InfinoAggregationProcessor.readColumns(from, keys, "\"n\" = 3", List.of(g.source), names)));
+        String sql = InfinoAggregationProcessor.groupStatement(keys, "", from, "\"n\" = 3", List.of(g.source), "", names);
+        assertTrue(sql, sql.contains("\"r.from\", \"r.to\" FROM " + from + ")"));
+        assertFalse(sql, sql.contains("\"d.from\""));
+        // A date range's key casts to a timestamp type whose literal quotes its zone: no column is named there.
+        HistogramAggregationBuilder days = new HistogramAggregationBuilder("d").field("span").interval(86400000);
+        Grouped dates = Grouped.histogram(days, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        assertTrue(dates.keyExpr, dates.keyExpr.contains("\"UTC\""));
+        assertEquals(
+            Set.of("osid", "n", "span.from", "span.to"),
+            Set.copyOf(InfinoAggregationProcessor.readColumns(from, List.of(dates.keyExpr + " AS k0"), "\"n\" = 3", List.of(dates.source), names))
+        );
+        // A double quote inside a string literal names no column either.
+        assertEquals(
+            Set.of("osid", "n", "r.from", "r.to"),
+            Set.copyOf(InfinoAggregationProcessor.readColumns(from, keys, "\"n\" = 'a \"b\" c'", List.of(g.source), names))
+        );
+        // A document with several ranges keeps them in lists, which are read too.
+        Grouped multi = Grouped.histogram(h, columns(true), MULTI_TABLE, List.of(MULTI_TABLE), Leaves.NONE, null, NOW);
+        assertEquals(
+            Set.of("osid", "r.from", "r.to", "r.from[]", "r.to[]"),
+            Set.copyOf(
+                InfinoAggregationProcessor.readColumns(
+                    "\"" + MULTI_TABLE + "\"",
+                    List.of(multi.keyExpr + " AS k0"),
+                    "1=1",
+                    List.of(multi.source),
+                    columns(true).keySet()
+                )
+            )
+        );
     }
 
     public void testHardBoundsCutEachRangeBeforeItIsRead() {

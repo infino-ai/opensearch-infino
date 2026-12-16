@@ -15,6 +15,7 @@ import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.ThreadInterruptedException;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Randomness;
@@ -64,6 +65,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
@@ -76,7 +78,7 @@ import java.util.function.LongUnaryOperator;
 import java.util.function.Predicate;
 
 /**
- * The engine of an index in default mode ({@code index.infino.mode: default}):
+ * The engine of an index in shard mode ({@code index.infino.mode: shard}):
  * OpenSearch's own write path (sequence numbers, translog, acknowledgement,
  * the refresh and flush cycle) over a Lucene index that holds only each
  * document's identity, with every document's content in the index's table.
@@ -908,6 +910,10 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean closeStarted = false;
     /** Waits for hosted reads after a refresh, outside Lucene's lock, and then releases its wait_for requests. */
     private final RefreshRelease refreshRelease;
+    /** How many of this engine's commits have written or deleted rows of the table. */
+    private final AtomicLong commitsMade = new AtomicLong();
+    /** {@link #commitsMade} as the other copies' nodes were last asked to read the table's latest commit ({@link #tellCopies}). */
+    private final AtomicLong commitsTold = new AtomicLong();
     /**
      * Held shared from a write's apply to its record in the batch, and
      * exclusively while a commit takes its writes: a commit through a
@@ -1422,6 +1428,15 @@ public class InfinoEngine extends InternalEngine {
         }, () -> {
             if (InfinoNative.hosted()) {
                 commitBeforeLucene("refresh", appliedSoFar());
+            } else {
+                tellCopies();
+            }
+        }, then -> {
+            if (InfinoNative.hosted()) {
+                commitBeforeLucene("refresh", appliedSoFar());
+                then.run();
+            } else {
+                tellCopies(then);
             }
         });
         readers.addListener(refreshRelease);
@@ -1505,6 +1520,8 @@ public class InfinoEngine extends InternalEngine {
                     // a shard with no new writes would hide every stamped row.
                     if (didRefresh || openedNone()) {
                         opened(version(), covering);
+                    } else {
+                        stillCurrent(covering);
                     }
                 }
             };
@@ -1541,6 +1558,29 @@ public class InfinoEngine extends InternalEngine {
             latestCover = cover;
             if (publishing) {
                 record(version, cover);
+            }
+        }
+
+        /**
+         * A refresh found the latest reader still current: it holds every
+         * operation processed when the refresh began, so its cover rises to
+         * that. Without it, an operation a refresh read into Lucene while it
+         * was being applied, before it counted as processed, stays out of
+         * that reader's cover, and so out of every search over it, until a
+         * later write opens a newer reader: a refresh after it finds nothing
+         * new to open. A reader already recorded is recorded again.
+         */
+        private synchronized void stillCurrent(long cover) {
+            if (latestVersion < 0 || cover <= latestCover) {
+                return;
+            }
+            latestCover = cover;
+            boolean recorded;
+            synchronized (coveredByReader) {
+                recorded = coveredByReader.containsKey(latestVersion);
+            }
+            if (publishing || recorded) {
+                record(latestVersion, cover);
             }
         }
 
@@ -2075,7 +2115,7 @@ public class InfinoEngine extends InternalEngine {
     record WrittenNumbers(long version, long seqNo, long primaryTerm) {}
 
     /**
-     * What a default-mode get reads of the shard behind a table on this
+     * What a shard-mode get reads of the shard behind a table on this
      * node's copy of it ({@link #shardReads}).
      */
     interface ShardReads {
@@ -3203,6 +3243,9 @@ public class InfinoEngine extends InternalEngine {
             keepForReadWindow(b, InfinoReadWindow.window());
         }
         InfinoNative.forgetSources(table, w.touched());
+        if (!w.touched().isEmpty()) {
+            commitsMade.incrementAndGet();
+        }
         if (!w.touched().isEmpty() && readsLatest) {
             // This node's connection has read the table at its own commit, the latest.
             readsLatest = false;
@@ -3627,6 +3670,68 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * On the primary, after a refresh and before it is acknowledged: have the
+     * nodes holding the shard's other copies read the table's latest commit,
+     * so a search on a replica after {@code refresh=true}, {@code wait_for}
+     * or {@code _refresh} finds the writes ({@link InfinoViewRefresh}). Each
+     * node reads another node's commit up to the engine's staleness window
+     * after it lands, and only the primary's own view moves with its commits.
+     *
+     * <p>It runs here, on the primary, rather than in each replica's own
+     * refresh: a replica refreshes for {@code refresh=true} before it answers
+     * the write, and the primary commits a write only once every copy has
+     * answered for it, so a replica that read the pointer in its own refresh
+     * would read it before the commit. The writes applied so far are
+     * committed first, so the copies read a commit that holds every write
+     * this refresh covers. Nothing is sent when no commit has changed the
+     * table since the copies were last asked, as on a refresh with no new
+     * writes, or when no other node holds a copy.
+     */
+    private void tellCopies() {
+        if (!primaryCopy()) {
+            return;
+        }
+        List<DiscoveryNode> copies = InfinoViewRefresh.copyNodes(shardId);
+        if (copies.isEmpty()) {
+            return;
+        }
+        commitBeforeLucene("refresh", appliedSoFar());
+        long made = commitsMade.get();
+        if (made == commitsTold.get()) {
+            return;
+        }
+        InfinoViewRefresh.await(copies, List.of(table));
+        commitsTold.accumulateAndGet(made, Math::max);
+    }
+
+    /**
+     * {@link #tellCopies()} without waiting: {@code then} runs once every
+     * copy's node has answered, failed or timed out, on the thread that
+     * learns it, or here at once when there is no copy to tell.
+     */
+    private void tellCopies(Runnable then) {
+        if (!primaryCopy()) {
+            then.run();
+            return;
+        }
+        List<DiscoveryNode> copies = InfinoViewRefresh.copyNodes(shardId);
+        if (copies.isEmpty()) {
+            then.run();
+            return;
+        }
+        commitBeforeLucene("refresh", appliedSoFar());
+        long made = commitsMade.get();
+        if (made == commitsTold.get()) {
+            then.run();
+            return;
+        }
+        InfinoViewRefresh.on(copies, List.of(table), false, () -> {
+            commitsTold.accumulateAndGet(made, Math::max);
+            then.run();
+        });
+    }
+
+    /**
      * The local checkpoint once every write under way is recorded: it
      * reaches each operation applied before the call, as a write holds
      * {@link #recordLock} from its apply to its record.
@@ -3650,7 +3755,10 @@ public class InfinoEngine extends InternalEngine {
         boolean refreshed = super.maybeRefresh(source);
         rememberCovered(covered);
         if (refreshed) {
-            refreshRelease.release(); // a refresh that did not run is released by the one that did
+            // Nobody waits on a scheduled refresh but its wait_for requests: they are
+            // released from the copies' answers, and no refresh thread waits for them.
+            // A refresh that did not run is released by the one that did.
+            refreshRelease.releaseLater();
         }
         return refreshed;
     }

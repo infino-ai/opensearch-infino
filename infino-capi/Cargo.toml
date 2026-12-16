@@ -33,13 +33,11 @@ crate-type = ["cdylib", "rlib"]
 # allocator return freed memory to the system before a compaction sizes its
 # merges. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
-# cannot read.
-# For now the engine is the fence-token change (infino-ai/infino#1590, on top
-# of 0.13.8) at a fixed commit, until a release carries it. Its first update or
-# delete under a fence token marks the table's manifest list at major 6, which
-# engines without the change refuse to open, so every node must run this build
-# (see "Upgrading and downgrading" in the README).
-infino = { git = "https://github.com/adityasd314/infino", rev = "341c29959a79fb08f128de459f3c2b58660f8860", features = ["remote", "graph-index", "metering"] }
+# cannot read. From 0.13.11 the bridge sends fence tokens (infino-ai/infino#1590):
+# a table's first takeover moves its manifest list to major 6, which engines
+# before 0.13.11 refuse to open, so every node must run this build (see
+# "Upgrading and downgrading" in the README).
+infino = { version = "=0.13.11", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"

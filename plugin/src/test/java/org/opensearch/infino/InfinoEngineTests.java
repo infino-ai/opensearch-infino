@@ -161,6 +161,32 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * An operation a refresh reads into Lucene while it is being applied,
+     * before it counts as processed, is covered by the next refresh, though
+     * that refresh finds no newer reader to open: the reader holds every
+     * operation processed when it began. Before, the operation stayed out
+     * of the reader's cover, hidden from every search over the reader,
+     * until a later write opened a newer one.
+     */
+    public void testARefreshThatFindsTheReaderCurrentRaisesItsCover() throws Exception {
+        try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
+            Map<Long, Long> coveredByReader = new HashMap<>();
+            AtomicLong processed = new AtomicLong(-1);
+            try (ReaderManager internal = new ReaderManager(writer); External external = new External(internal, coveredByReader)) {
+                record(internal, external, processed, coveredByReader);
+                writer.addDocument(new Document());
+                // A refresh no search sees (a scheduled one's internal step, a realtime get's) reads the
+                // operation into a reader while it is still being applied.
+                internal.maybeRefreshBlocking();
+                processed.set(0);
+                // The refresh the write asked for finds that reader current, and publishes it.
+                external.maybeRefreshBlocking();
+                assertEquals(Long.valueOf(0), external.published.get(version(external)));
+            }
+        }
+    }
+
     public void testASearchDuringARefreshNeverMeetsAnUncoveredReader() throws Exception {
         try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig())) {
             Map<Long, Long> coveredByReader = new HashMap<>();
@@ -226,7 +252,6 @@ public class InfinoEngineTests extends OpenSearchTestCase {
                 }
                 assertEquals(Long.valueOf(0), coveredByReader.get(searched));
                 // The next external refresh publishes the latest of them, with its own cover.
-                processed.set(99);
                 external.maybeRefreshBlocking();
                 assertEquals(Long.valueOf(20), external.published.get(version(external)));
             }
@@ -234,7 +259,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a commit the hosted service did not answer is not a
+     * In shard mode a commit the hosted service did not answer is not a
      * failure: the batch comes back to retry, so the write's sync is
      * acknowledged as before (a 503 there would have a client retry a write
      * the next commit takes anyway, storing an auto-id write twice). Here the
@@ -243,13 +268,13 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * rather than adding them again. A gateway's 502 or 504 is the same case
      * as a 503: the bridge marks each {@code unavailable}.
      */
-    public void testADefaultModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext() {
+    public void testAShardModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext() {
         for (int status : new int[] { 502, 503, 504 }) {
             retriedAndLandsOnceWithTheNext(status);
         }
     }
 
-    /** {@link #testADefaultModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext} for an unanswered append marked with {@code status}. */
+    /** {@link #testAShardModeCommitTheServiceDidNotAnswerIsRetriedAndLandsOnceWithTheNext} for an unanswered append marked with {@code status}. */
     private void retriedAndLandsOnceWithTheNext(int status) {
         List<String> ids = List.of("a", "b");
         Set<String> inTable = new TreeSet<>();
@@ -440,14 +465,14 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a commit the hosted service turned away for the
+     * In shard mode a commit the hosted service turned away for the
      * account's request rate is not a failure either: turned away whole (a
      * lookup or a prepare answered 429), the batch comes back to retry; with
      * its documents turned away one by one, those come back, unchecked,
      * since the service refused nothing they carry. The next commit takes
      * them, once.
      */
-    public void testADefaultModeCommitTheServiceRateLimitsIsRetried() {
+    public void testAShardModeCommitTheServiceRateLimitsIsRetried() {
         String whole = "{\"error\":\"backend: append: server returned 429: rate limit exceeded\",\"status\":429}";
         String each = "{\"ok\":0,\"failed\":["
             + "{\"b\":0,\"i\":0,\"reason\":\"backend: append: server returned 429: rate limit exceeded\",\"permanent\":false,\"status\":429},"
@@ -482,7 +507,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
     }
 
     /**
-     * In default mode a document the hosted service turned away for the
+     * In shard mode a document the hosted service turned away for the
      * account's request rate was not written, so it comes back with what the
      * commit found under its id, and the next commit writes it without
      * looking its row up again: one lookup across both commits. One whose
@@ -490,7 +515,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * up again. The commit says whether the service rate limited it, and
      * until the pause that follows ends, a commit makes no call at all.
      */
-    public void testADefaultModeRateLimitKeepsEachBaseAndPausesTheNextCall() {
+    public void testAShardModeRateLimitKeepsEachBaseAndPausesTheNextCall() {
         String limited = "backend: append: server returned 429: rate limit exceeded";
         String unanswered = "the hosted service could not be reached or did not answer in time; try again later: unavailable: append: timeout";
         for (int status : new int[] { 429, 503 }) {
@@ -542,7 +567,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * nothing: each write keeps its base, and the commit counts as one with
      * no room, not as the hosted service's rate.
      */
-    public void testADefaultModeBudgetRefusalKeepsEachBaseAndIsNotTheRate() {
+    public void testAShardModeBudgetRefusalKeepsEachBaseAndIsNotTheRate() {
         String refused = "{\"error\":\"over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit\",\"status\":429,\"over_budget\":true}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
@@ -1482,13 +1507,13 @@ public class InfinoEngineTests extends OpenSearchTestCase {
      * service still fails, a 503 the bridge did not mark {@code unavailable}
      * included.
      */
-    public void testADefaultModeCommitThatFailsOtherwiseIsThrown() {
+    public void testAShardModeCommitThatFailsOtherwiseIsThrown() {
         for (String error : new String[] { "{\"error\":\"append: storage failed\"}", "{\"error\":\"append: storage failed\",\"status\":503}" }) {
             thrown(error);
         }
     }
 
-    /** {@link #testADefaultModeCommitThatFailsOtherwiseIsThrown} for an append answered {@code error}. */
+    /** {@link #testAShardModeCommitThatFailsOtherwiseIsThrown} for an append answered {@code error}. */
     private void thrown(String error) {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
