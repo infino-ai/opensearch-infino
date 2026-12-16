@@ -1,0 +1,810 @@
+---
+"A bool's text clauses on one column are one search, with the hits, totals and scores of a Lucene twin, in proxy and shard mode":
+  # Each text clause past the first was a text_match predicate checked on
+  # every row of the first clause's search, by reading its text, which
+  # took seconds on a large table. The clauses now go to the engine as one
+  # search: required with +, excluded with -, optional bare. A clause that
+  # needs any of several words beside others scores bare and keeps its
+  # rows through a subquery. A phrase or a word was not ranked, and a
+  # phrase and a word left out the word's score. A query string's
+  # bracketed group of words is one search the same way.
+  - do:
+      indices.create:
+        index: osb_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { t: { type: text } } }
+  - do:
+      indices.create:
+        index: osb_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { t: { type: text } } }
+  - do:
+      indices.create:
+        index: osb_sh
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { dynamic: strict, properties: { t: { type: text } } }
+  # One bulk per index: a bulk mixing an Infino-backed index with others is refused.
+  - do:
+      bulk:
+        refresh: true
+        index: osb_luc
+        body:
+          - index: { _id: "d1" }
+          - {"t": "python is a programming language"}
+          - index: { _id: "d2" }
+          - {"t": "the python snake is long"}
+          - index: { _id: "d3" }
+          - {"t": "python python code and more python"}
+          - index: { _id: "d4" }
+          - {"t": "snake in the grass"}
+          - index: { _id: "d5" }
+          - {"t": "climate change policy debate"}
+          - index: { _id: "d6" }
+          - {"t": "climate policy and the change of weather"}
+          - index: { _id: "d7" }
+          - {"t": "the election vote was close"}
+          - index: { _id: "d8" }
+          - {"t": "election ballot counting and a second vote"}
+          - index: { _id: "d9" }
+          - {"t": "election results announced"}
+          - index: { _id: "d10" }
+          - {"t": "photosynthesis in plants under climate change"}
+          - index: { _id: "d11" }
+          - {"t": "weather policy report"}
+          - index: { _id: "d12" }
+          - {"t": "photosynthesis"}
+  - match: { errors: false }
+  # One bulk per index: a bulk mixing an Infino-backed index with others is refused.
+  - do:
+      bulk:
+        refresh: true
+        index: osb_px
+        body:
+          - index: { _id: "d1" }
+          - {"t": "python is a programming language"}
+          - index: { _id: "d2" }
+          - {"t": "the python snake is long"}
+          - index: { _id: "d3" }
+          - {"t": "python python code and more python"}
+          - index: { _id: "d4" }
+          - {"t": "snake in the grass"}
+          - index: { _id: "d5" }
+          - {"t": "climate change policy debate"}
+          - index: { _id: "d6" }
+          - {"t": "climate policy and the change of weather"}
+          - index: { _id: "d7" }
+          - {"t": "the election vote was close"}
+          - index: { _id: "d8" }
+          - {"t": "election ballot counting and a second vote"}
+          - index: { _id: "d9" }
+          - {"t": "election results announced"}
+          - index: { _id: "d10" }
+          - {"t": "photosynthesis in plants under climate change"}
+          - index: { _id: "d11" }
+          - {"t": "weather policy report"}
+          - index: { _id: "d12" }
+          - {"t": "photosynthesis"}
+  - match: { errors: false }
+  # One bulk per index: a bulk mixing an Infino-backed index with others is refused.
+  - do:
+      bulk:
+        refresh: true
+        index: osb_sh
+        body:
+          - index: { _id: "d1" }
+          - {"t": "python is a programming language"}
+          - index: { _id: "d2" }
+          - {"t": "the python snake is long"}
+          - index: { _id: "d3" }
+          - {"t": "python python code and more python"}
+          - index: { _id: "d4" }
+          - {"t": "snake in the grass"}
+          - index: { _id: "d5" }
+          - {"t": "climate change policy debate"}
+          - index: { _id: "d6" }
+          - {"t": "climate policy and the change of weather"}
+          - index: { _id: "d7" }
+          - {"t": "the election vote was close"}
+          - index: { _id: "d8" }
+          - {"t": "election ballot counting and a second vote"}
+          - index: { _id: "d9" }
+          - {"t": "election results announced"}
+          - index: { _id: "d10" }
+          - {"t": "photosynthesis in plants under climate change"}
+          - index: { _id: "d11" }
+          - {"t": "weather policy report"}
+          - index: { _id: "d12" }
+          - {"t": "photosynthesis"}
+  - match: { errors: false }
+
+  # Must and must_not.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+
+  # Must and should with minimum_should_match 1.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d8 }
+  - gt: { hits.hits.0._score: 1.931200 }
+  - lt: { hits.hits.0._score: 1.933200 }
+  - match: { hits.hits.1._id: d7 }
+  - gt: { hits.hits.1._score: 1.306629 }
+  - lt: { hits.hits.1._score: 1.308629 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d8 }
+  - gt: { hits.hits.0._score: 1.931200 }
+  - lt: { hits.hits.0._score: 1.933200 }
+  - match: { hits.hits.1._id: d7 }
+  - gt: { hits.hits.1._score: 1.306629 }
+  - lt: { hits.hits.1._score: 1.308629 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d8 }
+  - gt: { hits.hits.0._score: 1.931200 }
+  - lt: { hits.hits.0._score: 1.933200 }
+  - match: { hits.hits.1._id: d7 }
+  - gt: { hits.hits.1._score: 1.306629 }
+  - lt: { hits.hits.1._score: 1.308629 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "election"}}], "should": [{"match": {"t": "vote"}}, {"match": {"t": "ballot"}}], "minimum_should_match": 1}} }
+  - match: { count: 2 }
+
+  # A phrase or a word, ranked by the sum.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - match: { hits.hits.2._id: d12 }
+  - gt: { hits.hits.2._score: 1.103365 }
+  - lt: { hits.hits.2._score: 1.105365 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - match: { hits.hits.2._id: d12 }
+  - gt: { hits.hits.2._score: 1.103365 }
+  - lt: { hits.hits.2._score: 1.105365 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - match: { hits.hits.2._id: d12 }
+  - gt: { hits.hits.2._score: 1.103365 }
+  - lt: { hits.hits.2._score: 1.105365 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+
+  # A phrase or a word, sorted by _score.
+  - do:
+      search:
+        index: osb_luc
+        body: { sort: ["_score"], size: 2, track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_px
+        body: { sort: ["_score"], size: 2, track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_sh
+        body: { sort: ["_score"], size: 2, track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.738024 }
+  - lt: { hits.hits.0._score: 1.740024 }
+  - match: { hits.hits.1._id: d5 }
+  - gt: { hits.hits.1._score: 1.265939 }
+  - lt: { hits.hits.1._score: 1.267939 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "photosynthesis"}}]}} }
+  - match: { count: 3 }
+
+  # A phrase and a word, both scored.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.899408 }
+  - lt: { hits.hits.0._score: 1.901408 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.899408 }
+  - lt: { hits.hits.0._score: 1.901408 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.899408 }
+  - lt: { hits.hits.0._score: 1.901408 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+
+  # A word and a nested bool of two words.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "policy"}}, {"bool": {"should": [{"match": {"t": "climate"}}, {"match": {"t": "weather"}}]}}]}} }
+  - match: { count: 3 }
+
+  # Any of two words and not a third.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.067059 }
+  - lt: { hits.hits.0._score: 1.069059 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.067059 }
+  - lt: { hits.hits.0._score: 1.069059 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 1 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: d10 }
+  - gt: { hits.hits.0._score: 1.067059 }
+  - lt: { hits.hits.0._score: 1.069059 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "must_not": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 1 }
+
+  # A text filter, which scores nothing.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.265939 }
+  - lt: { hits.hits.0._score: 1.267939 }
+  - match: { hits.hits.1._id: d6 }
+  - gt: { hits.hits.1._score: 0.989329 }
+  - lt: { hits.hits.1._score: 0.991329 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.265939 }
+  - lt: { hits.hits.0._score: 1.267939 }
+  - match: { hits.hits.1._id: d6 }
+  - gt: { hits.hits.1._score: 0.989329 }
+  - lt: { hits.hits.1._score: 0.991329 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 1.265939 }
+  - lt: { hits.hits.0._score: 1.267939 }
+  - match: { hits.hits.1._id: d6 }
+  - gt: { hits.hits.1._score: 0.989329 }
+  - lt: { hits.hits.1._score: 0.991329 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "climate change"}}], "filter": [{"match": {"t": "policy"}}]}} }
+  - match: { count: 2 }
+
+  # A phrase and its own words, each adding its score.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 2.532878 }
+  - lt: { hits.hits.0._score: 2.534878 }
+  - match: { hits.hits.1._id: d10 }
+  - gt: { hits.hits.1._score: 2.135118 }
+  - lt: { hits.hits.1._score: 2.137118 }
+  - match: { hits.hits.2._id: d6 }
+  - gt: { hits.hits.2._score: 0.989329 }
+  - lt: { hits.hits.2._score: 0.991329 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 2.532878 }
+  - lt: { hits.hits.0._score: 2.534878 }
+  - match: { hits.hits.1._id: d10 }
+  - gt: { hits.hits.1._score: 2.135118 }
+  - lt: { hits.hits.1._score: 2.137118 }
+  - match: { hits.hits.2._id: d6 }
+  - gt: { hits.hits.2._score: 0.989329 }
+  - lt: { hits.hits.2._score: 0.991329 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d5 }
+  - gt: { hits.hits.0._score: 2.532878 }
+  - lt: { hits.hits.0._score: 2.534878 }
+  - match: { hits.hits.1._id: d10 }
+  - gt: { hits.hits.1._score: 2.135118 }
+  - lt: { hits.hits.1._score: 2.137118 }
+  - match: { hits.hits.2._id: d6 }
+  - gt: { hits.hits.2._score: 0.989329 }
+  - lt: { hits.hits.2._score: 0.991329 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"should": [{"match_phrase": {"t": "climate change"}}, {"match": {"t": "climate change"}}]}} }
+  - match: { count: 3 }
+
+  # A word in two clauses counts twice.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 1.765404 }
+  - lt: { hits.hits.0._score: 1.767404 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 1.158028 }
+  - lt: { hits.hits.1._score: 1.160028 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 1.765404 }
+  - lt: { hits.hits.0._score: 1.767404 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 1.158028 }
+  - lt: { hits.hits.1._score: 1.160028 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 1.765404 }
+  - lt: { hits.hits.0._score: 1.767404 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 1.158028 }
+  - lt: { hits.hits.1._score: 1.160028 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match": {"t": "python"}}, {"match": {"t": "python"}}], "must_not": [{"match": {"t": "snake"}}]}} }
+  - match: { count: 2 }
+
+  # A required clause with no word matches nothing.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 0 }
+  - length: { hits.hits: 0 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 0 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 0 }
+  - length: { hits.hits: 0 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 0 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { hits.total.value: 0 }
+  - length: { hits.hits: 0 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"bool": {"must": [{"match_phrase": {"t": "..."}}, {"match": {"t": "policy"}}]}} }
+  - match: { count: 0 }
+
+  # Query_string a AND NOT b.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: d3 }
+  - gt: { hits.hits.0._score: 0.882202 }
+  - lt: { hits.hits.0._score: 0.884202 }
+  - match: { hits.hits.1._id: d1 }
+  - gt: { hits.hits.1._score: 0.578514 }
+  - lt: { hits.hits.1._score: 0.580514 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"query_string": {"query": "python AND NOT snake", "default_field": "t"}} }
+  - match: { count: 2 }
+
+  # Query_string with a bracketed group.
+  - do:
+      search:
+        index: osb_luc
+        body: { track_total_hits: true, query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_luc
+        body: { query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_px
+        body: { track_total_hits: true, query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_px
+        body: { query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { count: 3 }
+  - do:
+      search:
+        index: osb_sh
+        body: { track_total_hits: true, query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: d6 }
+  - gt: { hits.hits.0._score: 1.611464 }
+  - lt: { hits.hits.0._score: 1.613464 }
+  - match: { hits.hits.1._id: d11 }
+  - gt: { hits.hits.1._score: 1.575115 }
+  - lt: { hits.hits.1._score: 1.577115 }
+  - match: { hits.hits.2._id: d5 }
+  - gt: { hits.hits.2._score: 1.265939 }
+  - lt: { hits.hits.2._score: 1.267939 }
+  - do:
+      count:
+        index: osb_sh
+        body: { query: {"query_string": {"query": "(climate OR weather) AND policy", "default_field": "t"}} }
+  - match: { count: 3 }

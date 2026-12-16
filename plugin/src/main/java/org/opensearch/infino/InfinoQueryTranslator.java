@@ -581,6 +581,11 @@ final class InfinoQueryTranslator {
         if (plainQuery(text.query())) {
             return TEXT_PREDICATE + quoteIdent(text.column()) + ", " + literal(text.query()) + ", " + literal(text.mode()) + ")";
         }
+        return textSubquery(table, text);
+    }
+
+    /** The ids the token index of {@code table} matches for {@code text}, as a subquery by id. */
+    private static String textSubquery(String table, TextClause text) {
         return TEXT_SUBQUERY + literal(table) + ", " + literal(text.column()) + ", " + literal(text.query()) + ", " + literal(text.mode()) + "))";
     }
 
@@ -966,6 +971,10 @@ final class InfinoQueryTranslator {
         boolean[] unscored,
         boolean[] stray
     ) {
+        if (qb == oneSearch) {
+            // Its text clauses are the principal's one search, whose BM25 scores them as stock sums them.
+            return;
+        }
         // A bool with no clause is a match_all: it scores its boost (constantScore).
         if (qb instanceof BoolQueryBuilder b && b.hasClauses()) {
             if (b.boost() != 1f) {
@@ -2661,6 +2670,12 @@ final class InfinoQueryTranslator {
 
     private String bool(BoolQueryBuilder b, boolean positive) {
         refuseTooManyClauses(b);
+        if (positive && filtering == 0 && principal == null && !columnValuesOnly) {
+            String one = textOfOneSearch(b);
+            if (one != null) {
+                return one;
+            }
+        }
         List<String> and = new ArrayList<>();
         // requires() reads must and filter clauses as this does, for a bool
         // under a should: a change here belongs there too.
@@ -2710,6 +2725,285 @@ final class InfinoQueryTranslator {
             return ALL;
         }
         return "(" + String.join(" AND ", and) + ")";
+    }
+
+    /**
+     * The bool whose text clauses {@link #textOfOneSearch} joined into the
+     * principal, null when none did: the principal's BM25 is that bool's
+     * score ({@link #required}).
+     */
+    private BoolQueryBuilder oneSearch;
+
+    /**
+     * Bool {@code b}'s text clauses as one engine search, its principal,
+     * when they sit on one text column and the engine's query reads them as
+     * stock's bool does: the predicate of what else the bool keeps, or null
+     * when it cannot be read so (then each clause is read on its own).
+     *
+     * <p>Read one by one, every text clause but the first is a predicate
+     * over the first's rows: {@code text_match}, which the engine checks on
+     * each of those rows by reading its text, so the cost grows with the
+     * first clause's hits and the length of their text. One search reads them
+     * all from the postings instead: a required clause goes with {@code +},
+     * an excluded one with {@code -}, an optional one bare (the engine's
+     * any-of mode, where the sigils alone decide). Its BM25 is the sum over
+     * the clauses a hit matches, a word in two clauses counting twice, as
+     * stock sums a bool's must and should clauses; must_not and filter
+     * clauses add nothing in either.
+     *
+     * <p>A required clause that holds any of several words (a match under
+     * {@code or}, a bool of should clauses, or the bool's own should clauses
+     * when one must match) is no one sigil: its words go bare, so they score
+     * where they match, and a subquery over the token index keeps the rows
+     * that hold one of them ({@link #textSubquery}). It is left out where the
+     * search's own rows are already exactly those: the one such clause, with
+     * no other required or optional word. A filter clause on text, and an
+     * excluded one on another text column, is such a subquery too, which
+     * scores nothing. Any other filter or excluded clause is read as
+     * {@link #bool} reads it.
+     *
+     * <p>Only for a bool whose hits it ranks (in a required, scoring place,
+     * with no principal yet) and with two text clauses or more; one alone is
+     * the principal already. Not where a clause scores otherwise than its
+     * plain BM25 (a boost, minimum_should_match on a match, fuzziness, an
+     * analyzer, a phrase's slop), where minimum_should_match asks for two or
+     * more should clauses, or where the bool's must and should clauses hold
+     * anything but such text clauses, which would score beside them.
+     */
+    private String textOfOneSearch(BoolQueryBuilder b) {
+        if (b.boost() != 1f || (b.must().isEmpty() && b.should().isEmpty())) {
+            return null;
+        }
+        String[] column = { null };
+        List<String> required = new ArrayList<>();
+        List<String> groups = new ArrayList<>();
+        List<String> optional = new ArrayList<>();
+        List<String> excluded = new ArrayList<>();
+        List<TextClause> filters = new ArrayList<>();
+        List<TextClause> elsewhere = new ArrayList<>();
+        int texts = 0;
+        String words;
+        // The must and should clauses read as one text clause each, and whether every must clause needs all its words.
+        List<TextClause> leaves = new ArrayList<>();
+        boolean allWords = true;
+        for (QueryBuilder c : b.must()) {
+            TextClause t = searchable(c, column);
+            if (t != null) {
+                leaves.add(t);
+                allWords &= "and".equals(t.mode());
+                String atom = sigiled(t, "+");
+                if (atom == null && (atom = sigiled(t, "")) == null) {
+                    return null;
+                }
+                (atom.startsWith("+") ? required : groups).add(atom);
+                texts++;
+            } else if (c instanceof BoolQueryBuilder g && (words = anyWordOf(g, column)) != null) {
+                groups.add(words);
+                texts += g.should().size();
+                allWords = false;
+            } else {
+                return null;
+            }
+        }
+        boolean nothingRequired = b.must().isEmpty() && b.filter().isEmpty();
+        int needed = minimumShouldMatch(b.minimumShouldMatch(), b.should().size(), nothingRequired);
+        if (needed > 1) {
+            return null;
+        }
+        List<String> shoulds = new ArrayList<>();
+        for (QueryBuilder c : b.should()) {
+            TextClause t = searchable(c, column);
+            String bare = t == null ? null : sigiled(t, "");
+            if (bare == null) {
+                return null;
+            }
+            shoulds.add(bare);
+            leaves.add(t);
+            texts++;
+        }
+        if (needed == 1 && !shoulds.isEmpty()) {
+            groups.add(String.join(" ", shoulds));
+        } else {
+            optional.addAll(shoulds);
+        }
+        if (required.isEmpty() && groups.isEmpty()) {
+            // Filter clauses alone keep the rows: the search would drop those no should clause matches.
+            return null;
+        }
+        List<QueryBuilder> rest = new ArrayList<>();
+        for (QueryBuilder c : b.mustNot()) {
+            TextClause t = searchable(c, null);
+            String atom = t == null || !t.column().equals(column[0]) ? null : sigiled(t, "-");
+            if (atom != null) {
+                excluded.add(atom);
+            } else if (t != null) {
+                elsewhere.add(t);
+            } else {
+                rest.add(c);
+                continue;
+            }
+            texts++;
+        }
+        List<QueryBuilder> restFilters = new ArrayList<>();
+        for (QueryBuilder c : b.filter()) {
+            TextClause t = searchable(c, null);
+            if (t != null) {
+                filters.add(t);
+                texts++;
+            } else {
+                restFilters.add(c);
+            }
+        }
+        if (texts < 2 || (allWords && b.should().isEmpty() && excluded.isEmpty() && filters.isEmpty() && elsewhere.isEmpty())) {
+            // Must clauses of all their words alone join the principal as they are read one by one (textClauseOverValues).
+            return null;
+        }
+        List<String> search = new ArrayList<>(required);
+        search.addAll(groups);
+        search.addAll(optional);
+        search.addAll(excluded);
+        // The search's rows are the one group's own when nothing else is required or optional.
+        boolean groupIsTheRows = required.isEmpty() && groups.size() == 1 && optional.isEmpty();
+        // One clause alone in the search, beside filters, is the principal as written.
+        boolean alone = search.size() == 1 && leaves.size() == 1;
+        principal = alone ? leaves.get(0) : new TextClause(column[0], String.join(" ", search), "or");
+        principalRanks = true;
+        oneSearch = b;
+        List<String> and = new ArrayList<>();
+        if (!groupIsTheRows) {
+            for (String g : groups) {
+                and.add(textSubquery(table, new TextClause(column[0], g, "or")));
+            }
+        }
+        for (TextClause t : filters) {
+            and.add(textSubquery(table, t));
+        }
+        for (QueryBuilder c : restFilters) {
+            filtering++;
+            try {
+                and.add(predicate(c, true));
+            } finally {
+                filtering--;
+            }
+        }
+        for (TextClause t : elsewhere) {
+            and.add(not(textSubquery(table, t)));
+        }
+        for (QueryBuilder c : rest) {
+            String p = predicate(c, false);
+            and.add(p == null ? null : not(p));
+        }
+        if (and.contains(null)) {
+            return null;
+        }
+        return and.isEmpty() ? ALL : "(" + String.join(" AND ", and) + ")";
+    }
+
+    /**
+     * Clause {@code qb} as one engine search scores it, when it is a match or
+     * a match_phrase on a text column ({@link #textOnly}) with nothing that
+     * changes which words it reads or how they score: boost 1, no
+     * minimum_should_match, fuzziness, own analyzer or slop, and the default
+     * zero_terms_query. When {@code column} holds a column already, only one
+     * on that column; when it holds none, the clause's column is put there.
+     * Null for any other clause.
+     */
+    private TextClause searchable(QueryBuilder qb, String[] column) {
+        if (qb instanceof MatchQueryBuilder m) {
+            if (m.boost() != 1f
+                || m.minimumShouldMatch() != null
+                || m.fuzziness() != null
+                || m.analyzer() != null
+                || m.zeroTermsQuery() != ZeroTermsQuery.NONE) {
+                return null;
+            }
+        } else if (qb instanceof MatchPhraseQueryBuilder mp) {
+            if (mp.boost() != 1f || mp.slop() != 0 || mp.analyzer() != null || mp.zeroTermsQuery() != ZeroTermsQuery.NONE) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        TextClause t;
+        try {
+            t = textOnly(qb);
+        } catch (RuntimeException e) {
+            // A clause the table refuses is refused where bool() reads it on its own.
+            return null;
+        }
+        if (t == null || fuzzyQuery(t.query()) || t.query().codePoints().noneMatch(Character::isLetterOrDigit)) {
+            // A clause with no token ("...") matches nothing in stock, where the engine drops it from a search of several.
+            return null;
+        }
+        if (column != null) {
+            if (column[0] == null) {
+                column[0] = t.column();
+            } else if (!column[0].equals(t.column())) {
+                return null;
+            }
+        }
+        return t;
+    }
+
+    /**
+     * The words of {@code g}, a bool of should clauses alone that one of
+     * must match, as bare words of one engine search on {@code column}
+     * ({@link #textOfOneSearch}): null when it holds another clause, a
+     * boost, or a minimum_should_match past one.
+     */
+    private String anyWordOf(BoolQueryBuilder g, String[] column) {
+        if (g.boost() != 1f || g.should().isEmpty() || !g.must().isEmpty() || !g.filter().isEmpty() || !g.mustNot().isEmpty()) {
+            return null;
+        }
+        if (minimumShouldMatch(g.minimumShouldMatch(), g.should().size(), true) != 1) {
+            return null;
+        }
+        List<String> words = new ArrayList<>();
+        for (QueryBuilder c : g.should()) {
+            TextClause t = searchable(c, column);
+            String bare = t == null ? null : sigiled(t, "");
+            if (bare == null) {
+                return null;
+            }
+            words.add(bare);
+        }
+        return String.join(" ", words);
+    }
+
+    /**
+     * Text clause {@code t} in one engine search under {@code sigil}
+     * ({@code +} required, {@code -} excluded, empty for bare), matching and
+     * scoring as the clause does on its own, or null when no such run says
+     * that. A phrase is one run under any sigil. A clause of all its words
+     * requires each of them, so each takes {@code +}; a clause of any of its
+     * words excludes each where any matches, so each takes {@code -}, and
+     * bare its words score each where it matches, as the clause sums them.
+     * Otherwise only one word the engine surely reads as one token
+     * ({@link #oneToken}) is the clause itself: a word such as
+     * {@code e-mail} is two tokens, each under the word's sigil.
+     */
+    static String sigiled(TextClause t, String sigil) {
+        String q = t.query().trim();
+        if (q.length() > 1 && q.charAt(0) == '"' && q.indexOf('"', 1) == q.length() - 1) {
+            return sigil + q;
+        }
+        if (!plainQuery(q)) {
+            return null;
+        }
+        String[] runs = QUERY_WHITESPACE.split(q);
+        boolean all = "and".equals(t.mode());
+        boolean each = "+".equals(sigil) ? all : !all;
+        if (!each && !(runs.length == 1 && oneToken(runs[0]))) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        for (String run : runs) {
+            if (out.length() > 0) {
+                out.append(' ');
+            }
+            out.append(sigil).append(run);
+        }
+        return out.toString();
     }
 
     /**
@@ -5609,6 +5903,10 @@ final class InfinoQueryTranslator {
             if (engine != null) {
                 return textOnFields(targets, engine, Operator.OR, positive, false, false, true);
             }
+            String grouped = groupedEngineQuery(b, targets, positive, query, op);
+            if (grouped != null) {
+                return grouped;
+            }
             notePhraseScoring(b, targets, positive, query, op);
             noteSplitScoring(b, targets, positive, query, op);
             noteFuzzyScoring(b, targets, positive, query, op);
@@ -5886,6 +6184,68 @@ final class InfinoQueryTranslator {
                 + "] read by its score is not served: it holds a phrase among other clauses on a field some documents give several values,"
                 + " so the table matches its clauses one by one and cannot score them as stock sums them; a request sorted by a field is served";
         }
+    }
+
+    /**
+     * A clause list {@code b} with required groups of optional clauses
+     * ({@code (climate OR weather) AND policy}) as one ranked engine search
+     * over the one text column of {@code targets}, as {@link #textOfOneSearch}
+     * reads a bool of match clauses: each group's words go bare, so they score
+     * where they match, and a subquery keeps the rows holding one of them;
+     * the list's other clauses take their sigils ({@link #engineQuery}). The
+     * engine query alone has no groups, and read clause by clause every word
+     * past the first was checked on each of the first's rows. Null where it
+     * does not apply: not a required, scoring place with no principal yet,
+     * not one text column, no such group, or a clause the engine query does
+     * not take.
+     */
+    private String groupedEngineQuery(Bool b, List<String> targets, boolean positive, String query, Operator op) {
+        if (!positive || filtering != 0 || principal != null || columnValuesOnly || targets.contains(InfinoIndexField.NAME)) {
+            return null;
+        }
+        List<Node> rest = new ArrayList<>();
+        List<Bool> groups = new ArrayList<>();
+        for (Node m : b.must()) {
+            if (m instanceof Bool g && g.must().isEmpty() && g.mustNot().isEmpty() && !g.should().isEmpty()) {
+                groups.add(g);
+            } else {
+                rest.add(m);
+            }
+        }
+        String column = groups.isEmpty() ? null : onlyTextColumn(targets);
+        if (column == null || valueTargets(targets, query)) {
+            return null;
+        }
+        List<Node> bare = new ArrayList<>(b.should());
+        List<String> kept = new ArrayList<>();
+        for (Bool g : groups) {
+            String words = composable(g, targets, op) && !phraseAmongValues(g, targets) ? engineQuery(g, targets, query) : null;
+            if (words == null || fuzzyQuery(words)) {
+                return null;
+            }
+            bare.addAll(g.should());
+            kept.add(words);
+        }
+        Bool one = new Bool(rest, bare, b.mustNot());
+        String engine = composable(one, targets, op) && !phraseAmongValues(one, targets) ? engineQuery(one, targets, query) : null;
+        if (engine == null || fuzzyQuery(engine)) {
+            return null;
+        }
+        String ranked = textOnFields(targets, engine, Operator.OR, positive, false, false, true);
+        if (ranked == null || principal == null) {
+            return null;
+        }
+        List<String> and = new ArrayList<>();
+        if (!ALL.equals(ranked)) {
+            and.add(ranked);
+        }
+        // The search's rows are the one group's own when nothing else is required or optional.
+        if (!(rest.isEmpty() && b.should().isEmpty() && groups.size() == 1)) {
+            for (String words : kept) {
+                and.add(textSubquery(table, new TextClause(column, words, "or")));
+            }
+        }
+        return and.isEmpty() ? ALL : and.size() == 1 ? and.get(0) : "(" + String.join(" AND ", and) + ")";
     }
 
     /**
