@@ -496,6 +496,11 @@ public final class InfinoWriter {
     private void takeOverOnceNamed(IndexMetadata md, Function<IndexMetadata, String> tableOf, Writer writer) {
         ShardId shard = new ShardId(md.getIndex(), 0);
         try {
+            // It waited for a thread: the copy may have moved on since, or a node of a build from before fences joined again.
+            Writer now = writer(InfinoServices.clusterService().state(), md.getIndex());
+            if (now.takesOver() == false || Objects.equals(now.allocation(), writer.allocation()) == false) {
+                return;
+            }
             String table = tableOf.apply(md);
             Batch batch = batches.computeIfAbsent(table, t -> new Batch());
             synchronized (batch.seqLock) {

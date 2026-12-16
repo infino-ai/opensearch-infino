@@ -365,6 +365,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 awaitWriter(
                     destination.waitingFor(),
                     timeLeft(deadline),
+                    part.timeout(),
                     clusters,
                     partListener,
                     () -> toPrimaries(part, clusters, proceed, deadline, retriesLeft, partListener)
@@ -1165,7 +1166,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         }
         Destination here = new Destination(local, null, false);
         if (!anyAnswered && slotsByDestination.size() == 1 && slotsByDestination.containsKey(here)) {
-            serve(bulk, concrete, infino, answered, writes, tables, listener);
+            serve(bulk, concrete, infino, answered, writes, tables, deadline, listener);
             return;
         }
         if (slotsByDestination.isEmpty()) {
@@ -1192,6 +1193,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 awaitWriter(
                     destination.waitingFor(),
                     timeLeft(deadline),
+                    part.timeout(),
                     clusters,
                     partListener,
                     () -> dispatch(part, partConcrete, partInfino, new BulkItemResponse[slots.size()], writes, tables, clusters, deadline, partListener)
@@ -1199,7 +1201,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             } else if (STOCK.equals(destination.node())) {
                 InfinoClient.bulk(part, partListener);
             } else if (destination.equals(here)) {
-                serve(part, partConcrete, partInfino, new BulkItemResponse[slots.size()], writes, tables, partListener);
+                serve(part, partConcrete, partInfino, new BulkItemResponse[slots.size()], writes, tables, deadline, partListener);
             } else {
                 // The write lands on another node, which this node's request cache
                 // does not hear from: its responses over these tables move away here
@@ -1218,6 +1220,8 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 }
                 written.keySet().forEach(InfinoRequestCache::changed);
                 Runnable settle = () -> written.forEach((t, md) -> InfinoRequestCache.writtenElsewhere(t, InfinoRequestCache.lifetime(List.of(md))));
+                // What is left of the bulk's timeout, so it waits there no longer than it would have here.
+                part.timeout(timeLeft(deadline));
                 forward(state.nodes().get(destination.node()), part, ActionListener.wrap(response -> {
                     settle.run();
                     partListener.onResponse(response);
@@ -1404,15 +1408,22 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     }
 
     /**
-     * Wait up to {@code timeout} for {@code shard} to have an active primary,
-     * then {@code retry}; past it, answer that it has none, as the stock bulk
-     * does.
+     * Wait for what is {@code left} of the bulk's {@code timeout} for
+     * {@code shard} to have an active primary, then {@code retry}; past it,
+     * answer that it has none, as the stock bulk does.
      */
-    private static void awaitWriter(ShardId shard, TimeValue timeout, ClusterService clusters, ActionListener<BulkResponse> listener, Runnable retry) {
+    private static void awaitWriter(
+        ShardId shard,
+        TimeValue left,
+        TimeValue timeout,
+        ClusterService clusters,
+        ActionListener<BulkResponse> listener,
+        Runnable retry
+    ) {
         awaitState(
             clusters.state(),
             clusters,
-            timeout,
+            left,
             state -> writerNode(state, shard) != null,
             retry,
             () -> listener.onFailure(new UnavailableShardsException(shard, "primary shard is not active Timeout: [{}]", timeout)),
@@ -1920,9 +1931,25 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         InfinoTables tables,
         ActionListener<BulkResponse> client
     ) {
+        serve(bulk, concrete, infino, answered, writes, tables, System.nanoTime() + bulk.timeout().nanos(), client);
+    }
+
+    /**
+     * {@link #serve(BulkRequest, List, Map, BulkItemResponse[], InfinoWriter, InfinoTables, ActionListener)},
+     * every try's waits for a mapping ending at {@code deadline}, where the
+     * bulk's waits before it end too.
+     */
+    private static void serve(
+        BulkRequest bulk,
+        List<String> concrete,
+        Map<String, IndexMetadata> infino,
+        BulkItemResponse[] answered,
+        InfinoWriter writes,
+        InfinoTables tables,
+        long deadline,
+        ActionListener<BulkResponse> client
+    ) {
         long start = System.nanoTime();
-        // Every try's waits for a mapping end at the bulk's own timeout, counted from its start.
-        long deadline = start + bulk.timeout().nanos();
         ActionListener<BulkResponse> listener = refreshing(bulk.getRefreshPolicy(), answered, infino.values(), tables, client);
         Attempt attempt = (part, partConcrete, partAnswered, made, then) -> InfinoServices.fork(ThreadPool.Names.WRITE, then::onFailure, () -> {
             // The fields the documents add are mapped first, as a shard maps them, so

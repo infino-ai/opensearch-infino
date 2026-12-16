@@ -67,6 +67,8 @@ public class InfinoEngineSetAsideTests extends EngineTestCase {
     @Override
     public void setUp() throws Exception {
         super.setUp();
+        // The test framework's random term may not fit the epoch the engine takes its table over at.
+        primaryTerm.set(InfinoEngineFenceTests.FIRST_TERM);
         lib = new NeverFits(InfinoNative.lib());
         InfinoNative.useLib(lib.lib());
         // On disk: a replay replaces the rows a commit wrote before, which takes durable storage.

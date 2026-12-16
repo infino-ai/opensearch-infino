@@ -15,6 +15,7 @@ import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.ThreadInterruptedException;
+import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
@@ -1001,6 +1002,27 @@ public class InfinoEngine extends InternalEngine {
      */
     private final boolean movedHere;
 
+    /**
+     * Whether this copy has taken the table's writes over as the shard's
+     * primary ({@link #takeOverTable}). Until it has, {@link #commitBatch}
+     * takes it over before it commits anything: a primary opened from its
+     * store replays its translog into the table before
+     * {@link #fillSeqNoGaps} runs, and with no takeover first a commit of the
+     * primary before it, still in flight, could land on top of what the
+     * replay wrote. This node may also still hold the number the shard wrote
+     * under before, which the table refuses once another copy took it over.
+     */
+    private volatile boolean tookTable;
+
+    /** Whether this copy writes the table without having taken it over, as a node of a build from before fences is in the cluster ({@link InfinoFence#HELD_OFF}). */
+    private volatile boolean heldOff;
+
+    /** The tables this node has taken over for a shard it held, which have moved to the format a takeover leaves ({@link InfinoFence#HELD_OFF}). */
+    private static final Set<String> MOVED_TABLES = ConcurrentHashMap.newKeySet();
+
+    /** Whether the hand-off of a shard this copy never took the table over for is logged: every commit meanwhile finds the same. */
+    private final AtomicBoolean handingOnLogged = new AtomicBoolean();
+
     /** Whether {@link #fillAfterHandOff} runs on this thread, under {@link #commitLock}. */
     private boolean fillingAfterHandOff;
 
@@ -1182,6 +1204,11 @@ public class InfinoEngine extends InternalEngine {
                 engine.holdLatestWhileLookingUp(false);
             }
         }
+    }
+
+    /** {@code table} is gone: a later table under its name has moved nowhere ({@link #MOVED_TABLES}). */
+    static void forgetMoved(String table) {
+        MOVED_TABLES.remove(table);
     }
 
     /** This node no longer holds a copy of {@code shard}. */
@@ -2113,7 +2140,19 @@ public class InfinoEngine extends InternalEngine {
      * has written.
      */
     private boolean writesTable(Operation.Origin origin) {
-        return writesTable(origin, primaryCopy());
+        return writesTable(origin, replaysToTable());
+    }
+
+    /**
+     * Whether a replay of this copy's own translog writes the table: on the
+     * primary, but not on a copy the primary is moving to, which replays what
+     * it holds before the hand-off. The primary it moves from has written
+     * those operations, and still writes: committing them here would take the
+     * table over from it. This copy writes what the table lacks once the
+     * shard is its own ({@link #fillAfterHandOff}).
+     */
+    private boolean replaysToTable() {
+        return primaryCopy() && !(movedHere && !filled);
     }
 
     /** {@link #writesTable(Operation.Origin)} for a copy that is the shard's primary or not ({@code primary}). */
@@ -2348,7 +2387,7 @@ public class InfinoEngine extends InternalEngine {
                 index.version()
             );
         }
-        boolean toTable = writesRow(index.origin(), primaryCopy(), kind);
+        boolean toTable = writesRow(index.origin(), replaysToTable(), kind);
         if (toTable) {
             refuseWhileBacklogged(index.origin());
         }
@@ -2676,14 +2715,17 @@ public class InfinoEngine extends InternalEngine {
      */
     private boolean commitBatch(boolean pastPause) {
         synchronized (commitLock) {
-            if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites() && !fillAfterHandOff()) {
-                // Handing the shard off before it ever took the table over: the copy it moves to writes these.
+            if (movedHere && !filled && !fillingAfterHandOff && takesPrimaryWrites() && (closing || !fillAfterHandOff())) {
+                // Handing the shard off, or closing, before it ever took the table over: the next primary writes these.
                 return false;
             }
             synchronized (batchLock) {
                 if (batch.isEmpty()) {
                     return true;
                 }
+            }
+            if (!mayCommit()) {
+                return false;
             }
             long now = System.nanoTime();
             if (!closing && (rateLimit.waits(now) || (!pastPause && budgetPause.waits(now)))) {
@@ -3481,6 +3523,11 @@ public class InfinoEngine extends InternalEngine {
                 Pointer prepared = InfinoNative.prepare(table, ids, sources, routings, seqs, opSeqs, generation, ignored);
                 // The batch carries each row's sequence number from prepare, so the append names none.
                 InfinoNative.PreparedResult result = InfinoNative.appendPrepared(table, List.of(prepared), replaced, null);
+                if (result.fenced()) {
+                    // Another copy took the table over partway: this one fails, whatever landed. The
+                    // new primary holds these writes and looks each up, so writing one again leaves one row.
+                    throw InfinoNative.InfinoException.fenced("[infino] another copy took over the writes of " + table + " partway through a commit");
+                }
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
                     rateLimited |= forTheRate(f);
@@ -3873,20 +3920,93 @@ public class InfinoEngine extends InternalEngine {
      * runs before this copy reads the table or writes its history into it,
      * so no commit of a replaced primary lands after what this copy reads
      * and writes. False, with nothing taken over, when this copy is a
-     * primary handing the shard off to another node. Throws when a later
-     * primary took the table over already, or the cluster state does not
-     * name this copy: it is not the shard's primary any more.
+     * primary handing the shard off to another node. True with nothing taken
+     * over while a node of the cluster runs a build from before fences
+     * ({@link InfinoFence#HELD_OFF}): this copy then writes without a token,
+     * and tries again at its next commit. Throws when a later primary took
+     * the table over already, or no cluster state names this copy in time: it
+     * is not the shard's primary any more. {@code becoming} is whether this
+     * copy is only now becoming the primary: it then takes the table over
+     * though the same cluster state already moves the shard on.
      * {@code primaryTerm} is the epoch only on a node without a cluster (an
      * engine test).
      */
-    private boolean takeOverTable(long primaryTerm) {
+    private boolean takeOverTable(long primaryTerm, boolean becoming) {
         Copy copy = COPIES.get(shardId);
-        long epoch = InfinoFence.shardEpoch(shardId, copy == null ? null : copy.allocationId(), primaryTerm);
+        long epoch = InfinoFence.shardEpoch(
+            shardId,
+            copy == null ? null : copy.allocationId(),
+            primaryTerm,
+            becoming,
+            MOVED_TABLES.contains(table),
+            () -> closing || isClosed.get()
+        );
         if (epoch == InfinoFence.NONE) {
             return false;
         }
-        InfinoNative.takeOver(table, InfinoFence.scope(shardId), epoch);
+        heldOff = epoch == InfinoFence.HELD_OFF;
+        if (heldOff == false) {
+            InfinoNative.takeOver(table, InfinoFence.scope(shardId), epoch);
+            MOVED_TABLES.add(table);
+            tookTable = true;
+        }
         return true;
+    }
+
+    /**
+     * Once the last node of a build from before fences has left, have each
+     * primary here that held its takeover off ({@link #heldOff}) take its
+     * table over, rather than at its next commit: a shard nobody writes to
+     * would stay unfenced. It runs off the thread that applies the state,
+     * which commits may hold up; one that fails is tried again at the next
+     * commit.
+     */
+    static void onClusterChanged(ClusterChangedEvent event) {
+        if (event.nodesChanged() == false
+            || InfinoFence.everyNodeFences(event.previousState().nodes())
+            || InfinoFence.everyNodeFences(event.state().nodes()) == false) {
+            return;
+        }
+        for (InfinoEngine engine : BY_TABLE.values()) {
+            if (engine.heldOff) {
+                try {
+                    engine.config().getThreadPool().executor(ThreadPool.Names.GENERIC).execute(engine::takeOverHeldOff);
+                } catch (RuntimeException e) {
+                    log.warn("[infino] taking {} over for {} was not started; its next commit takes it over", engine.table, engine.shardId, e);
+                }
+            }
+        }
+    }
+
+    /** Take the table over now if this copy still owes the takeover ({@link #onClusterChanged}). */
+    private void takeOverHeldOff() {
+        synchronized (commitLock) {
+            if (heldOff && !tookTable && !closing && primaryCopy()) {
+                try {
+                    takeOverTable(config().getPrimaryTermSupplier().getAsLong(), false);
+                } catch (RuntimeException e) {
+                    log.warn("[infino] taking {} over for {} failed; its next commit tries again", table, shardId, e);
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether a commit may write the table now, taking its writes over first
+     * when this primary has not ({@link #tookTable}). A closing copy takes
+     * nothing over: its close may run on the thread that applies cluster
+     * states, where the state may not be read, and the next primary writes
+     * what it leaves. One held off ({@link #heldOff}) writes on without a
+     * token, as it closes and as it hands the shard off too.
+     */
+    private boolean mayCommit() {
+        if (tookTable || fillingAfterHandOff || !primaryCopy()) {
+            return true;
+        }
+        if (movedHere && !filled) {
+            return false; // the primary it moves from still writes the table
+        }
+        return closing || !takeOverTable(config().getPrimaryTermSupplier().getAsLong(), false) ? heldOff : true;
     }
 
     /** Whether {@code e}, or a cause of it, is the table refusing this copy because a later primary took its writes over. */
@@ -3901,8 +4021,9 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * A copy becoming primary (a promotion, or the primary's restart) fills
-     * the gaps in its history, takes the table's writes over at its primary
-     * term ({@link #takeOverTable}), then writes into the table the operations of
+     * the gaps in its history, takes the table's writes over at the version
+     * of a cluster state that names it the primary ({@link #takeOverTable}),
+     * unless a commit of its translog's replay did already, then writes into the table the operations of
      * its history the table may not hold (see {@link #fillTable}): the writes
      * its old primary had not committed, which are now the shard's. The table
      * may hold some of them already; a write is looked up, so writing it
@@ -3921,9 +4042,7 @@ public class InfinoEngine extends InternalEngine {
             Copy copy = COPIES.get(shardId);
             COPIES.put(shardId, new Copy(true, copy == null ? null : copy.allocationId(), false, false));
             readsLatest = true;
-            if (!takeOverTable(primaryTerm)) {
-                throw new IllegalStateException("[infino] " + shardId + " is promoted while the cluster state names it handing the shard off");
-            }
+            takeOverTable(primaryTerm, true);
             fillTable(getSeqNoStats(SequenceNumbers.UNASSIGNED_SEQ_NO).getMaxSeqNo());
             filled = true;
             TOOK_OVER.add(shardId);
@@ -3966,8 +4085,10 @@ public class InfinoEngine extends InternalEngine {
         fillingAfterHandOff = true;
         try {
             readsLatest = true;
-            if (!takeOverTable(config().getPrimaryTermSupplier().getAsLong())) {
-                log.info("[infino] {} hands the shard off before it took {} over; the copy it moves to writes its history", shardId, table);
+            if (!takeOverTable(config().getPrimaryTermSupplier().getAsLong(), false)) {
+                if (handingOnLogged.compareAndSet(false, true)) {
+                    log.info("[infino] {} hands the shard off before it took {} over; the copy it moves to writes its history", shardId, table);
+                }
                 return false;
             }
             fillTable(getProcessedLocalCheckpoint());

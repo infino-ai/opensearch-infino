@@ -618,6 +618,7 @@ public final class InfinoTables {
     /** The table is gone; a later index under the same name declares afresh. */
     public void forget(String table) {
         declared.remove(table);
+        InfinoEngine.forgetMoved(table);
     }
 
     /** Whether anything is kept for {@code table}; for tests. */

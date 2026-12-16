@@ -6,6 +6,7 @@ package org.opensearch.infino;
 
 import org.opensearch.client.Request;
 import org.opensearch.client.ResponseException;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.rest.RestStatus;
 
 import java.io.IOException;
@@ -81,6 +82,10 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
     private static final int WRONG_SHOWN = 10;
     /** Documents the writer sends while the primary moves, at most. */
     private static final int MOVING_DOCS = 400;
+    /** How long the writer sends them, at most: past it, a write is refused for good. */
+    private static final TimeValue MOVING_WRITES_LIMIT = TimeValue.timeValueMinutes(3);
+    /** The pause before a refused write is sent again, in milliseconds. */
+    private static final long REFUSED_WRITE_PAUSE_MILLIS = 20;
     /** What an update in the moving-primary test adds to a document's {@code n}, so the updated value differs from the first write's. */
     private static final int UPDATED_BY = 100_000;
     /** How long a primary that moved may take to serve its documents and take updates. */
@@ -628,10 +633,16 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
         // until both are acknowledged; a write refused while the primary moves is
         // sent again, as a client does. The writer stops only between steps, so
         // every acknowledged document is counted and every counted update applied.
+        // A copy that answers 503 for good ends the writer at the deadline, and the test with it.
+        long deadline = System.nanoTime() + MOVING_WRITES_LIMIT.nanos();
         Thread writer = new Thread(() -> {
             boolean put = false;
             while (written.get() < DOCS + MOVING_DOCS && (put || !done.get())) {
                 int i = written.get();
+                if (System.nanoTime() - deadline > 0) {
+                    wrong.add("d" + i + ": still refused after " + MOVING_WRITES_LIMIT);
+                    return;
+                }
                 try {
                     if (!put) {
                         call("PUT", "/" + index + "/_doc/d" + i, "{\"n\":" + i + "}");
@@ -645,6 +656,11 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
                     int status = e.getResponse().getStatusLine().getStatusCode();
                     if (status != UNAVAILABLE && status != RestStatus.TOO_MANY_REQUESTS.getStatus()) {
                         wrong.add("d" + i + ": " + status);
+                        return;
+                    }
+                    try {
+                        Thread.sleep(REFUSED_WRITE_PAUSE_MILLIS);
+                    } catch (InterruptedException interrupted) {
                         return;
                     }
                 } catch (IOException e) {
@@ -669,7 +685,8 @@ public class InfinoEngineReplicaIT extends InfinoRestTestCase {
             assertEquals(to, primaryNode(index));
         } finally {
             done.set(true);
-            writer.join();
+            writer.join(MOVING_WRITES_LIMIT.millis());
+            assertFalse("the writer stopped", writer.isAlive());
         }
         assertEquals(List.of(), wrong);
         int docs = written.get();
