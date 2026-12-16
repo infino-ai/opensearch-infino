@@ -309,9 +309,10 @@ final class InfinoPatternAnalyzer {
      * {@code char_group} analyzer, or, when {@code hosted}, one the hosted
      * service does not serve. Last comes the text field dynamic mapping
      * adds where no template says otherwise, which takes the index's
-     * default analyzer, for a mapping that adds such fields: judged with
-     * the mapping, because the fields themselves are not as documents bring
-     * them ({@link #broughtRefusal}).
+     * default analyzer, for a mapping that adds such fields: a custom
+     * analyzer is judged with the mapping, because the fields themselves
+     * are not as documents bring them; a pattern analyzer is judged then
+     * ({@link #broughtRefusal}), and the index is made.
      * {@code whole} is whether {@code mapping} is all of the index's, where
      * no {@code dynamic} means fields are added, and not a part of it. A
      * multi-field is never refused here: the table keeps no column of a
@@ -352,7 +353,7 @@ final class InfinoPatternAnalyzer {
         }
         if (addsFields(mapping, whole)) {
             Refusal refusal = fieldRefusal("a text field added by dynamic mapping", Map.of("type", TEXT), settings, false, hosted);
-            if (refusal != null) {
+            if (refusal != null && refusal.custom()) {
                 out.put(DYNAMIC, refusal);
             }
         }

@@ -177,6 +177,8 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
      * An index whose default analyzer the table cannot serve is refused when
      * documents may add text fields to it, as they would take that analyzer,
      * and is not when none can. A field that names its own is judged alone.
+     * A default that is a pattern analyzer leaves the index to be made, as
+     * before: the field a document brings is refused instead.
      */
     public void testADefaultAnalyzerIsRefusedWhereDocumentsAddFields() {
         Settings folding = Settings.builder()
@@ -195,6 +197,13 @@ public class InfinoPatternAnalyzerTests extends OpenSearchTestCase {
             assertNull(dynamic, InfinoPatternAnalyzer.refusal(mapping("{\"dynamic\":" + dynamic + "," + tag), folding));
         }
         assertNull(InfinoPatternAnalyzer.refusal(mapping("{}"), Settings.EMPTY));
+        Settings search = Settings.builder().put("index.analysis.analyzer.default_search.type", "pattern").build();
+        assertNull(InfinoPatternAnalyzer.refusal(mapping("{}"), search));
+        assertNotNull(
+            InfinoPatternAnalyzer.broughtRefusal(
+                InfinoPatternAnalyzer.refusals(mapping("{\"properties\":{\"f\":{\"type\":\"text\"}}}"), search, false, false)
+            )
+        );
     }
 
     /** The split_by_non_alpha analyzer's tokens, as the engine makes them. */
