@@ -102,6 +102,16 @@ public final class InfinoTables {
     private final Map<String, Declared> declared = new ConcurrentHashMap<>();
 
     /**
+     * Every table this node has been asked for ({@link #declare}): the tables
+     * whose view a refresh moves here ({@link InfinoViewRefresh#here}). Noted
+     * before the table is declared, which opens it, so a refresh that arrives
+     * while the open runs moves the view the open may have read just before
+     * the refreshed commit. Names only, a few bytes for each table the node
+     * has served.
+     */
+    private final Set<String> used = ConcurrentHashMap.newKeySet();
+
+    /**
      * The index a table was declared for, by its UUID (null in a test), and
      * the mapping and settings versions it was declared from.
      */
@@ -153,6 +163,16 @@ public final class InfinoTables {
      * thread too (a shard starting), where the cluster state may not be read.
      */
     private volatile Naming naming;
+
+    /** Note {@code table} as asked for on this node ({@link #used}). */
+    void noteUsed(String table) {
+        used.add(table);
+    }
+
+    /** Whether this node has been asked for {@code table} ({@link #used}), so may hold a view of it that a refresh moves. */
+    boolean used(String table) {
+        return used.contains(table);
+    }
 
     /** The index's table, declared from its current mapping if it has not been. */
     public String ensure(IndexMetadata md) {
@@ -404,6 +424,7 @@ public final class InfinoTables {
     }
 
     private String declare(String table, IndexMetadata md) {
+        noteUsed(table);
         Naming known = naming;
         claim(table, md, known == null ? Map.of() : known.byTable());
         long version = md.getMappingVersion();
@@ -444,7 +465,11 @@ public final class InfinoTables {
 
     /**
      * Refuse to declare a table for {@code md} when its mapping uses a
-     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#refusal}).
+     * pattern analyzer the table cannot serve ({@link InfinoAnalyzerActionFilter#analysisRefusal}).
+     * A vector's dimension is not judged here: a table made with one the
+     * engine does not index is refused by the engine, and an index that got
+     * one later (before the requests adding it were judged) holds it as a
+     * plain column, and must still open.
      * The requests that make or change an index are judged before they run;
      * this holds for every other way an index gets its mapping and settings
      * (a snapshot restore, the registry recreating an index, a release
@@ -453,7 +478,7 @@ public final class InfinoTables {
      */
     static void refuseUnservedAnalysis(IndexMetadata md) {
         MappingMetadata mapping = md.mapping();
-        String why = mapping == null ? null : InfinoAnalyzerActionFilter.refusal(mapping.sourceAsMap(), md.getSettings());
+        String why = mapping == null ? null : InfinoAnalyzerActionFilter.analysisRefusal(mapping.sourceAsMap(), md.getSettings());
         if (why != null) {
             throw new IllegalArgumentException(why);
         }

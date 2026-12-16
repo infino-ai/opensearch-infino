@@ -171,7 +171,8 @@ final class InfinoQueryTranslator {
     static final String LIST_SUFFIX = "[]";
     /**
      * What the bridge puts before the name of a field named like {@link #OSID}, {@link #SOURCE}, {@link #SEQ},
-     * {@link #VER} or {@link #IGNORED} for the column holding it: no mapping names a field so.
+     * {@link #VER}, {@link #IGNORED} or {@code score} (the column the engine's search functions add to every row)
+     * for the column holding it: no mapping names a field so.
      */
     static final String OWN_COLUMN_PREFIX = ".";
     /**
@@ -7781,7 +7782,33 @@ final class InfinoQueryTranslator {
             return span == null ? null : anyValue(c, span);
         }
         String lit = scalar(c.element(), value, false);
-        return lit == null ? null : anyValue(c, v -> v + " = " + lit);
+        return lit == null ? null : anyEqual(c, List.of(lit));
+    }
+
+    /**
+     * The rows where any value of field {@code c} equals one of {@code lits}.
+     * A document that gave a field several values holds them in its list
+     * column: membership is read as {@code array_has} on that list, row by
+     * row, rather than by joining the list's values back by id
+     * ({@link #anyValue(Column, Function)}). The own column is compared only
+     * where the list is null: a keyword field leaves it null beside a list,
+     * but a {@code wildcard}, {@code version} or {@code constant_keyword}
+     * field keeps the values there joined by a space, which no single value
+     * equals. Any other field goes to {@link #anyValue(Column, Function)}.
+     */
+    private String anyEqual(Column c, List<String> lits) {
+        String in = lits.size() == 1 ? " = " + lits.get(0) : " IN (" + String.join(", ", lits) + ")";
+        Column values = c.isList() ? c : listOf(cols, c);
+        if (values == null || columnValuesOnly || c.fts() || !keyword(c.element())) {
+            return anyValue(c, v -> v + in);
+        }
+        String list = quoteIdent(values.name());
+        String has = lits.size() == 1
+            ? "array_has(" + list + ", " + lits.get(0) + ")"
+            : "array_has_any(" + list + ", make_array(" + String.join(", ", lits) + "))";
+        return c.isList()
+            ? has
+            : "((" + list + " IS NULL AND " + quoteIdent(c.name()) + in + ") OR " + has + ")";
     }
 
     /**
@@ -7889,8 +7916,7 @@ final class InfinoQueryTranslator {
             }
             lits.add(lit);
         }
-        String in = " IN (" + String.join(", ", lits) + ")";
-        return anyValue(c, v -> v + in);
+        return anyEqual(c, lits);
     }
 
     /**

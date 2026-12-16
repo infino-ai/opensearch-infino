@@ -955,8 +955,9 @@ public final class InfinoNative {
 
     /**
      * Note a write to {@code name}. On the hosted service a read may be
-     * answered from a snapshot taken before it, for up to the read window;
-     * the node's own storage answers every read with what was written.
+     * answered from a snapshot taken before it, for up to the read window.
+     * Over the node's own storage a refresh moves every node's view of the
+     * table to its latest commit instead ({@link InfinoViewRefresh}).
      */
     private static void wrote(String name) {
         if (hosted() && readWindowNanos > 0) {
@@ -1000,6 +1001,25 @@ public final class InfinoNative {
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * Move this node's view of {@code name} to the table's latest commit: a
+     * read of the table's pointer, and of its new manifest when it moved. A
+     * node reads another node's commit under the engine's staleness bound,
+     * up to its window after the commit; a refresh asks every node that
+     * answers searches of the table for this ({@link InfinoViewRefresh}), so
+     * the search after it finds the writes. Nothing to do on the hosted
+     * service, which {@link #awaitVisible} waits on instead. Whether the view
+     * moved, or had nothing to move to; false when the pointer could not be
+     * read, which leaves the view where it was.
+     */
+    static boolean refreshView(String name) {
+        if (hosted()) {
+            return true;
+        }
+        init();
+        return lib.infino_refresh_view(conn, name) == 0;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */
@@ -2953,6 +2973,19 @@ public final class InfinoNative {
         init();
         String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
+    }
+
+    /**
+     * Whether some row of table {@code n} may hold {@code predicate} (SQL over
+     * the table's columns), as the table's statistics tell it with no
+     * statement: false when they prove that no row does, so a statement under
+     * that WHERE would return no row. True otherwise, and for a predicate the
+     * engine cannot read that way (one that does not parse over the table's
+     * columns, or with a subquery) or an attached table.
+     */
+    public static boolean mayMatch(String n, String predicate) {
+        init();
+        return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(conn, n, predicate)).trim());
     }
 
     /** The bytes table {@code n}'s data takes on storage; null on a hosted connection, which has no storage of its own. */

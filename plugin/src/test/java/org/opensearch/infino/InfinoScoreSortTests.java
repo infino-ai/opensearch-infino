@@ -52,7 +52,10 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
             ids[i] = Integer.toString(i);
             sources[i] = "{\"message\":\""
                 + message
-                + "\",\"seq\":"
+                + "\",\"note\":\""
+                + (KEPT.contains(ids[i]) ? "keep" : "drop")
+                + "\""
+                + ",\"seq\":"
                 + (DOCS - 1 - i)
                 + ",\"status\":\""
                 + (i % 2 == 0 ? "ok" : "bad")
@@ -174,9 +177,9 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
         }
     }
 
-    /** The match on message, its hits kept by a term on tags, a field each document holds several values of, which the engine applies after it ranks. */
+    /** The match on message, its hits kept by a phrase on note, a text clause the engine applies after it ranks. */
     private static BoolQueryBuilder diskKept() {
-        return QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).filter(QueryBuilders.termQuery("tags", "keep"));
+        return QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).filter(QueryBuilders.matchPhraseQuery("note", "keep"));
     }
 
     /**

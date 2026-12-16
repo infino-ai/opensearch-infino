@@ -437,7 +437,11 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * {@code refresh=true} and {@code wait_for} promise. A get or multi-get
      * of a document written within it reads the write from memory, or waits
      * for the rest of it ({@link InfinoReadWindow}). Zero waits for nothing.
-     * The node's own storage reads every write at once and never waits.
+     * Not used over the node's own storage: there each node reads another
+     * node's commit up to the engine's read staleness window (one second)
+     * after it lands, and a refresh has every node that answers searches of
+     * the table read its latest commit before it returns
+     * ({@link InfinoViewRefresh}).
      */
     public static final Setting<TimeValue> PLATFORM_READ_WINDOW = Setting.timeSetting(
         "infino.platform.read_window",
