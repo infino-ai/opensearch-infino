@@ -1777,3 +1777,86 @@
       search:
         index: msms_sh
         body: {"track_total_hits": true, "size": 20, "query": {"match": {"t": {"query": "the solar wind", "analyzer": "standard", "minimum_should_match": "2"}}}}
+
+---
+"A minimum_should_match counts an updated document by its latest version only, in proxy mode as on a Lucene twin":
+  - do:
+      indices.create:
+        index: msmp_luc
+        body: {"settings": {"index.infino.enabled": false, "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"t": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msmp_luc
+        body:
+          - {"index": {"_id": "d1"}}
+          - {"t": "solar wind storage"}
+          - {"index": {"_id": "d2"}}
+          - {"t": "solar panel"}
+          - {"index": {"_id": "d3"}}
+          - {"t": "wind storage farm"}
+  - match: { errors: false }
+  # d1 keeps one of the words, d2 gains one.
+  - do:
+      update:
+        index: msmp_luc
+        id: d1
+        refresh: true
+        body: { doc: { t: solar only now } }
+  - do:
+      update:
+        index: msmp_luc
+        id: d2
+        refresh: true
+        body: { doc: { t: solar wind panel } }
+  - do:
+      count:
+        index: msmp_luc
+        body: { query: { match: { t: { query: solar wind storage, minimum_should_match: 2 } } } }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: msmp_luc
+        body: { track_total_hits: true, query: { bool: { filter: [ { match: { t: { query: solar wind storage, minimum_should_match: 2 } } }, { ids: { values: [d1, d2] } } ] } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d2 }
+  - do:
+      indices.create:
+        index: msmp_prx
+        body: {"settings": {"index.infino.enabled": true, "index.infino.mode": "proxy", "number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"t": {"type": "text"}}}}
+  - do:
+      bulk:
+        refresh: true
+        index: msmp_prx
+        body:
+          - {"index": {"_id": "d1"}}
+          - {"t": "solar wind storage"}
+          - {"index": {"_id": "d2"}}
+          - {"t": "solar panel"}
+          - {"index": {"_id": "d3"}}
+          - {"t": "wind storage farm"}
+  - match: { errors: false }
+  # d1 keeps one of the words, d2 gains one.
+  - do:
+      update:
+        index: msmp_prx
+        id: d1
+        refresh: true
+        body: { doc: { t: solar only now } }
+  - do:
+      update:
+        index: msmp_prx
+        id: d2
+        refresh: true
+        body: { doc: { t: solar wind panel } }
+  - do:
+      count:
+        index: msmp_prx
+        body: { query: { match: { t: { query: solar wind storage, minimum_should_match: 2 } } } }
+  - match: { count: 2 }
+  - do:
+      search:
+        index: msmp_prx
+        body: { track_total_hits: true, query: { bool: { filter: [ { match: { t: { query: solar wind storage, minimum_should_match: 2 } } }, { ids: { values: [d1, d2] } } ] } } }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: d2 }
