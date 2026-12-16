@@ -15,13 +15,13 @@
 #   JAVA_HOME    a JDK 21
 #   INFINO_LIB   the native bridge to test with (default: the one
 #                scripts/build.sh builds)
-#   RELEASES     the releases to check, space-separated (default: all five)
+#   RELEASES     the releases to check, space-separated (default: all seven)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GRADLE="${GRADLE:-gradle}"
 GRADLE_8_12="${GRADLE_8_12:-gradle}"
 GRADLE_8_14="${GRADLE_8_14:-gradle}"
-RELEASES="${RELEASES:-3.9.0 3.6.0 3.3.2 3.0.0 2.19.6}"
+RELEASES="${RELEASES:-3.10.1 3.9.0 3.6.0 3.3.2 3.0.0 2.19.9 2.19.6}"
 LIB_ARG=()
 if [ -n "${INFINO_LIB:-}" ]; then
   LIB_ARG=("-Dinfino.lib=$INFINO_LIB")

@@ -11,7 +11,7 @@
 #
 # The plugin zip installs only into the release it was built for, so one
 # OPENSEARCH_VERSION drives the base image, the Gradle build and the install.
-# The plugin supports 2.19.6, 3.0.0, 3.3.2, 3.6.0, 3.9.0 and 3.10.1; env.example says
+# The plugin supports 2.19.6, 2.19.9, 3.0.0, 3.3.2, 3.6.0, 3.9.0 and 3.10.1; env.example says
 # which of them this image has been tested on. Each wants its own Gradle
 # (README "Build and test"): set GRADLE_IMAGE to match.
 #   2.19.x -> gradle:8.12.1-jdk21    3.0.x -> gradle:8.14-jdk21    3.3+ -> gradle:9-jdk21

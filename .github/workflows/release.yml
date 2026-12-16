@@ -130,6 +130,7 @@ jobs:
         # The Gradle each release's build tools want (README "Build and test").
         include:
           - { opensearch: 2.19.6, gradle: 8.12.1 }
+          - { opensearch: 2.19.9, gradle: 8.12.1 }
           - { opensearch: 3.0.0, gradle: '8.14' }
           - { opensearch: 3.3.2, gradle: 9.4.1 }
           - { opensearch: 3.6.0, gradle: 9.4.1 }
@@ -189,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        opensearch: [2.19.6, 3.0.0, 3.3.2, 3.6.0, 3.9.0, 3.10.1]
+        opensearch: [2.19.6, 2.19.9, 3.0.0, 3.3.2, 3.6.0, 3.9.0, 3.10.1]
         platform:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
@@ -263,7 +264,7 @@ jobs:
     if: needs.meta.outputs.publish == 'true'
     strategy:
       matrix:
-        opensearch: [2.19.6, 3.0.0, 3.3.2, 3.6.0, 3.9.0, 3.10.1]
+        opensearch: [2.19.6, 2.19.9, 3.0.0, 3.3.2, 3.6.0, 3.9.0, 3.10.1]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

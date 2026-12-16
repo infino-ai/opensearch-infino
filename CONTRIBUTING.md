@@ -55,7 +55,10 @@ A maintainer publishes a release in two steps:
    and the quick start's install command), merged to `main`.
 2. A tag on that commit: `vX.Y.Z` (or `vX.Y.Z-rc.N` for a pre-release). The
    tag is the only place the plugin's version is set, and the workflow
-   refuses a final tag the README's table does not list.
+   refuses a final tag the README's table does not list. Push the tag from
+   git (`git tag v1.1.0 origin/main && git push origin v1.1.0`), not with
+   GitHub's "Draft a new release": the workflow creates the release itself,
+   once its images have passed.
 
 `.github/workflows/release.yml` then builds the bridge for Linux x86_64 and
 aarch64, a zip for every supported OpenSearch release carrying both

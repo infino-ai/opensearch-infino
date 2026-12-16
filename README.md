@@ -7,9 +7,9 @@ An OpenSearch plugin that stores your indices in [Infino](https://github.com/inf
 - **The same APIs.** Clients and Dashboards talk to the node through OpenSearch's own REST API. An index keeps its name, mapping, settings and aliases.
 - **One engine for every query.** Full-text search (BM25), vector search (kNN and hybrid) and SQL run on the same tables.
 - **Stateless nodes.** A node with an empty data directory brings every index back from storage, with its mapping and aliases.
-- **Not a fork.** The plugin installs into a released OpenSearch: 2.19.6, 3.0.0, 3.3.2, 3.6.0, 3.9.0 or 3.10.1.
+- **Not a fork.** The plugin installs into a released OpenSearch: 2.19.6, 2.19.9, 3.0.0, 3.3.2, 3.6.0, 3.9.0 or 3.10.1.
 
-**Status.** Settings and behaviour may still change between versions without a migration path: try it on data you can rebuild before relying on it. A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on the releases above with local storage and Dashboards; cloud buckets are not tested yet. CI runs `gradle check` on 3.9.0 only; the other releases are checked by running `check-all.sh` by hand.
+**Status.** Settings and behaviour may still change between versions without a migration path: try it on data you can rebuild before relying on it. A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on the releases above with local storage and Dashboards (3.10.1 and 2.19.9 so far by the release workflow's smoke test only); cloud buckets are not tested yet. CI runs `gradle check` on 3.9.0 only; the other releases are checked by running `check-all.sh` by hand.
 
 **Contents:** [Quick start](#quick-start) · [Getting started guide](docs/getting-started.md) · [How it works](#how-it-works) · [Install on a cluster](#install-on-a-cluster) · [Hosted account and stateless nodes](#hosted-account-and-stateless-nodes) · [Settings](#settings) · [Configuration](docs/configuration.md) · [SQL](#sql) · [What is supported](#what-is-supported) · [Writes](#writes) · [Build and test](#build-and-test) · [Repository layout](#repository-layout) · [License](#license) · [Contributing and security](#contributing-and-security)
 
@@ -142,6 +142,7 @@ Each release of the plugin publishes a zip for every supported OpenSearch releas
 | 3.6.0 | [`infino-engine-1.0.0-os3.6.0.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.6.0.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-3.6.0` |
 | 3.3.2 | [`infino-engine-1.0.0-os3.3.2.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.3.2.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-3.3.2` |
 | 3.0.0 | [`infino-engine-1.0.0-os3.0.0.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.0.0.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-3.0.0` |
+| 2.19.9 | [`infino-engine-1.0.0-os2.19.9.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os2.19.9.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-2.19.9` |
 | 2.19.6 | [`infino-engine-1.0.0-os2.19.6.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os2.19.6.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-2.19.6` |
 
 Zips are named `infino-engine-<version>-os<release>.zip`. [Releases](https://github.com/infino-ai/opensearch-infino/releases) has every version's zips, with their SHA-512 sums in `SHA512SUMS`. An image tag `:opensearch-<release>` follows the newest version of the plugin; `:<version>-opensearch-<release>` pins one.
@@ -405,7 +406,7 @@ cd plugin && gradle check   # precommit, unit tests, and the REST suites on a te
 ./scripts/check-all.sh      # the same check on every supported release
 ```
 
-`gradle check` loads the bridge as `libinfino_capi.so`; on macOS pass `-Dinfino.lib=$PWD/../infino-capi/target/release/libinfino_capi.dylib`. `check-all.sh` reads the bridge from `INFINO_LIB` and the releases from `RELEASES` (default `3.9.0 3.6.0 3.3.2 3.0.0 2.19.6`).
+`gradle check` loads the bridge as `libinfino_capi.so`; on macOS pass `-Dinfino.lib=$PWD/../infino-capi/target/release/libinfino_capi.dylib`. `check-all.sh` reads the bridge from `INFINO_LIB` and the releases from `RELEASES` (default `3.10.1 3.9.0 3.6.0 3.3.2 3.0.0 2.19.9 2.19.6`).
 
 OpenSearch's own YAML REST suites (index, get, bulk, update, delete, search, aggregations, scroll and the rest of the document and search APIs, from the release's `rest-api-spec` artifact) run in tasks of their own, outside `check`. CI does not run them, so run them before a change to how documents are written or searched:
 
