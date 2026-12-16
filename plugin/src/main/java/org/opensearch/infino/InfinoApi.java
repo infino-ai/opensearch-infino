@@ -83,7 +83,7 @@ final class InfinoApi {
     /** What a call that names no index reads: every index the security plugin lets it. */
     static final String EVERY_INDEX = "*";
     private static final String JSON = "application/json; charset=UTF-8";
-    private static final Pattern OP = Pattern.compile("[a-z_]+");
+    private static final Pattern OP = Pattern.compile("[a-z0-9_]+");
 
     /** The calls the plugin answers itself, unless one asks for what only the service has. */
     static final Set<String> LOCAL = Set.of(
@@ -433,8 +433,7 @@ final class InfinoApi {
     static Map<String, Object> typeOf(String arrow) {
         Map<String, Object> out = new LinkedHashMap<>();
         String simple = switch (arrow) {
-            case "Utf8", "Utf8View" -> "utf8";
-            case "LargeUtf8" -> "large_utf8";
+            case "Utf8", "Utf8View", "LargeUtf8" -> "utf8";
             case "Boolean" -> "bool";
             case "Int8", "Int16", "Int32" -> "i32";
             case "Int64" -> "i64";

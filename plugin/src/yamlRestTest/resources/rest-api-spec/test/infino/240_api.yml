@@ -3,6 +3,11 @@
   - skip:
       features: [ headers, contains ]
   - do:
+      indices.delete:
+        index: "*,-.opendistro_security"
+        expand_wildcards: open
+        ignore_unavailable: true
+  - do:
       indices.create:
         index: sec_api1
         body:
@@ -104,7 +109,7 @@
       infino.api:
         op: list_tables
         database: any
-  - contains: { $body: sec_api1 }
+  - match: { $body: [sec_api1] }
 
   # find cuts the rows the caller may read into lines: a document rule hides the scarf's line.
   - do:
