@@ -133,7 +133,8 @@ public interface InfinoLib extends Library {
     /**
      * Tombstone every row under one of {@code osids}: 0, or a negative code,
      * -3 when the hosted service turned the delete away for the account's
-     * request rate and -4 when it could not be reached or did not answer
+     * request rate, -4 when it could not be reached or did not answer, and
+     * -6 when another node has taken over the table's writes
      * (see {@link InfinoNative#deleteFailed}).
      */
     int infino_delete_osids(Pointer h, String name, String[] osids, int count);
@@ -161,9 +162,33 @@ public interface InfinoLib extends Library {
     /** {@link #infino_get_docs} as of the table's latest commit. */
     Pointer infino_get_docs_latest(Pointer h, String name, String[] osids, int count);
 
+    /**
+     * The sequence number and version of each of several osids the table
+     * holds, as {@code {"stored": {id: {"seq": n, "version": n}}}} (each null
+     * where the row holds none); an id the table does not hold is absent. As
+     * of the table's latest commit when {@code latest} is not 0.
+     * {@code {"error": ..}} when a lookup fails.
+     */
+    Pointer infino_stored(Pointer h, String name, String[] osids, int count, int latest);
+
     int infino_drop(Pointer h, String name);
 
     int infino_optimize(Pointer h, String name);
+
+    /**
+     * Take over table {@code name}'s writes as the writer of {@code epoch}
+     * under {@code scope}: {@code {"seq": first}}, {@code {"unsupported": true}},
+     * or an error object, marked {@code "fenced": true} when a later writer
+     * took the table over (see {@link InfinoNative#takeOver}).
+     */
+    Pointer infino_take_over(Pointer h, String name, String scope, long epoch);
+
+    /**
+     * Whether this node still writes table {@code name}: {@code {"writes": true}},
+     * or an error object, marked {@code "fenced": true} when a later writer
+     * committed (see {@link InfinoNative#checkWriter}).
+     */
+    Pointer infino_check_writer(Pointer h, String name);
 
     int infino_optimize_edges(Pointer h, String name);
 

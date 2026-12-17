@@ -53,6 +53,10 @@ public class InfinoEngineTests extends OpenSearchTestCase {
 
     /** A wait cap no test reaches: the fill waits as long as it has to. */
     private static final long NO_WAIT_CAP = Long.MAX_VALUE;
+    /** The bridge's answer to the lookup ahead of a write when the table holds none of the ids. */
+    private static final String NONE_STORED = "{\"stored\":{}}";
+    /** The bridge's answer to the lookup ahead of a write when the table holds a row under "old", none under any other id. */
+    private static final String OLD_STORED = "{\"stored\":{\"old\":{\"seq\":null,\"version\":null}}}";
 
     /** The ids a batch holds before it commits, as the engine reads it. */
     private static final int BATCH_DOCS = Integer.getInteger("infino.engine.batch.docs", 50_000);
@@ -282,8 +286,8 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         AtomicInteger appends = new AtomicInteger();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-            case "infino_sql_latest" -> string(
-                inTable.stream().map(id -> "{\"" + InfinoQueryTranslator.OSID + "\":\"" + id + "\"}").reduce((x, y) -> x + "," + y).map(r -> "[" + r + "]").orElse("[]")
+            case "infino_stored" -> string(
+                "{\"stored\":{" + String.join(",", inTable.stream().map(id -> "\"" + id + "\":{\"seq\":null,\"version\":null}").toList()) + "}}"
             );
             case "infino_append_prepared" -> {
                 replacedByAppend.add(new TreeSet<>(Arrays.asList((String[]) args[4])));
@@ -482,7 +486,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             AtomicInteger appends = new AtomicInteger();
             InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
                 case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-                case "infino_sql_latest" -> string("[]");
+                case "infino_stored" -> string(NONE_STORED);
                 case "infino_append_prepared" -> string(appends.incrementAndGet() == 1 ? first : "{\"ok\":2,\"failed\":[]}");
                 case "infino_check_doc" -> throw new AssertionError("a document turned away for the rate was checked");
                 default -> null; // the latest hold and its release, and the frees
@@ -527,9 +531,9 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             AtomicInteger lookups = new AtomicInteger();
             InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
                 case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-                case "infino_sql_latest" -> {
+                case "infino_stored" -> {
                     lookups.incrementAndGet();
-                    yield string("[{\"osid\":\"old\"}]"); // "old" holds a row, "new" none
+                    yield string(OLD_STORED); // "old" holds a row, "new" none
                 }
                 case "infino_append_prepared" -> string(appends.incrementAndGet() == 1 ? each : "{\"ok\":2,\"failed\":[]}");
                 case "infino_check_doc" -> throw new AssertionError("a document the service ended the write for was checked");
@@ -571,7 +575,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         String refused = "{\"error\":\"over connection memory budget: requested 900 B with 200 B in use of a 1000 B limit\",\"status\":429,\"over_budget\":true}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-            case "infino_sql_latest" -> throw new AssertionError("a write whose base is known was looked up");
+            case "infino_stored" -> throw new AssertionError("a write whose base is known was looked up");
             case "infino_append_prepared" -> string(refused);
             case "infino_check_doc" -> throw new AssertionError("a document turned away for room was checked");
             default -> null;
@@ -602,7 +606,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         String each = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":1,\"reason\":\"over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true}]}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-            case "infino_sql_latest" -> throw new AssertionError("a write whose base is known was looked up");
+            case "infino_stored" -> throw new AssertionError("a write whose base is known was looked up");
             case "infino_append_prepared" -> string(each);
             case "infino_check_doc" -> throw new AssertionError("a document turned away for room was checked");
             default -> null;
@@ -776,7 +780,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         AtomicBoolean bigSent = new AtomicBoolean();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-            case "infino_sql_latest" -> string("[]");
+            case "infino_stored" -> string(NONE_STORED);
             case "infino_append_prepared" -> {
                 appends.incrementAndGet();
                 yield bigSent.getAndSet(false) ? string(big) : string("{\"ok\":2,\"failed\":[]}");
@@ -843,7 +847,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         String each = "{\"ok\":0,\"failed\":[{\"b\":0,\"i\":0,\"reason\":\"alone over budget\",\"permanent\":false,\"status\":429,\"over_budget\":true,\"never_fits\":true}]}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-            case "infino_sql_latest" -> string("[]");
+            case "infino_stored" -> string(NONE_STORED);
             case "infino_append_prepared" -> string(each);
             case "infino_check_doc" -> throw new AssertionError("a document refused for the budget was checked");
             default -> null;
@@ -928,8 +932,8 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             AtomicInteger lookups = new AtomicInteger();
             InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
                 case "infino_open_with", "infino_prepare_batch_meta" -> new Memory(1);
-                case "infino_sql_latest" -> string(
-                    lookups.incrementAndGet() == 1 && lookupLimited ? limited : "[{\"osid\":\"old\"}]" // "old" holds a row, "new" none
+                case "infino_stored" -> string(
+                    lookups.incrementAndGet() == 1 && lookupLimited ? limited : OLD_STORED // "old" holds a row, "new" none
                 );
                 // The first commit is turned away once: at its lookup, or else at its append.
                 case "infino_append_prepared" -> string(
@@ -1661,6 +1665,76 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertTrue(batch.anyTakenBy(7));
     }
 
+    /**
+     * A write a take may carry, but that waits behind an older write of its
+     * id the take may not carry yet, is not taken: the batch has nothing a
+     * commit through {@code through} takes, and says so. When it said
+     * otherwise, the commit loop took the same empty batch again and again
+     * while holding the commit lock, and a shard's new primary after a move
+     * never committed again.
+     */
+    public void testAWriteWaitingBehindOneNotYetTakenLeavesNothingToTake() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.ABSENT, gated(8, "{}"));
+        batch.add("a", InfinoEngine.Base.ABSENT, write(9, "{}"));
+
+        assertTrue(batch.take(5, 2, Long.MAX_VALUE).isEmpty());
+        assertFalse("nothing a commit through 5 takes", batch.anyTakenBy(5));
+        assertTrue(batch.anyTakenBy(8));
+        assertEquals(List.of(8L, 9L), batch.take(8, 2, Long.MAX_VALUE).entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertTrue(batch.isEmpty());
+    }
+
+    /**
+     * An older write of an id that arrives after a newer one (a recovery
+     * replaying an operation a live write overtook) does not become the
+     * id's latest: a commit writes the newest operation, and a replayed
+     * delete does not remove a document a later write put back.
+     */
+    public void testAnOlderWriteArrivingLateDoesNotBecomeTheLatest() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.PRESENT, gated(8, "{\"v\":8}"));
+        batch.add("a", InfinoEngine.Base.PRESENT, write(3, null));
+
+        assertEquals(8L, batch.latest("a").seq());
+        assertEquals("{\"v\":8}", batch.latest("a").source());
+        assertTrue("the replay may go first", batch.anyTakenBy(5));
+        InfinoEngine.Batch first = batch.take(5, 2, Long.MAX_VALUE);
+        assertEquals(List.of(3L), first.entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertEquals(8L, batch.latest("a").seq());
+
+        InfinoEngine.Batch failed = new InfinoEngine.Batch();
+        failed.add("a", InfinoEngine.Base.PRESENT, write(3, null));
+        batch.putBack(failed);
+        assertEquals(List.of(3L, 8L), batch.entries.get("a").versions.stream().map(InfinoEngine.Version::seq).toList());
+    }
+
+    /**
+     * A write that goes ahead of an id's waiting writes leaves what the table
+     * holds before it unknown: the entry's base was read for a later write,
+     * and trusting it (an absent row, say) would append a second row where
+     * the table already holds one. The commit looks the row up instead. A
+     * write that goes after them keeps the base.
+     */
+    public void testAWriteGoingAheadOfAnIdsWritesLeavesItsBaseUnknown() {
+        InfinoEngine.Batch batch = new InfinoEngine.Batch();
+        batch.add("a", InfinoEngine.Base.ABSENT, gated(8, "{}"));
+        batch.add("a", InfinoEngine.Base.PRESENT, write(3, "{}"));
+        assertEquals(InfinoEngine.Base.UNKNOWN, batch.entries.get("a").base);
+
+        batch.add("b", InfinoEngine.Base.ABSENT, gated(4, "{}"));
+        batch.add("b", InfinoEngine.Base.PRESENT, gated(9, "{}"));
+        assertEquals(InfinoEngine.Base.ABSENT, batch.entries.get("b").base);
+
+        InfinoEngine.Batch open = new InfinoEngine.Batch();
+        open.add("c", InfinoEngine.Base.PRESENT, gated(5, "{}"));
+        InfinoEngine.Batch failed = new InfinoEngine.Batch();
+        failed.add("c", InfinoEngine.Base.ABSENT, gated(7, "{}"));
+        open.putBack(failed, false);
+        assertEquals(List.of(5L, 7L), open.entries.get("c").versions.stream().map(InfinoEngine.Version::seq).toList());
+        assertEquals(InfinoEngine.Base.UNKNOWN, open.entries.get("c").base);
+    }
+
     /** A take stops once it carries about the bytes asked for, with one write at least. */
     public void testATakeIsCappedAtItsBytes() {
         InfinoEngine.Batch batch = new InfinoEngine.Batch();
@@ -1750,7 +1824,7 @@ public class InfinoEngineTests extends OpenSearchTestCase {
             + "query_sql: transport error: Connection Failed: Connect error: Connection refused (os error 111)\",\"unavailable\":true,\"status\":503}";
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
-            case "infino_sql_latest" -> string(refused);
+            case "infino_stored" -> string(refused);
             case "infino_prepare_batch_meta", "infino_append_prepared" -> throw new AssertionError("a write after a lookup that was not answered");
             default -> null;
         }));

@@ -7,6 +7,22 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.Version;
+import org.opensearch.action.DocWriteResponse;
+import org.opensearch.cluster.ClusterChangedEvent;
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodeRole;
+import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRoutingState;
+import org.opensearch.cluster.routing.TestShardRouting;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.delete.DeleteRequest;
@@ -34,6 +50,7 @@ import com.sun.jna.Pointer;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +69,10 @@ public class InfinoWriterTests extends OpenSearchTestCase {
 
     /** How long a test waits for a step that should take moments. */
     private static final long WAIT_SECONDS = 5;
+    /** The bridge's answer to the lookup ahead of an append when the table holds none of the ids. */
+    private static final String NONE_STORED = "{\"stored\":{}}";
+    /** The bridge's answer to the lookup ahead of an append when the table holds a row under "old", none under any other id. */
+    private static final String OLD_STORED = "{\"stored\":{\"old\":{\"seq\":null,\"version\":null}}}";
     /** How many times a test runs a narrow race between two threads. */
     private static final int RACE_ROUNDS = 2_000;
 
@@ -366,6 +387,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
                     case "infino_sql", "infino_sql_latest" -> nativeString("[]"); // the table is empty
+                    case "infino_stored" -> nativeString(NONE_STORED);
                     default -> null;
                 }
             )
@@ -756,6 +778,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_stored" -> nativeString(NONE_STORED);
             case "infino_append_prepared" -> nativeString(append);
             default -> null; // the latest hold and its release, and the frees
         }));
@@ -979,6 +1002,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
                 case "infino_prepared_failed" -> nativeString("[]");
                 case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+                case "infino_stored" -> nativeString(OLD_STORED);
                 case "infino_append_prepared" -> nativeString(append);
                 case "infino_delete_osids" -> {
                     deletes.incrementAndGet();
@@ -1021,6 +1045,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed" -> nativeString("[]");
             case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+            case "infino_stored" -> nativeString(OLD_STORED);
             case "infino_append_prepared" -> nativeString("{\"ok\":1,\"failed\":[]}");
             case "infino_delete_osids" -> 0;
             default -> null; // the latest hold and its release, and the frees
@@ -1082,6 +1107,7 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
             case "infino_prepared_failed", "infino_sql", "infino_sql_latest" -> nativeString("[]"); // every row converts; the table is empty
+            case "infino_stored" -> nativeString(NONE_STORED);
             case "infino_check_doc" -> {
                 String document = (String) args[2];
                 checked.add(document);
@@ -1411,5 +1437,575 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         assertEquals("[infino] " + other, atWrite.getMessage());
         // A reason that only mentions the words further in is not Lucene's refusal.
         assertFalse(InfinoWriter.tooLongForOneTerm("field [w]: " + IMMENSE));
+    }
+
+    /** The UUID of the index the takeover tests write: the scope its writers commit under. */
+    private static final String TAKEN_UUID = "uuid-taken";
+    /** What the bridge answers a write the table refused because another node took its writes over. */
+    private static final String FENCED = "{\"error\":\"fenced: the table holds a later commit under this scope\",\"fenced\":true,\"status\":503}";
+
+    /** An index of one shard whose primary is on this node, as the takeover tests write it. */
+    private static IndexMetadata takenIndex() {
+        return IndexMetadata.builder("taken")
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, TAKEN_UUID))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+    }
+
+    /**
+     * Run {@code test} on a node that holds {@code md}'s primary, with the bridge answering
+     * each call by its name from {@code answers} (null for one not named) and
+     * every call it gets recorded, in order, in {@code calls}.
+     */
+    private void asTheWriter(IndexMetadata md, Map<String, Object> answers, List<String> calls, Runnable test) {
+        withPrimaryOn("node", md, answers, calls, test);
+    }
+
+    /** A node whose build fences its writes. */
+    private static DiscoveryNode fencing(String id) {
+        return new DiscoveryNode(
+            id,
+            buildNewFakeTransportAddress(),
+            Map.of(InfinoFence.NODE_ATTRIBUTE, InfinoFence.NODE_ATTRIBUTE_VALUE),
+            DiscoveryNodeRole.BUILT_IN_ROLES,
+            Version.CURRENT
+        );
+    }
+
+    /** {@link #asTheWriter}, with {@code md}'s primary on node {@code primaryNode} of a cluster of this node and {@code other}. */
+    private void withPrimaryOn(String primaryNode, IndexMetadata md, Map<String, Object> answers, List<String> calls, Runnable test) {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        DiscoveryNode local = fencing("node");
+        DiscoveryNode other = fencing("other");
+        ShardId shard = new ShardId(md.getIndex(), 0);
+        ClusterState state = ClusterState.builder(new ClusterName("test"))
+            .nodes(DiscoveryNodes.builder().add(local).add(other).localNodeId("node").clusterManagerNodeId("node"))
+            .metadata(Metadata.builder().put(md, false))
+            .routingTable(
+                RoutingTable.builder()
+                    .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, primaryNode, true, ShardRoutingState.STARTED)))
+                    .build()
+            )
+            .build();
+        ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool, local);
+        ClusterServiceUtils.setState(clusters, state);
+        InfinoServices.bind(clusters, threadPool);
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
+            String name = method.getName();
+            if ("infino_take_over".equals(name)) {
+                calls.add(name + " " + args[2] + " " + args[3]);
+            } else {
+                calls.add(name);
+            }
+            Object answer = answers.get(name);
+            return answer instanceof String json ? nativeString(json) : answer;
+        }));
+        try {
+            test.run();
+        } finally {
+            InfinoNative.useLib(null);
+            InfinoServices.bind(null, null);
+            clusters.close();
+            terminate(threadPool);
+        }
+    }
+
+    /** The bridge's answers to a writer whose table is empty and takes every write; {@code overrides} replace some. */
+    private static Map<String, Object> takesEverything(Map<String, Object> overrides) {
+        Map<String, Object> answers = new HashMap<>();
+        answers.put("infino_open_with", new Memory(1));
+        answers.put("infino_prepare_batch", new Memory(1));
+        answers.put("infino_prepared_failed", "[]");
+        answers.put("infino_sql_latest", "[]");
+        answers.put("infino_columns", "[]");
+        answers.put("infino_take_over", "{\"seq\":180388626432}");
+        answers.put("infino_check_writer", "{\"writes\":true}");
+        answers.put("infino_append_prepared", "{\"ok\":1,\"failed\":[]}");
+        answers.put("infino_stored", NONE_STORED);
+        answers.putAll(overrides);
+        return answers;
+    }
+
+    /** One bulk to {@code md}: {@code write} under {@code request}, answered into {@code answered}. */
+    private static InfinoWriter.Waiter oneWrite(IndexMetadata md, DocWriteRequest<?> request, InfinoWriter.Write write, AtomicReference<BulkResponse> answered) {
+        return bulkOf(md, answered, new InfinoWriter.Outcome(0, request, write, null));
+    }
+
+    /** One bulk to {@code md} of {@code outcomes}, answered into {@code answered}. */
+    private static InfinoWriter.Waiter bulkOf(IndexMetadata md, AtomicReference<BulkResponse> answered, InfinoWriter.Outcome... outcomes) {
+        return new InfinoWriter.Waiter(
+            new ShardId(md.getIndex(), 0),
+            md.getIndex().getName(),
+            List.of(outcomes),
+            new BulkItemResponse[outcomes.length],
+            System.nanoTime(),
+            ActionListener.wrap(answered::set, e -> fail("the bulk failed whole: " + e))
+        );
+    }
+
+    /** {@link #takenIndex()}, Infino-backed in proxy mode, which a node takes over as soon as it is named the writer. */
+    private static IndexMetadata takenProxyIndex() {
+        return IndexMetadata.builder(takenIndex())
+            .settings(
+                Settings.builder()
+                    .put(takenIndex().getSettings())
+                    .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+                    .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY)
+            )
+            .build();
+    }
+
+    /** {@code state} with {@code md}'s primary started on node {@code primaryNode}, as a new copy, one version on. */
+    private static ClusterState primaryMovedTo(ClusterState state, IndexMetadata md, String primaryNode) {
+        ShardId shard = new ShardId(md.getIndex(), 0);
+        return ClusterState.builder(state)
+            .incrementVersion()
+            .routingTable(
+                RoutingTable.builder()
+                    .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, primaryNode, true, ShardRoutingState.STARTED)))
+                    .build()
+            )
+            .build();
+    }
+
+    /** The takeovers among the bridge calls, each as its call, scope and epoch. */
+    private static List<String> takeOvers(List<String> calls) {
+        return calls.stream().filter(c -> c.startsWith("infino_take_over")).toList();
+    }
+
+    /**
+     * A node the cluster state names a proxy-mode table's writer takes its
+     * writes over at once, at that state's version, not at its first write:
+     * the takeover is what settles an update the writer before it published
+     * and did not finish, so with no write to follow (a full-cluster restart
+     * after a kill), reads would otherwise see both versions of each updated
+     * document until that writer's lease ran out. Its first write then takes
+     * nothing over again.
+     */
+    public void testANodeNamedTheWriterTakesTheTableOverBeforeItsFirstWrite() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState named = InfinoServices.clusterService().state();
+            ClusterState before = ClusterState.builder(named).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", named, before), m -> "t");
+            String takeOver = "infino_take_over " + TAKEN_UUID + " " + named.version();
+            assertEquals(List.of(takeOver), takeOvers(calls));
+            // A state that leaves the writer where it was takes nothing over.
+            writer.onClusterChanged(new ClusterChangedEvent("test", named, named), m -> "t");
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g"), new InfinoWriter.Write("g", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertEquals("the first write took the table over again: " + calls, List.of(takeOver), takeOvers(calls));
+        });
+    }
+
+    /**
+     * A node named the writer in a later cluster state than the writer before
+     * it, as after a full-cluster restart, takes the writes over at that
+     * later state's version, which is above the epoch the writer before it
+     * took them over at: the cluster state version is persisted and only
+     * grows, so the table fences the writer before it out and settles its
+     * unfinished update. A node that is not the writer takes nothing over.
+     */
+    public void testANodeNamedTheWriterLaterTakesOverAboveTheWriterBeforeIt() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        withPrimaryOn("other", md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState elsewhere = InfinoServices.clusterService().state();
+            ClusterState none = ClusterState.builder(elsewhere).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", elsewhere, none), m -> "t");
+            assertEquals("took over as another node's copy: " + calls, List.of(), takeOvers(calls));
+            ClusterState here = primaryMovedTo(elsewhere, md, "node");
+            writer.onClusterChanged(new ClusterChangedEvent("test", here, elsewhere), m -> "t");
+            assertTrue(here.version() > elsewhere.version());
+            assertEquals(List.of("infino_take_over " + TAKEN_UUID + " " + here.version()), takeOvers(calls));
+        });
+    }
+
+    /**
+     * A node that starts writing a table takes its writes over before it
+     * reads anything of it: past the takeover no commit of the node before
+     * it lands, so what it reads (the highest sequence number, the ids the
+     * table holds) is all the node before it committed. It takes over under
+     * the index's UUID, at the version of the cluster state in which it
+     * found itself the writer, and once only while the writer stays.
+     */
+    public void testANodeTakesTheTableOverBeforeItReadsIt() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            for (int bulk = 0; bulk < 2; bulk++) {
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                String id = "g" + bulk;
+                writer.submit("t", oneWrite(md, new IndexRequest("taken").id(id), new InfinoWriter.Write(id, "{\"n\":1}", false, false), answered));
+                assertNotNull("the bulk was not answered", answered.get());
+                assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            }
+            String takeOver = "infino_take_over " + TAKEN_UUID + " " + InfinoServices.clusterService().state().version();
+            assertEquals(calls.toString(), 1, calls.stream().filter(c -> c.startsWith("infino_take_over")).count());
+            int took = calls.indexOf(takeOver);
+            assertTrue(calls.toString(), took >= 0);
+            assertTrue("read before the takeover: " + calls, took < calls.indexOf("infino_sql_latest"));
+            assertTrue("appended before the takeover: " + calls, took < calls.indexOf("infino_append_prepared"));
+        });
+    }
+
+    /**
+     * A node whose append the table refuses because another node took the
+     * table over answers the bulk's writes 503, for the client to send
+     * again, and acknowledges none. Its next bulks are answered the same
+     * without a call to the table, until its cluster state names another
+     * writer: before, a paused or cut-off writer went on committing and
+     * acknowledging writes over the new writer's.
+     */
+    public void testAWriterAnotherNodeTookOverFromAnswers503AndStopsWriting() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of("infino_append_prepared", FENCED)), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            for (int bulk = 0; bulk < 2; bulk++) {
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                String id = "g" + bulk;
+                writer.submit("t", oneWrite(md, new IndexRequest("taken").id(id), new InfinoWriter.Write(id, "{\"n\":1}", false, false), answered));
+                assertNotNull("the bulk was not answered", answered.get());
+                BulkItemResponse item = answered.get().getItems()[0];
+                assertTrue("a write the table refused was acknowledged", item.isFailed());
+                assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            }
+            assertEquals("the second bulk made no call to the table: " + calls, 1, calls.stream().filter("infino_append_prepared"::equals).count());
+            assertEquals(calls.toString(), 1, calls.stream().filter(c -> c.startsWith("infino_take_over")).count());
+        });
+    }
+
+    /**
+     * A node whose takeover the table refuses (another node took the writes
+     * over at a later epoch) answers the bulk 503 and appends nothing. Its
+     * next bulks are answered the same with no call to the table while its
+     * cluster state names the same writer copy. Once the copy changes (a
+     * new allocation of the primary on this node), the node takes the
+     * writes over again, at the new state's version, and writes.
+     */
+    public void testARefusedTakeoverStopsWritesUntilTheWriterCopyChanges() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        Map<String, Object> answers = takesEverything(Map.of("infino_take_over", FENCED));
+        asTheWriter(md, answers, calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            for (int bulk = 0; bulk < 2; bulk++) {
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                String id = "g" + bulk;
+                writer.submit("t", oneWrite(md, new IndexRequest("taken").id(id), new InfinoWriter.Write(id, "{\"n\":1}", false, false), answered));
+                assertNotNull("the bulk was not answered", answered.get());
+                BulkItemResponse item = answered.get().getItems()[0];
+                assertTrue("a write of a node whose takeover was refused was acknowledged", item.isFailed());
+                assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            }
+            assertEquals("the second bulk asked the table again: " + calls, 1, calls.stream().filter(c -> c.startsWith("infino_take_over")).count());
+            assertFalse("appended: " + calls, calls.contains("infino_append_prepared"));
+
+            // The primary is allocated again on this node: a new writer copy, in a later cluster state.
+            answers.put("infino_take_over", "{\"seq\":180388626432}");
+            ClusterService clusters = InfinoServices.clusterService();
+            ShardId shard = new ShardId(md.getIndex(), 0);
+            ClusterState moved = ClusterState.builder(clusters.state())
+                .incrementVersion()
+                .routingTable(
+                    RoutingTable.builder()
+                        .add(IndexRoutingTable.builder(md.getIndex()).addShard(TestShardRouting.newShardRouting(shard, "node", true, ShardRoutingState.STARTED)))
+                        .build()
+                )
+                .build();
+            ClusterServiceUtils.setState(clusters, moved);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g2"), new InfinoWriter.Write("g2", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            assertFalse(answered.get().buildFailureMessage(), answered.get().hasFailures());
+            assertTrue("took over at the new copy's epoch: " + calls, calls.contains("infino_take_over " + TAKEN_UUID + " " + clusters.state().version()));
+            assertTrue("appended: " + calls, calls.contains("infino_append_prepared"));
+        });
+    }
+
+    /** The table's answer to a lookup of the ids a bulk names: it holds {@code x}, written under sequence number 5. */
+    private static final String HOLDS_X = "[{\"osid\":\"x\",\"osseq\":5}]";
+    /** What the table answers a lookup of the stored numbers of {@code x}: it holds the row, at sequence number 5. */
+    private static final String STORES_X = "{\"stored\":{\"x\":{\"seq\":5,\"version\":1}}}";
+    /** What the bridge returns for a delete that failed for a reason it has no code of its own for. */
+    private static final int DELETE_FAILED = -2;
+
+    /**
+     * A bulk that writes an id the table holds and then deletes it is
+     * written as the delete alone: the write's row is never appended, and
+     * the delete removes the old row. When that delete fails, nothing of the
+     * id changed, so the write is answered with the delete's failure too.
+     * Before, it was answered as written while the table kept the old row:
+     * an acknowledged write lost, and an older version visible again. A
+     * delete refused because another node took the table over answers both
+     * 503, for the client to send them again to the node that writes it now.
+     */
+    public void testAWriteFoldedIntoADeleteThatFailedIsNotAcknowledged() {
+        IndexMetadata md = takenIndex();
+        for (int rc : new int[] { InfinoNative.DELETE_FENCED, DELETE_FAILED }) {
+            List<String> calls = new ArrayList<>();
+            Map<String, Object> answers = takesEverything(Map.of("infino_sql_latest", HOLDS_X, "infino_stored", STORES_X, "infino_delete_osids", rc));
+            asTheWriter(md, answers, calls, () -> {
+                InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                writer.submit(
+                    "t",
+                    bulkOf(
+                        md,
+                        answered,
+                        new InfinoWriter.Outcome(0, new IndexRequest("taken").id("x"), new InfinoWriter.Write("x", "{\"n\":2}", true), null),
+                        new InfinoWriter.Outcome(1, new DeleteRequest("taken").id("x"), new InfinoWriter.Write("x", null, true), null)
+                    )
+                );
+                assertNotNull("the bulk was not answered", answered.get());
+                assertTrue("the delete was not sent: " + calls, calls.contains("infino_delete_osids"));
+                RestStatus expected = rc == InfinoNative.DELETE_FENCED ? RestStatus.SERVICE_UNAVAILABLE : RestStatus.INTERNAL_SERVER_ERROR;
+                for (BulkItemResponse item : answered.get().getItems()) {
+                    assertTrue("rc " + rc + ": the " + item.getOpType() + " of an id whose delete failed was acknowledged", item.isFailed());
+                    assertEquals("rc " + rc + ": " + item.getOpType(), expected, item.status());
+                }
+            });
+        }
+    }
+
+    /**
+     * A delete of a document the table does not hold commits nothing, so
+     * nothing tells a node that another node took the table over since it
+     * last read it. It asks before it answers: a node that woke from a pause
+     * with an old cluster state answered such deletes 404 from its old view
+     * while the new writer held the documents, and the deletes were lost.
+     */
+    public void testADeleteThatCommitsNothingAsksWhetherTheNodeStillWritesTheTable() {
+        IndexMetadata md = takenIndex();
+        for (boolean stillWrites : new boolean[] { true, false }) {
+            List<String> calls = new ArrayList<>();
+            Map<String, Object> answers = takesEverything(stillWrites ? Map.of() : Map.of("infino_check_writer", FENCED));
+            asTheWriter(md, answers, calls, () -> {
+                InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+                AtomicReference<BulkResponse> answered = new AtomicReference<>();
+                writer.submit("t", oneWrite(md, new DeleteRequest("taken").id("x"), new InfinoWriter.Write("x", null, true, false), answered));
+                assertNotNull("the bulk was not answered", answered.get());
+                BulkItemResponse item = answered.get().getItems()[0];
+                assertTrue(calls.toString(), calls.contains("infino_check_writer"));
+                if (stillWrites) {
+                    assertFalse(item.getFailureMessage(), item.isFailed());
+                    assertEquals(DocWriteResponse.Result.NOT_FOUND, item.getResponse().getResult());
+                } else {
+                    assertTrue("answered not found from an old view", item.isFailed());
+                    assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+                }
+            });
+        }
+    }
+
+    /**
+     * A bulk staged on a node whose cluster state, by the time its append
+     * runs, puts the table's writer on another node (a node that woke from a
+     * pause with bulks staged) writes nothing and takes nothing over: its
+     * writes are answered 503 for the client to send again. Before, the node
+     * took the writes over as the other node's copy, at the newer cluster
+     * state's version, and so cut off the node that writes the table.
+     */
+    public void testABulkStagedBeforeThePrimaryMovedAwayWritesNothingHere() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        withPrimaryOn("other", md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g"), new InfinoWriter.Write("g", "{\"n\":1}", false, false), answered));
+            assertNotNull("the bulk was not answered", answered.get());
+            BulkItemResponse item = answered.get().getItems()[0];
+            assertTrue("a write staged before the primary moved was written here", item.isFailed());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            assertFalse("took the table over as another node's copy: " + calls, calls.stream().anyMatch(c -> c.startsWith("infino_take_over")));
+            assertFalse("appended: " + calls, calls.contains("infino_append_prepared"));
+        });
+    }
+
+    /**
+     * While a node of an earlier build is in the cluster, a table's writer
+     * takes nothing over, as it is named and at its writes alike: the
+     * takeover moves the table to a format that node cannot read. Its writes
+     * land without one. Once that node is gone, the writer takes the table
+     * over and, at its next write, reads the table's numbers again before it
+     * writes: a commit of the writer before it could land until then.
+     */
+    public void testNothingIsTakenOverWhileANodeOfAnEarlierBuildIsHere() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState mixed = withAnEarlierNode(InfinoServices.clusterService().state());
+            ClusterState before = ClusterState.builder(mixed).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", mixed, before), m -> "t");
+            assertEquals("took over a table an earlier build still reads: " + calls, List.of(), takeOvers(calls));
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), mixed);
+            for (String id : List.of("g", "h")) {
+                assertFalse(wrote(writer, md, id).hasFailures());
+            }
+            assertEquals("a write took over a table an earlier build still reads: " + calls, List.of(), takeOvers(calls));
+            assertEquals(calls.toString(), 2, calls.stream().filter("infino_append_prepared"::equals).count());
+            long settled = calls.stream().filter("infino_sql_latest"::equals).count();
+
+            ClusterState upgraded = ClusterState.builder(mixed)
+                .incrementVersion()
+                .nodes(DiscoveryNodes.builder(mixed.nodes()).remove("earlier"))
+                .build();
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), upgraded);
+            writer.onClusterChanged(new ClusterChangedEvent("test", upgraded, mixed), m -> "t");
+            assertEquals(List.of("infino_take_over " + TAKEN_UUID + " " + upgraded.version()), takeOvers(calls));
+            assertFalse(wrote(writer, md, "i").hasFailures());
+            assertTrue("the numbers were not read again past the takeover: " + calls, calls.stream().filter("infino_sql_latest"::equals).count() > settled);
+            assertFalse(wrote(writer, md, "j").hasFailures());
+            assertEquals("taken over once: " + calls, 1, takeOvers(calls).size());
+        });
+    }
+
+    /**
+     * A node of an earlier build that joins after the tables moved holds no
+     * takeover back on a table this node took over before: the table refuses
+     * a writer at its old number once another node has taken it over, so this
+     * node, named its writer again, takes it over at the new state's version.
+     */
+    public void testATableTakenOverBeforeANodeOfAnEarlierBuildJoinedIsTakenOverAgain() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState fencing = InfinoServices.clusterService().state();
+            assertFalse(wrote(writer, md, "g").hasFailures());
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), primaryMovedTo(withAnEarlierNode(fencing), md, "node"));
+            ClusterState again = InfinoServices.clusterService().state(); // publishing it raised its version
+            assertFalse(wrote(writer, md, "h").hasFailures());
+            assertEquals(
+                List.of("infino_take_over " + TAKEN_UUID + " " + fencing.version(), "infino_take_over " + TAKEN_UUID + " " + again.version()),
+                takeOvers(calls)
+            );
+        });
+    }
+
+    /** The answer of {@code writer} to a bulk that writes document {@code id} to table {@code t}. */
+    private static BulkResponse wrote(InfinoWriter writer, IndexMetadata md, String id) {
+        AtomicReference<BulkResponse> answered = new AtomicReference<>();
+        writer.submit("t", oneWrite(md, new IndexRequest("taken").id(id), new InfinoWriter.Write(id, "{\"n\":1}", false, false), answered));
+        assertNotNull("the bulk was not answered", answered.get());
+        return answered.get();
+    }
+
+    /** When the last node of an earlier build leaves, a writer named before takes its table over at once, though no shard moved. */
+    public void testTheLastNodeOfAnEarlierBuildLeavingLetsTheWriterTakeOver() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            ClusterState upgraded = InfinoServices.clusterService().state();
+            writer.onClusterChanged(new ClusterChangedEvent("test", upgraded, withAnEarlierNode(upgraded)), m -> "t");
+            assertEquals(List.of("infino_take_over " + TAKEN_UUID + " " + upgraded.version()), takeOvers(calls));
+        });
+    }
+
+    /** {@code state} with one more node, whose build is from before fences. */
+    private static ClusterState withAnEarlierNode(ClusterState state) {
+        DiscoveryNode earlier = new DiscoveryNode("earlier", buildNewFakeTransportAddress(), Version.CURRENT);
+        return ClusterState.builder(state).nodes(DiscoveryNodes.builder(state.nodes()).add(earlier)).build();
+    }
+
+    /** An append pool that takes no more work holds back no other index's takeover, and fails nothing on the cluster state's thread. */
+    public void testATakeoverThePoolRefusesLeavesTheOthersGoingOn() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            AtomicInteger asked = new AtomicInteger();
+            InfinoWriter writer = new InfinoWriter(() -> task -> {
+                if (asked.getAndIncrement() == 0) {
+                    throw new OpenSearchRejectedExecutionException("full");
+                }
+                task.run();
+            }, 100, Long.MAX_VALUE);
+            ClusterState one = InfinoServices.clusterService().state();
+            IndexMetadata second = IndexMetadata.builder(md)
+                .index("second")
+                .settings(Settings.builder().put(md.getSettings()).put(IndexMetadata.SETTING_INDEX_UUID, "second-uuid"))
+                .build();
+            ShardId shard = new ShardId(second.getIndex(), 0);
+            ClusterState both = ClusterState.builder(one)
+                .metadata(Metadata.builder(one.metadata()).put(second, false))
+                .routingTable(
+                    RoutingTable.builder(one.routingTable())
+                        .add(IndexRoutingTable.builder(second.getIndex()).addShard(TestShardRouting.newShardRouting(shard, "node", true, ShardRoutingState.STARTED)))
+                        .build()
+                )
+                .build();
+            ClusterState before = ClusterState.builder(both).routingTable(RoutingTable.builder().build()).build();
+            writer.onClusterChanged(new ClusterChangedEvent("test", both, before), m -> m.getIndex().getName());
+            assertEquals("both indices were tried", 2, asked.get());
+            assertEquals("the other index was taken over: " + calls, 1, takeOvers(calls).size());
+        });
+    }
+
+    /**
+     * A bulk whose append runs while the cluster state names no active
+     * primary writes nothing: this node may be one a new writer is about to
+     * replace, and with no copy to write as it would commit without a token,
+     * which the table takes even after that writer's takeover.
+     */
+    public void testABulkWithNoActivePrimaryWritesNothingHere() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            ClusterState state = InfinoServices.clusterService().state();
+            ClusterServiceUtils.setState(
+                InfinoServices.clusterService(),
+                ClusterState.builder(state).incrementVersion().routingTable(RoutingTable.builder().build()).build()
+            );
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("g"), new InfinoWriter.Write("g", "{\"n\":1}", false, false), answered));
+            BulkItemResponse item = answered.get().getItems()[0];
+            assertTrue("a write was taken with no copy to write as", item.isFailed());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, item.status());
+            assertFalse("appended: " + calls, calls.contains("infino_append_prepared"));
+        });
+    }
+
+    /**
+     * Another node takes the table over partway through an append: the
+     * document that landed is answered as written, so a client does not send
+     * it again (an auto-id document would be stored twice), the other is
+     * answered 503, and the node writes the table no more.
+     */
+    public void testAnAppendFencedPartwayAnswersWhatLandedAsWritten() {
+        IndexMetadata md = takenIndex();
+        List<String> calls = new ArrayList<>();
+        String partway = "{\"ok\":1,\"failed\":[{\"b\":0,\"i\":1,\"reason\":\"fenced: taken over\",\"permanent\":false,\"status\":503,\"fenced\":true}],\"fenced\":true}";
+        asTheWriter(md, takesEverything(Map.of("infino_append_prepared", partway)), calls, () -> {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            writer.submit(
+                "t",
+                bulkOf(
+                    md,
+                    answered,
+                    new InfinoWriter.Outcome(0, new IndexRequest("taken").id("landed"), new InfinoWriter.Write("landed", "{\"n\":1}", false, false), null),
+                    new InfinoWriter.Outcome(1, new IndexRequest("taken").id("refused"), new InfinoWriter.Write("refused", "{\"n\":2}", false, false), null)
+                )
+            );
+            BulkItemResponse[] items = answered.get().getItems();
+            assertFalse("a stored document was answered as failed: " + items[0].getFailureMessage(), items[0].isFailed());
+            assertTrue(items[1].isFailed());
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, items[1].status());
+            AtomicReference<BulkResponse> next = new AtomicReference<>();
+            writer.submit("t", oneWrite(md, new IndexRequest("taken").id("n"), new InfinoWriter.Write("n", "{\"n\":3}", false, false), next));
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, next.get().getItems()[0].status());
+            assertEquals("the next bulk reached the table: " + calls, 1, calls.stream().filter("infino_append_prepared"::equals).count());
+        });
     }
 }

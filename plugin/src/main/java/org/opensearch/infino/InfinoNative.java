@@ -540,6 +540,7 @@ public final class InfinoNative {
         private final RestStatus status;
         private final boolean unavailable;
         private final boolean overBudget;
+        private final boolean fenced;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -554,24 +555,37 @@ public final class InfinoNative {
         }
 
         InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget) {
+            this(message, status, unavailable, overBudget, false);
+        }
+
+        private InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget, boolean fenced) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
             this.overBudget = overBudget;
+            this.fenced = fenced;
         }
 
         /**
          * {@code message} with the status of the bridge's error object
-         * {@code error}, else {@code fallback}, and its {@code unavailable}
-         * mark.
+         * {@code error}, else {@code fallback}, and its {@code unavailable},
+         * {@code over_budget} and {@code fenced} marks. A fenced commit is
+         * answered 503.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
+            boolean fenced = Boolean.TRUE.equals(error.get("fenced"));
             return new InfinoException(
                 message,
-                statusOf(error, fallback),
+                fenced ? RestStatus.SERVICE_UNAVAILABLE : statusOf(error, fallback),
                 Boolean.TRUE.equals(error.get("unavailable")),
-                Boolean.TRUE.equals(error.get("over_budget"))
+                Boolean.TRUE.equals(error.get("over_budget")),
+                fenced
             );
+        }
+
+        /** A write the table refused because another node has taken over its writes ({@link InfinoFence}). */
+        static InfinoException fenced(String message) {
+            return new InfinoException(message, RestStatus.SERVICE_UNAVAILABLE, false, false, true);
         }
 
         /**
@@ -580,6 +594,16 @@ public final class InfinoNative {
          */
         public boolean overBudget() {
             return overBudget;
+        }
+
+        /**
+         * Whether the table refused the call because another node has taken
+         * over its writes ({@link InfinoFence}): this node no longer writes
+         * the table, and nothing of the call was committed. Not retried
+         * here: every later try is refused the same way.
+         */
+        public boolean fenced() {
+            return fenced;
         }
 
         /**
@@ -1329,9 +1353,10 @@ public final class InfinoNative {
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
      * each typed field reads a value the fields option takes from the source
-     * ({@link InfinoSourceRule}), by its path. {@code analyzers} are the
-     * index analyzer each field names ({@code analyzer}), by its path, for
-     * the fields that name one.
+     * ({@link InfinoSourceRule}), by its path. {@code textFields} are each
+     * text field's mapping by its path, which names its analyzers.
+     * {@code analyzers} are the index analyzer each field names
+     * ({@code analyzer}), by its path, for the fields that name one.
      */
     record Mapping(
         Set<String> paths,
@@ -1350,6 +1375,7 @@ public final class InfinoNative {
         Map<String, String> types,
         Set<String> noValueGap,
         Map<String, InfinoSourceRule> sourceRules,
+        Map<String, Map<String, Object>> textFields,
         Map<String, String> analyzers,
         boolean defaultBm25
     ) {
@@ -1389,6 +1415,7 @@ public final class InfinoNative {
                 new HashSet<>(),
                 new LinkedHashMap<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1425,6 +1452,9 @@ public final class InfinoNative {
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
                     sourceRules.put(path, InfinoSourceRule.of(field));
+                }
+                if (InfinoPatternAnalyzer.text(field.get(TYPE))) {
+                    textFields.put(path, (Map<String, Object>) field);
                 }
                 if (field.get(ANALYZER) instanceof String analyzer) {
                     analyzers.put(path, analyzer);
@@ -1714,6 +1744,20 @@ public final class InfinoNative {
     static boolean noValueGap(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping != null && mapping.noValueGap().contains(field);
+    }
+
+    /**
+     * The index, search and quoted-search analyzers of text field
+     * {@code field} of {@code table} under the index's {@code settings}
+     * ({@link InfinoPatternAnalyzer#analyzers}). A text field the mapping
+     * does not declare, such as one dynamic mapping added, names no analyzer
+     * of its own, so it reads the index's {@code default} and
+     * {@code default_search} analyzers, as stock does.
+     */
+    static String[] analyzers(String table, String field, Settings settings) {
+        Mapping mapping = MAPPINGS.get(table);
+        Map<String, Object> declared = mapping == null ? null : mapping.textFields().get(field);
+        return InfinoPatternAnalyzer.analyzers(declared == null ? Map.of() : declared, settings);
     }
 
     /**
@@ -2058,6 +2102,41 @@ public final class InfinoNative {
         }
     }
 
+    /** What {@link #optimize} returns when another node took over the table's writes ({@link InfinoFence}), and compacts it. */
+    static final int OPTIMIZE_FENCED = -3;
+
+    /**
+     * Take over {@code table}'s writes as the writer of {@code epoch} under
+     * {@code scope} ({@link InfinoFence}): the bridge commits no rows under
+     * this writer's first sequence number, past every number of the writers
+     * before it, and every later write of this node to the table carries the
+     * next number. From that commit on the table refuses every commit of an
+     * earlier writer, whatever it had in flight. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when a
+     * writer of a later epoch took the table over: this node is not its
+     * writer any more. A table the engine keeps no sequence for (in memory,
+     * or hosted) is taken over with nothing written.
+     */
+    public static void takeOver(String table, String scope, long epoch) {
+        init();
+        takeOrThrow(lib.infino_take_over(conn, table, scope, epoch));
+    }
+
+    /**
+     * Make sure this node still writes {@code table}: no later writer has
+     * committed to it since this node took it over. Asked before writes this
+     * node did not commit are answered (deletes of absent documents,
+     * conflicts): a node that was paused, or cut off, answers them from what
+     * it read of the table, which a later writer may have changed. Reads the
+     * table's latest commit and writes nothing. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when
+     * another node has taken the table over.
+     */
+    public static void checkWriter(String table) {
+        init();
+        takeOrThrow(lib.infino_check_writer(conn, table));
+    }
+
     // ---- documents ----
 
     /**
@@ -2224,8 +2303,13 @@ public final class InfinoNative {
         return reason != null && reason.startsWith(NOT_MAPPED_YET);
     }
 
-    /** Outcome of appending prepared batches. */
-    public record PreparedResult(int ok, List<PreparedFailure> failed) {}
+    /**
+     * Outcome of appending prepared batches. {@code fenced} says another node
+     * took the table's writes over partway: the documents not in
+     * {@code failed} are stored, and the others were refused
+     * ({@link InfinoFence}).
+     */
+    public record PreparedResult(int ok, List<PreparedFailure> failed, boolean fenced) {}
 
     /**
      * Parse and convert a batch ahead of its append, so the work overlaps the
@@ -2381,7 +2465,7 @@ public final class InfinoNative {
                 )
             );
         }
-        return new PreparedResult(((Number) out.get("ok")).intValue(), failed);
+        return new PreparedResult(((Number) out.get("ok")).intValue(), failed, Boolean.TRUE.equals(out.get("fenced")));
     }
 
     public static void freePrepared(Pointer prepared) {
@@ -2440,13 +2524,19 @@ public final class InfinoNative {
     static final int DELETE_UNAVAILABLE = -4;
     /** What {@link #deleteOsids} returns for a delete the engine had no room for in the node's memory budget. */
     static final int DELETE_OVER_BUDGET = -5;
+    /**
+     * What {@link #deleteOsids} returns for a delete the table refused because another node took over its writes. It may
+     * have removed some of the rows first; the 503 it is answered with has the client send it again to the new writer.
+     */
+    static final int DELETE_FENCED = -6;
 
     /**
      * Why a delete of {@code ids} ids from {@code table} failed with the code
      * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
      * again when the hosted service turned it away or did not answer, a 429
-     * when the engine had no room for it in the node's memory budget, else
-     * an internal error.
+     * when the engine had no room for it in the node's memory budget, a 503
+     * when another node has taken over the table's writes, else an internal
+     * error.
      */
     public static RuntimeException deleteFailed(String table, int ids, int rc) {
         String what = "[infino] delete of " + ids + " ids from " + table;
@@ -2466,6 +2556,7 @@ public final class InfinoNative {
                 RestStatus.SERVICE_UNAVAILABLE,
                 true
             );
+            case DELETE_FENCED -> InfinoException.fenced(what + " was refused: another node has taken over the table's writes");
             default -> new IllegalStateException(what + " returned " + rc);
         };
     }
@@ -3055,19 +3146,17 @@ public final class InfinoNative {
             + String.join(", ", lits) + ")" + (where == null ? "" : " AND (" + where + ")");
     }
 
-    /** Ids per statement when probing which of a batch's ids the table already holds. */
+    /** Ids per statement of {@link #rowsOf}, which reads a few columns of the rows under a batch of ids. */
     private static final int PROBE_IDS_PER_STATEMENT = 1_000;
 
     /**
-     * Which of these ids the table already holds: one statement per thousand
-     * ids, each an {@code IN} list of whole ids ({@link #byIds}). The engine
-     * looks each id up as one value: the rows holding all of its terms, then
-     * an exact comparison. A union of every id's terms would also match the
-     * rows that share only one piece of an id, such as a uuid's group of four
-     * hex digits, and on a large table that is most of the table.
+     * Which of these ids the table already holds. The bridge looks each id
+     * up whole through the id column's index, as a get does
+     * ({@link #stored}): no id is split into its terms, so a uuid does not
+     * match every row sharing one of its groups.
      */
     public static Set<String> existingOsids(String name, Collection<String> osids) {
-        return probe(name, osids, false, false).keySet();
+        return stored(name, osids, false).keySet();
     }
 
     /**
@@ -3077,13 +3166,13 @@ public final class InfinoNative {
      * another.
      */
     public static Set<String> existingOsidsLatest(String name, Collection<String> osids) {
-        return probe(name, osids, false, true).keySet();
+        return stored(name, osids, true).keySet();
     }
 
     /**
      * The sequence number of each of these ids the table holds, by id, the
-     * same probe as {@link #existingOsids} reading the sequence column too:
-     * an id the table does not hold is absent.
+     * same lookup as {@link #existingOsids}: an id the table does not hold is
+     * absent.
      */
     public static Map<String, Long> storedSeqs(String name, Collection<String> osids) {
         Map<String, Long> out = new HashMap<>();
@@ -3096,66 +3185,44 @@ public final class InfinoNative {
 
     /**
      * The sequence number and version of each of these ids the table holds,
-     * by id, the same probe as {@link #existingOsids} reading those columns
-     * too: an id the table does not hold is absent. As of the table's latest
-     * commit when {@code latest} ({@link #latestRows}).
+     * by id: an id the table does not hold is absent. As of the table's latest
+     * commit when {@code latest} ({@link #latestRows}). One call to the
+     * bridge for the whole batch, which looks each id up through the id
+     * column's index and reads only those two columns. A statement of a
+     * thousand ids ({@code osid IN (..)}), as this read once was, plans the
+     * list against every superfile of the table, and the memory that took
+     * stayed with the node: a load of a few million documents with ids of
+     * their own grew it until the node was killed for memory. A lookup that
+     * fails throws, so a failed read is never taken for an id the table does
+     * not hold.
      */
     public static Map<String, Stored> stored(String name, Collection<String> osids, boolean latest) {
-        return probe(name, osids, true, latest);
-    }
-
-    private static Map<String, Stored> probe(String name, Collection<String> osids, boolean withSeqs, boolean latest) {
-        Set<String> wanted = new HashSet<>(osids);
         Map<String, Stored> found = new HashMap<>();
-        if (wanted.isEmpty()) {
+        if (osids.isEmpty()) {
             return found;
         }
-        // A table made before the plugin kept versions gains the column when its index is declared again.
-        boolean withVersions = withSeqs && columns(name).containsKey(InfinoQueryTranslator.VER);
-        List<String> batch = new ArrayList<>(PROBE_IDS_PER_STATEMENT);
-        // A latest probe's statements share one connection.
-        if (latest) {
-            holdLatest();
-        }
-        try {
-            for (String id : wanted) {
-                batch.add(id);
-                if (batch.size() == PROBE_IDS_PER_STATEMENT) {
-                    probe(name, batch, withSeqs, withVersions, latest, wanted, found);
-                    batch.clear();
-                }
-            }
-            if (!batch.isEmpty()) {
-                probe(name, batch, withSeqs, withVersions, latest, wanted, found);
-            }
-        } finally {
-            if (latest) {
-                releaseLatest();
-            }
-        }
-        return found;
+        init();
+        String[] ids = new HashSet<>(osids).toArray(new String[0]);
+        String json = takeOrThrow(lib.infino_stored(conn, name, ids, ids.length, latest ? 1 : 0));
+        return storedFrom(json);
     }
 
-    private static void probe(
-        String name,
-        List<String> ids,
-        boolean withSeqs,
-        boolean withVersions,
-        boolean latest,
-        Set<String> wanted,
-        Map<String, Stored> found
-    ) {
-        String columns = withSeqs ? InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SEQ : InfinoQueryTranslator.OSID;
-        if (withVersions) {
-            columns += ", " + InfinoQueryTranslator.VER;
+    /**
+     * The rows of a {@code stored} answer, {@code {"stored": {id: {"seq", "version"}}}}, by id.
+     * The ids sit under {@code stored}, never at the top, so an id such as
+     * {@code error} cannot make the answer read as an error object.
+     */
+    static Map<String, Stored> storedFrom(String json) {
+        if (!(object(json).get("stored") instanceof Map<?, ?> byId)) {
+            throw new InfinoException("the bridge answered no stored ids", RestStatus.INTERNAL_SERVER_ERROR);
         }
-        String sql = byIds(name, columns, ids, null);
-        for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
-            Object id = row.get(InfinoQueryTranslator.OSID);
-            if (id != null && wanted.contains(id.toString())) {
-                found.put(id.toString(), new Stored(seq(row.get(InfinoQueryTranslator.SEQ)), version(row.get(InfinoQueryTranslator.VER))));
+        Map<String, Stored> out = new HashMap<>();
+        for (Map.Entry<?, ?> e : byId.entrySet()) {
+            if (e.getValue() instanceof Map<?, ?> row) {
+                out.put(e.getKey().toString(), new Stored(seq(row.get("seq")), version(row.get("version"))));
             }
         }
+        return out;
     }
 
     /** The paths of the fields the mapper ignored in {@code id}'s document, as the table holds them ({@link InfinoIgnored}); none when it ignored none. */
