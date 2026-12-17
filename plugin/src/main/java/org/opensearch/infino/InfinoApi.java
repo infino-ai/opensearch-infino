@@ -300,7 +300,10 @@ final class InfinoApi {
     static String local(String op, Map<String, Object> body, Reads reads, List<String> names) {
         return switch (op) {
             case "list_tables" -> json(names);
-            case "schema" -> json(describe(rowsOf(InfinoSql.read(statement(op, body), reads), true)));
+            case "schema" -> {
+                String name = string(body, "table_name", true);
+                yield json(describe(rowsOf(InfinoSql.read(statement(op, body), reads), true), fullText(name, reads)));
+            }
             case "count" -> {
                 List<Map<String, Object>> rows = rows(InfinoSql.read(statement(op, body), reads));
                 Object count = rows.isEmpty() ? 0 : rows.get(0).get("count");
@@ -432,9 +435,12 @@ final class InfinoApi {
     /**
      * A table's columns as the service describes them ({@code [{name, type,
      * nullable}]}), from a read's schema: each column the caller's view
-     * gives, the view's own row-table column aside.
+     * gives, the view's own row-table column aside. A column in
+     * {@code fullText} carries {@code "full_text": true}: an index's
+     * {@code text} field, which the full-text searches match, as its
+     * {@code keyword} field, stored as the same type, is not.
      */
-    static List<Map<String, Object>> describe(List<Map<String, Object>> schema) {
+    static List<Map<String, Object>> describe(List<Map<String, Object>> schema, Set<String> fullText) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> field : schema) {
             String name = String.valueOf(field.get("name"));
@@ -445,8 +451,37 @@ final class InfinoApi {
             column.put("name", name);
             column.putAll(typeOf(String.valueOf(field.get("type"))));
             column.put("nullable", true);
+            if (fullText.contains(name)) {
+                column.put("full_text", true);
+            }
             out.add(column);
         }
+        return out;
+    }
+
+    /**
+     * The columns of {@code name} a full-text search may match for the
+     * caller: the fields full-text indexed in each of its tables (not the
+     * document's id or source, which are no field of it), less those hidden
+     * or masked for the caller, which no search may name.
+     */
+    static Set<String> fullText(String name, Reads reads) {
+        List<String> tables = reads.tables().getOrDefault(name, List.of());
+        Set<String> out = new LinkedHashSet<>();
+        for (int i = 0; i < tables.size(); i++) {
+            Set<String> indexed = new LinkedHashSet<>();
+            for (InfinoNative.Column c : InfinoNative.columns(tables.get(i)).values()) {
+                if (c.fts() && !c.name().equals(InfinoQueryTranslator.OSID) && !c.name().equals(InfinoQueryTranslator.SOURCE)) {
+                    indexed.add(c.name());
+                }
+            }
+            if (i == 0) {
+                out.addAll(indexed);
+            } else {
+                out.retainAll(indexed);
+            }
+        }
+        out.removeAll(reads.unsearchable().getOrDefault(name, Set.of()));
         return out;
     }
 

@@ -230,10 +230,14 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(Map.of("type", "utf8"), InfinoApi.typeOf("Dictionary(Int32, Utf8)"));
         assertEquals(Map.of("type", "interval"), InfinoApi.typeOf("Interval"));
         List<Map<String, Object>> described = InfinoApi.describe(
-            List.of(Map.of("name", "msg", "type", "Utf8"), Map.of("name", InfinoSql.ROW_TABLE, "type", "Utf8"))
+            List.of(Map.of("name", "msg", "type", "LargeUtf8"), Map.of("name", "host", "type", "LargeUtf8"), Map.of("name", InfinoSql.ROW_TABLE, "type", "Utf8")),
+            Set.of("msg")
         );
-        // The view's row-table column is the view's, not the index's.
-        assertEquals(List.of(Map.of("name", "msg", "type", "utf8", "nullable", true)), described);
+        // The view's row-table column is the view's, not the index's; a text field is told from a keyword by its full-text index.
+        assertEquals(
+            List.of(Map.of("name", "msg", "type", "utf8", "nullable", true, "full_text", true), Map.of("name", "host", "type", "utf8", "nullable", true)),
+            described
+        );
     }
 
 
@@ -460,6 +464,22 @@ public class InfinoApiTests extends OpenSearchTestCase {
             assertEquals("a", host.get("max"));
             assertEquals(List.of("a"), host.get("top_values"));
             assertEquals(List.of(Map.of("msg", "disk full on alpha", "host", "a")), rebuilt.get("sample_rows"));
+        } finally {
+            InfinoNative.dropTable(HELD);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testASchemaMarksTheColumnsAFullTextSearchMatches() {
+        Reads reads = loadHeld();
+        try {
+            assertEquals(Set.of("msg"), InfinoApi.fullText("docs", reads));
+            List<Object> described = (List<Object>) InfinoApiContext.parse(InfinoApi.local("schema", body("table_name", "docs"), reads, List.of("docs")));
+            assertTrue(described.toString(), described.contains(Map.of("name", "msg", "type", "utf8", "nullable", true, "full_text", true)));
+            assertTrue(described.toString(), described.contains(Map.of("name", "host", "type", "utf8", "nullable", true)));
+            // A column no search may name for the caller is not one a search matches.
+            Reads masked = new Reads(reads.views(), reads.searches(), Map.of("docs", Set.of("msg")), Map.of(), Map.of(), reads.tables(), Set.of());
+            assertEquals(Set.of(), InfinoApi.fullText("docs", masked));
         } finally {
             InfinoNative.dropTable(HELD);
         }
