@@ -11,7 +11,7 @@ An OpenSearch plugin that stores your indices in [Infino](https://github.com/inf
 - **Stateless nodes.** A node with an empty data directory brings every index back from storage, with its mapping and aliases.
 - **Not a fork.** The plugin installs into a released OpenSearch: 3.9.0 or 3.10.1.
 
-**Status.** A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on the releases above with local storage and Dashboards (3.10.1 so far by CI and the release workflow's smoke test only); cloud buckets are not tested yet. CI runs `gradle check` on both.
+**Status.** A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on 3.9.0 and 3.10.1 with local storage and Dashboards; S3 and GCS buckets are not tested yet. CI runs `gradle check` on both.
 
 **Contents:** [Quick start](#quick-start) · [Getting started guide](docs/getting-started.md) · [How it works](#how-it-works) · [Install on a cluster](#install-on-a-cluster) · [Hosted account and stateless nodes](#hosted-account-and-stateless-nodes) · [Settings](#settings) · [Configuration](docs/configuration.md) · [SQL](#sql) · [What is supported](#what-is-supported) · [Writes](#writes) · [Build and test](#build-and-test) · [Repository layout](#repository-layout) · [License](#license) · [Contributing and security](#contributing-and-security)
 
@@ -86,7 +86,7 @@ The bundle also includes neural search, so the node serves proxy mode only (see 
 DISTRO=/path/to/opensearch-3.10.1 ./scripts/run.sh      # install the plugin and start the node
 ```
 
-OpenSearch 3.3 and later need Gradle 9.4.1 or later: an older Gradle stops with `Gradle 9.4.1+ is required`. [Build and test](#build-and-test) lists the Gradle for older releases.
+OpenSearch 3.9.0 and 3.10.1 need Gradle 9.4.1 or later: an older Gradle stops with `Gradle 9.4.1+ is required`.
 
 `run.sh` keeps the tables in `data/` at the repository's root. Set `INFINO_URI=s3://bucket/prefix` or `gs://bucket/prefix` to keep them in a bucket instead; see [where the tables live](#install-on-a-cluster) for the credentials it uses.
 
@@ -476,13 +476,7 @@ gradle coreYamlRestTest -Dinfino.core.skip=none   # nothing: shows which entries
 
 `scripts/core-denylist.py shard|proxy|lucene` reads a run's results and prints the failures no entry covers, as lines to tag and add; the entries whose tests that ran all passed, which can go; and the `[bug]` entries a wider entry of another tag already skips, which `skip=gaps` cannot run. It exits 1 when a failure is not covered, including one outside any YAML test, such as a suite whose cluster failed during setup. It reads the XML the task left, so check the task itself ran.
 
-No OpenSearch checkout is needed: the plugin builds against the release named by `OPENSEARCH_VERSION`, pulled from Maven. `gradle check` builds against one release. The security integration takes a different path on 2.x, on 3.0 to 3.5, and on 3.6 and later, so run `check-all.sh` before relying on any release but the default. Each release's build tools want their own Gradle:
-
-| Releases | Gradle | `check-all.sh` reads it from |
-|---|---|---|
-| 2.19.x | 8.12.1 | `GRADLE_8_12` |
-| 3.0.x | 8.14 | `GRADLE_8_14` |
-| 3.3 and later | 9.4.1 or later | `GRADLE` |
+No OpenSearch checkout is needed: the plugin builds against the release named by `OPENSEARCH_VERSION`, pulled from Maven. `gradle check` builds against one release; `check-all.sh` runs it on both supported releases, 3.9.0 and 3.10.1. Both need Gradle 9.4.1 or later, which `check-all.sh` reads from `GRADLE`.
 
 ## Repository layout
 
