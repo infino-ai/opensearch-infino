@@ -38,6 +38,7 @@ mod attached;
 mod narrow;
 mod range_field;
 mod read_sql;
+mod tables;
 
 use std::borrow::Cow;
 #[cfg(test)]
@@ -9487,6 +9488,25 @@ pub unsafe extern "C" fn infino_sql_indices(sql: *const c_char) -> *mut c_char {
         match read_sql::indices(sql) {
             Ok(indices) => out_json(json!({ "indices": indices })),
             Err(refusal) => refused_json(&refusal),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// The names `sql` reads relations by, as `{"tables": [..]}`
+/// ([`tables::tables`]), for the plugin to send a statement through the
+/// connection of the database its tables live in: each database is a
+/// catalog on a connection of its own. A statement that does not parse is
+/// an error.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_tables(sql: *const c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sql) = (unsafe { cstr(sql) }) else {
+            return ptr::null_mut();
+        };
+        match tables::tables(sql) {
+            Ok(names) => out_json(json!({ "tables": names })),
+            Err(e) => err_json(&e),
         }
     }))
     .unwrap_or(ptr::null_mut())

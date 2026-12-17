@@ -184,7 +184,7 @@ final class InfinoSql {
 
     /** Run {@code query}, a read-only statement, over {@code reads}: the result as JSON, masked as the reads say. */
     static String read(String query, Reads reads) {
-        String answer = InfinoNative.sqlRead(query, readsJson(reads));
+        String answer = InfinoNative.sqlRead(query, readsJson(reads), reads.allTables());
         return reads.onOutput().isEmpty() ? answer : maskResult(answer, reads.onOutput());
     }
 
@@ -301,7 +301,12 @@ final class InfinoSql {
         Map<String, String> whole,
         Map<String, List<String>> tables,
         Set<String> unrestricted
-    ) {}
+    ) {
+        /** Every table the names read, for a read of them to run in their database. */
+        List<String> allTables() {
+            return tables.values().stream().flatMap(List::stream).toList();
+        }
+    }
 
     /**
      * The bridge's answer with each result column it names under

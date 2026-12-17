@@ -276,11 +276,11 @@ public class InfinoTablesTests extends OpenSearchTestCase {
         IndexMetadata older = index("logs~app", "u0", 0);
         InfinoTables tables = new InfinoTables();
         tables.observe(Metadata.builder().put(owner, false).put(refused, false).build());
-        assertFalse(tables.keptAfterDelete("os_logs_app", owner.getIndex()));
-        assertTrue(tables.keptAfterDelete("os_logs_app", refused.getIndex()));
+        assertFalse(tables.keptAfterDelete("os_logs_app", "", owner.getIndex()));
+        assertTrue(tables.keptAfterDelete("os_logs_app", "", refused.getIndex()));
         // An index created before the setting carries none and keeps the table as it always did.
         tables.observe(Metadata.builder().put(owner, false).put(older, false).build());
-        assertTrue(tables.keptAfterDelete("os_logs_app", owner.getIndex()));
+        assertTrue(tables.keptAfterDelete("os_logs_app", "", owner.getIndex()));
     }
 
     /** A table's index is the one served from it, as the metadata applied names it: never one created refused beside it. */

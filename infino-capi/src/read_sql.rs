@@ -493,7 +493,7 @@ fn ctes(query: &Query) -> HashSet<String> {
 
 /// A name as the engine's SQL layer folds it: in quotes, as written; else
 /// in lower case.
-fn folded(ident: &Ident) -> String {
+pub(crate) fn folded(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
@@ -587,7 +587,7 @@ fn table_arg(table: &str) -> FunctionArg {
 }
 
 /// A string an argument gives, as written.
-fn string_arg(arg: &FunctionArg) -> Option<&str> {
+pub(crate) fn string_arg(arg: &FunctionArg) -> Option<&str> {
     let (FunctionArg::Unnamed(a)
     | FunctionArg::Named { arg: a, .. }
     | FunctionArg::ExprNamed { arg: a, .. }) = arg;

@@ -61,11 +61,18 @@ import java.util.regex.Pattern;
  *       on any node.</li>
  *   <li>The context layer and what only the service has, the calls the
  *       engine's hosted client makes ({@link InfinoApiContext}): the call
- *       goes to the hosted database the node is on with each index named by
- *       its table, and the answer comes back with each table named by its
- *       index and held to the caller's rules. Only on a node on Infino
- *       Cloud.</li>
+ *       goes to the hosted database its indices' tables are in with each
+ *       index named by its table, and the answer comes back with each table
+ *       named by its index and held to the caller's rules. Only on a node on
+ *       Infino Cloud.</li>
  * </ul>
+ *
+ * <p>An index may keep its table in a database apart from the node's own
+ * ({@link InfinoPlugin#INFINO_DATABASE}). A call reads the indices of one
+ * database, through its connection, and a call the service answers goes to
+ * that database with its key; a call over indices of two databases is
+ * refused, as one statement over them is. {@code list_tables}, which reads
+ * no table, lists the indices of every database the caller reads.
  *
  * <p>Writes are not served here: an index is written through the bulk API.
  */
@@ -252,10 +259,63 @@ final class InfinoApi {
         // A read the service answers is not the plugin's to mask: a field
         // masked by a rule SQL has no function for is left out of its views.
         Reads reads = InfinoSql.reads(names, request.indices(), WHAT, READER, service);
+        // A listing reads no table: it lists the indices of every database the caller reads.
+        String database = op.equals("list_tables") && !service ? "" : database(op, reads, named.equals(List.of(EVERY_INDEX)));
         if (service) {
-            return InfinoApiContext.answer(new InfinoApiContext.Call(request, body, reads, names));
+            return InfinoApiContext.answer(new InfinoApiContext.Call(request, body, reads, names, database));
         }
         return new Answer(RestStatus.OK.getStatus(), local(op, body, reads, names), JSON);
+    }
+
+    /**
+     * The one database the indices of a call ({@code reads}) keep their
+     * tables in: {@code ""} for the node's own. Each database is a catalog of
+     * its own, read through a connection of its own, and the hosted service
+     * answers a call within one database, so a call reads the indices of
+     * one; indices of two are refused (400). {@code everyIndex} says the call
+     * named no index and reads every one the caller may.
+     */
+    static String database(String op, Reads reads, boolean everyIndex) {
+        String found = null;
+        String first = null;
+        for (Map.Entry<String, List<String>> read : reads.tables().entrySet()) {
+            for (String table : read.getValue()) {
+                String database = InfinoNative.databaseOf(table);
+                if (found == null) {
+                    found = database;
+                    first = read.getKey();
+                } else if (!found.equals(database)) {
+                    String which = "["
+                        + first
+                        + "] in "
+                        + inDatabase(found)
+                        + " and ["
+                        + read.getKey()
+                        + "] in "
+                        + inDatabase(database);
+                    throw new InfinoNative.InfinoException(
+                        everyIndex
+                            ? "[infino] ["
+                                + op
+                                + "] reads every index you may read, and those keep their tables in different databases ("
+                                + which
+                                + "); a call reads one database, so it is not served while you read indices of several"
+                            : "[infino] ["
+                                + op
+                                + "] reads indices that keep their tables in different databases ("
+                                + which
+                                + "); a call reads one database, so read the indices of each database apart",
+                        RestStatus.BAD_REQUEST
+                    );
+                }
+            }
+        }
+        return found == null ? "" : found;
+    }
+
+    /** A database as a refusal names where an index's table is. */
+    private static String inDatabase(String database) {
+        return database.isEmpty() ? "the node's own database" : "database [" + database + "]";
     }
 
     /** Whether the service answers the call: a context call, or a read asking for what only the service has. */
