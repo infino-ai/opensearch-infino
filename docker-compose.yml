@@ -16,11 +16,11 @@ services:
       context: .
       dockerfile: docker/Dockerfile
       args:
-        OPENSEARCH_VERSION: ${OPENSEARCH_VERSION:-3.9.0}
+        OPENSEARCH_VERSION: ${OPENSEARCH_VERSION:-3.10.1}
         GRADLE_IMAGE: ${GRADLE_IMAGE:-gradle:9-jdk21}
         REMOVE_NEURAL_SEARCH: ${REMOVE_NEURAL_SEARCH:-true}
         RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-1.95.0}
-    image: opensearch-infino:${OPENSEARCH_VERSION:-3.9.0}
+    image: opensearch-infino:${OPENSEARCH_VERSION:-3.10.1}
     container_name: opensearch-infino
     environment:
       # --- OpenSearch ---
@@ -80,7 +80,7 @@ services:
 
   dashboards:
     profiles: [dashboards]
-    image: opensearchproject/opensearch-dashboards:${DASHBOARDS_VERSION:-${OPENSEARCH_VERSION:-3.9.0}}
+    image: opensearchproject/opensearch-dashboards:${DASHBOARDS_VERSION:-${OPENSEARCH_VERSION:-3.10.0}}
     container_name: opensearch-infino-dashboards
     environment:
       OPENSEARCH_HOSTS: '["https://opensearch:9200"]'

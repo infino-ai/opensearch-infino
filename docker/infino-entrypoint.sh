@@ -24,7 +24,9 @@ PLATFORM_URL="${INFINO_PLATFORM_URL:-https://api.platform.infino.ws}"
 # Records which storage this node's data volume belongs to (see below).
 STORAGE_MARKER=/usr/share/opensearch/data/.infino-storage
 
-java_opts="-Dinfino.lib=$INFINO_HOME/lib/libinfino_capi.so"
+# The plugin loads the bridge its zip bundles for this arch; a -Dinfino.lib in
+# OPENSEARCH_JAVA_OPTS still names another.
+java_opts=""
 extra_args=()
 
 case "$INFINO_STORAGE" in
@@ -59,7 +61,11 @@ case "$INFINO_STORAGE" in
       mkdir -p "$INFINO_DATA"
       java_opts="$java_opts -Dinfino.data=$INFINO_DATA"
     fi
-    storage="local $uri${INFINO_AZURE_ACCOUNT:+ account=$INFINO_AZURE_ACCOUNT}"
+    storage="local $uri"
+    # Only an az:// URI's storage depends on the account: the URI names the container alone.
+    case "$uri" in
+      az://* | azure://*) storage="$storage${INFINO_AZURE_ACCOUNT:+ account=$INFINO_AZURE_ACCOUNT}" ;;
+    esac
     echo "infino: storage=local uri=$uri"
     ;;
   memory)
@@ -100,7 +106,7 @@ fi
 
 # mimalloc reads an empty value as 1, not as unset; leave the bridge's default.
 [ -n "${MIMALLOC_PURGE_DELAY:-}" ] || unset MIMALLOC_PURGE_DELAY
-export OPENSEARCH_JAVA_OPTS="$java_opts ${OPENSEARCH_JAVA_OPTS:-}"
+export OPENSEARCH_JAVA_OPTS="${java_opts# } ${OPENSEARCH_JAVA_OPTS:-}"
 
 # Same argument convention as the stock entrypoint: no args or flags -> opensearch.
 if [ $# -eq 0 ] || [ "${1:0:1}" = '-' ]; then

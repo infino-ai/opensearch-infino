@@ -12,7 +12,7 @@ clone to a green pull request.
   want (see the table in the README's
   [Build and test](README.md#build-and-test)): 9.4.1 or later for the
   default release.
-- **Docker**, only for the quick start's `docker compose` node.
+- **Docker**, only for the `docker compose` node.
 
 No OpenSearch checkout is needed: the plugin builds against the release
 named by `OPENSEARCH_VERSION`, pulled from Maven.
@@ -22,7 +22,7 @@ named by `OPENSEARCH_VERSION`, pulled from Maven.
 ```bash
 git clone git@github.com:infino-ai/opensearch-infino.git
 cd opensearch-infino
-./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.9.0)
+./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.10.1)
 cd plugin && gradle check   # precommit, unit tests, and the REST suites on a test cluster with the bridge
 ```
 
@@ -45,6 +45,54 @@ README's [Build and test](README.md#build-and-test) section describes both.
   for the refusal.
 - If you skip one of OpenSearch's own REST tests, add it to
   `plugin/src/yamlRestTest/core-denylist.txt` with the reason.
+
+## Releases
+
+A maintainer publishes a release in two steps:
+
+1. A pull request that sets the new version in the README's compatibility
+   table (the zip URLs under [Install on a cluster](README.md#install-on-a-cluster)
+   and the quick start's install command), merged to `main`.
+2. A tag on that commit: `vX.Y.Z` (or `vX.Y.Z-rc.N` for a pre-release). The
+   tag is the only place the plugin's version is set, and the workflow
+   refuses a final tag the README's table does not list. Push the tag from
+   git (`git tag v1.1.0 origin/main && git push origin v1.1.0`), not with
+   GitHub's "Draft a new release": the workflow creates the release itself,
+   once its images have passed.
+
+Before it builds anything, the workflow refuses a tag that:
+
+- names a commit not on `main`;
+- names a commit whose CI `check` has not passed on every supported release.
+  A CI run on `main` that a later merge cancelled leaves no result: re-run it,
+  or tag a later commit;
+- names a version already released. A release is never rebuilt, so its images
+  always match its zips: tag a new version instead;
+- is a final release while `ghcr.io/infino-ai/opensearch-infino` cannot be
+  pulled without signing in, which the README's `docker run` needs.
+
+So the first release goes out in two steps. Push `v1.0.0-rc.1` first: it
+creates the image package without moving `:latest`. An org admin then makes
+the package public (its Package settings, Change visibility), and anyone can
+check that `docker pull ghcr.io/infino-ai/opensearch-infino:1.0.0-rc.1-opensearch-3.10.1`
+works while signed out. Then push `v1.0.0`.
+
+`.github/workflows/release.yml` then builds the bridge for Linux x86_64 and
+aarch64, a zip for every supported OpenSearch release carrying both
+(`infino-engine-<version>-os<release>.zip`), and an image of each,
+smoke-tests every image, pushes the images to
+`ghcr.io/infino-ai/opensearch-infino`, and creates the GitHub release with
+the zips. A final release that is the highest version so far also moves the
+`:opensearch-<release>` and `:latest` image tags and becomes the release
+marked latest. A pre-release moves neither. Running the workflow by hand
+(Actions, Run workflow) is a dry run: it builds and smoke-tests everything
+and publishes nothing. A pull request that changes the workflow, `docker/`,
+`scripts/smoke-image.sh`, `infino-capi/` or `plugin/build.gradle` runs the
+same dry run.
+
+To add an OpenSearch release, add it to the matrices in `release.yml` (and
+`NEWEST_OPENSEARCH`, if it is the newest) and to the README's compatibility
+table.
 
 ## Workflow
 
