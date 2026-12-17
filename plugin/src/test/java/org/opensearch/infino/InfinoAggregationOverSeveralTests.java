@@ -191,7 +191,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             plans.add(InfinoSearch.plan(t, source, now));
             indices.add(t);
         }
-        return new InfinoAggregationProcessor(new Index(tables[0], "_na_")).evaluateOver(List.of(agg), plans.get(0), plans, indices, null)
+        return new InfinoAggregationProcessor(new Index(tables[0], "_na_")).evaluateOver(List.of(agg), plans.get(0), plans, indices, null, null)
             .aggregations();
     }
 
@@ -609,6 +609,64 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         // A sum alone over both, beside a cardinality, reads every index's values.
         InternalAggregations top = over(AggregationBuilders.sum("s").field("n"), MULTI_A, MULTI_B);
         assertEquals(210, ((Sum) top.get("s")).getValue(), 0);
+    }
+
+    /**
+     * A terms level over several indices keeps each index's shard size of
+     * terms, and only the indices with more matching rows than that are read
+     * to find and cut the terms dropped; when no index has more, none is.
+     */
+    public void testATermsLevelIsCutOnlyOnTheIndicesThatMayDropTerms() {
+        // A holds u0 to u9 and B u5 to u14, once each: A matches six rows, B two.
+        String[] uids = { "u0", "u1", "u2", "u3", "u5", "u6" };
+        InfinoSqlStatements cut = new InfinoSqlStatements();
+        Terms three = termsWithCardinality(3, uids, cut);
+        // A keeps u0 to u2 and drops its u3, u5 and u6; B keeps its u5 and u6.
+        assertEquals(List.of("u0", "u1", "u2"), three.getBuckets().stream().map(Terms.Bucket::getKeyAsString).toList());
+        assertEquals(5, three.getSumOfOtherDocCounts());
+        List<String> checks = cut.sql.stream().filter(s -> s.contains("AS dropped_rows")).toList();
+        assertEquals(cut.sql.toString(), 1, checks.size());
+        assertTrue(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_A + "\""));
+        assertFalse(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_B + "\""));
+        InfinoSqlStatements whole = new InfinoSqlStatements();
+        Terms ten = termsWithCardinality(10, uids, whole);
+        assertEquals(6, ten.getBuckets().size());
+        assertEquals(2, ten.getBucketByKey("u5").getDocCount());
+        assertEquals(1, ((InternalCardinality) ten.getBucketByKey("u5").getAggregations().get("c")).getValue());
+        assertTrue(whole.sql.toString(), whole.sql.stream().noneMatch(s -> s.contains("AS dropped_rows")));
+    }
+
+    /** A terms level of {@code size} and its shard size over the rows of both {@link #MULTI_A} and {@link #MULTI_B} holding one of {@code uids}, each bucket with a cardinality, its statements kept in {@code statements}. */
+    private static Terms termsWithCardinality(int size, String[] uids, InfinoSqlStatements statements) {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termsQuery("uid", uids))
+            .aggregation(
+                AggregationBuilders.terms("t").field("uid").size(size).shardSize(size).subAggregation(AggregationBuilders.cardinality("c").field("name.keyword"))
+            );
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        try {
+            return InfinoSearch.search(
+                List.of(a, b),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            ).response().getAggregations().get("t");
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
     }
 
     /**

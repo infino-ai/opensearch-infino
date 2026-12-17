@@ -1,0 +1,1398 @@
+# A terms level under a date_histogram keeps, on each index, its shard size of
+# terms under each date bucket, as a stock shard does (235 has the cut
+# itself). The date bucket's key is computed, shifted into the request's time
+# zone and back, so the terms each index dropped must be told apart by it.
+#
+# The two days are New York's October 31 and November 1, 2026, whose clocks
+# go back in the second: it starts at 04:00 UTC and is 25 hours long. Each
+# day's last document is within an hour of its end.
+#
+# With size 1 and shard_size 1, on the first day tsd_*_0 keeps t and drops
+# hot, and tsd_*_1 keeps hot: hot counts 3, not 4. On the second tsd_*_0
+# keeps t, and tsd_*_1 keeps z and drops t: z counts 3, with 4 others. Over
+# both indices' rows t would count 3 too, and come first.
+#
+# g holds several values in some documents. On the first day tsd_*_0 keeps r
+# and tsd_*_1 keeps s: r counts 2, and what is under it reads tsd_*_0 only.
+# On the second day both keep r, so tsd_*_1's document is read there.
+#
+# w is a date range, so a document stands in each day it reaches, and what is
+# under a terms bucket is read by document, not by value. On the first day
+# tsd_*_0 keeps e t and drops hot, which tsd_*_1 keeps: hot counts 2, and the
+# filters under it read the 2 documents of tsd_*_1, not the third.
+#
+# One document an hour for 20 days from November 3 on tsd_*_0 (field h) makes
+# more date buckets than one statement can name twice. Its first hour holds w
+# twice and v once there, and v once on tsd_*_1. tsd_*_0 keeps w, so w comes
+# first with 2; over both indices' rows v ties it and is first by key.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: tsd_luc_0
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsd_luc_1
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0, index.search.concurrent_segment_search.mode: none }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsd_px_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsd_px_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsd_def_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      indices.create:
+        index: tsd_def_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { d: { type: date }, c: { type: keyword }, g: { type: keyword }, u: { type: keyword }, h: { type: keyword }, w: { type: date_range }, e: { type: keyword } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: tsd_luc_0, _id: "1" }
+          - { d: "2026-10-31T04:10:00Z", c: t, u: a }
+          - index: { _index: tsd_luc_0, _id: "2" }
+          - { d: "2026-10-31T15:00:00Z", c: t, u: b }
+          - index: { _index: tsd_luc_0, _id: "3" }
+          - { d: "2026-11-01T03:30:00Z", c: hot, u: c }
+          - index: { _index: tsd_luc_0, _id: "4" }
+          - { d: "2026-11-01T04:10:00Z", c: t, u: d }
+          - index: { _index: tsd_luc_0, _id: "5" }
+          - { d: "2026-11-01T15:00:00Z", c: t, u: e }
+          - index: { _index: tsd_luc_0, _id: "6" }
+          - { d: "2026-11-02T04:30:00Z", c: hot, u: f }
+          - index: { _index: tsd_luc_0, _id: "7" }
+          - { d: "2026-10-31T04:10:00Z", g: [r, s], u: g }
+          - index: { _index: tsd_luc_0, _id: "8" }
+          - { d: "2026-11-01T03:30:00Z", g: r, u: h }
+          - index: { _index: tsd_luc_0, _id: "9" }
+          - { d: "2026-11-01T04:10:00Z", g: r, u: i }
+          - index: { _index: tsd_luc_1, _id: "1" }
+          - { d: "2026-10-31T04:10:00Z", c: hot, u: j }
+          - index: { _index: tsd_luc_1, _id: "2" }
+          - { d: "2026-10-31T15:00:00Z", c: hot, u: k }
+          - index: { _index: tsd_luc_1, _id: "3" }
+          - { d: "2026-11-01T03:30:00Z", c: hot, u: j }
+          - index: { _index: tsd_luc_1, _id: "4" }
+          - { d: "2026-11-01T04:10:00Z", c: z, u: l }
+          - index: { _index: tsd_luc_1, _id: "5" }
+          - { d: "2026-11-01T15:00:00Z", c: z, u: m }
+          - index: { _index: tsd_luc_1, _id: "6" }
+          - { d: "2026-11-02T04:30:00Z", c: z, u: l }
+          - index: { _index: tsd_luc_1, _id: "7" }
+          - { d: "2026-11-01T15:00:00Z", c: t, u: n }
+          - index: { _index: tsd_luc_1, _id: "8" }
+          - { d: "2026-10-31T15:00:00Z", g: s, u: o }
+          - index: { _index: tsd_luc_1, _id: "9" }
+          - { d: "2026-11-01T03:30:00Z", g: [s, r], u: p }
+          - index: { _index: tsd_luc_1, _id: "10" }
+          - { d: "2026-11-02T04:30:00Z", g: r, u: q }
+          - index: { _index: tsd_luc_0, _id: "101" }
+          - { d: "2026-11-03T00:00:00Z", h: w, u: h101 }
+          - index: { _index: tsd_luc_0, _id: "102" }
+          - { d: "2026-11-03T01:00:00Z", h: w, u: h102 }
+          - index: { _index: tsd_luc_0, _id: "103" }
+          - { d: "2026-11-03T02:00:00Z", h: w, u: h103 }
+          - index: { _index: tsd_luc_0, _id: "104" }
+          - { d: "2026-11-03T03:00:00Z", h: w, u: h104 }
+          - index: { _index: tsd_luc_0, _id: "105" }
+          - { d: "2026-11-03T04:00:00Z", h: w, u: h105 }
+          - index: { _index: tsd_luc_0, _id: "106" }
+          - { d: "2026-11-03T05:00:00Z", h: w, u: h106 }
+          - index: { _index: tsd_luc_0, _id: "107" }
+          - { d: "2026-11-03T06:00:00Z", h: w, u: h107 }
+          - index: { _index: tsd_luc_0, _id: "108" }
+          - { d: "2026-11-03T07:00:00Z", h: w, u: h108 }
+          - index: { _index: tsd_luc_0, _id: "109" }
+          - { d: "2026-11-03T08:00:00Z", h: w, u: h109 }
+          - index: { _index: tsd_luc_0, _id: "110" }
+          - { d: "2026-11-03T09:00:00Z", h: w, u: h110 }
+          - index: { _index: tsd_luc_0, _id: "111" }
+          - { d: "2026-11-03T10:00:00Z", h: w, u: h111 }
+          - index: { _index: tsd_luc_0, _id: "112" }
+          - { d: "2026-11-03T11:00:00Z", h: w, u: h112 }
+          - index: { _index: tsd_luc_0, _id: "113" }
+          - { d: "2026-11-03T12:00:00Z", h: w, u: h113 }
+          - index: { _index: tsd_luc_0, _id: "114" }
+          - { d: "2026-11-03T13:00:00Z", h: w, u: h114 }
+          - index: { _index: tsd_luc_0, _id: "115" }
+          - { d: "2026-11-03T14:00:00Z", h: w, u: h115 }
+          - index: { _index: tsd_luc_0, _id: "116" }
+          - { d: "2026-11-03T15:00:00Z", h: w, u: h116 }
+          - index: { _index: tsd_luc_0, _id: "117" }
+          - { d: "2026-11-03T16:00:00Z", h: w, u: h117 }
+          - index: { _index: tsd_luc_0, _id: "118" }
+          - { d: "2026-11-03T17:00:00Z", h: w, u: h118 }
+          - index: { _index: tsd_luc_0, _id: "119" }
+          - { d: "2026-11-03T18:00:00Z", h: w, u: h119 }
+          - index: { _index: tsd_luc_0, _id: "120" }
+          - { d: "2026-11-03T19:00:00Z", h: w, u: h120 }
+          - index: { _index: tsd_luc_0, _id: "121" }
+          - { d: "2026-11-03T20:00:00Z", h: w, u: h121 }
+          - index: { _index: tsd_luc_0, _id: "122" }
+          - { d: "2026-11-03T21:00:00Z", h: w, u: h122 }
+          - index: { _index: tsd_luc_0, _id: "123" }
+          - { d: "2026-11-03T22:00:00Z", h: w, u: h123 }
+          - index: { _index: tsd_luc_0, _id: "124" }
+          - { d: "2026-11-03T23:00:00Z", h: w, u: h124 }
+          - index: { _index: tsd_luc_0, _id: "125" }
+          - { d: "2026-11-04T00:00:00Z", h: w, u: h125 }
+          - index: { _index: tsd_luc_0, _id: "126" }
+          - { d: "2026-11-04T01:00:00Z", h: w, u: h126 }
+          - index: { _index: tsd_luc_0, _id: "127" }
+          - { d: "2026-11-04T02:00:00Z", h: w, u: h127 }
+          - index: { _index: tsd_luc_0, _id: "128" }
+          - { d: "2026-11-04T03:00:00Z", h: w, u: h128 }
+          - index: { _index: tsd_luc_0, _id: "129" }
+          - { d: "2026-11-04T04:00:00Z", h: w, u: h129 }
+          - index: { _index: tsd_luc_0, _id: "130" }
+          - { d: "2026-11-04T05:00:00Z", h: w, u: h130 }
+          - index: { _index: tsd_luc_0, _id: "131" }
+          - { d: "2026-11-04T06:00:00Z", h: w, u: h131 }
+          - index: { _index: tsd_luc_0, _id: "132" }
+          - { d: "2026-11-04T07:00:00Z", h: w, u: h132 }
+          - index: { _index: tsd_luc_0, _id: "133" }
+          - { d: "2026-11-04T08:00:00Z", h: w, u: h133 }
+          - index: { _index: tsd_luc_0, _id: "134" }
+          - { d: "2026-11-04T09:00:00Z", h: w, u: h134 }
+          - index: { _index: tsd_luc_0, _id: "135" }
+          - { d: "2026-11-04T10:00:00Z", h: w, u: h135 }
+          - index: { _index: tsd_luc_0, _id: "136" }
+          - { d: "2026-11-04T11:00:00Z", h: w, u: h136 }
+          - index: { _index: tsd_luc_0, _id: "137" }
+          - { d: "2026-11-04T12:00:00Z", h: w, u: h137 }
+          - index: { _index: tsd_luc_0, _id: "138" }
+          - { d: "2026-11-04T13:00:00Z", h: w, u: h138 }
+          - index: { _index: tsd_luc_0, _id: "139" }
+          - { d: "2026-11-04T14:00:00Z", h: w, u: h139 }
+          - index: { _index: tsd_luc_0, _id: "140" }
+          - { d: "2026-11-04T15:00:00Z", h: w, u: h140 }
+          - index: { _index: tsd_luc_0, _id: "141" }
+          - { d: "2026-11-04T16:00:00Z", h: w, u: h141 }
+          - index: { _index: tsd_luc_0, _id: "142" }
+          - { d: "2026-11-04T17:00:00Z", h: w, u: h142 }
+          - index: { _index: tsd_luc_0, _id: "143" }
+          - { d: "2026-11-04T18:00:00Z", h: w, u: h143 }
+          - index: { _index: tsd_luc_0, _id: "144" }
+          - { d: "2026-11-04T19:00:00Z", h: w, u: h144 }
+          - index: { _index: tsd_luc_0, _id: "145" }
+          - { d: "2026-11-04T20:00:00Z", h: w, u: h145 }
+          - index: { _index: tsd_luc_0, _id: "146" }
+          - { d: "2026-11-04T21:00:00Z", h: w, u: h146 }
+          - index: { _index: tsd_luc_0, _id: "147" }
+          - { d: "2026-11-04T22:00:00Z", h: w, u: h147 }
+          - index: { _index: tsd_luc_0, _id: "148" }
+          - { d: "2026-11-04T23:00:00Z", h: w, u: h148 }
+          - index: { _index: tsd_luc_0, _id: "149" }
+          - { d: "2026-11-05T00:00:00Z", h: w, u: h149 }
+          - index: { _index: tsd_luc_0, _id: "150" }
+          - { d: "2026-11-05T01:00:00Z", h: w, u: h150 }
+          - index: { _index: tsd_luc_0, _id: "151" }
+          - { d: "2026-11-05T02:00:00Z", h: w, u: h151 }
+          - index: { _index: tsd_luc_0, _id: "152" }
+          - { d: "2026-11-05T03:00:00Z", h: w, u: h152 }
+          - index: { _index: tsd_luc_0, _id: "153" }
+          - { d: "2026-11-05T04:00:00Z", h: w, u: h153 }
+          - index: { _index: tsd_luc_0, _id: "154" }
+          - { d: "2026-11-05T05:00:00Z", h: w, u: h154 }
+          - index: { _index: tsd_luc_0, _id: "155" }
+          - { d: "2026-11-05T06:00:00Z", h: w, u: h155 }
+          - index: { _index: tsd_luc_0, _id: "156" }
+          - { d: "2026-11-05T07:00:00Z", h: w, u: h156 }
+          - index: { _index: tsd_luc_0, _id: "157" }
+          - { d: "2026-11-05T08:00:00Z", h: w, u: h157 }
+          - index: { _index: tsd_luc_0, _id: "158" }
+          - { d: "2026-11-05T09:00:00Z", h: w, u: h158 }
+          - index: { _index: tsd_luc_0, _id: "159" }
+          - { d: "2026-11-05T10:00:00Z", h: w, u: h159 }
+          - index: { _index: tsd_luc_0, _id: "160" }
+          - { d: "2026-11-05T11:00:00Z", h: w, u: h160 }
+          - index: { _index: tsd_luc_0, _id: "161" }
+          - { d: "2026-11-05T12:00:00Z", h: w, u: h161 }
+          - index: { _index: tsd_luc_0, _id: "162" }
+          - { d: "2026-11-05T13:00:00Z", h: w, u: h162 }
+          - index: { _index: tsd_luc_0, _id: "163" }
+          - { d: "2026-11-05T14:00:00Z", h: w, u: h163 }
+          - index: { _index: tsd_luc_0, _id: "164" }
+          - { d: "2026-11-05T15:00:00Z", h: w, u: h164 }
+          - index: { _index: tsd_luc_0, _id: "165" }
+          - { d: "2026-11-05T16:00:00Z", h: w, u: h165 }
+          - index: { _index: tsd_luc_0, _id: "166" }
+          - { d: "2026-11-05T17:00:00Z", h: w, u: h166 }
+          - index: { _index: tsd_luc_0, _id: "167" }
+          - { d: "2026-11-05T18:00:00Z", h: w, u: h167 }
+          - index: { _index: tsd_luc_0, _id: "168" }
+          - { d: "2026-11-05T19:00:00Z", h: w, u: h168 }
+          - index: { _index: tsd_luc_0, _id: "169" }
+          - { d: "2026-11-05T20:00:00Z", h: w, u: h169 }
+          - index: { _index: tsd_luc_0, _id: "170" }
+          - { d: "2026-11-05T21:00:00Z", h: w, u: h170 }
+          - index: { _index: tsd_luc_0, _id: "171" }
+          - { d: "2026-11-05T22:00:00Z", h: w, u: h171 }
+          - index: { _index: tsd_luc_0, _id: "172" }
+          - { d: "2026-11-05T23:00:00Z", h: w, u: h172 }
+          - index: { _index: tsd_luc_0, _id: "173" }
+          - { d: "2026-11-06T00:00:00Z", h: w, u: h173 }
+          - index: { _index: tsd_luc_0, _id: "174" }
+          - { d: "2026-11-06T01:00:00Z", h: w, u: h174 }
+          - index: { _index: tsd_luc_0, _id: "175" }
+          - { d: "2026-11-06T02:00:00Z", h: w, u: h175 }
+          - index: { _index: tsd_luc_0, _id: "176" }
+          - { d: "2026-11-06T03:00:00Z", h: w, u: h176 }
+          - index: { _index: tsd_luc_0, _id: "177" }
+          - { d: "2026-11-06T04:00:00Z", h: w, u: h177 }
+          - index: { _index: tsd_luc_0, _id: "178" }
+          - { d: "2026-11-06T05:00:00Z", h: w, u: h178 }
+          - index: { _index: tsd_luc_0, _id: "179" }
+          - { d: "2026-11-06T06:00:00Z", h: w, u: h179 }
+          - index: { _index: tsd_luc_0, _id: "180" }
+          - { d: "2026-11-06T07:00:00Z", h: w, u: h180 }
+          - index: { _index: tsd_luc_0, _id: "181" }
+          - { d: "2026-11-06T08:00:00Z", h: w, u: h181 }
+          - index: { _index: tsd_luc_0, _id: "182" }
+          - { d: "2026-11-06T09:00:00Z", h: w, u: h182 }
+          - index: { _index: tsd_luc_0, _id: "183" }
+          - { d: "2026-11-06T10:00:00Z", h: w, u: h183 }
+          - index: { _index: tsd_luc_0, _id: "184" }
+          - { d: "2026-11-06T11:00:00Z", h: w, u: h184 }
+          - index: { _index: tsd_luc_0, _id: "185" }
+          - { d: "2026-11-06T12:00:00Z", h: w, u: h185 }
+          - index: { _index: tsd_luc_0, _id: "186" }
+          - { d: "2026-11-06T13:00:00Z", h: w, u: h186 }
+          - index: { _index: tsd_luc_0, _id: "187" }
+          - { d: "2026-11-06T14:00:00Z", h: w, u: h187 }
+          - index: { _index: tsd_luc_0, _id: "188" }
+          - { d: "2026-11-06T15:00:00Z", h: w, u: h188 }
+          - index: { _index: tsd_luc_0, _id: "189" }
+          - { d: "2026-11-06T16:00:00Z", h: w, u: h189 }
+          - index: { _index: tsd_luc_0, _id: "190" }
+          - { d: "2026-11-06T17:00:00Z", h: w, u: h190 }
+          - index: { _index: tsd_luc_0, _id: "191" }
+          - { d: "2026-11-06T18:00:00Z", h: w, u: h191 }
+          - index: { _index: tsd_luc_0, _id: "192" }
+          - { d: "2026-11-06T19:00:00Z", h: w, u: h192 }
+          - index: { _index: tsd_luc_0, _id: "193" }
+          - { d: "2026-11-06T20:00:00Z", h: w, u: h193 }
+          - index: { _index: tsd_luc_0, _id: "194" }
+          - { d: "2026-11-06T21:00:00Z", h: w, u: h194 }
+          - index: { _index: tsd_luc_0, _id: "195" }
+          - { d: "2026-11-06T22:00:00Z", h: w, u: h195 }
+          - index: { _index: tsd_luc_0, _id: "196" }
+          - { d: "2026-11-06T23:00:00Z", h: w, u: h196 }
+          - index: { _index: tsd_luc_0, _id: "197" }
+          - { d: "2026-11-07T00:00:00Z", h: w, u: h197 }
+          - index: { _index: tsd_luc_0, _id: "198" }
+          - { d: "2026-11-07T01:00:00Z", h: w, u: h198 }
+          - index: { _index: tsd_luc_0, _id: "199" }
+          - { d: "2026-11-07T02:00:00Z", h: w, u: h199 }
+          - index: { _index: tsd_luc_0, _id: "200" }
+          - { d: "2026-11-07T03:00:00Z", h: w, u: h200 }
+          - index: { _index: tsd_luc_0, _id: "201" }
+          - { d: "2026-11-07T04:00:00Z", h: w, u: h201 }
+          - index: { _index: tsd_luc_0, _id: "202" }
+          - { d: "2026-11-07T05:00:00Z", h: w, u: h202 }
+          - index: { _index: tsd_luc_0, _id: "203" }
+          - { d: "2026-11-07T06:00:00Z", h: w, u: h203 }
+          - index: { _index: tsd_luc_0, _id: "204" }
+          - { d: "2026-11-07T07:00:00Z", h: w, u: h204 }
+          - index: { _index: tsd_luc_0, _id: "205" }
+          - { d: "2026-11-07T08:00:00Z", h: w, u: h205 }
+          - index: { _index: tsd_luc_0, _id: "206" }
+          - { d: "2026-11-07T09:00:00Z", h: w, u: h206 }
+          - index: { _index: tsd_luc_0, _id: "207" }
+          - { d: "2026-11-07T10:00:00Z", h: w, u: h207 }
+          - index: { _index: tsd_luc_0, _id: "208" }
+          - { d: "2026-11-07T11:00:00Z", h: w, u: h208 }
+          - index: { _index: tsd_luc_0, _id: "209" }
+          - { d: "2026-11-07T12:00:00Z", h: w, u: h209 }
+          - index: { _index: tsd_luc_0, _id: "210" }
+          - { d: "2026-11-07T13:00:00Z", h: w, u: h210 }
+          - index: { _index: tsd_luc_0, _id: "211" }
+          - { d: "2026-11-07T14:00:00Z", h: w, u: h211 }
+          - index: { _index: tsd_luc_0, _id: "212" }
+          - { d: "2026-11-07T15:00:00Z", h: w, u: h212 }
+          - index: { _index: tsd_luc_0, _id: "213" }
+          - { d: "2026-11-07T16:00:00Z", h: w, u: h213 }
+          - index: { _index: tsd_luc_0, _id: "214" }
+          - { d: "2026-11-07T17:00:00Z", h: w, u: h214 }
+          - index: { _index: tsd_luc_0, _id: "215" }
+          - { d: "2026-11-07T18:00:00Z", h: w, u: h215 }
+          - index: { _index: tsd_luc_0, _id: "216" }
+          - { d: "2026-11-07T19:00:00Z", h: w, u: h216 }
+          - index: { _index: tsd_luc_0, _id: "217" }
+          - { d: "2026-11-07T20:00:00Z", h: w, u: h217 }
+          - index: { _index: tsd_luc_0, _id: "218" }
+          - { d: "2026-11-07T21:00:00Z", h: w, u: h218 }
+          - index: { _index: tsd_luc_0, _id: "219" }
+          - { d: "2026-11-07T22:00:00Z", h: w, u: h219 }
+          - index: { _index: tsd_luc_0, _id: "220" }
+          - { d: "2026-11-07T23:00:00Z", h: w, u: h220 }
+          - index: { _index: tsd_luc_0, _id: "221" }
+          - { d: "2026-11-08T00:00:00Z", h: w, u: h221 }
+          - index: { _index: tsd_luc_0, _id: "222" }
+          - { d: "2026-11-08T01:00:00Z", h: w, u: h222 }
+          - index: { _index: tsd_luc_0, _id: "223" }
+          - { d: "2026-11-08T02:00:00Z", h: w, u: h223 }
+          - index: { _index: tsd_luc_0, _id: "224" }
+          - { d: "2026-11-08T03:00:00Z", h: w, u: h224 }
+          - index: { _index: tsd_luc_0, _id: "225" }
+          - { d: "2026-11-08T04:00:00Z", h: w, u: h225 }
+          - index: { _index: tsd_luc_0, _id: "226" }
+          - { d: "2026-11-08T05:00:00Z", h: w, u: h226 }
+          - index: { _index: tsd_luc_0, _id: "227" }
+          - { d: "2026-11-08T06:00:00Z", h: w, u: h227 }
+          - index: { _index: tsd_luc_0, _id: "228" }
+          - { d: "2026-11-08T07:00:00Z", h: w, u: h228 }
+          - index: { _index: tsd_luc_0, _id: "229" }
+          - { d: "2026-11-08T08:00:00Z", h: w, u: h229 }
+          - index: { _index: tsd_luc_0, _id: "230" }
+          - { d: "2026-11-08T09:00:00Z", h: w, u: h230 }
+          - index: { _index: tsd_luc_0, _id: "231" }
+          - { d: "2026-11-08T10:00:00Z", h: w, u: h231 }
+          - index: { _index: tsd_luc_0, _id: "232" }
+          - { d: "2026-11-08T11:00:00Z", h: w, u: h232 }
+          - index: { _index: tsd_luc_0, _id: "233" }
+          - { d: "2026-11-08T12:00:00Z", h: w, u: h233 }
+          - index: { _index: tsd_luc_0, _id: "234" }
+          - { d: "2026-11-08T13:00:00Z", h: w, u: h234 }
+          - index: { _index: tsd_luc_0, _id: "235" }
+          - { d: "2026-11-08T14:00:00Z", h: w, u: h235 }
+          - index: { _index: tsd_luc_0, _id: "236" }
+          - { d: "2026-11-08T15:00:00Z", h: w, u: h236 }
+          - index: { _index: tsd_luc_0, _id: "237" }
+          - { d: "2026-11-08T16:00:00Z", h: w, u: h237 }
+          - index: { _index: tsd_luc_0, _id: "238" }
+          - { d: "2026-11-08T17:00:00Z", h: w, u: h238 }
+          - index: { _index: tsd_luc_0, _id: "239" }
+          - { d: "2026-11-08T18:00:00Z", h: w, u: h239 }
+          - index: { _index: tsd_luc_0, _id: "240" }
+          - { d: "2026-11-08T19:00:00Z", h: w, u: h240 }
+          - index: { _index: tsd_luc_0, _id: "241" }
+          - { d: "2026-11-08T20:00:00Z", h: w, u: h241 }
+          - index: { _index: tsd_luc_0, _id: "242" }
+          - { d: "2026-11-08T21:00:00Z", h: w, u: h242 }
+          - index: { _index: tsd_luc_0, _id: "243" }
+          - { d: "2026-11-08T22:00:00Z", h: w, u: h243 }
+          - index: { _index: tsd_luc_0, _id: "244" }
+          - { d: "2026-11-08T23:00:00Z", h: w, u: h244 }
+          - index: { _index: tsd_luc_0, _id: "245" }
+          - { d: "2026-11-09T00:00:00Z", h: w, u: h245 }
+          - index: { _index: tsd_luc_0, _id: "246" }
+          - { d: "2026-11-09T01:00:00Z", h: w, u: h246 }
+          - index: { _index: tsd_luc_0, _id: "247" }
+          - { d: "2026-11-09T02:00:00Z", h: w, u: h247 }
+          - index: { _index: tsd_luc_0, _id: "248" }
+          - { d: "2026-11-09T03:00:00Z", h: w, u: h248 }
+          - index: { _index: tsd_luc_0, _id: "249" }
+          - { d: "2026-11-09T04:00:00Z", h: w, u: h249 }
+          - index: { _index: tsd_luc_0, _id: "250" }
+          - { d: "2026-11-09T05:00:00Z", h: w, u: h250 }
+          - index: { _index: tsd_luc_0, _id: "251" }
+          - { d: "2026-11-09T06:00:00Z", h: w, u: h251 }
+          - index: { _index: tsd_luc_0, _id: "252" }
+          - { d: "2026-11-09T07:00:00Z", h: w, u: h252 }
+          - index: { _index: tsd_luc_0, _id: "253" }
+          - { d: "2026-11-09T08:00:00Z", h: w, u: h253 }
+          - index: { _index: tsd_luc_0, _id: "254" }
+          - { d: "2026-11-09T09:00:00Z", h: w, u: h254 }
+          - index: { _index: tsd_luc_0, _id: "255" }
+          - { d: "2026-11-09T10:00:00Z", h: w, u: h255 }
+          - index: { _index: tsd_luc_0, _id: "256" }
+          - { d: "2026-11-09T11:00:00Z", h: w, u: h256 }
+          - index: { _index: tsd_luc_0, _id: "257" }
+          - { d: "2026-11-09T12:00:00Z", h: w, u: h257 }
+          - index: { _index: tsd_luc_0, _id: "258" }
+          - { d: "2026-11-09T13:00:00Z", h: w, u: h258 }
+          - index: { _index: tsd_luc_0, _id: "259" }
+          - { d: "2026-11-09T14:00:00Z", h: w, u: h259 }
+          - index: { _index: tsd_luc_0, _id: "260" }
+          - { d: "2026-11-09T15:00:00Z", h: w, u: h260 }
+          - index: { _index: tsd_luc_0, _id: "261" }
+          - { d: "2026-11-09T16:00:00Z", h: w, u: h261 }
+          - index: { _index: tsd_luc_0, _id: "262" }
+          - { d: "2026-11-09T17:00:00Z", h: w, u: h262 }
+          - index: { _index: tsd_luc_0, _id: "263" }
+          - { d: "2026-11-09T18:00:00Z", h: w, u: h263 }
+          - index: { _index: tsd_luc_0, _id: "264" }
+          - { d: "2026-11-09T19:00:00Z", h: w, u: h264 }
+          - index: { _index: tsd_luc_0, _id: "265" }
+          - { d: "2026-11-09T20:00:00Z", h: w, u: h265 }
+          - index: { _index: tsd_luc_0, _id: "266" }
+          - { d: "2026-11-09T21:00:00Z", h: w, u: h266 }
+          - index: { _index: tsd_luc_0, _id: "267" }
+          - { d: "2026-11-09T22:00:00Z", h: w, u: h267 }
+          - index: { _index: tsd_luc_0, _id: "268" }
+          - { d: "2026-11-09T23:00:00Z", h: w, u: h268 }
+          - index: { _index: tsd_luc_0, _id: "269" }
+          - { d: "2026-11-10T00:00:00Z", h: w, u: h269 }
+          - index: { _index: tsd_luc_0, _id: "270" }
+          - { d: "2026-11-10T01:00:00Z", h: w, u: h270 }
+          - index: { _index: tsd_luc_0, _id: "271" }
+          - { d: "2026-11-10T02:00:00Z", h: w, u: h271 }
+          - index: { _index: tsd_luc_0, _id: "272" }
+          - { d: "2026-11-10T03:00:00Z", h: w, u: h272 }
+          - index: { _index: tsd_luc_0, _id: "273" }
+          - { d: "2026-11-10T04:00:00Z", h: w, u: h273 }
+          - index: { _index: tsd_luc_0, _id: "274" }
+          - { d: "2026-11-10T05:00:00Z", h: w, u: h274 }
+          - index: { _index: tsd_luc_0, _id: "275" }
+          - { d: "2026-11-10T06:00:00Z", h: w, u: h275 }
+          - index: { _index: tsd_luc_0, _id: "276" }
+          - { d: "2026-11-10T07:00:00Z", h: w, u: h276 }
+          - index: { _index: tsd_luc_0, _id: "277" }
+          - { d: "2026-11-10T08:00:00Z", h: w, u: h277 }
+          - index: { _index: tsd_luc_0, _id: "278" }
+          - { d: "2026-11-10T09:00:00Z", h: w, u: h278 }
+          - index: { _index: tsd_luc_0, _id: "279" }
+          - { d: "2026-11-10T10:00:00Z", h: w, u: h279 }
+          - index: { _index: tsd_luc_0, _id: "280" }
+          - { d: "2026-11-10T11:00:00Z", h: w, u: h280 }
+          - index: { _index: tsd_luc_0, _id: "281" }
+          - { d: "2026-11-10T12:00:00Z", h: w, u: h281 }
+          - index: { _index: tsd_luc_0, _id: "282" }
+          - { d: "2026-11-10T13:00:00Z", h: w, u: h282 }
+          - index: { _index: tsd_luc_0, _id: "283" }
+          - { d: "2026-11-10T14:00:00Z", h: w, u: h283 }
+          - index: { _index: tsd_luc_0, _id: "284" }
+          - { d: "2026-11-10T15:00:00Z", h: w, u: h284 }
+          - index: { _index: tsd_luc_0, _id: "285" }
+          - { d: "2026-11-10T16:00:00Z", h: w, u: h285 }
+          - index: { _index: tsd_luc_0, _id: "286" }
+          - { d: "2026-11-10T17:00:00Z", h: w, u: h286 }
+          - index: { _index: tsd_luc_0, _id: "287" }
+          - { d: "2026-11-10T18:00:00Z", h: w, u: h287 }
+          - index: { _index: tsd_luc_0, _id: "288" }
+          - { d: "2026-11-10T19:00:00Z", h: w, u: h288 }
+          - index: { _index: tsd_luc_0, _id: "289" }
+          - { d: "2026-11-10T20:00:00Z", h: w, u: h289 }
+          - index: { _index: tsd_luc_0, _id: "290" }
+          - { d: "2026-11-10T21:00:00Z", h: w, u: h290 }
+          - index: { _index: tsd_luc_0, _id: "291" }
+          - { d: "2026-11-10T22:00:00Z", h: w, u: h291 }
+          - index: { _index: tsd_luc_0, _id: "292" }
+          - { d: "2026-11-10T23:00:00Z", h: w, u: h292 }
+          - index: { _index: tsd_luc_0, _id: "293" }
+          - { d: "2026-11-11T00:00:00Z", h: w, u: h293 }
+          - index: { _index: tsd_luc_0, _id: "294" }
+          - { d: "2026-11-11T01:00:00Z", h: w, u: h294 }
+          - index: { _index: tsd_luc_0, _id: "295" }
+          - { d: "2026-11-11T02:00:00Z", h: w, u: h295 }
+          - index: { _index: tsd_luc_0, _id: "296" }
+          - { d: "2026-11-11T03:00:00Z", h: w, u: h296 }
+          - index: { _index: tsd_luc_0, _id: "297" }
+          - { d: "2026-11-11T04:00:00Z", h: w, u: h297 }
+          - index: { _index: tsd_luc_0, _id: "298" }
+          - { d: "2026-11-11T05:00:00Z", h: w, u: h298 }
+          - index: { _index: tsd_luc_0, _id: "299" }
+          - { d: "2026-11-11T06:00:00Z", h: w, u: h299 }
+          - index: { _index: tsd_luc_0, _id: "300" }
+          - { d: "2026-11-11T07:00:00Z", h: w, u: h300 }
+          - index: { _index: tsd_luc_0, _id: "301" }
+          - { d: "2026-11-11T08:00:00Z", h: w, u: h301 }
+          - index: { _index: tsd_luc_0, _id: "302" }
+          - { d: "2026-11-11T09:00:00Z", h: w, u: h302 }
+          - index: { _index: tsd_luc_0, _id: "303" }
+          - { d: "2026-11-11T10:00:00Z", h: w, u: h303 }
+          - index: { _index: tsd_luc_0, _id: "304" }
+          - { d: "2026-11-11T11:00:00Z", h: w, u: h304 }
+          - index: { _index: tsd_luc_0, _id: "305" }
+          - { d: "2026-11-11T12:00:00Z", h: w, u: h305 }
+          - index: { _index: tsd_luc_0, _id: "306" }
+          - { d: "2026-11-11T13:00:00Z", h: w, u: h306 }
+          - index: { _index: tsd_luc_0, _id: "307" }
+          - { d: "2026-11-11T14:00:00Z", h: w, u: h307 }
+          - index: { _index: tsd_luc_0, _id: "308" }
+          - { d: "2026-11-11T15:00:00Z", h: w, u: h308 }
+          - index: { _index: tsd_luc_0, _id: "309" }
+          - { d: "2026-11-11T16:00:00Z", h: w, u: h309 }
+          - index: { _index: tsd_luc_0, _id: "310" }
+          - { d: "2026-11-11T17:00:00Z", h: w, u: h310 }
+          - index: { _index: tsd_luc_0, _id: "311" }
+          - { d: "2026-11-11T18:00:00Z", h: w, u: h311 }
+          - index: { _index: tsd_luc_0, _id: "312" }
+          - { d: "2026-11-11T19:00:00Z", h: w, u: h312 }
+          - index: { _index: tsd_luc_0, _id: "313" }
+          - { d: "2026-11-11T20:00:00Z", h: w, u: h313 }
+          - index: { _index: tsd_luc_0, _id: "314" }
+          - { d: "2026-11-11T21:00:00Z", h: w, u: h314 }
+          - index: { _index: tsd_luc_0, _id: "315" }
+          - { d: "2026-11-11T22:00:00Z", h: w, u: h315 }
+          - index: { _index: tsd_luc_0, _id: "316" }
+          - { d: "2026-11-11T23:00:00Z", h: w, u: h316 }
+          - index: { _index: tsd_luc_0, _id: "317" }
+          - { d: "2026-11-12T00:00:00Z", h: w, u: h317 }
+          - index: { _index: tsd_luc_0, _id: "318" }
+          - { d: "2026-11-12T01:00:00Z", h: w, u: h318 }
+          - index: { _index: tsd_luc_0, _id: "319" }
+          - { d: "2026-11-12T02:00:00Z", h: w, u: h319 }
+          - index: { _index: tsd_luc_0, _id: "320" }
+          - { d: "2026-11-12T03:00:00Z", h: w, u: h320 }
+          - index: { _index: tsd_luc_0, _id: "321" }
+          - { d: "2026-11-12T04:00:00Z", h: w, u: h321 }
+          - index: { _index: tsd_luc_0, _id: "322" }
+          - { d: "2026-11-12T05:00:00Z", h: w, u: h322 }
+          - index: { _index: tsd_luc_0, _id: "323" }
+          - { d: "2026-11-12T06:00:00Z", h: w, u: h323 }
+          - index: { _index: tsd_luc_0, _id: "324" }
+          - { d: "2026-11-12T07:00:00Z", h: w, u: h324 }
+          - index: { _index: tsd_luc_0, _id: "325" }
+          - { d: "2026-11-12T08:00:00Z", h: w, u: h325 }
+          - index: { _index: tsd_luc_0, _id: "326" }
+          - { d: "2026-11-12T09:00:00Z", h: w, u: h326 }
+          - index: { _index: tsd_luc_0, _id: "327" }
+          - { d: "2026-11-12T10:00:00Z", h: w, u: h327 }
+          - index: { _index: tsd_luc_0, _id: "328" }
+          - { d: "2026-11-12T11:00:00Z", h: w, u: h328 }
+          - index: { _index: tsd_luc_0, _id: "329" }
+          - { d: "2026-11-12T12:00:00Z", h: w, u: h329 }
+          - index: { _index: tsd_luc_0, _id: "330" }
+          - { d: "2026-11-12T13:00:00Z", h: w, u: h330 }
+          - index: { _index: tsd_luc_0, _id: "331" }
+          - { d: "2026-11-12T14:00:00Z", h: w, u: h331 }
+          - index: { _index: tsd_luc_0, _id: "332" }
+          - { d: "2026-11-12T15:00:00Z", h: w, u: h332 }
+          - index: { _index: tsd_luc_0, _id: "333" }
+          - { d: "2026-11-12T16:00:00Z", h: w, u: h333 }
+          - index: { _index: tsd_luc_0, _id: "334" }
+          - { d: "2026-11-12T17:00:00Z", h: w, u: h334 }
+          - index: { _index: tsd_luc_0, _id: "335" }
+          - { d: "2026-11-12T18:00:00Z", h: w, u: h335 }
+          - index: { _index: tsd_luc_0, _id: "336" }
+          - { d: "2026-11-12T19:00:00Z", h: w, u: h336 }
+          - index: { _index: tsd_luc_0, _id: "337" }
+          - { d: "2026-11-12T20:00:00Z", h: w, u: h337 }
+          - index: { _index: tsd_luc_0, _id: "338" }
+          - { d: "2026-11-12T21:00:00Z", h: w, u: h338 }
+          - index: { _index: tsd_luc_0, _id: "339" }
+          - { d: "2026-11-12T22:00:00Z", h: w, u: h339 }
+          - index: { _index: tsd_luc_0, _id: "340" }
+          - { d: "2026-11-12T23:00:00Z", h: w, u: h340 }
+          - index: { _index: tsd_luc_0, _id: "341" }
+          - { d: "2026-11-13T00:00:00Z", h: w, u: h341 }
+          - index: { _index: tsd_luc_0, _id: "342" }
+          - { d: "2026-11-13T01:00:00Z", h: w, u: h342 }
+          - index: { _index: tsd_luc_0, _id: "343" }
+          - { d: "2026-11-13T02:00:00Z", h: w, u: h343 }
+          - index: { _index: tsd_luc_0, _id: "344" }
+          - { d: "2026-11-13T03:00:00Z", h: w, u: h344 }
+          - index: { _index: tsd_luc_0, _id: "345" }
+          - { d: "2026-11-13T04:00:00Z", h: w, u: h345 }
+          - index: { _index: tsd_luc_0, _id: "346" }
+          - { d: "2026-11-13T05:00:00Z", h: w, u: h346 }
+          - index: { _index: tsd_luc_0, _id: "347" }
+          - { d: "2026-11-13T06:00:00Z", h: w, u: h347 }
+          - index: { _index: tsd_luc_0, _id: "348" }
+          - { d: "2026-11-13T07:00:00Z", h: w, u: h348 }
+          - index: { _index: tsd_luc_0, _id: "349" }
+          - { d: "2026-11-13T08:00:00Z", h: w, u: h349 }
+          - index: { _index: tsd_luc_0, _id: "350" }
+          - { d: "2026-11-13T09:00:00Z", h: w, u: h350 }
+          - index: { _index: tsd_luc_0, _id: "351" }
+          - { d: "2026-11-13T10:00:00Z", h: w, u: h351 }
+          - index: { _index: tsd_luc_0, _id: "352" }
+          - { d: "2026-11-13T11:00:00Z", h: w, u: h352 }
+          - index: { _index: tsd_luc_0, _id: "353" }
+          - { d: "2026-11-13T12:00:00Z", h: w, u: h353 }
+          - index: { _index: tsd_luc_0, _id: "354" }
+          - { d: "2026-11-13T13:00:00Z", h: w, u: h354 }
+          - index: { _index: tsd_luc_0, _id: "355" }
+          - { d: "2026-11-13T14:00:00Z", h: w, u: h355 }
+          - index: { _index: tsd_luc_0, _id: "356" }
+          - { d: "2026-11-13T15:00:00Z", h: w, u: h356 }
+          - index: { _index: tsd_luc_0, _id: "357" }
+          - { d: "2026-11-13T16:00:00Z", h: w, u: h357 }
+          - index: { _index: tsd_luc_0, _id: "358" }
+          - { d: "2026-11-13T17:00:00Z", h: w, u: h358 }
+          - index: { _index: tsd_luc_0, _id: "359" }
+          - { d: "2026-11-13T18:00:00Z", h: w, u: h359 }
+          - index: { _index: tsd_luc_0, _id: "360" }
+          - { d: "2026-11-13T19:00:00Z", h: w, u: h360 }
+          - index: { _index: tsd_luc_0, _id: "361" }
+          - { d: "2026-11-13T20:00:00Z", h: w, u: h361 }
+          - index: { _index: tsd_luc_0, _id: "362" }
+          - { d: "2026-11-13T21:00:00Z", h: w, u: h362 }
+          - index: { _index: tsd_luc_0, _id: "363" }
+          - { d: "2026-11-13T22:00:00Z", h: w, u: h363 }
+          - index: { _index: tsd_luc_0, _id: "364" }
+          - { d: "2026-11-13T23:00:00Z", h: w, u: h364 }
+          - index: { _index: tsd_luc_0, _id: "365" }
+          - { d: "2026-11-14T00:00:00Z", h: w, u: h365 }
+          - index: { _index: tsd_luc_0, _id: "366" }
+          - { d: "2026-11-14T01:00:00Z", h: w, u: h366 }
+          - index: { _index: tsd_luc_0, _id: "367" }
+          - { d: "2026-11-14T02:00:00Z", h: w, u: h367 }
+          - index: { _index: tsd_luc_0, _id: "368" }
+          - { d: "2026-11-14T03:00:00Z", h: w, u: h368 }
+          - index: { _index: tsd_luc_0, _id: "369" }
+          - { d: "2026-11-14T04:00:00Z", h: w, u: h369 }
+          - index: { _index: tsd_luc_0, _id: "370" }
+          - { d: "2026-11-14T05:00:00Z", h: w, u: h370 }
+          - index: { _index: tsd_luc_0, _id: "371" }
+          - { d: "2026-11-14T06:00:00Z", h: w, u: h371 }
+          - index: { _index: tsd_luc_0, _id: "372" }
+          - { d: "2026-11-14T07:00:00Z", h: w, u: h372 }
+          - index: { _index: tsd_luc_0, _id: "373" }
+          - { d: "2026-11-14T08:00:00Z", h: w, u: h373 }
+          - index: { _index: tsd_luc_0, _id: "374" }
+          - { d: "2026-11-14T09:00:00Z", h: w, u: h374 }
+          - index: { _index: tsd_luc_0, _id: "375" }
+          - { d: "2026-11-14T10:00:00Z", h: w, u: h375 }
+          - index: { _index: tsd_luc_0, _id: "376" }
+          - { d: "2026-11-14T11:00:00Z", h: w, u: h376 }
+          - index: { _index: tsd_luc_0, _id: "377" }
+          - { d: "2026-11-14T12:00:00Z", h: w, u: h377 }
+          - index: { _index: tsd_luc_0, _id: "378" }
+          - { d: "2026-11-14T13:00:00Z", h: w, u: h378 }
+          - index: { _index: tsd_luc_0, _id: "379" }
+          - { d: "2026-11-14T14:00:00Z", h: w, u: h379 }
+          - index: { _index: tsd_luc_0, _id: "380" }
+          - { d: "2026-11-14T15:00:00Z", h: w, u: h380 }
+          - index: { _index: tsd_luc_0, _id: "381" }
+          - { d: "2026-11-14T16:00:00Z", h: w, u: h381 }
+          - index: { _index: tsd_luc_0, _id: "382" }
+          - { d: "2026-11-14T17:00:00Z", h: w, u: h382 }
+          - index: { _index: tsd_luc_0, _id: "383" }
+          - { d: "2026-11-14T18:00:00Z", h: w, u: h383 }
+          - index: { _index: tsd_luc_0, _id: "384" }
+          - { d: "2026-11-14T19:00:00Z", h: w, u: h384 }
+          - index: { _index: tsd_luc_0, _id: "385" }
+          - { d: "2026-11-14T20:00:00Z", h: w, u: h385 }
+          - index: { _index: tsd_luc_0, _id: "386" }
+          - { d: "2026-11-14T21:00:00Z", h: w, u: h386 }
+          - index: { _index: tsd_luc_0, _id: "387" }
+          - { d: "2026-11-14T22:00:00Z", h: w, u: h387 }
+          - index: { _index: tsd_luc_0, _id: "388" }
+          - { d: "2026-11-14T23:00:00Z", h: w, u: h388 }
+          - index: { _index: tsd_luc_0, _id: "389" }
+          - { d: "2026-11-15T00:00:00Z", h: w, u: h389 }
+          - index: { _index: tsd_luc_0, _id: "390" }
+          - { d: "2026-11-15T01:00:00Z", h: w, u: h390 }
+          - index: { _index: tsd_luc_0, _id: "391" }
+          - { d: "2026-11-15T02:00:00Z", h: w, u: h391 }
+          - index: { _index: tsd_luc_0, _id: "392" }
+          - { d: "2026-11-15T03:00:00Z", h: w, u: h392 }
+          - index: { _index: tsd_luc_0, _id: "393" }
+          - { d: "2026-11-15T04:00:00Z", h: w, u: h393 }
+          - index: { _index: tsd_luc_0, _id: "394" }
+          - { d: "2026-11-15T05:00:00Z", h: w, u: h394 }
+          - index: { _index: tsd_luc_0, _id: "395" }
+          - { d: "2026-11-15T06:00:00Z", h: w, u: h395 }
+          - index: { _index: tsd_luc_0, _id: "396" }
+          - { d: "2026-11-15T07:00:00Z", h: w, u: h396 }
+          - index: { _index: tsd_luc_0, _id: "397" }
+          - { d: "2026-11-15T08:00:00Z", h: w, u: h397 }
+          - index: { _index: tsd_luc_0, _id: "398" }
+          - { d: "2026-11-15T09:00:00Z", h: w, u: h398 }
+          - index: { _index: tsd_luc_0, _id: "399" }
+          - { d: "2026-11-15T10:00:00Z", h: w, u: h399 }
+          - index: { _index: tsd_luc_0, _id: "400" }
+          - { d: "2026-11-15T11:00:00Z", h: w, u: h400 }
+          - index: { _index: tsd_luc_0, _id: "401" }
+          - { d: "2026-11-15T12:00:00Z", h: w, u: h401 }
+          - index: { _index: tsd_luc_0, _id: "402" }
+          - { d: "2026-11-15T13:00:00Z", h: w, u: h402 }
+          - index: { _index: tsd_luc_0, _id: "403" }
+          - { d: "2026-11-15T14:00:00Z", h: w, u: h403 }
+          - index: { _index: tsd_luc_0, _id: "404" }
+          - { d: "2026-11-15T15:00:00Z", h: w, u: h404 }
+          - index: { _index: tsd_luc_0, _id: "405" }
+          - { d: "2026-11-15T16:00:00Z", h: w, u: h405 }
+          - index: { _index: tsd_luc_0, _id: "406" }
+          - { d: "2026-11-15T17:00:00Z", h: w, u: h406 }
+          - index: { _index: tsd_luc_0, _id: "407" }
+          - { d: "2026-11-15T18:00:00Z", h: w, u: h407 }
+          - index: { _index: tsd_luc_0, _id: "408" }
+          - { d: "2026-11-15T19:00:00Z", h: w, u: h408 }
+          - index: { _index: tsd_luc_0, _id: "409" }
+          - { d: "2026-11-15T20:00:00Z", h: w, u: h409 }
+          - index: { _index: tsd_luc_0, _id: "410" }
+          - { d: "2026-11-15T21:00:00Z", h: w, u: h410 }
+          - index: { _index: tsd_luc_0, _id: "411" }
+          - { d: "2026-11-15T22:00:00Z", h: w, u: h411 }
+          - index: { _index: tsd_luc_0, _id: "412" }
+          - { d: "2026-11-15T23:00:00Z", h: w, u: h412 }
+          - index: { _index: tsd_luc_0, _id: "413" }
+          - { d: "2026-11-16T00:00:00Z", h: w, u: h413 }
+          - index: { _index: tsd_luc_0, _id: "414" }
+          - { d: "2026-11-16T01:00:00Z", h: w, u: h414 }
+          - index: { _index: tsd_luc_0, _id: "415" }
+          - { d: "2026-11-16T02:00:00Z", h: w, u: h415 }
+          - index: { _index: tsd_luc_0, _id: "416" }
+          - { d: "2026-11-16T03:00:00Z", h: w, u: h416 }
+          - index: { _index: tsd_luc_0, _id: "417" }
+          - { d: "2026-11-16T04:00:00Z", h: w, u: h417 }
+          - index: { _index: tsd_luc_0, _id: "418" }
+          - { d: "2026-11-16T05:00:00Z", h: w, u: h418 }
+          - index: { _index: tsd_luc_0, _id: "419" }
+          - { d: "2026-11-16T06:00:00Z", h: w, u: h419 }
+          - index: { _index: tsd_luc_0, _id: "420" }
+          - { d: "2026-11-16T07:00:00Z", h: w, u: h420 }
+          - index: { _index: tsd_luc_0, _id: "421" }
+          - { d: "2026-11-16T08:00:00Z", h: w, u: h421 }
+          - index: { _index: tsd_luc_0, _id: "422" }
+          - { d: "2026-11-16T09:00:00Z", h: w, u: h422 }
+          - index: { _index: tsd_luc_0, _id: "423" }
+          - { d: "2026-11-16T10:00:00Z", h: w, u: h423 }
+          - index: { _index: tsd_luc_0, _id: "424" }
+          - { d: "2026-11-16T11:00:00Z", h: w, u: h424 }
+          - index: { _index: tsd_luc_0, _id: "425" }
+          - { d: "2026-11-16T12:00:00Z", h: w, u: h425 }
+          - index: { _index: tsd_luc_0, _id: "426" }
+          - { d: "2026-11-16T13:00:00Z", h: w, u: h426 }
+          - index: { _index: tsd_luc_0, _id: "427" }
+          - { d: "2026-11-16T14:00:00Z", h: w, u: h427 }
+          - index: { _index: tsd_luc_0, _id: "428" }
+          - { d: "2026-11-16T15:00:00Z", h: w, u: h428 }
+          - index: { _index: tsd_luc_0, _id: "429" }
+          - { d: "2026-11-16T16:00:00Z", h: w, u: h429 }
+          - index: { _index: tsd_luc_0, _id: "430" }
+          - { d: "2026-11-16T17:00:00Z", h: w, u: h430 }
+          - index: { _index: tsd_luc_0, _id: "431" }
+          - { d: "2026-11-16T18:00:00Z", h: w, u: h431 }
+          - index: { _index: tsd_luc_0, _id: "432" }
+          - { d: "2026-11-16T19:00:00Z", h: w, u: h432 }
+          - index: { _index: tsd_luc_0, _id: "433" }
+          - { d: "2026-11-16T20:00:00Z", h: w, u: h433 }
+          - index: { _index: tsd_luc_0, _id: "434" }
+          - { d: "2026-11-16T21:00:00Z", h: w, u: h434 }
+          - index: { _index: tsd_luc_0, _id: "435" }
+          - { d: "2026-11-16T22:00:00Z", h: w, u: h435 }
+          - index: { _index: tsd_luc_0, _id: "436" }
+          - { d: "2026-11-16T23:00:00Z", h: w, u: h436 }
+          - index: { _index: tsd_luc_0, _id: "437" }
+          - { d: "2026-11-17T00:00:00Z", h: w, u: h437 }
+          - index: { _index: tsd_luc_0, _id: "438" }
+          - { d: "2026-11-17T01:00:00Z", h: w, u: h438 }
+          - index: { _index: tsd_luc_0, _id: "439" }
+          - { d: "2026-11-17T02:00:00Z", h: w, u: h439 }
+          - index: { _index: tsd_luc_0, _id: "440" }
+          - { d: "2026-11-17T03:00:00Z", h: w, u: h440 }
+          - index: { _index: tsd_luc_0, _id: "441" }
+          - { d: "2026-11-17T04:00:00Z", h: w, u: h441 }
+          - index: { _index: tsd_luc_0, _id: "442" }
+          - { d: "2026-11-17T05:00:00Z", h: w, u: h442 }
+          - index: { _index: tsd_luc_0, _id: "443" }
+          - { d: "2026-11-17T06:00:00Z", h: w, u: h443 }
+          - index: { _index: tsd_luc_0, _id: "444" }
+          - { d: "2026-11-17T07:00:00Z", h: w, u: h444 }
+          - index: { _index: tsd_luc_0, _id: "445" }
+          - { d: "2026-11-17T08:00:00Z", h: w, u: h445 }
+          - index: { _index: tsd_luc_0, _id: "446" }
+          - { d: "2026-11-17T09:00:00Z", h: w, u: h446 }
+          - index: { _index: tsd_luc_0, _id: "447" }
+          - { d: "2026-11-17T10:00:00Z", h: w, u: h447 }
+          - index: { _index: tsd_luc_0, _id: "448" }
+          - { d: "2026-11-17T11:00:00Z", h: w, u: h448 }
+          - index: { _index: tsd_luc_0, _id: "449" }
+          - { d: "2026-11-17T12:00:00Z", h: w, u: h449 }
+          - index: { _index: tsd_luc_0, _id: "450" }
+          - { d: "2026-11-17T13:00:00Z", h: w, u: h450 }
+          - index: { _index: tsd_luc_0, _id: "451" }
+          - { d: "2026-11-17T14:00:00Z", h: w, u: h451 }
+          - index: { _index: tsd_luc_0, _id: "452" }
+          - { d: "2026-11-17T15:00:00Z", h: w, u: h452 }
+          - index: { _index: tsd_luc_0, _id: "453" }
+          - { d: "2026-11-17T16:00:00Z", h: w, u: h453 }
+          - index: { _index: tsd_luc_0, _id: "454" }
+          - { d: "2026-11-17T17:00:00Z", h: w, u: h454 }
+          - index: { _index: tsd_luc_0, _id: "455" }
+          - { d: "2026-11-17T18:00:00Z", h: w, u: h455 }
+          - index: { _index: tsd_luc_0, _id: "456" }
+          - { d: "2026-11-17T19:00:00Z", h: w, u: h456 }
+          - index: { _index: tsd_luc_0, _id: "457" }
+          - { d: "2026-11-17T20:00:00Z", h: w, u: h457 }
+          - index: { _index: tsd_luc_0, _id: "458" }
+          - { d: "2026-11-17T21:00:00Z", h: w, u: h458 }
+          - index: { _index: tsd_luc_0, _id: "459" }
+          - { d: "2026-11-17T22:00:00Z", h: w, u: h459 }
+          - index: { _index: tsd_luc_0, _id: "460" }
+          - { d: "2026-11-17T23:00:00Z", h: w, u: h460 }
+          - index: { _index: tsd_luc_0, _id: "461" }
+          - { d: "2026-11-18T00:00:00Z", h: w, u: h461 }
+          - index: { _index: tsd_luc_0, _id: "462" }
+          - { d: "2026-11-18T01:00:00Z", h: w, u: h462 }
+          - index: { _index: tsd_luc_0, _id: "463" }
+          - { d: "2026-11-18T02:00:00Z", h: w, u: h463 }
+          - index: { _index: tsd_luc_0, _id: "464" }
+          - { d: "2026-11-18T03:00:00Z", h: w, u: h464 }
+          - index: { _index: tsd_luc_0, _id: "465" }
+          - { d: "2026-11-18T04:00:00Z", h: w, u: h465 }
+          - index: { _index: tsd_luc_0, _id: "466" }
+          - { d: "2026-11-18T05:00:00Z", h: w, u: h466 }
+          - index: { _index: tsd_luc_0, _id: "467" }
+          - { d: "2026-11-18T06:00:00Z", h: w, u: h467 }
+          - index: { _index: tsd_luc_0, _id: "468" }
+          - { d: "2026-11-18T07:00:00Z", h: w, u: h468 }
+          - index: { _index: tsd_luc_0, _id: "469" }
+          - { d: "2026-11-18T08:00:00Z", h: w, u: h469 }
+          - index: { _index: tsd_luc_0, _id: "470" }
+          - { d: "2026-11-18T09:00:00Z", h: w, u: h470 }
+          - index: { _index: tsd_luc_0, _id: "471" }
+          - { d: "2026-11-18T10:00:00Z", h: w, u: h471 }
+          - index: { _index: tsd_luc_0, _id: "472" }
+          - { d: "2026-11-18T11:00:00Z", h: w, u: h472 }
+          - index: { _index: tsd_luc_0, _id: "473" }
+          - { d: "2026-11-18T12:00:00Z", h: w, u: h473 }
+          - index: { _index: tsd_luc_0, _id: "474" }
+          - { d: "2026-11-18T13:00:00Z", h: w, u: h474 }
+          - index: { _index: tsd_luc_0, _id: "475" }
+          - { d: "2026-11-18T14:00:00Z", h: w, u: h475 }
+          - index: { _index: tsd_luc_0, _id: "476" }
+          - { d: "2026-11-18T15:00:00Z", h: w, u: h476 }
+          - index: { _index: tsd_luc_0, _id: "477" }
+          - { d: "2026-11-18T16:00:00Z", h: w, u: h477 }
+          - index: { _index: tsd_luc_0, _id: "478" }
+          - { d: "2026-11-18T17:00:00Z", h: w, u: h478 }
+          - index: { _index: tsd_luc_0, _id: "479" }
+          - { d: "2026-11-18T18:00:00Z", h: w, u: h479 }
+          - index: { _index: tsd_luc_0, _id: "480" }
+          - { d: "2026-11-18T19:00:00Z", h: w, u: h480 }
+          - index: { _index: tsd_luc_0, _id: "481" }
+          - { d: "2026-11-18T20:00:00Z", h: w, u: h481 }
+          - index: { _index: tsd_luc_0, _id: "482" }
+          - { d: "2026-11-18T21:00:00Z", h: w, u: h482 }
+          - index: { _index: tsd_luc_0, _id: "483" }
+          - { d: "2026-11-18T22:00:00Z", h: w, u: h483 }
+          - index: { _index: tsd_luc_0, _id: "484" }
+          - { d: "2026-11-18T23:00:00Z", h: w, u: h484 }
+          - index: { _index: tsd_luc_0, _id: "485" }
+          - { d: "2026-11-19T00:00:00Z", h: w, u: h485 }
+          - index: { _index: tsd_luc_0, _id: "486" }
+          - { d: "2026-11-19T01:00:00Z", h: w, u: h486 }
+          - index: { _index: tsd_luc_0, _id: "487" }
+          - { d: "2026-11-19T02:00:00Z", h: w, u: h487 }
+          - index: { _index: tsd_luc_0, _id: "488" }
+          - { d: "2026-11-19T03:00:00Z", h: w, u: h488 }
+          - index: { _index: tsd_luc_0, _id: "489" }
+          - { d: "2026-11-19T04:00:00Z", h: w, u: h489 }
+          - index: { _index: tsd_luc_0, _id: "490" }
+          - { d: "2026-11-19T05:00:00Z", h: w, u: h490 }
+          - index: { _index: tsd_luc_0, _id: "491" }
+          - { d: "2026-11-19T06:00:00Z", h: w, u: h491 }
+          - index: { _index: tsd_luc_0, _id: "492" }
+          - { d: "2026-11-19T07:00:00Z", h: w, u: h492 }
+          - index: { _index: tsd_luc_0, _id: "493" }
+          - { d: "2026-11-19T08:00:00Z", h: w, u: h493 }
+          - index: { _index: tsd_luc_0, _id: "494" }
+          - { d: "2026-11-19T09:00:00Z", h: w, u: h494 }
+          - index: { _index: tsd_luc_0, _id: "495" }
+          - { d: "2026-11-19T10:00:00Z", h: w, u: h495 }
+          - index: { _index: tsd_luc_0, _id: "496" }
+          - { d: "2026-11-19T11:00:00Z", h: w, u: h496 }
+          - index: { _index: tsd_luc_0, _id: "497" }
+          - { d: "2026-11-19T12:00:00Z", h: w, u: h497 }
+          - index: { _index: tsd_luc_0, _id: "498" }
+          - { d: "2026-11-19T13:00:00Z", h: w, u: h498 }
+          - index: { _index: tsd_luc_0, _id: "499" }
+          - { d: "2026-11-19T14:00:00Z", h: w, u: h499 }
+          - index: { _index: tsd_luc_0, _id: "500" }
+          - { d: "2026-11-19T15:00:00Z", h: w, u: h500 }
+          - index: { _index: tsd_luc_0, _id: "501" }
+          - { d: "2026-11-19T16:00:00Z", h: w, u: h501 }
+          - index: { _index: tsd_luc_0, _id: "502" }
+          - { d: "2026-11-19T17:00:00Z", h: w, u: h502 }
+          - index: { _index: tsd_luc_0, _id: "503" }
+          - { d: "2026-11-19T18:00:00Z", h: w, u: h503 }
+          - index: { _index: tsd_luc_0, _id: "504" }
+          - { d: "2026-11-19T19:00:00Z", h: w, u: h504 }
+          - index: { _index: tsd_luc_0, _id: "505" }
+          - { d: "2026-11-19T20:00:00Z", h: w, u: h505 }
+          - index: { _index: tsd_luc_0, _id: "506" }
+          - { d: "2026-11-19T21:00:00Z", h: w, u: h506 }
+          - index: { _index: tsd_luc_0, _id: "507" }
+          - { d: "2026-11-19T22:00:00Z", h: w, u: h507 }
+          - index: { _index: tsd_luc_0, _id: "508" }
+          - { d: "2026-11-19T23:00:00Z", h: w, u: h508 }
+          - index: { _index: tsd_luc_0, _id: "509" }
+          - { d: "2026-11-20T00:00:00Z", h: w, u: h509 }
+          - index: { _index: tsd_luc_0, _id: "510" }
+          - { d: "2026-11-20T01:00:00Z", h: w, u: h510 }
+          - index: { _index: tsd_luc_0, _id: "511" }
+          - { d: "2026-11-20T02:00:00Z", h: w, u: h511 }
+          - index: { _index: tsd_luc_0, _id: "512" }
+          - { d: "2026-11-20T03:00:00Z", h: w, u: h512 }
+          - index: { _index: tsd_luc_0, _id: "513" }
+          - { d: "2026-11-20T04:00:00Z", h: w, u: h513 }
+          - index: { _index: tsd_luc_0, _id: "514" }
+          - { d: "2026-11-20T05:00:00Z", h: w, u: h514 }
+          - index: { _index: tsd_luc_0, _id: "515" }
+          - { d: "2026-11-20T06:00:00Z", h: w, u: h515 }
+          - index: { _index: tsd_luc_0, _id: "516" }
+          - { d: "2026-11-20T07:00:00Z", h: w, u: h516 }
+          - index: { _index: tsd_luc_0, _id: "517" }
+          - { d: "2026-11-20T08:00:00Z", h: w, u: h517 }
+          - index: { _index: tsd_luc_0, _id: "518" }
+          - { d: "2026-11-20T09:00:00Z", h: w, u: h518 }
+          - index: { _index: tsd_luc_0, _id: "519" }
+          - { d: "2026-11-20T10:00:00Z", h: w, u: h519 }
+          - index: { _index: tsd_luc_0, _id: "520" }
+          - { d: "2026-11-20T11:00:00Z", h: w, u: h520 }
+          - index: { _index: tsd_luc_0, _id: "521" }
+          - { d: "2026-11-20T12:00:00Z", h: w, u: h521 }
+          - index: { _index: tsd_luc_0, _id: "522" }
+          - { d: "2026-11-20T13:00:00Z", h: w, u: h522 }
+          - index: { _index: tsd_luc_0, _id: "523" }
+          - { d: "2026-11-20T14:00:00Z", h: w, u: h523 }
+          - index: { _index: tsd_luc_0, _id: "524" }
+          - { d: "2026-11-20T15:00:00Z", h: w, u: h524 }
+          - index: { _index: tsd_luc_0, _id: "525" }
+          - { d: "2026-11-20T16:00:00Z", h: w, u: h525 }
+          - index: { _index: tsd_luc_0, _id: "526" }
+          - { d: "2026-11-20T17:00:00Z", h: w, u: h526 }
+          - index: { _index: tsd_luc_0, _id: "527" }
+          - { d: "2026-11-20T18:00:00Z", h: w, u: h527 }
+          - index: { _index: tsd_luc_0, _id: "528" }
+          - { d: "2026-11-20T19:00:00Z", h: w, u: h528 }
+          - index: { _index: tsd_luc_0, _id: "529" }
+          - { d: "2026-11-20T20:00:00Z", h: w, u: h529 }
+          - index: { _index: tsd_luc_0, _id: "530" }
+          - { d: "2026-11-20T21:00:00Z", h: w, u: h530 }
+          - index: { _index: tsd_luc_0, _id: "531" }
+          - { d: "2026-11-20T22:00:00Z", h: w, u: h531 }
+          - index: { _index: tsd_luc_0, _id: "532" }
+          - { d: "2026-11-20T23:00:00Z", h: w, u: h532 }
+          - index: { _index: tsd_luc_0, _id: "533" }
+          - { d: "2026-11-21T00:00:00Z", h: w, u: h533 }
+          - index: { _index: tsd_luc_0, _id: "534" }
+          - { d: "2026-11-21T01:00:00Z", h: w, u: h534 }
+          - index: { _index: tsd_luc_0, _id: "535" }
+          - { d: "2026-11-21T02:00:00Z", h: w, u: h535 }
+          - index: { _index: tsd_luc_0, _id: "536" }
+          - { d: "2026-11-21T03:00:00Z", h: w, u: h536 }
+          - index: { _index: tsd_luc_0, _id: "537" }
+          - { d: "2026-11-21T04:00:00Z", h: w, u: h537 }
+          - index: { _index: tsd_luc_0, _id: "538" }
+          - { d: "2026-11-21T05:00:00Z", h: w, u: h538 }
+          - index: { _index: tsd_luc_0, _id: "539" }
+          - { d: "2026-11-21T06:00:00Z", h: w, u: h539 }
+          - index: { _index: tsd_luc_0, _id: "540" }
+          - { d: "2026-11-21T07:00:00Z", h: w, u: h540 }
+          - index: { _index: tsd_luc_0, _id: "541" }
+          - { d: "2026-11-21T08:00:00Z", h: w, u: h541 }
+          - index: { _index: tsd_luc_0, _id: "542" }
+          - { d: "2026-11-21T09:00:00Z", h: w, u: h542 }
+          - index: { _index: tsd_luc_0, _id: "543" }
+          - { d: "2026-11-21T10:00:00Z", h: w, u: h543 }
+          - index: { _index: tsd_luc_0, _id: "544" }
+          - { d: "2026-11-21T11:00:00Z", h: w, u: h544 }
+          - index: { _index: tsd_luc_0, _id: "545" }
+          - { d: "2026-11-21T12:00:00Z", h: w, u: h545 }
+          - index: { _index: tsd_luc_0, _id: "546" }
+          - { d: "2026-11-21T13:00:00Z", h: w, u: h546 }
+          - index: { _index: tsd_luc_0, _id: "547" }
+          - { d: "2026-11-21T14:00:00Z", h: w, u: h547 }
+          - index: { _index: tsd_luc_0, _id: "548" }
+          - { d: "2026-11-21T15:00:00Z", h: w, u: h548 }
+          - index: { _index: tsd_luc_0, _id: "549" }
+          - { d: "2026-11-21T16:00:00Z", h: w, u: h549 }
+          - index: { _index: tsd_luc_0, _id: "550" }
+          - { d: "2026-11-21T17:00:00Z", h: w, u: h550 }
+          - index: { _index: tsd_luc_0, _id: "551" }
+          - { d: "2026-11-21T18:00:00Z", h: w, u: h551 }
+          - index: { _index: tsd_luc_0, _id: "552" }
+          - { d: "2026-11-21T19:00:00Z", h: w, u: h552 }
+          - index: { _index: tsd_luc_0, _id: "553" }
+          - { d: "2026-11-21T20:00:00Z", h: w, u: h553 }
+          - index: { _index: tsd_luc_0, _id: "554" }
+          - { d: "2026-11-21T21:00:00Z", h: w, u: h554 }
+          - index: { _index: tsd_luc_0, _id: "555" }
+          - { d: "2026-11-21T22:00:00Z", h: w, u: h555 }
+          - index: { _index: tsd_luc_0, _id: "556" }
+          - { d: "2026-11-21T23:00:00Z", h: w, u: h556 }
+          - index: { _index: tsd_luc_0, _id: "557" }
+          - { d: "2026-11-22T00:00:00Z", h: w, u: h557 }
+          - index: { _index: tsd_luc_0, _id: "558" }
+          - { d: "2026-11-22T01:00:00Z", h: w, u: h558 }
+          - index: { _index: tsd_luc_0, _id: "559" }
+          - { d: "2026-11-22T02:00:00Z", h: w, u: h559 }
+          - index: { _index: tsd_luc_0, _id: "560" }
+          - { d: "2026-11-22T03:00:00Z", h: w, u: h560 }
+          - index: { _index: tsd_luc_0, _id: "561" }
+          - { d: "2026-11-22T04:00:00Z", h: w, u: h561 }
+          - index: { _index: tsd_luc_0, _id: "562" }
+          - { d: "2026-11-22T05:00:00Z", h: w, u: h562 }
+          - index: { _index: tsd_luc_0, _id: "563" }
+          - { d: "2026-11-22T06:00:00Z", h: w, u: h563 }
+          - index: { _index: tsd_luc_0, _id: "564" }
+          - { d: "2026-11-22T07:00:00Z", h: w, u: h564 }
+          - index: { _index: tsd_luc_0, _id: "565" }
+          - { d: "2026-11-22T08:00:00Z", h: w, u: h565 }
+          - index: { _index: tsd_luc_0, _id: "566" }
+          - { d: "2026-11-22T09:00:00Z", h: w, u: h566 }
+          - index: { _index: tsd_luc_0, _id: "567" }
+          - { d: "2026-11-22T10:00:00Z", h: w, u: h567 }
+          - index: { _index: tsd_luc_0, _id: "568" }
+          - { d: "2026-11-22T11:00:00Z", h: w, u: h568 }
+          - index: { _index: tsd_luc_0, _id: "569" }
+          - { d: "2026-11-22T12:00:00Z", h: w, u: h569 }
+          - index: { _index: tsd_luc_0, _id: "570" }
+          - { d: "2026-11-22T13:00:00Z", h: w, u: h570 }
+          - index: { _index: tsd_luc_0, _id: "571" }
+          - { d: "2026-11-22T14:00:00Z", h: w, u: h571 }
+          - index: { _index: tsd_luc_0, _id: "572" }
+          - { d: "2026-11-22T15:00:00Z", h: w, u: h572 }
+          - index: { _index: tsd_luc_0, _id: "573" }
+          - { d: "2026-11-22T16:00:00Z", h: w, u: h573 }
+          - index: { _index: tsd_luc_0, _id: "574" }
+          - { d: "2026-11-22T17:00:00Z", h: w, u: h574 }
+          - index: { _index: tsd_luc_0, _id: "575" }
+          - { d: "2026-11-22T18:00:00Z", h: w, u: h575 }
+          - index: { _index: tsd_luc_0, _id: "576" }
+          - { d: "2026-11-22T19:00:00Z", h: w, u: h576 }
+          - index: { _index: tsd_luc_0, _id: "577" }
+          - { d: "2026-11-22T20:00:00Z", h: w, u: h577 }
+          - index: { _index: tsd_luc_0, _id: "578" }
+          - { d: "2026-11-22T21:00:00Z", h: w, u: h578 }
+          - index: { _index: tsd_luc_0, _id: "579" }
+          - { d: "2026-11-22T22:00:00Z", h: w, u: h579 }
+          - index: { _index: tsd_luc_0, _id: "580" }
+          - { d: "2026-11-22T23:00:00Z", h: w, u: h580 }
+          - index: { _index: tsd_luc_0, _id: "701" }
+          - { d: "2026-11-03T00:10:00Z", h: w, u: h701 }
+          - index: { _index: tsd_luc_0, _id: "702" }
+          - { d: "2026-11-03T00:20:00Z", h: v, u: h702 }
+          - index: { _index: tsd_luc_1, _id: "701" }
+          - { d: "2026-11-03T00:30:00Z", h: v, u: h701 }
+          - index: { _index: tsd_luc_0, _id: "801" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-11-01T15:00:00Z" }, e: t, u: w801 }
+          - index: { _index: tsd_luc_0, _id: "802" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: t, u: w802 }
+          - index: { _index: tsd_luc_0, _id: "803" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: hot, u: w803 }
+          - index: { _index: tsd_luc_1, _id: "801" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-11-01T15:00:00Z" }, e: hot, u: w801 }
+          - index: { _index: tsd_luc_1, _id: "802" }
+          - { w: { gte: "2026-10-31T05:00:00Z", lte: "2026-10-31T15:00:00Z" }, e: hot, u: w802 }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tsd_luc_0 }, dest: { index: tsd_px_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tsd_luc_1 }, dest: { index: tsd_px_1 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tsd_luc_0 }, dest: { index: tsd_def_0 } }
+  - do:
+      reindex:
+        refresh: true
+        body: { source: { index: tsd_luc_1 }, dest: { index: tsd_def_1 } }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: tsd_luc_0,tsd_luc_1,tsd_px_0,tsd_px_1,tsd_def_0,tsd_def_1
+        ignore_unavailable: true
+
+---
+"A terms level under a date histogram counts each index's kept terms, on a Lucene twin":
+  - do:
+      search:
+        index: tsd_luc_*
+        body:
+          size: 0
+          query: { exists: { field: c } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs: { c: { terms: { field: c, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.key: 1793419200000 }
+  - match: { aggregations.day.buckets.0.doc_count: 6 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.c.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.key: 1793505600000 }
+  - match: { aggregations.day.buckets.1.doc_count: 7 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.key: z }
+  - match: { aggregations.day.buckets.1.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.1.c.sum_other_doc_count: 4 }
+
+---
+"What is under a field of several values under a date histogram reads the indices that kept its bucket, on a Lucene twin":
+  - do:
+      search:
+        index: tsd_luc_*
+        body:
+          size: 0
+          query: { exists: { field: g } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                g:
+                  terms: { field: g, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
+
+---
+"A terms level under a date histogram counts each index's kept terms, proxy mode":
+  - do:
+      search:
+        index: tsd_px_*
+        body:
+          size: 0
+          query: { exists: { field: c } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs: { c: { terms: { field: c, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.key: 1793419200000 }
+  - match: { aggregations.day.buckets.0.doc_count: 6 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.c.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.key: 1793505600000 }
+  - match: { aggregations.day.buckets.1.doc_count: 7 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.key: z }
+  - match: { aggregations.day.buckets.1.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.1.c.sum_other_doc_count: 4 }
+
+---
+"What is under a field of several values under a date histogram reads the indices that kept its bucket, proxy mode":
+  - do:
+      search:
+        index: tsd_px_*
+        body:
+          size: 0
+          query: { exists: { field: g } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                g:
+                  terms: { field: g, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
+
+---
+"A terms level under a date histogram counts each index's kept terms, shard mode":
+  - do:
+      search:
+        index: tsd_def_*
+        body:
+          size: 0
+          query: { exists: { field: c } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs: { c: { terms: { field: c, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.key: 1793419200000 }
+  - match: { aggregations.day.buckets.0.doc_count: 6 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.0.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.c.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.key: 1793505600000 }
+  - match: { aggregations.day.buckets.1.doc_count: 7 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.key: z }
+  - match: { aggregations.day.buckets.1.c.buckets.0.doc_count: 3 }
+  - match: { aggregations.day.buckets.1.c.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.1.c.sum_other_doc_count: 4 }
+
+---
+"What is under a field of several values under a date histogram reads the indices that kept its bucket, shard mode":
+  - do:
+      search:
+        index: tsd_def_*
+        body:
+          size: 0
+          query: { exists: { field: g } }
+          aggs:
+            day:
+              date_histogram: { field: d, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                g:
+                  terms: { field: g, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filter: { exists: { field: u } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.0.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.g.buckets.0.held.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.key: r }
+  - match: { aggregations.day.buckets.1.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.g.buckets.0.held.doc_count: 2 }
+
+---
+"A terms level under hundreds of date buckets counts each index's kept terms, on a Lucene twin":
+  - do:
+      search:
+        index: tsd_luc_*
+        body:
+          size: 0
+          query: { exists: { field: h } }
+          aggs:
+            hour:
+              date_histogram: { field: d, calendar_interval: hour }
+              aggs: { h: { terms: { field: h, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.hour.buckets: 480 }
+  - match: { aggregations.hour.buckets.0.key: 1793664000000 }
+  - match: { aggregations.hour.buckets.0.doc_count: 4 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.key: w }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.users.value: 2 }
+  - match: { aggregations.hour.buckets.0.h.sum_other_doc_count: 2 }
+  - match: { aggregations.hour.buckets.479.h.buckets.0.key: w }
+
+---
+"A terms level under hundreds of date buckets counts each index's kept terms, proxy mode":
+  - do:
+      search:
+        index: tsd_px_*
+        body:
+          size: 0
+          query: { exists: { field: h } }
+          aggs:
+            hour:
+              date_histogram: { field: d, calendar_interval: hour }
+              aggs: { h: { terms: { field: h, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.hour.buckets: 480 }
+  - match: { aggregations.hour.buckets.0.key: 1793664000000 }
+  - match: { aggregations.hour.buckets.0.doc_count: 4 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.key: w }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.users.value: 2 }
+  - match: { aggregations.hour.buckets.0.h.sum_other_doc_count: 2 }
+  - match: { aggregations.hour.buckets.479.h.buckets.0.key: w }
+
+---
+"A terms level under hundreds of date buckets counts each index's kept terms, shard mode":
+  - do:
+      search:
+        index: tsd_def_*
+        body:
+          size: 0
+          query: { exists: { field: h } }
+          aggs:
+            hour:
+              date_histogram: { field: d, calendar_interval: hour }
+              aggs: { h: { terms: { field: h, size: 1, shard_size: 1 }, aggs: { users: { cardinality: { field: u } } } } }
+  - length: { aggregations.hour.buckets: 480 }
+  - match: { aggregations.hour.buckets.0.key: 1793664000000 }
+  - match: { aggregations.hour.buckets.0.doc_count: 4 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.key: w }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.doc_count: 2 }
+  - match: { aggregations.hour.buckets.0.h.buckets.0.users.value: 2 }
+  - match: { aggregations.hour.buckets.0.h.sum_other_doc_count: 2 }
+  - match: { aggregations.hour.buckets.479.h.buckets.0.key: w }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, on a Lucene twin":
+  - do:
+      search:
+        index: tsd_luc_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, proxy mode":
+  - do:
+      search:
+        index: tsd_px_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }
+
+---
+"What is under a terms level under a date histogram of a range field reads the indices that kept its bucket, shard mode":
+  - do:
+      search:
+        index: tsd_def_*
+        body:
+          size: 0
+          query: { exists: { field: e } }
+          aggs:
+            day:
+              date_histogram: { field: w, calendar_interval: day, time_zone: America/New_York }
+              aggs:
+                e:
+                  terms: { field: e, size: 1, shard_size: 1 }
+                  aggs: { users: { cardinality: { field: u } }, held: { filters: { filters: { all: { exists: { field: u } } } } } }
+  - length: { aggregations.day.buckets: 2 }
+  - match: { aggregations.day.buckets.0.doc_count: 5 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.0.e.buckets.0.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.users.value: 2 }
+  - match: { aggregations.day.buckets.0.e.buckets.0.held.buckets.all.doc_count: 2 }
+  - match: { aggregations.day.buckets.0.e.sum_other_doc_count: 3 }
+  - match: { aggregations.day.buckets.1.doc_count: 2 }
+  - match: { aggregations.day.buckets.1.e.buckets.0.key: hot }
+  - match: { aggregations.day.buckets.1.e.buckets.0.held.buckets.all.doc_count: 1 }

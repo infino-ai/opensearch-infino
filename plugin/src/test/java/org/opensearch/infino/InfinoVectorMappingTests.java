@@ -120,7 +120,7 @@ public class InfinoVectorMappingTests extends OpenSearchTestCase {
             .numberOfReplicas(0)
             .putMapping(OLD_MAPPING)
             .build();
-        InfinoTables.refuseUnservedAnalysis(md);
+        assertFalse(InfinoNative.object(InfinoTables.tableMapping(md)).containsKey(InfinoTables.REFUSED_ANALYSIS));
         ThreadPool threadPool = new TestThreadPool(getTestName());
         ClusterService clusters = ClusterServiceUtils.createClusterService(threadPool);
         try {
