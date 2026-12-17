@@ -60,6 +60,23 @@ A maintainer publishes a release in two steps:
    GitHub's "Draft a new release": the workflow creates the release itself,
    once its images have passed.
 
+Before it builds anything, the workflow refuses a tag that:
+
+- names a commit not on `main`;
+- names a commit whose CI `check` has not passed on every supported release.
+  A CI run on `main` that a later merge cancelled leaves no result: re-run it,
+  or tag a later commit;
+- names a version already released. A release is never rebuilt, so its images
+  always match its zips: tag a new version instead;
+- is a final release while `ghcr.io/infino-ai/opensearch-infino` cannot be
+  pulled without signing in, which the README's `docker run` needs.
+
+So the first release goes out in two steps. Push `v1.0.0-rc.1` first: it
+creates the image package without moving `:latest`. An org admin then makes
+the package public (its Package settings, Change visibility), and anyone can
+check that `docker pull ghcr.io/infino-ai/opensearch-infino:1.0.0-rc.1-opensearch-3.10.1`
+works while signed out. Then push `v1.0.0`.
+
 `.github/workflows/release.yml` then builds the bridge for Linux x86_64 and
 aarch64, a zip for every supported OpenSearch release carrying both
 (`infino-engine-<version>-os<release>.zip`), and an image of each,
@@ -69,7 +86,9 @@ the zips. A final release that is the highest version so far also moves the
 `:opensearch-<release>` and `:latest` image tags and becomes the release
 marked latest. A pre-release moves neither. Running the workflow by hand
 (Actions, Run workflow) is a dry run: it builds and smoke-tests everything
-and publishes nothing.
+and publishes nothing. A pull request that changes the workflow, `docker/`,
+`scripts/smoke-image.sh`, `infino-capi/` or `plugin/build.gradle` runs the
+same dry run.
 
 To add an OpenSearch release, add it to the matrices in `release.yml` (and
 `NEWEST_OPENSEARCH`, if it is the newest) and to the README's compatibility

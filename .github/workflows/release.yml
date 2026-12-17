@@ -22,6 +22,8 @@ on:
       - .github/workflows/release.yml
       - docker/**
       - scripts/smoke-image.sh
+      - infino-capi/**
+      - plugin/build.gradle
   workflow_dispatch:
 
 permissions:
@@ -41,6 +43,10 @@ jobs:
   meta:
     name: version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To read the CI result of the commit a tag names.
+      checks: read
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
@@ -85,6 +91,47 @@ jobs:
             echo "latest=$latest"
             echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
           } | tee -a "$GITHUB_OUTPUT"
+      # Before anything is pushed, a tag publishes only:
+      #   - a commit on main whose CI check passed on every supported release
+      #     (a CI run on main that a later merge cancelled leaves no result:
+      #     re-run it, or tag a later commit);
+      #   - a version not released yet, so a second run of a released tag
+      #     cannot push images that differ from the release's zips;
+      #   - for a final release, to an image anyone can pull: a pre-release
+      #     creates the package without moving :latest, and an org admin makes
+      #     it public before the first final release.
+      - name: Check that this tag may publish
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+          IMAGE: ${{ steps.v.outputs.image }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME names ${GITHUB_SHA::7}, which is not on main; tag a commit on main"; exit 1; }
+          checks="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.name | test("^check( \\(.+\\))?$")) | "\(.name)=\(.conclusion)"')"
+          echo "CI checks of ${GITHUB_SHA::7}:"
+          echo "${checks:-  none}"
+          if ! grep -qx 'check=success' <<<"$checks" || grep -vq '=success$' <<<"$checks"; then
+            echo "::error::CI's check has not passed on ${GITHUB_SHA::7} for every supported release; re-run it on main, or tag a commit where it passed"
+            exit 1
+          fi
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already released; a release is never rebuilt, so tag a new version"
+            exit 1
+          fi
+          repo="${IMAGE#ghcr.io/}"
+          token="$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r '.token // empty' || true)"
+          if [ -n "$token" ] && curl -fsS -o /dev/null -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repo/tags/list"; then
+            echo "$IMAGE can be pulled by anyone"
+          elif [ "$PRERELEASE" = true ]; then
+            echo "::warning::$IMAGE cannot be pulled without signing in; have an org admin make the package public before the first final release"
+          else
+            echo "::error::$IMAGE cannot be pulled without signing in, so the README's docker run would fail; publish a pre-release first and have an org admin make the package public"
+            exit 1
+          fi
 
   native:
     name: bridge (${{ matrix.arch }})
