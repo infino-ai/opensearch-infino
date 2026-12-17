@@ -1918,6 +1918,139 @@ pub unsafe extern "C" fn infino_trial(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Where the hosted service's API routes live, ahead of the op and the
+/// database (`/v1/<op>/<database>`).
+const API_PREFIX: &str = "/v1";
+/// The environment variable a connection opened with no key reads its key
+/// from, as the engine's hosted client does.
+const API_KEY_ENV: &str = "INFINO_API_KEY";
+
+/// Send one call of the hosted service's API for the plugin's mirror of it:
+/// `method` (`GET` or `POST`) to `/v1/<op>/<database>` of the service at
+/// `uri` (`https://host[/prefix]/<database>`, the node's hosted URI), with
+/// `query` (a JSON object of strings, or null) as its query string and
+/// `body` (JSON text, or null) as its body, under `key` (null: the key in
+/// `INFINO_API_KEY`, as a connection opened with none reads it), waiting up
+/// to `timeout_secs`. Answers `{"status": n, "body": "<text>"}` for any
+/// answer the service gave, a refusal included, the body as the service
+/// wrote it (so a 128-bit row id in it keeps every digit). An error, with
+/// its status, when no answer came.
+#[no_mangle]
+pub unsafe extern "C" fn infino_hosted_call(
+    uri: *const c_char,
+    key: *const c_char,
+    method: *const c_char,
+    op: *const c_char,
+    query: *const c_char,
+    body: *const c_char,
+    timeout_secs: i64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(uri), Some(method), Some(op)) =
+            (unsafe { cstr(uri) }, unsafe { cstr(method) }, unsafe {
+                cstr(op)
+            })
+        else {
+            return err_json("null argument");
+        };
+        let key = unsafe { cstr(key) }
+            .map(str::to_string)
+            .or_else(|| env::var(API_KEY_ENV).ok())
+            .filter(|k| !k.is_empty());
+        let query: Option<Value> = match unsafe { cstr(query) } {
+            Some(text) => match serde_json::from_str(text) {
+                Ok(v) => Some(v),
+                Err(e) => return err_json(&format!("query: {e}")),
+            },
+            None => None,
+        };
+        let body = unsafe { cstr(body) };
+        match hosted_call(
+            uri,
+            key.as_deref(),
+            method,
+            op,
+            query.as_ref(),
+            body,
+            timeout_secs,
+        ) {
+            Ok(answer) => out_json(answer),
+            // No answer came: a later try may pass. Anything else is a call
+            // the mirror should not have made.
+            Err(e) if e.starts_with(UNANSWERED) => {
+                out_json(json!({ "error": e, "status": SERVICE_UNAVAILABLE }))
+            }
+            Err(e) => out_json(json!({ "error": e, "status": STATUS_BAD_REQUEST })),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// The URL of `op` on the service whose database URI is `uri`: the URI's
+/// last segment is the database, what comes before it the service's base.
+fn hosted_url(uri: &str, op: &str) -> Result<String, String> {
+    if op.is_empty() || !op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return Err(format!("[{op}] is not an API route"));
+    }
+    let trimmed = uri.trim_end_matches('/');
+    let Some((base, database)) = trimmed.rsplit_once('/') else {
+        return Err("the hosted URI names no database".to_string());
+    };
+    if database.is_empty() || base.ends_with(':') || base.ends_with('/') {
+        return Err("the hosted URI names no database".to_string());
+    }
+    Ok(format!("{base}{API_PREFIX}/{op}/{database}"))
+}
+
+/// [`infino_hosted_call`]'s call, made.
+fn hosted_call(
+    uri: &str,
+    key: Option<&str>,
+    method: &str,
+    op: &str,
+    query: Option<&Value>,
+    body: Option<&str>,
+    timeout_secs: i64,
+) -> Result<Value, String> {
+    let url = hosted_url(uri, op)?;
+    let method = match method {
+        "GET" | "POST" => method,
+        other => return Err(format!("{other} is not a method the API mirror sends")),
+    };
+    let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(0).max(1));
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut request = agent
+        .request(method, &url)
+        .set("Accept", "application/json");
+    if let Some(key) = key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    if let Some(Value::Object(params)) = query {
+        for (name, value) in params {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            request = request.query(name, &value);
+        }
+    }
+    let sent = match body {
+        Some(body) => request
+            .set("Content-Type", "application/json")
+            .send_string(body),
+        None => request.call(),
+    };
+    let (status, response) = match sent {
+        Ok(response) => (response.status(), response),
+        Err(ureq::Error::Status(code, response)) => (code, response),
+        Err(ureq::Error::Transport(t)) => return Err(format!("{UNANSWERED}: {op}: {t}")),
+    };
+    let text = response
+        .into_string()
+        .map_err(|e| format!("{op}: reading the response: {e}"))?;
+    Ok(json!({ "status": status, "body": text }))
+}
+
 /// The service's message out of an error body: a JSON `{"error": "..."}`
 /// (or `message`), else the text as it came.
 fn server_message(body: &str) -> String {
@@ -9379,6 +9512,66 @@ pub unsafe extern "C" fn infino_sql_tables(sql: *const c_char) -> *mut c_char {
     .unwrap_or(ptr::null_mut())
 }
 
+/// What a caller may read, as the plugin sends it with a statement (see
+/// [`infino_sql_read`]).
+fn reads_of(views: &Value) -> read_sql::Reads {
+    read_sql::Reads {
+        views: string_map(&views["relations"]),
+        searches: string_map(&views["searches"]),
+        unsearchable: views["unsearchable"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(index, columns)| (index.clone(), string_set(columns)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        output_only: string_set(&views["output_only"]),
+        whole: string_map(&views["whole"]),
+    }
+}
+
+/// A caller's read-only statement with each index it names replaced by its
+/// view, as [`infino_sql_read`] would run it, without running it: `{"sql":
+/// "<statement over the tables>", "masked": {column: field}}`, or the
+/// refusal [`infino_sql_read`] would answer. For a read the plugin sends to
+/// the hosted service as SQL over the tables (a rerank, a check of the
+/// result), which so reads only what the views give.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_rewrite(
+    h: *mut Bridge,
+    sql: *const c_char,
+    views: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(sql), Some(views)) =
+            (bridge_ref(h), unsafe { cstr(sql) }, unsafe { cstr(views) })
+        else {
+            return ptr::null_mut();
+        };
+        let views: Value = match serde_json::from_str(views) {
+            Ok(v) => v,
+            Err(e) => return err_json(&format!("views: {e}")),
+        };
+        let tables = match conn.conn.list_tables() {
+            Ok(tables) => tables,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        match read_sql::rewrite(sql, &reads_of(&views), &tables) {
+            Ok(statement) => {
+                let masked: Map<String, Value> = statement
+                    .masked
+                    .iter()
+                    .map(|(column, field)| (column.clone(), json!(field)))
+                    .collect();
+                out_json(json!({ "sql": statement.sql, "masked": masked }))
+            }
+            Err(refusal) => refused_json(&refusal),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Run a caller's read-only statement with each index it names read
 /// through the view `views` gives for it, as `{"relations": {index: query},
 /// "searches": {index: query}, "unsearchable": {index: [column]},
@@ -9410,20 +9603,7 @@ pub unsafe extern "C" fn infino_sql_read(
             Ok(tables) => tables,
             Err(e) => return err_json(&e.to_string()),
         };
-        let reads = read_sql::Reads {
-            views: string_map(&views["relations"]),
-            searches: string_map(&views["searches"]),
-            unsearchable: views["unsearchable"]
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(index, columns)| (index.clone(), string_set(columns)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            output_only: string_set(&views["output_only"]),
-            whole: string_map(&views["whole"]),
-        };
+        let reads = reads_of(&views);
         let statement = match read_sql::rewrite(sql, &reads, &tables) {
             Ok(statement) => statement,
             Err(refusal) => return refused_json(&refusal),
@@ -10555,6 +10735,131 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
+
+    /// The plugin's views read as the rewrite reads them, each part in its place.
+    #[test]
+    fn the_views_a_rewrite_reads_are_the_plugins() {
+        let reads = reads_of(&json!({
+            "relations": {"logs": "(SELECT * FROM os_logs WHERE tag = 'x')"},
+            "searches": {"logs": "(SELECT * FROM infino_search('os_logs'))"},
+            "unsearchable": {"logs": ["secret"]},
+            "output_only": ["ip"],
+            "whole": {"users": "os_users"},
+        }));
+        assert_eq!(
+            reads.views["logs"],
+            "(SELECT * FROM os_logs WHERE tag = 'x')"
+        );
+        assert_eq!(
+            reads.searches["logs"],
+            "(SELECT * FROM infino_search('os_logs'))"
+        );
+        assert!(reads.unsearchable["logs"].contains("secret"));
+        assert!(reads.output_only.contains("ip"));
+        assert_eq!(reads.whole["users"], "os_users");
+        let empty = reads_of(&json!({}));
+        assert!(
+            empty.views.is_empty() && empty.unsearchable.is_empty() && empty.output_only.is_empty()
+        );
+    }
+
+    #[test]
+    fn an_api_call_goes_to_the_op_of_the_uris_database() {
+        assert_eq!(
+            hosted_url("https://api.example.com/support", "table_card").unwrap(),
+            "https://api.example.com/v1/table_card/support"
+        );
+        assert_eq!(
+            hosted_url("https://api.example.com/prefix/support/", "find").unwrap(),
+            "https://api.example.com/prefix/v1/find/support"
+        );
+        assert!(hosted_url("https://api.example.com/", "find").is_err());
+        assert!(hosted_url("https://api.example.com/support", "../admin").is_err());
+        assert!(hosted_url("https://api.example.com/support", "").is_err());
+    }
+
+    /// One HTTP exchange on a local port: the request as it came, and
+    /// `answer` sent back.
+    fn answer_once(answer: &'static str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                seen.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(head) = text.find("\r\n\r\n") {
+                    let length = text[..head]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&seen).to_string()
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn an_api_call_sends_the_key_query_and_body_and_answers_any_status() {
+        let (address, served) = answer_once(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"nope\"}",
+        );
+        let query = json!({ "table": "logs" });
+        let answer = hosted_call(
+            &format!("{address}/support"),
+            Some("k1"),
+            "POST",
+            "find",
+            Some(&query),
+            Some("{\"table_name\":\"logs\"}"),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({ "status": 403, "body": "{\"error\":\"nope\"}" })
+        );
+        let request = served.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/find/support?table=logs HTTP/1.1"),
+            "{request}"
+        );
+        assert!(request.contains("Authorization: Bearer k1"), "{request}");
+        assert!(request.ends_with("{\"table_name\":\"logs\"}"), "{request}");
+    }
+
+    #[test]
+    fn an_api_call_no_answer_came_for_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = hosted_call(
+            &format!("{address}/support"),
+            None,
+            "GET",
+            "table_card",
+            None,
+            None,
+            2,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(UNANSWERED), "{err}");
+    }
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;

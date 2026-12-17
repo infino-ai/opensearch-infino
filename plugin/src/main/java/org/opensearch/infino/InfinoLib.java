@@ -41,6 +41,16 @@ public interface InfinoLib extends Library {
      */
     Pointer infino_trial(String baseUrl, String database);
 
+    /**
+     * One call of the hosted service's API, for the plugin's mirror of it:
+     * {@code method} to {@code /v1/<op>/<database>} of the service at
+     * {@code uri}, with {@code query} (a JSON object, or null) and
+     * {@code body} (JSON, or null), under {@code key} (null: the key in
+     * {@code INFINO_API_KEY}). Answers {@code {"status", "body"}} for any
+     * answer the service gave, or an error with its status.
+     */
+    Pointer infino_hosted_call(String uri, String key, String method, String op, String query, String body, long timeoutSecs);
+
     void infino_close(Pointer h);
 
     Pointer infino_ensure_table(Pointer h, String name, String mappingJson);
@@ -238,6 +248,9 @@ public interface InfinoLib extends Library {
 
     /** A caller's read-only statement run through the views {@code views} gives each index it reads (see {@link InfinoSql}). */
     Pointer infino_sql_read(Pointer h, String sql, String views);
+
+    /** {@code sql} with each index replaced by its view in {@code views}, unrun: {@code {"sql", "masked"}}, or the refusal. */
+    Pointer infino_sql_rewrite(Pointer h, String sql, String views);
 
     Pointer infino_bm25(Pointer h, String name, String column, String query, String mode, int k);
 
