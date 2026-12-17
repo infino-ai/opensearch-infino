@@ -48,12 +48,11 @@ rayon = "1"
 # asks for a key, so it cannot go through a connection that needs one. The
 # same crate and features the engine's hosted client is built on.
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
-# The engine's allocator is mimalloc, built as its 3.x line. Under the load a
-# node serves, appends with id lookups between them, 3.x keeps far less
-# resident than the 2.x line: freed memory goes back to the system instead of
-# staying behind in partly used pages. Cargo builds the binding once with the
-# union of every dependent's features, so the features named here apply to the
-# engine's allocator too.
+# The engine's allocator is mimalloc, built here as its 2.x line. The 3.x line
+# the binding builds by default crashes (SIGSEGV in `_mi_subproc`) when a JVM
+# thread it did not create makes its first call into this library; 2.x serves
+# those threads and is as fast here. Cargo builds the binding once with the
+# union of every dependent's features, so naming it here moves the engine's too.
 # `extended` gives the option calls the bridge sets its purge delay with.
 # `local_dynamic_tls` builds mimalloc's thread-locals with the local-dynamic
 # TLS model instead of initial-exec. One initial-exec variable marks the whole
@@ -63,8 +62,7 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 # block the load fails with "cannot allocate memory in static TLS block".
 # Without STATIC_TLS, glibc allocates the thread-locals per thread on demand,
 # at any size.
-libmimalloc-sys = { version = "0.1", features = ["extended", "local_dynamic_tls"] }
-
+libmimalloc-sys = { version = "0.1", features = ["v2", "extended", "local_dynamic_tls"] }
 
 # The engine's own release profile: thin LTO across the engine and its
 # dependencies, one codegen unit. A dependency's profile does not apply to
@@ -74,11 +72,3 @@ libmimalloc-sys = { version = "0.1", features = ["extended", "local_dynamic_tls"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-# The binding at 0.1.49 bundles mimalloc 3.3.2, which can crash on the first
-# allocation of a thread it did not see start, as every JVM thread calling into
-# this library is, and aborts once the heap passes 120 GiB. This is the same
-# crate bundling mimalloc 3.7.2, which fixes both; drop it once a release
-# bundles mimalloc 3.5.3 or later.
-[patch.crates-io]
-libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "1b59194d49e8e5e1b76ed30e8f3422055f07e853" }
