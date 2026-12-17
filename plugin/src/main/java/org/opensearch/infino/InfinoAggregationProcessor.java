@@ -263,8 +263,14 @@ public class InfinoAggregationProcessor {
     private static final String UNION_ALIAS = "_infino_shards";
     /** How {@link #unionOf}'s relation ends: its alias, which {@link #aliased} swaps for another. */
     private static final String UNION_AS = " AS " + quoteIdent(UNION_ALIAS);
-    /** How {@link #unionOf}'s relation starts: its first branch's shard number, which no other text holds. */
-    private static final String UNION_START = "(SELECT 0 AS " + quoteIdent(SHARD_COLUMN) + ", ";
+    /**
+     * How {@link #unionOf}'s relation starts, before its first branch's shard
+     * number: a union of only some shards' branches ({@link #shardUnion})
+     * starts at another shard's.
+     */
+    private static final String UNION_HEAD = "(SELECT ";
+    /** What follows the shard number a union starts with ({@link #UNION_HEAD}), which no other text holds. */
+    private static final String UNION_SHARD = " AS " + quoteIdent(SHARD_COLUMN) + ", ";
     /** What a statement names each union it reads more than once ({@link #readOnce}), before a number of its own. */
     private static final String SHARED_UNION = "_infino_union_";
     /** The alias of a significant_terms level's background rows. */
@@ -295,6 +301,32 @@ public class InfinoAggregationProcessor {
     private static final String BUCKET_DOC = "bucket_doc";
     private static final String BUCKET_DOCS = "bucket_docs";
     private static final String METRIC_DOCS = "metric_docs";
+    /**
+     * The aliases a terms level over several shards read as one uses to cut
+     * each shard's groups to the level's shard size ({@link #shardDropped}):
+     * the groups, their rank within their shard, and the dropped groups a
+     * row is checked against.
+     */
+    private static final String SHARD_GROUPS = "shard_groups";
+    private static final String SHARD_RANK = "shard_rank";
+    private static final String SHARD_DROPPED = "shard_dropped";
+    /**
+     * The columns of a group a shard dropped ({@link #shardDropped}): its
+     * shard, and its keys, each named by this and its depth. Named unlike any
+     * field, as the check of a row against them reads the row's own columns
+     * beside them.
+     */
+    private static final String DROPPED_SHARD = "_infino_dropped_shard";
+    private static final String DROPPED_KEY = "_infino_dropped_k";
+    /**
+     * The most connectives a restriction to the parents' buckets may hold to
+     * be repeated in a cut. Buckets named by a range each, as dates are, take
+     * two apiece, and every later statement repeats the cut: with a few
+     * hundred of them it passed {@link InfinoNative#MAX_CONNECTIVES}.
+     */
+    private static final int MAX_REPEATED_CONNECTIVES = 64;
+    /** The rows of the groups shards dropped under one parent ({@link #droppedRows}). */
+    private static final String DROPPED_ROWS = "dropped_rows";
     private static final String FIGURES = "figures_";
     private static final String FIGURE_DOC = "figure_doc";
     private static final String FIGURE_VALUE = "figure_value";
@@ -313,6 +345,20 @@ public class InfinoAggregationProcessor {
     private Plan plan;
     /** The tables the aggregations read: the plan's, or each reached shard's (see {@link #evaluateOver}); set by {@link #evaluate}. */
     private List<String> tables = List.of();
+    /**
+     * The branches of the union {@link #evaluateOver} reads, one per shard in
+     * shard order ({@link #unionBranches}), so a statement can read only some
+     * shards' rows ({@link #shardUnion}); empty over one table.
+     */
+    private List<String> shardBranches = List.of();
+    /** The union those branches make, as {@link #evaluateOver} reads it; null over one table. */
+    private String shardsFrom;
+    /**
+     * The rows each shard of that union holds, in shard order, when the
+     * caller counted them: which shards hold enough rows to drop groups of a
+     * terms level ({@link #mayDrop}). Null when they were not counted.
+     */
+    private List<Long> shardRows;
     /**
      * The table whose every row a global bucket and a terms level's zero-count
      * buckets read: the plan's own, or null over a union of several, which
@@ -535,6 +581,9 @@ public class InfinoAggregationProcessor {
      */
     Counted evaluate(Collection<AggregationBuilder> builders, Plan plan, Long total) {
         Translation q = plan.query();
+        shardBranches = List.of();
+        shardsFrom = null;
+        shardRows = null;
         return evaluate(
             builders,
             plan,
@@ -564,9 +613,10 @@ public class InfinoAggregationProcessor {
      * {@code _index} reads per row. {@code total} is the number of rows the
      * union holds when the caller has counted them already (each plan's own
      * count, added up), else null: each plan then counts its own, when the
-     * count is needed.
+     * count is needed. {@code rows} is the rows each plan matches, in plan
+     * order, when the caller has counted them, else null.
      */
-    Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total) {
+    Counted evaluateOver(Collection<AggregationBuilder> builders, Plan plan, List<Plan> shardPlans, List<String> shardIndices, Long total, List<Long> rows) {
         // A global bucket that holds a cardinality or percentiles comes here
         // with it (a global beside one does not): it reads every row of each
         // index, not the query's, and the exact aggregation's union holds only
@@ -581,7 +631,10 @@ public class InfinoAggregationProcessor {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
-        String from = unionOf(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
+        shardBranches = unionBranches(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
+        String from = unionOf(shardBranches);
+        shardsFrom = from;
+        shardRows = rows == null || rows.size() != shardPlans.size() ? null : List.copyOf(rows);
         List<String> shardTables = new ArrayList<>();
         for (Plan p : shardPlans) {
             shardTables.add(p.table());
@@ -1120,6 +1173,11 @@ public class InfinoAggregationProcessor {
 
     /** {@link #unionOf(List, List)} carrying only the columns of {@code only} (see {@link #columnsRead}); every column when it is null. */
     static String unionOf(List<Plan> plans, List<String> indices, Set<String> only) {
+        return unionOf(unionBranches(plans, indices, only));
+    }
+
+    /** The branches {@link #unionOf} reads, in shard order: one statement over each plan's rows, its shard number first. */
+    static List<String> unionBranches(List<Plan> plans, List<String> indices, Set<String> only) {
         Map<String, Column> all = new LinkedHashMap<>();
         List<Map<String, Column>> each = new ArrayList<>();
         for (Plan p : plans) {
@@ -1156,7 +1214,29 @@ public class InfinoAggregationProcessor {
             Translation q = plans.get(i).query();
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
         }
+        return branches;
+    }
+
+    /** {@code branches} ({@link #unionBranches}) read as one relation. */
+    private static String unionOf(List<String> branches) {
         return "(" + String.join(" UNION ALL ", branches) + ")" + UNION_AS;
+    }
+
+    /** Where the next union ({@link #unionOf}) {@code sql} names starts at or after {@code from}; -1 when none does. */
+    static int unionAt(String sql, int from) {
+        int at = sql.indexOf(UNION_SHARD, from);
+        while (at >= 0) {
+            int number = at;
+            while (number > 0 && Character.isDigit(sql.charAt(number - 1))) {
+                number--;
+            }
+            int start = number - UNION_HEAD.length();
+            if (number < at && start >= from && sql.startsWith(UNION_HEAD, start)) {
+                return start;
+            }
+            at = sql.indexOf(UNION_SHARD, at + 1);
+        }
+        return -1;
     }
 
     /** The rows of {@code sql}, which reads each union ({@link #unionOf}) once however often it names it ({@link #readOnce}). */
@@ -1177,14 +1257,14 @@ public class InfinoAggregationProcessor {
      */
     static String readOnce(String sql) {
         Map<String, Integer> named = new LinkedHashMap<>();
-        int at = sql.indexOf(UNION_START);
+        int at = unionAt(sql, 0);
         while (at >= 0) {
             int end = closingParenthesis(sql, at);
             if (end < 0) {
                 return sql;
             }
             named.merge(sql.substring(at, end + 1), 1, Integer::sum);
-            at = sql.indexOf(UNION_START, end + 1);
+            at = unionAt(sql, end + 1);
         }
         List<String> shared = new ArrayList<>();
         String out = sql;
@@ -3229,7 +3309,7 @@ public class InfinoAggregationProcessor {
             if (order == null) {
                 throw new Unsupported("aggregation [" + t.getName() + "] has an order the table cannot sort by: " + t.order());
             }
-            long minDocCount = shardOfMany ? Math.min(t.shardMinDocCount(), t.minDocCount()) : t.minDocCount();
+            long minDocCount = shardOfMany ? shardMinDocCount(t) : t.minDocCount();
             return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, null, null, filtering, null);
         }
 
@@ -6142,6 +6222,17 @@ public class InfinoAggregationProcessor {
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
         List<List<Object>> kept = null;
+        // Over several shards read as one, a terms level keeps on each shard
+        // only its shard size of groups, as a stock shard does before the
+        // reduce adds the shards' groups up, and it and every level under it
+        // leave out the rows of the groups their shard dropped (cut).
+        // Read over every shard's rows instead, a term past a shard's shard
+        // size there still counted, so a terms level with a cardinality under
+        // it answered other counts than the same level without one, which each
+        // index or shard answers on its own.
+        boolean perShard = cutsPerShard(from);
+        String cut = "";
+        List<CutLevel> cutLevels = new ArrayList<>();
         for (int i = 0; i < chain.size(); i++) {
             Grouped level = chain.get(i);
             List<String> aliases = new ArrayList<>();
@@ -6150,11 +6241,32 @@ public class InfinoAggregationProcessor {
             }
             // Over a value per row, a parent's bucket is the row's value in it.
             String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
+            // The shards that may drop groups of the level, all when not known
+            // (null). A shard with no more rows than the level keeps holds on to
+            // every group. Each table a statement reads costs it time, over a
+            // hundred daily indices most of it, so only these are read to find
+            // the groups dropped and to leave them out.
+            List<Integer> dropping = perShard && level.terms ? mayDrop(from, level) : List.of();
+            Map<List<String>, Long> dropped = Map.of();
+            if (dropping == null || !dropping.isEmpty()) {
+                String shards = dropping == null ? from : shardUnion(dropping);
+                dropped = droppedRows(chain, i, shards, where, restriction + cut);
+                // Only a level some shard dropped groups of is cut: the engine
+                // refuses a statement with too many connectives, which a deep
+                // chain's cuts on top of a long query come to.
+                if (!dropped.isEmpty()) {
+                    int depth = i;
+                    // The parents' buckets only save ranking groups under others, which no row of the level is in.
+                    String under = connectives(restriction) > MAX_REPEATED_CONNECTIVES ? "" : restriction;
+                    cutLevels.add(new CutLevel(i, bucket -> shardDropped(chain, depth, shards, where, under + bucket)));
+                    cut += " AND " + notDropped(chain, i, shardDropped(chain, i, shards, where, under));
+                }
+            }
             // A terms level has no bucket for the missing value, so rows without
             // one leave before the window: they take no slot and count as other to no one.
             // A histogram's metrics are read only over rows in a bucket: a script
             // stock never runs on a row missing the key may fail on it.
-            String inner = levelInner(chain, i, from, where, restriction, level.terms || !level.metrics.isEmpty());
+            String inner = levelInner(chain, i, from, where, restriction + cut, level.terms || !level.metrics.isEmpty());
             String parents = String.join(", ", aliases.subList(0, i));
             // A terms level at min_doc_count 0 also lists the index's terms no
             // matching row holds, each with a zero count, as a stock shard's
@@ -6185,6 +6297,9 @@ public class InfinoAggregationProcessor {
                     rows = boundedByMaxBuckets(inner, aliases, InfinoSearch.maxBuckets());
                 }
             }
+            if (!dropped.isEmpty()) {
+                rows = withDroppedRows(rows, i, dropped);
+            }
             if (zeroCounts) {
                 rows = withZeroCountTerms(level, rows, total == 0 ? null : inner);
             }
@@ -6205,7 +6320,7 @@ public class InfinoAggregationProcessor {
             String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
                 ? " AND " + tupleRestriction(chain, kept, i + 1, true, null, null)
                 : restriction + " AND " + presence(level.keyExpr, level.source);
-            readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + histogramsOf, levelMultiKeys(chain, i));
+            readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
             if (rows.isEmpty()) {
                 break;
             }
@@ -6217,11 +6332,247 @@ public class InfinoAggregationProcessor {
             rowsByLevel.add(List.of());
             hitsByLevel.add(Map.of());
         }
+        // What is under the leaf leaves out the groups each shard dropped, a
+        // document at a time: over a field some document gives several values
+        // the cut names one value, not the document, so there each bucket
+        // leaves out the shards that dropped it instead (shardsKeeping).
+        boolean multiValued = !levelMultiKeys(chain, chain.size() - 1).isEmpty();
+        String leafWhere = multiValued ? where : where + cut;
+        List<CutLevel> cutByBucket = multiValued ? cutLevels : List.of();
         // One bucket reads its own foreground, unless it was read with the parent level's groups.
         if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
-            prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, where);
+            prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, leafWhere);
         }
-        return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, where);
+        return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, total, leafChild, from, leafWhere, cutByBucket);
+    }
+
+    /**
+     * Whether a terms level over {@code from} is cut per shard
+     * ({@link #shardDropped}): over several shards' tables read as one
+     * ({@link #unionOf}). Over one table its window is the shard's own cut.
+     */
+    private boolean cutsPerShard(String from) {
+        return tables.size() > 1 && isUnion(from);
+    }
+
+    /**
+     * The groups of terms level {@code i} of {@code chain} on each shard of
+     * {@code from} (a union, {@link #unionOf}) over the rows the parents'
+     * buckets ({@code restriction}) hold: the level's keys and every
+     * parent's, the shard as one more key ({@code k<i+1>}), the row count and
+     * the metrics the level's order reads, each with its rank
+     * ({@link #SHARD_RANK}) among the shard's groups under the same parent
+     * in the level's order, as a stock shard ranks them. A shard's groups
+     * under one parent are ranked apart from those under any other, so they
+     * are ranked here under every parent, the parents' own cut aside: a row
+     * is checked against each level's dropped groups ({@link #notDropped}), so
+     * one under a parent its shard dropped is left out by the parent's. Not
+     * nesting the parents' groups keeps the statement as shallow at any
+     * depth, as the engine refuses one nested too deep.
+     */
+    private static String shardRanked(List<Grouped> chain, int i, String from, String where, String restriction) {
+        Grouped level = chain.get(i);
+        String shardKey = "k" + (i + 1);
+        List<String> keyCols = new ArrayList<>(levelKeyCols(chain, i));
+        keyCols.add(quoteIdent(SHARD_COLUMN) + " AS " + shardKey);
+        // The level's order may read its metrics; a shard orders by its own.
+        String metrics = ordersByMetric(level) ? metricColumns(level.metrics) : "";
+        String keep = " AND " + presence(level.keyExpr, level.source) + (level.within == null ? "" : " AND " + level.within);
+        String groups = groupStatement(keyCols, metrics, from, where + restriction + keep, levelMultiKeys(chain, i), "");
+        List<String> partition = new ArrayList<>();
+        partition.add(shardKey);
+        for (int j = 0; j < i; j++) {
+            partition.add("k" + j);
+        }
+        // A shard keeps only groups at its minimum count: the groups under it
+        // rank after every other, so they take none of the kept ranks.
+        long shardMin = shardMinDocCount(level);
+        String belowMin = shardMin > 1 ? "CASE WHEN doc_count >= " + shardMin + " THEN 0 ELSE 1 END, " : "";
+        return "SELECT " + SHARD_GROUPS + ".*, ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", partition) + " ORDER BY " + belowMin + level.order("k" + i)
+            + ") AS " + SHARD_RANK + " FROM (" + groups + ") " + SHARD_GROUPS;
+    }
+
+    /**
+     * The minimum count at which a shard keeps a group of terms level
+     * {@code level}; the request's own minimum applies to the groups' sums.
+     */
+    private static long shardMinDocCount(Grouped level) {
+        return level.builder instanceof TermsAggregationBuilder t ? shardMinDocCount(t) : 0;
+    }
+
+    /** The minimum count at which a shard keeps a term of {@code t}: stock lowers one above the request's own minimum to it. */
+    private static long shardMinDocCount(TermsAggregationBuilder t) {
+        return Math.min(t.shardMinDocCount(), t.minDocCount());
+    }
+
+    /**
+     * Whether a shard's ranked group ({@link #shardRanked}) of terms level
+     * {@code level} is one the shard drops: past the level's shard size, or
+     * under its shard minimum count.
+     */
+    private static String shardDrops(Grouped level) {
+        long shardMin = shardMinDocCount(level);
+        return "(" + SHARD_RANK + " > " + level.size + (shardMin > 1 ? " OR doc_count < " + shardMin : "") + ")";
+    }
+
+    /**
+     * The shards of {@code from} that may drop groups of terms level
+     * {@code level} ({@link #shardDrops}), in shard order, when the caller
+     * counted each shard's rows: those with more rows than the level keeps,
+     * as a shard holds at most one group a row under each parent. Under a
+     * shard minimum count any shard with a row may drop one, and over a
+     * field some document gives several values a row is in several groups,
+     * so there it is those with a row. Null, every shard, when the rows were
+     * not counted, or when the level's order reads a metric {@code from}
+     * joins to the union's rows ({@link #perDocument}), which the branches
+     * alone ({@link #shardUnion}) do not hold.
+     */
+    private List<Integer> mayDrop(String from, Grouped level) {
+        if (shardRows == null || (!from.equals(shardsFrom) && ordersByMetric(level))) {
+            return null;
+        }
+        long most = shardMinDocCount(level) > 1 || level.source.multi() ? 0 : level.size;
+        List<Integer> dropping = new ArrayList<>();
+        for (int s = 0; s < shardRows.size(); s++) {
+            if (shardRows.get(s) > most) {
+                dropping.add(s);
+            }
+        }
+        return dropping;
+    }
+
+    /** The union of only {@code shards}' branches of {@link #shardsFrom}, each under its own shard number. */
+    private String shardUnion(List<Integer> shards) {
+        List<String> branches = new ArrayList<>(shards.size());
+        for (int s : shards) {
+            branches.add(shardBranches.get(s));
+        }
+        return unionOf(branches);
+    }
+
+    /**
+     * The groups each shard of {@code shards} (a union, {@link #unionOf})
+     * drops of terms level {@code i}, as a stock shard does
+     * ({@link #shardDrops}), each as its keys ({@link #DROPPED_KEY} and the
+     * depth) and its shard ({@link #DROPPED_SHARD}).
+     */
+    private static String shardDropped(List<Grouped> chain, int i, String shards, String where, String restriction) {
+        List<String> select = new ArrayList<>();
+        for (int j = 0; j <= i; j++) {
+            select.add("k" + j + " AS " + DROPPED_KEY + j);
+        }
+        select.add("k" + (i + 1) + " AS " + DROPPED_SHARD);
+        return "SELECT " + String.join(", ", select) + " FROM (" + shardRanked(chain, i, shards, where, restriction) + ") " + SHARD_GROUPS + " WHERE "
+            + shardDrops(chain.get(i));
+    }
+
+    /**
+     * The rows of the groups {@code shards} drop of terms level {@code i}
+     * ({@link #shardDropped}), added up under each parent they drop any
+     * under, by the parent's keys ({@link #tupleKey}); empty when they drop
+     * none. A group under the shard minimum count adds no row, as a stock
+     * shard counts it in no bucket and not as other either. {@code restriction}
+     * leaves out the parents their shard dropped, whose own level counts
+     * their rows.
+     */
+    private static Map<List<String>, Long> droppedRows(List<Grouped> chain, int i, String shards, String where, String restriction) {
+        StringBuilder select = new StringBuilder();
+        List<String> positions = new ArrayList<>();
+        for (int j = 0; j < i; j++) {
+            select.append("k").append(j).append(", ");
+            positions.add(String.valueOf(j + 1));
+        }
+        long shardMin = shardMinDocCount(chain.get(i));
+        String other = shardMin > 1 ? "CASE WHEN doc_count >= " + shardMin + " THEN doc_count ELSE 0 END" : "doc_count";
+        String sql = "SELECT " + select + "SUM(" + other + ") AS " + DROPPED_ROWS + " FROM (" + shardRanked(chain, i, shards, where, restriction) + ") " + SHARD_GROUPS
+            + " WHERE " + shardDrops(chain.get(i)) + (i == 0 ? " HAVING COUNT(*) > 0" : " GROUP BY " + String.join(", ", positions));
+        Map<List<String>, Long> out = new HashMap<>();
+        for (Map<String, Object> row : sqlRows(sql)) {
+            out.put(parentKey(row, i), asLong(row.get(DROPPED_ROWS)));
+        }
+        return out;
+    }
+
+    /** The keys of the parent of {@code row}, a row of level {@code i}, as {@link #tupleKey} writes them. */
+    private static List<String> parentKey(Map<String, Object> row, int i) {
+        List<Object> parent = new ArrayList<>(i);
+        for (int j = 0; j < i; j++) {
+            parent.add(row.get("k" + j));
+        }
+        return tupleKey(parent);
+    }
+
+    /**
+     * Terms level {@code i}'s {@code rows} with the rows of the groups shards
+     * dropped under their parent ({@link #droppedRows}) added to keyed_total:
+     * a stock shard counts the groups past its shard size as other, and the
+     * reduce counts those past its size too, so the level's other count is
+     * keyed_total less the buckets it returns.
+     */
+    private static List<Map<String, Object>> withDroppedRows(List<Map<String, Object>> rows, int i, Map<List<String>, Long> dropped) {
+        List<Map<String, Object>> out = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> counted = new HashMap<>(row);
+            counted.put("keyed_total", asLong(row.get("keyed_total")) + dropped.getOrDefault(parentKey(row, i), 0L));
+            out.add(counted);
+        }
+        return out;
+    }
+
+    /** Whether terms level {@code level}'s order reads one of its metrics, not only its count and key. */
+    private static boolean ordersByMetric(Grouped level) {
+        for (String term : level.orderTemplate.split(", ")) {
+            String by = term.split(" ")[0];
+            if (!by.equals("doc_count") && !by.equals("{key}")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a row of a union ({@link #unionOf}) is in no group its shard
+     * dropped of terms level {@code depth} of {@code chain} ({@code dropped},
+     * {@link #shardDropped}): its shard and its keys down to that level are
+     * none of them.
+     */
+    private static String notDropped(List<Grouped> chain, int depth, String dropped) {
+        List<String> same = new ArrayList<>();
+        same.add(SHARD_DROPPED + "." + DROPPED_SHARD + " = " + quoteIdent(SHARD_COLUMN));
+        for (int j = 0; j <= depth; j++) {
+            same.add("(" + SHARD_DROPPED + "." + DROPPED_KEY + j + " IS NOT DISTINCT FROM " + chain.get(j).keyExpr + ")");
+        }
+        return "NOT EXISTS (SELECT 1 FROM (" + dropped + ") " + SHARD_DROPPED + " WHERE " + String.join(" AND ", same) + ")";
+    }
+
+    /**
+     * A terms level of a chain some shard dropped groups of: its depth, and
+     * those groups ({@link #shardDropped}) under one more restriction, which
+     * may name only the level's parents, as any other changes the ranks.
+     */
+    private record CutLevel(int depth, Function<String, String> dropped) {}
+
+    /**
+     * {@code AND ..} restricting the documents of the bucket keyed
+     * {@code keys} of {@code chain} to the shards that dropped it at no
+     * level of {@code cutLevels}: read by document over a field some
+     * document gives several values, where a row's key is not its document's.
+     * Over several shards that is a histogram of a range field, as a bucket
+     * over any other such field is refused there ({@link Source#anyValue}).
+     * The parents are each named by their own rows
+     * ({@link Grouped#rowPredicate}), not by their key beside a literal, which
+     * the engine's planner may rewrite wrongly for a date's.
+     */
+    private static String shardsKeeping(List<Grouped> chain, List<CutLevel> cutLevels, List<Object> keys) {
+        StringBuilder sb = new StringBuilder();
+        for (CutLevel c : cutLevels) {
+            int depth = c.depth();
+            String parents = depth == 0 ? "" : " AND " + tupleRestriction(chain, List.of(keys), depth, true, null, null);
+            sb.append(" AND ").append(quoteIdent(SHARD_COLUMN)).append(" NOT IN (SELECT ").append(SHARD_DROPPED).append(".").append(DROPPED_SHARD);
+            sb.append(" FROM (").append(c.dropped().apply(parents)).append(") ").append(SHARD_DROPPED).append(" WHERE ").append(SHARD_DROPPED).append(".");
+            sb.append(DROPPED_KEY).append(depth).append(" = ").append(Grouped.keyLiteral(chain.get(depth).keyKind, keys.get(depth))).append(")");
+        }
+        return sb.toString();
     }
 
     /**
@@ -7515,7 +7866,8 @@ public class InfinoAggregationProcessor {
         long parentTotal,
         BucketSpec leafChild,
         String from,
-        String where
+        String where,
+        List<CutLevel> cutByBucket
     ) {
         Grouped level = chain.get(depth);
         List<Map<String, Object>> rows = new ArrayList<>();
@@ -7539,10 +7891,15 @@ public class InfinoAggregationProcessor {
                 topHits.add(level.hits.get(h).build(hits, docCount, index));
             }
             List<InternalAggregation> nested = depth + 1 < chain.size()
-                ? List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, docCount, leafChild, from, where))
+                ? List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, docCount, leafChild, from, where, cutByBucket))
                 : leafChild == null
                     ? List.of()
-                    : evalChildren(leafChild, from, "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, where), docCount);
+                    : evalChildren(
+                        leafChild,
+                        from,
+                        "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, where) + shardsKeeping(chain, cutByBucket, keys),
+                        docCount
+                    );
             return level.subs(row, topHits, nested);
         }, parentTotal);
     }
