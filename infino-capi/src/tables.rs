@@ -145,4 +145,16 @@ mod tests {
     fn a_statement_that_does_not_parse_is_an_error() {
         assert!(tables("SELECT FROM WHERE").is_err());
     }
+
+    #[test]
+    fn a_select_with_no_result_column_is_an_error() {
+        assert_eq!(
+            tables("SELECT FROM \"os_a\"").unwrap_err(),
+            "a SELECT must name at least one result column"
+        );
+        assert_eq!(
+            tables("SELECT 1 FROM \"os_a\" WHERE osid IN (SELECT FROM \"os_b\")").unwrap_err(),
+            "a SELECT must name at least one result column"
+        );
+    }
 }
