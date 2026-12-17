@@ -1031,7 +1031,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testThePatternOfAPhraseWithinOneValue() {
         // Java names the emoji property otherwise than the engine's regex does.
         Pattern standard = Pattern.compile(
-            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), false).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
+            InfinoQueryTranslator.phraseInValuePattern(List.of("brown", "fox"), null).replace("\\p{Extended_Pictographic}", "\\p{IsExtended_Pictographic}"),
             Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS
         );
         assertTrue(standard.matcher("the Brown  Fox!").find());
@@ -1041,7 +1041,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(standard.matcher("brown fox.trot").find());
         assertFalse(standard.matcher("brownfox").find());
         assertFalse(standard.matcher("abrown fox").find());
-        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), true));
+        Pattern pattern = Pattern.compile(InfinoQueryTranslator.phraseInValuePattern(List.of("google", "com"), InfinoPatternAnalyzer.Split.PATTERN));
         assertTrue(pattern.matcher("www.Google.com").find());
         assertTrue(pattern.matcher("google--com:443").find());
         assertFalse(pattern.matcher("google.community").find());
@@ -3901,6 +3901,98 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             assertTrue(where, where.contains("regexp_like(lower(btrim(regexp_replace(\"p\", '[^A-Za-z0-9_]+', ' ', 'g'))), "));
             assertFalse(where, where.contains(", 'i')"));
         }
+    }
+
+    /** A table whose {@code b} the mapping lists as a {@code split_by_non_alpha} field, beside the plain text {@code message}. */
+    private static String splitWhere(String table, org.opensearch.index.query.QueryBuilder qb) {
+        InfinoNative.keepMapping(
+            table,
+            "{\"_split_by_non_alpha_analyzer\":[\"b\"],\"properties\":{\"b\":{\"type\":\"text\"},\"message\":{\"type\":\"text\"}}}",
+            true
+        );
+        Map<String, Column> cols = new LinkedHashMap<>();
+        cols.put("osid", new Column("osid", "str", false, false));
+        cols.put("b", new Column("b", "str", true, false));
+        cols.put("message", new Column("message", "str", true, false));
+        return InfinoQueryTranslator.translate(qb, cols, table, NOW, InfinoQueryTranslatorTests::aRowMatches).where();
+    }
+
+    /**
+     * A prefix, wildcard or regexp on a split_by_non_alpha field that is a
+     * run of letters and digits, open only at its ends, is a word pattern
+     * over the lowercased text, so {@code ord*} finds
+     * {@code send_order_confirmation} and {@code *tion} finds
+     * {@code transaction_id}: one the engine answers from the field's terms,
+     * and one that tells a word's start or end from a character outside
+     * ASCII, which is inside a word ({@code caféorder}). {@code ?} and
+     * {@code .} take such a character too. Any other reads the value's tokens, split at ASCII characters outside
+     * [A-Za-z0-9].
+     */
+    public void testAPatternOnASplitByNonAlphaFieldReadsItsWords() {
+        String table = "os_split_words_0";
+        String gap = "[\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{60}\\x{7B}-\\x{7F}]";
+        String any = "[A-Za-z0-9\\x{80}-\\x{10FFFF}]";
+        String startsOrd = "(regexp_like(lower(\"b\"), '(^|[^a-z0-9])ord') AND regexp_like(lower(\"b\"), '(^|" + gap + ")ord'))";
+        String endsTion = "(regexp_like(lower(\"b\"), 'tion([^a-z0-9]|$)') AND regexp_like(lower(\"b\"), 'tion(" + gap + "|$)'))";
+        assertEquals(startsOrd, splitWhere(table, QueryBuilders.regexpQuery("b", "ord.*")));
+        assertEquals(startsOrd, splitWhere(table, QueryBuilders.prefixQuery("b", "ord")));
+        assertEquals(startsOrd, splitWhere(table, QueryBuilders.wildcardQuery("b", "ord*")));
+        assertEquals(startsOrd, splitWhere(table, QueryBuilders.wildcardQuery("b", "ORD*").caseInsensitive(true)));
+        assertEquals(endsTion, splitWhere(table, QueryBuilders.wildcardQuery("b", "*tion")));
+        assertEquals(endsTion, splitWhere(table, QueryBuilders.regexpQuery("b", ".*tion")));
+        assertEquals("regexp_like(lower(\"b\"), 'rde')", splitWhere(table, QueryBuilders.wildcardQuery("b", "*rde*")));
+        String anyOne = "regexp_like(lower(\"b\"), '(^|" + gap + ")e" + any + "ail(" + gap + "|$)')";
+        assertEquals(anyOne, splitWhere(table, QueryBuilders.wildcardQuery("b", "e?ail")));
+        assertEquals(anyOne, splitWhere(table, QueryBuilders.regexpQuery("b", "e.ail")));
+        String tokens = "regexp_like(lower(btrim(regexp_replace(\"b\", '" + gap + "+', ' ', 'g'))), ";
+        for (org.opensearch.index.query.QueryBuilder qb : List.of(
+            QueryBuilders.wildcardQuery("b", "o*d"),
+            QueryBuilders.regexpQuery("b", ".*o.*n"),
+            QueryBuilders.queryStringQuery("b:o*d")
+        )) {
+            String where = splitWhere(table, qb);
+            assertTrue(where, where.contains(tokens));
+        }
+        // An upper-case letter is in no term unless the query is case-insensitive.
+        assertFalse(splitWhere(table, QueryBuilders.wildcardQuery("b", "*TION")).contains("tion"));
+    }
+
+    /**
+     * A class escape in a regexp on a split_by_non_alpha field holds the
+     * ASCII characters Lucene's does, in a class or out of one, since such a
+     * field's words hold others: {@code caf\w} is no match for
+     * {@code café}, and {@code caf\W} is one.
+     */
+    public void testAClassEscapeOnASplitByNonAlphaFieldIsAscii() {
+        String table = "os_split_words_2";
+        String any = "[A-Za-z0-9\\x{80}-\\x{10FFFF}]";
+        for (String[] escape : new String[][] {
+            { "caf\\w", "caf[[0-9A-Za-z_]&&" + any + "]" },
+            { "caf\\W", "caf[[^0-9A-Za-z_]&&" + any + "]" },
+            { "a\\d", "a[[0-9]&&" + any + "]" },
+            { "a\\D", "a[[^0-9]&&" + any + "]" },
+            { "a\\s", "a[[ \\t\\n\\r]&&" + any + "]" },
+            { "a\\S", "a[[^ \\t\\n\\r]&&" + any + "]" },
+            { "caf[\\wx]", "caf[[[0-9A-Za-z_]\\x{78}]&&" + any + "]" },
+            { "caf[^\\w]", "caf[[^[0-9A-Za-z_]]&&" + any + "]" } }) {
+            String where = splitWhere(table, QueryBuilders.regexpQuery("b", escape[0]));
+            assertTrue(where, where.contains("(^| )(?:" + escape[1] + ")($| )"));
+        }
+    }
+
+    /** A split_by_non_alpha field's tokens: `_` and every other ASCII non-alphanumeric part words, as the engine's analyzer parts them. */
+    public void testASplitByNonAlphaFieldSplitsAQueryAsItsAnalyzer() {
+        String table = "os_split_words_1";
+        // A term query names one term: send_email is two words of the field, so no term.
+        assertFalse(splitWhere(table, QueryBuilders.termQuery("b", "send_email")).contains("send"));
+        assertTrue(splitWhere(table, QueryBuilders.termQuery("b", "email")).contains("email"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> splitWhere(table, QueryBuilders.matchPhrasePrefixQuery("b", "send_em"))
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("the field's char_group analyzer splits its words"));
+        e = expectThrows(IllegalArgumentException.class, () -> splitWhere(table, QueryBuilders.matchQuery("b", "send_email").analyzer("standard")));
+        assertTrue(e.getMessage(), e.getMessage().contains("with its mapping's char_group analyzer"));
     }
 
     /**

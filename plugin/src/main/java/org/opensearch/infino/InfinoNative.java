@@ -184,8 +184,12 @@ public final class InfinoNative {
     private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
-    /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
-    private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
+    /**
+     * Each table's text fields indexed with the engine's {@code pattern} or
+     * {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}), as
+     * its mapping lists them, each with its analyzer.
+     */
+    private static final Map<String, Map<String, InfinoPatternAnalyzer.Split>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
     /** A text field's mapping parameter: the positions between two of a document's values. */
@@ -1265,34 +1269,68 @@ public final class InfinoNative {
      * {@code attached} index ({@link InfinoPlugin#INFINO_ATTACHED}) declare
      * the table it reads without creating or changing it: a missing table,
      * or a mapped field the table has no column for, is refused.
+     *
+     * <p>A table is not made from a mapping whose analyzers it cannot serve
+     * ({@link InfinoTables#REFUSED_ANALYSIS}): an
+     * {@link IllegalArgumentException} with the reason. A text field an
+     * existing table indexes with {@code standard}, though the mapping lists
+     * it for another engine analyzer, came from a release that did not read
+     * its analyzer: the bridge names it as {@code kept}, and it is queried as
+     * that release queried it, not as one of {@link #patternFields}.
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
         forgetColumns(name);
         InfinoRequestCache.changed(name);
+        Map<String, Object> declared;
         try {
-            takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson));
+            declared = object(
+                takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson))
+            );
         } finally {
             InfinoRequestCache.changed(name);
             wrote(name);
         }
-        keepMapping(name, mappingJson, defaultBm25);
+        if (declared.get("refused") instanceof String why) {
+            throw new IllegalArgumentException(why);
+        }
+        List<?> kept = declared.get("kept") instanceof List<?> fields ? fields : List.of();
+        if (!kept.isEmpty()) {
+            log.warn(
+                "[infino] table {} was made by a release that indexed the fields {} with the standard analyzer, and keeps serving them so; reindex into a new index for the words their own analyzer makes",
+                name,
+                kept
+            );
+        }
+        keepMapping(name, mappingJson, defaultBm25, kept);
+    }
+
+    /** {@link #keepMapping(String, String, boolean, List)}, with every field indexed as the mapping lists it. */
+    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+        keepMapping(name, mappingJson, defaultBm25, List.of());
     }
 
     /**
      * Keep what {@code mappingJson} declares beyond the columns of table
      * {@code name} ({@link Mapping}), read under the index's default
-     * similarity being the default BM25 when {@code defaultBm25}.
+     * similarity being the default BM25 when {@code defaultBm25}, and which
+     * fields another analyzer than {@code standard} indexes: those it lists
+     * but {@code kept}, which the table indexes with {@code standard}.
      */
-    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+    private static void keepMapping(String name, String mappingJson, boolean defaultBm25, List<?> kept) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
-        Set<String> pattern = new HashSet<>();
-        if (object(mappingJson).get(InfinoPatternAnalyzer.KEY) instanceof List<?> listed) {
-            for (Object f : listed) {
-                pattern.add(String.valueOf(f));
+        Map<String, Object> declared = object(mappingJson);
+        Map<String, InfinoPatternAnalyzer.Split> pattern = new HashMap<>();
+        for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
+            if (declared.get(split.key) instanceof List<?> listed) {
+                for (Object f : listed) {
+                    if (!kept.contains(f)) {
+                        pattern.put(String.valueOf(f), split);
+                    }
+                }
             }
         }
-        PATTERNS.put(name, Set.copyOf(pattern));
+        PATTERNS.put(name, Map.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         forgetColumns(name);
     }
@@ -1306,26 +1344,31 @@ public final class InfinoNative {
         return mapping == null || field == null ? null : mapping.analyzers().get(field);
     }
 
-    /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
-    static Set<String> patternFields(String table) {
-        return PATTERNS.getOrDefault(table, Set.of());
+    /**
+     * The text fields of {@code table} indexed with the engine's {@code pattern}
+     * or {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}),
+     * each with its analyzer; empty for none.
+     */
+    static Map<String, InfinoPatternAnalyzer.Split> patternFields(String table) {
+        return PATTERNS.getOrDefault(table, Map.of());
     }
 
     /**
-     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
-     * directly or through a field alias, which OpenSearch analyzes as the
-     * field it names.
+     * The analyzer {@code field} of {@code table} is listed with among its
+     * {@link #patternFields}, directly or through a field alias, which
+     * OpenSearch analyzes as the field it names; null when it is not listed.
      */
-    static boolean patternField(String table, String field) {
+    static InfinoPatternAnalyzer.Split patternField(String table, String field) {
         if (table == null || field == null) {
-            return false;
+            return null;
         }
-        Set<String> fields = patternFields(table);
-        if (fields.contains(field)) {
-            return true;
+        Map<String, InfinoPatternAnalyzer.Split> fields = patternFields(table);
+        InfinoPatternAnalyzer.Split split = fields.get(field);
+        if (split != null) {
+            return split;
         }
         Mapping mapping = MAPPINGS.get(table);
-        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
+        return mapping != null && mapping.aliases().get(field) instanceof String target ? fields.get(target) : null;
     }
 
     /**

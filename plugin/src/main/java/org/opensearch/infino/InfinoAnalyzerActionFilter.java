@@ -40,9 +40,9 @@ import java.util.function.Supplier;
 
 /**
  * Refuses, with a 400 that names the field and the setting, a request that
- * would give an Infino-backed index a mapping that uses a pattern analyzer
- * the table cannot serve the way stock does (see
- * {@link InfinoPatternAnalyzer#refusal}). Without it such a field would be
+ * would give an Infino-backed index a mapping that uses an analyzer the
+ * table cannot serve the way stock does (see
+ * {@link InfinoPatternAnalyzer#refusals}). Without it such a field would be
  * indexed with another analyzer and answer with other hits than stock's,
  * with no error. A {@code knn_vector} field of a dimension the engine does
  * not index is refused the same way ({@link InfinoVectorMapping#refusal}):
@@ -56,9 +56,15 @@ import java.util.function.Supplier;
  * request's own, as the cluster merges them; a rollover's new index, with
  * the templates it takes; a mapping update and a settings update, with
  * each Infino-backed index they change; and a template put whose settings
- * (with its component templates') turn Infino on. The table is refused too
- * when it is declared ({@link InfinoTables#refuseUnservedAnalysis}), for an
- * index that got its mapping some other way. A vector's dimension is
+ * (with its component templates') turn Infino on. A mapping or settings
+ * update is refused for what it adds: an index may hold a field, or a
+ * dynamic template, from a release before these checks, and is served as it
+ * was. For the same reason a field a document brings is not judged for a
+ * custom analyzer: the dynamic template, or the index's default analyzer,
+ * it takes was judged when the index was made, or came before the checks.
+ * Nor is an index the registry creates again, whose table holds its rows.
+ * An index that got its mapping some other way is refused when its table is
+ * made ({@link InfinoTables#REFUSED_ANALYSIS}). A vector's dimension is
  * judged only where a mapping is added (a settings update and a declare
  * leave it alone): the engine refuses it itself when a table is made with
  * it, and a vector added to a table later is a plain column it holds.
@@ -114,11 +120,14 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
     /** Why {@code request}, of {@code action}, is refused; null when it is not, or is no request judged here. */
     String refusal(String action, ActionRequest request) {
         if (request instanceof CreateIndexRequest create) {
-            return madeRefusal(InfinoExplicitTableActionFilter.withTemplates(create, create.settings(), clusterService.get()));
+            return madeRefusal(
+                InfinoExplicitTableActionFilter.withTemplates(create, create.settings(), clusterService.get()),
+                InfinoRegistry.RESTORE_CAUSE.equals(create.cause())
+            );
         }
         if (request instanceof CreateDataStreamAction.Request stream) {
             // The backing index takes the template the stream's name matches.
-            return stream.indices().length == 1 ? madeRefusal(withTemplates(stream.indices()[0], Settings.EMPTY, "{}")) : null;
+            return stream.indices().length == 1 ? madeRefusal(withTemplates(stream.indices()[0], Settings.EMPTY, "{}"), false) : null;
         }
         if (request instanceof RolloverRequest rollover) {
             return rolloverRefusal(rollover);
@@ -136,13 +145,18 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         return InfinoExplicitTableActionFilter.withTemplates(index, requested, mapping, clusterService.get());
     }
 
-    /** Why an index made with {@code made}'s settings and mapping is refused: null unless it is Infino-backed. */
-    private String madeRefusal(InfinoExplicitTableActionFilter.Made made) {
+    /**
+     * Why an index made with {@code made}'s settings and mapping is refused:
+     * null unless it is Infino-backed. One the registry creates again
+     * ({@code restored}) is not judged for its analyzers: its table, made
+     * before, says how each field is indexed.
+     */
+    private String madeRefusal(InfinoExplicitTableActionFilter.Made made, boolean restored) {
         if (!made.infinoBacked(defaultEnabled.getAsBoolean())) {
             return null;
         }
         Map<String, Object> mapping = InfinoNative.object(made.mapping());
-        String why = refusal(mapping, made.settings());
+        String why = restored ? InfinoVectorMapping.refusal(mapping) : refusal(mapping, made.settings());
         return why != null ? why : InfinoNative.Mapping.of(mapping, true).copyRefusal();
     }
 
@@ -167,11 +181,12 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
      * from before that check is still declared and takes settings updates.
      */
     static String analysisRefusal(Map<String, Object> mapping, Settings settings) {
-        String why = InfinoPatternAnalyzer.refusal(mapping, settings);
-        if (why == null && InfinoNative.hosted()) {
-            why = InfinoPatternAnalyzer.hostedRefusal(mapping, settings);
-        }
-        return why;
+        return InfinoNative.hosted() ? InfinoPatternAnalyzer.hostedRefusal(mapping, settings) : InfinoPatternAnalyzer.refusal(mapping, settings);
+    }
+
+    /** {@link InfinoPatternAnalyzer#refusals} of {@code mapping}, all of an index's when {@code whole}, on the service this node is connected to. */
+    private static Map<String, InfinoPatternAnalyzer.Refusal> analysisRefusals(Map<String, Object> mapping, Settings settings, boolean whole) {
+        return InfinoPatternAnalyzer.refusals(mapping, settings, InfinoNative.hosted(), whole);
     }
 
     /**
@@ -204,7 +219,7 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         CreateIndexRequest create = rollover.getCreateIndexRequest();
         Settings requested = create == null ? Settings.EMPTY : create.settings();
         String mapping = create == null ? "{}" : InfinoExplicitTableActionFilter.mappingOf(create);
-        return madeRefusal(withTemplates(name, requested, mapping));
+        return madeRefusal(withTemplates(name, requested, mapping), false);
     }
 
     /** The Infino-backed indices of {@code state} that {@code names} names; the cluster reports a name it does not hold. */
@@ -223,11 +238,13 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
     }
 
     /**
-     * Why a mapping update is refused. One a document's new field makes
-     * ({@code dynamic}) is not judged for its vectors: dynamic mapping maps
-     * a {@code knn_vector} only from a dynamic template the index maps
-     * already, which was judged when it was added, or came before the check
-     * and is served as it was ({@link InfinoVectorMapping#refusal(Map, Map)}).
+     * Why a mapping update is refused: for what it adds to the index's
+     * mapping. One a document's new field makes ({@code dynamic}) is not
+     * judged for a custom analyzer or its vectors: dynamic mapping takes
+     * them from a dynamic template the index maps already, or its default
+     * analyzer, which was judged when it was added, or came before the check
+     * and is served as it was ({@link InfinoPatternAnalyzer#broughtRefusal},
+     * {@link InfinoVectorMapping#refusal(Map, Map)}).
      */
     private String putMappingRefusal(PutMappingRequest put, boolean dynamic) {
         ClusterService clusters = clusterService.get();
@@ -244,10 +261,17 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         }
         for (IndexMetadata md : infinoIndices(state, names)) {
             Map<String, Object> update = InfinoNative.object(put.source());
-            String why = analysisRefusal(update, md.getSettings());
-            if (why == null && !dynamic) {
-                MappingMetadata current = md.mapping();
-                why = InfinoVectorMapping.refusal(update, current == null ? null : current.sourceAsMap());
+            Settings settings = md.getSettings();
+            Map<String, InfinoPatternAnalyzer.Refusal> refusals = analysisRefusals(update, settings, false);
+            String why;
+            if (dynamic) {
+                why = InfinoPatternAnalyzer.broughtRefusal(refusals);
+            } else {
+                Map<String, Object> current = md.mapping() == null ? null : md.mapping().sourceAsMap();
+                why = InfinoPatternAnalyzer.added(analysisRefusals(current, settings, true), refusals);
+                if (why == null) {
+                    why = InfinoVectorMapping.refusal(update, current);
+                }
             }
             if (why == null) {
                 why = copyRefusal(md, update);
@@ -285,10 +309,10 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
 
     /**
      * Why a settings update is refused: under the index's settings with the
-     * update's over them, its mapping uses a pattern analyzer the table
-     * cannot serve. An index's analysis can be changed while it is closed,
-     * and its fields keep their mapping. The mapping is not judged for its
-     * vectors: a settings update adds none ({@link #analysisRefusal}).
+     * update's over them, a field of its mapping uses an analyzer the table
+     * cannot serve, and did not before. An index's analysis can be changed
+     * while it is closed, and its fields keep their mapping. The mapping is
+     * not judged for its vectors: a settings update adds none.
      */
     private String updateSettingsRefusal(UpdateSettingsRequest update) {
         ClusterService clusters = clusterService.get();
@@ -313,7 +337,11 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
                     merged.remove(key);
                 }
             }
-            String why = analysisRefusal(mapping.sourceAsMap(), merged.build());
+            Map<String, Object> source = mapping.sourceAsMap();
+            String why = InfinoPatternAnalyzer.added(
+                analysisRefusals(source, md.getSettings(), true),
+                analysisRefusals(source, merged.build(), true)
+            );
             if (why != null) {
                 return why;
             }
@@ -324,10 +352,12 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
     /**
      * Why a template put is refused: the template, with the component
      * templates a composable one is made of under its own, turns Infino on
-     * ({@code index.infino.enabled: true}) and maps a field with a pattern
+     * ({@code index.infino.enabled: true}) and maps a field with an
      * analyzer the table cannot serve under the settings it gives. A
      * template that leaves Infino to the request or the cluster's default
-     * is judged when an index is made from it. Null for any other request.
+     * is judged when an index is made from it, and so is what an index made
+     * from any template would take from all of them: whether documents add
+     * fields to it. Null for any other request.
      */
     private String templateRefusal(ActionRequest request) {
         Settings.Builder settings = Settings.builder();
@@ -359,7 +389,9 @@ public class InfinoAnalyzerActionFilter implements ActionFilter {
         if (!all.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
             return null;
         }
-        return refusal(InfinoNative.object(InfinoExplicitTableActionFilter.mergedMapping(mappings)), all);
+        Map<String, Object> mapping = InfinoNative.object(InfinoExplicitTableActionFilter.mergedMapping(mappings));
+        String why = InfinoPatternAnalyzer.added(Map.of(), analysisRefusals(mapping, all, false));
+        return why != null ? why : InfinoVectorMapping.refusal(mapping);
     }
 
     private static void add(Template template, Settings.Builder settings, List<String> mappings) {
