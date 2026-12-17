@@ -20,6 +20,9 @@ import java.util.Map;
  * plugin has authorized it: a read the plugin answers on the search pool, as
  * a search runs; a call the service answers, which may wait minutes on the
  * service's retrieval loop, on the generic pool, so it holds no search thread.
+ * A call that may answer from any table of the database
+ * ({@link InfinoApi#CLUSTER_MANAGED_OPS}) is served only to a caller who may
+ * manage the cluster.
  */
 public final class TransportInfinoApiAction extends HandledTransportAction<InfinoApiRequest, InfinoApiResponse> {
 
@@ -42,10 +45,15 @@ public final class TransportInfinoApiAction extends HandledTransportAction<Infin
             listener.onFailure(e);
             return;
         }
-        pool.executor(executor).execute(ActionRunnable.supply(listener, () -> {
+        Runnable run = () -> pool.executor(executor).execute(ActionRunnable.supply(listener, () -> {
             InfinoApi.Answer answer = InfinoApi.run(request);
             return new InfinoApiResponse(answer.status(), answer.body(), answer.contentType());
         }));
+        if (InfinoApi.CLUSTER_MANAGED_OPS.contains(request.op())) {
+            InfinoClient.requireClusterManagement(ActionListener.wrap(allowed -> run.run(), listener::onFailure));
+        } else {
+            run.run();
+        }
     }
 
     /**

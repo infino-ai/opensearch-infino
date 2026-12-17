@@ -155,10 +155,12 @@ final class InfinoApiContext {
      * Refuse a call whose answer may come from any table of the database
      * unless the caller reads every table the database holds under no rule,
      * each as a table of an index the caller was authorized for. A table no
-     * such index is served from (one of a closed or hidden index, the
-     * registry of the indices, a table of no index) is one the caller is not
-     * known to read, so the call is refused, as it is when the tables
-     * cannot be listed.
+     * such index is served from (one of a closed or hidden index, a table of
+     * no index) is one the caller is not known to read, so the call is
+     * refused, as it is when the tables cannot be listed. The registry of the
+     * indices is not counted: it holds the indices' names and settings, which
+     * a caller who may manage the cluster, as these calls require
+     * ({@link InfinoApi#CLUSTER_MANAGED_OPS}), reads already.
      */
     private static void everyIndexWhole(Call call) {
         HostedAnswer listed = InfinoNative.hostedCall("POST", "list_tables", null, "{}", InfinoApi.CALL_TIMEOUT_SECS);
@@ -180,9 +182,14 @@ final class InfinoApiContext {
         }
     }
 
-    /** The tables of {@code database} the caller does not read under no rule as a table of a name it reads ({@code reads}). */
+    /**
+     * The tables of {@code database} the caller does not read under no rule as
+     * a table of a name it reads ({@code reads}), the registry of the indices
+     * aside.
+     */
     static List<String> unreadTables(List<String> database, Reads reads) {
         Set<String> read = new HashSet<>();
+        read.add(InfinoRegistry.TABLE);
         for (String name : reads.unrestricted()) {
             read.addAll(reads.tables().getOrDefault(name, List.of()));
         }

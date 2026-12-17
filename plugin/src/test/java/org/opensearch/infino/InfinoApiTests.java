@@ -98,12 +98,20 @@ public class InfinoApiTests extends OpenSearchTestCase {
     public void testACallThatMayReadAnyTableIsServedOnlyOverEveryTableReadWhole() {
         Reads reads = reads(Map.of("logs", List.of("os_logs"), "metrics", List.of("os_metrics_0", "os_metrics_1")), Set.of("logs", "metrics"));
         assertEquals(List.of(), InfinoApiContext.unreadTables(List.of("os_logs", "os_metrics_0", "os_metrics_1"), reads));
-        // A closed or hidden index's table, the registry, a table of no index: none is read through an authorized index.
-        List<String> database = List.of("os_logs", "os_metrics_0", "os_metrics_1", "os_payroll", "os_index", "orders");
-        assertEquals(List.of("os_payroll", "os_index", "orders"), InfinoApiContext.unreadTables(database, reads));
+        // A closed or hidden index's table, a table of no index: neither is read through an authorized index.
+        // The registry is not counted: a caller who may manage the cluster, as these calls require, reads it already.
+        List<String> database = List.of("os_logs", "os_metrics_0", "os_metrics_1", "os_payroll", InfinoRegistry.TABLE, "orders");
+        assertEquals(List.of("os_payroll", "orders"), InfinoApiContext.unreadTables(database, reads));
         // A table read under a rule is not read whole.
         Reads ruled = reads(Map.of("logs", List.of("os_logs"), "metrics", List.of("os_metrics_0", "os_metrics_1")), Set.of("logs"));
         assertEquals(List.of("os_metrics_0", "os_metrics_1"), InfinoApiContext.unreadTables(List.of("os_logs", "os_metrics_0", "os_metrics_1"), ruled));
+    }
+
+    public void testACallThatMayReadAnyTableAsksTheRightToManageTheCluster() {
+        assertEquals(Set.of("graph_facts", "graph_expand", "sub_agent"), InfinoApi.CLUSTER_MANAGED_OPS);
+        assertTrue(InfinoApi.EVERY_INDEX_OPS.containsAll(InfinoApi.CLUSTER_MANAGED_OPS));
+        // Listing the tables a caller reads needs no more than reading them.
+        assertFalse(InfinoApi.CLUSTER_MANAGED_OPS.contains("list_tables"));
     }
 
     public void testACallThatNamesNoIndexReadsEveryIndexTheCallerMay() {

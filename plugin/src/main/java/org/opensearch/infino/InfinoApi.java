@@ -116,6 +116,13 @@ final class InfinoApi {
      */
     static final Set<String> EVERY_INDEX_OPS = Set.of("list_tables", "graph_facts", "graph_expand", "sub_agent");
 
+    /**
+     * The calls whose answer may come from any table of the database: served
+     * only to a caller who may manage the cluster, and who reads every table
+     * of the database whole ({@code InfinoApiContext.everyIndexWhole}).
+     */
+    static final Set<String> CLUSTER_MANAGED_OPS = Set.of("graph_facts", "graph_expand", "sub_agent");
+
     private InfinoApi() {}
 
     /** An answer: its status, its body, and its content type. */
