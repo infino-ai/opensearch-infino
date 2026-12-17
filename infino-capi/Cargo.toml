@@ -79,7 +79,9 @@ codegen-units = 1
 # The binding at 0.1.49 bundles mimalloc 3.3.2, which can crash on the first
 # allocation of a thread it did not see start, as every JVM thread calling into
 # this library is, and aborts once the heap passes 120 GiB. This is the same
-# crate bundling mimalloc 3.7.2, which fixes both; drop it once a release
-# bundles mimalloc 3.5.3 or later.
+# crate bundling mimalloc 3.7.2, which fixes both, built with allow_thp at 1 as
+# through 3.3 so a collect still returns memory in pages, not only in whole
+# free 2 MiB runs; drop it once a release bundles mimalloc 3.5.3 or later and
+# lets a build keep that default.
 [patch.crates-io]
-libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "1b59194d49e8e5e1b76ed30e8f3422055f07e853" }
+libmimalloc-sys = { git = "https://github.com/infino-ai/libmimalloc-sys", rev = "6c43ab6777f017bb481a5f5838be5fbc2683088c" }

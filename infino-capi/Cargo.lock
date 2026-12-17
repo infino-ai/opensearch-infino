@@ -2389,7 +2389,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
-source = "git+https://github.com/infino-ai/libmimalloc-sys?rev=1b59194d49e8e5e1b76ed30e8f3422055f07e853#1b59194d49e8e5e1b76ed30e8f3422055f07e853"
+source = "git+https://github.com/infino-ai/libmimalloc-sys?rev=6c43ab6777f017bb481a5f5838be5fbc2683088c#6c43ab6777f017bb481a5f5838be5fbc2683088c"
 dependencies = [
  "cc",
  "cty",
