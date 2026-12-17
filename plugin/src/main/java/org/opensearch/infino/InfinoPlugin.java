@@ -862,20 +862,24 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             @Override
             public void afterIndexShardDeleted(ShardId shardId, Settings indexSettings) {
                 String table = InfinoTables.shardTable(InfinoNative.tableFor(shardId.getIndex(), indexSettings), shardId.id(), indexSettings);
+                String database = INFINO_DATABASE.get(indexSettings);
                 InfinoRegistry.forget(shardId.getIndexName());
-                if (TABLES.keptAfterDelete(table, shardId.getIndex())) {
+                if (TABLES.keptAfterDelete(table, database, shardId.getIndex())) {
                     // Another live index is served from the table (or it is the
                     // registry's): the rows are not this index's to drop.
                     log.info("[infino] index {} deleted; its table {} backs another index and is kept", shardId.getIndexName(), table);
                     return;
                 }
-                TABLES.forget(table);
+                // A newer index of the table's name in another database keeps what is declared of the name.
+                if (InfinoNative.databaseOf(table).equals(database)) {
+                    TABLES.forget(table);
+                }
                 if (InfinoNative.tableIsExplicit(indexSettings)) {
                     log.info("[infino] index {} deleted; its table {} was named explicitly and is kept", shardId.getIndexName(), table);
                     return;
                 }
                 try {
-                    InfinoNative.dropTable(table);
+                    InfinoNative.dropTable(table, database);
                     log.info("[infino] dropped table {} after index delete", table);
                 } catch (Throwable t) {
                     log.warn("[infino] dropTable failed for " + table, t);

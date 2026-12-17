@@ -182,11 +182,17 @@ public final class InfinoNative {
     private static final Map<String, Pointer> DATABASE_CONNS = new ConcurrentHashMap<>();
     /**
      * The database each table lives in, by table, as {@link #tableFor(String, Settings)}
-     * last read it from the settings of the index the table backs:
+     * read it from the settings of the newest index that named the table:
      * {@link #NODE_DATABASE} for the node's own. A table no index has named on
      * this node is the node's own: the registry's, the storage marker's.
      */
-    private static final Map<String, String> TABLE_DATABASES = new ConcurrentHashMap<>();
+    private static final Map<String, Route> TABLE_DATABASES = new ConcurrentHashMap<>();
+
+    /**
+     * Where a table lives ({@link #TABLE_DATABASES}): its database, and the
+     * index whose settings said so, by UUID and creation time.
+     */
+    private record Route(String database, String uuid, long created) {}
     /** {@link #TABLE_DATABASES}' name for the node's own database. */
     private static final String NODE_DATABASE = "";
     /**
@@ -960,19 +966,32 @@ public final class InfinoNative {
      * of an index that exists say so: a create's request and templates
      * (which carry no UUID yet) may still be refused, and an index that was
      * not free to take its table ({@link InfinoPlugin#INFINO_TABLE_CLAIMED})
-     * is never served from it. When the table's name moves to another
+     * is never served from it. Nor do the settings of an index created
+     * before the one the table was last noted for: only one live index at a
+     * time is free to take a table's name, so that one was deleted, and its
+     * settings (which a late shard delete reads) never move the table away
+     * from the live index's database. When the table's name moves to another
      * database, what the node keeps of the table by name is forgotten.
      */
     private static void noteDatabase(String table, Settings indexSettings) {
-        if (indexSettings.get(IndexMetadata.SETTING_INDEX_UUID) == null || !InfinoPlugin.INFINO_TABLE_CLAIMED.get(indexSettings)) {
+        String uuid = indexSettings.get(IndexMetadata.SETTING_INDEX_UUID);
+        if (uuid == null || !InfinoPlugin.INFINO_TABLE_CLAIMED.get(indexSettings)) {
             return;
         }
         String database = InfinoPlugin.INFINO_DATABASE.get(indexSettings);
-        String before = TABLE_DATABASES.put(table, database);
+        Route noted = new Route(database, uuid, indexSettings.getAsLong(IndexMetadata.SETTING_CREATION_DATE, -1L));
+        Route[] before = new Route[1];
+        Route now = TABLE_DATABASES.compute(table, (t, held) -> {
+            before[0] = held;
+            return held != null && !held.uuid().equals(uuid) && noted.created() < held.created() ? held : noted;
+        });
+        if (now != noted) {
+            return;
+        }
         if (!database.isEmpty()) {
             anyDatabase = true;
         }
-        if (before != null && !before.equals(database)) {
+        if (before[0] != null && !before[0].database().equals(database)) {
             // Two databases may each hold a table of this name, and what is kept
             // here is kept by name: nothing read from the other database's table
             // may answer for this one.
@@ -991,7 +1010,8 @@ public final class InfinoNative {
 
     /** The database {@code table} lives in, as {@link #noteDatabase} last noted it: {@link #NODE_DATABASE} for the node's own. */
     static String databaseOf(String table) {
-        return TABLE_DATABASES.getOrDefault(table, NODE_DATABASE);
+        Route route = TABLE_DATABASES.get(table);
+        return route == null ? NODE_DATABASE : route.database();
     }
 
     /** The connection a call on {@code table} goes through: its database's, else the node's own. After {@link #init}. */
@@ -1042,10 +1062,11 @@ public final class InfinoNative {
         String found = null;
         String first = null;
         for (String name : names) {
-            String database = TABLE_DATABASES.get(name);
-            if (database == null) {
+            Route route = TABLE_DATABASES.get(name);
+            if (route == null) {
                 continue;
             }
+            String database = route.database();
             if (found == null) {
                 found = database;
                 first = name;
@@ -2349,6 +2370,21 @@ public final class InfinoNative {
     /** Forget what {@link #keepMapping} kept of table {@code name}. */
     static void forgetMapping(String name) {
         MAPPINGS.remove(name);
+    }
+
+    /**
+     * Drop table {@code name} of a deleted index whose table was in
+     * {@code database}. When the name is now noted in another database (a
+     * newer index of that name lives there), only the deleted index's table
+     * is dropped, through its own database's connection: what the node keeps
+     * by the name is the live table's, and stays.
+     */
+    public static int dropTable(String name, String database) {
+        init();
+        if (databaseOf(name).equals(database)) {
+            return dropTable(name);
+        }
+        return lib.infino_drop(connOf(database), name);
     }
 
     public static int dropTable(String name) {

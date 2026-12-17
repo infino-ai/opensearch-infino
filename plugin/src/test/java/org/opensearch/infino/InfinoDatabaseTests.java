@@ -23,8 +23,14 @@ import org.opensearch.index.shard.IndexSettingProvider;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.After;
 
+import com.sun.jna.Memory;
+import com.sun.jna.Pointer;
+
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -362,5 +368,96 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
         assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), null, metadata));
         assertNotNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), inDatabase(DATABASE), metadata));
         assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "missing"), null, metadata));
+    }
+
+    /**
+     * Index {@code logs} in a database is deleted and {@code logs} is
+     * created again in the node's own. The deleted index's settings, read
+     * again by its shard's late delete, do not move the live index's table
+     * back to the database it left.
+     */
+    public void testADeletedIndexsSettingsDoNotMoveTheLiveIndexsTable() {
+        IndexMetadata gone = index("logs", "uuid-old", 1, DATABASE);
+        IndexMetadata live = index("logs", "uuid-new", 2, null);
+        String table = InfinoNative.tableFor(gone.getIndex(), gone.getSettings());
+        assertEquals(DATABASE, InfinoNative.databaseOf(table));
+        InfinoTables tables = new InfinoTables();
+        tables.observe(Metadata.builder().put(live, false).build());
+        assertEquals("", InfinoNative.databaseOf(table));
+        // The late delete of the old index's shard.
+        assertEquals(table, InfinoNative.tableFor(gone.getIndex(), gone.getSettings()));
+        assertEquals("", InfinoNative.databaseOf(table));
+        // A newer index of the name moves it, as a table moving database does.
+        IndexMetadata newer = index("logs", "uuid-newer", 3, DATABASE);
+        InfinoNative.tableFor(newer.getIndex(), newer.getSettings());
+        assertEquals(DATABASE, InfinoNative.databaseOf(table));
+    }
+
+    /**
+     * A deleted index's table is kept only for a live index of the same
+     * database: a table of the same name in another database is another
+     * table, so the deleted tenant's rows are dropped.
+     */
+    public void testATableIsNotKeptForALiveIndexOfAnotherDatabase() {
+        IndexMetadata gone = index("logs", "uuid-old", 1, DATABASE);
+        IndexMetadata live = index("logs", "uuid-new", 2, null);
+        InfinoTables tables = new InfinoTables();
+        tables.observe(Metadata.builder().put(live, false).build());
+        assertFalse(tables.keptAfterDelete("os_logs", DATABASE, gone.getIndex()));
+        assertTrue(tables.keptAfterDelete("os_logs", "", gone.getIndex()));
+    }
+
+    /**
+     * The late delete's drop of a deleted index's table goes through the
+     * connection of the deleted index's database, not the live index's that
+     * now holds the name.
+     */
+    public void testADeletedIndexsTableIsDroppedInItsOwnDatabase() {
+        assumeFalse("the node's tables are on the hosted service", InfinoNative.hosted());
+        String tenantUri = "file:///tmp/infino-database-" + DATABASE;
+        InfinoNative.databases(Map.of(DATABASE, new InfinoNative.Database(tenantUri, null, 0)));
+        Map<Pointer, String> opened = new ConcurrentHashMap<>();
+        List<String> dropped = new CopyOnWriteArrayList<>();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            switch (m.getName()) {
+                case "infino_open_with":
+                    Pointer conn = new Memory(1);
+                    opened.put(conn, (String) a[0]);
+                    return conn;
+                case "infino_drop":
+                    dropped.add(opened.get((Pointer) a[0]) + " " + a[1]);
+                    return 0;
+                default:
+                    if (m.getReturnType() == int.class) {
+                        return 0;
+                    }
+                    return m.getReturnType() == long.class ? (Object) 0L : null;
+            }
+        }));
+        try {
+            IndexMetadata gone = index("logs", "uuid-old", 1, DATABASE);
+            IndexMetadata live = index("logs", "uuid-new", 2, null);
+            String table = InfinoNative.tableFor(gone.getIndex(), gone.getSettings());
+            InfinoNative.tableFor(live.getIndex(), live.getSettings());
+            InfinoNative.dropTable(table, DATABASE);
+            assertEquals(List.of(tenantUri + " " + table), dropped);
+            // The name stays with the live index's database.
+            assertEquals("", InfinoNative.databaseOf(table));
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** Refused a table another database's index holds, an index is not told that index's name. */
+    public void testAClaimRefusedAcrossDatabasesNamesNoOtherTenantsIndex() {
+        IndexMetadata theirs = index("logs", "u1", 1, DATABASE);
+        IndexMetadata mine = index("other", "u2", 2, null);
+        IndexMetadata sameDatabase = index("again", "u3", 3, DATABASE);
+        Map<String, List<IndexMetadata>> naming = InfinoTables.naming(List.of(theirs));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> InfinoTables.claim("os_logs", mine, naming));
+        assertThat(e.getMessage(), containsString("an index of another database"));
+        assertFalse(e.getMessage(), e.getMessage().contains("[logs]"));
+        e = expectThrows(IllegalArgumentException.class, () -> InfinoTables.claim("os_logs", sameDatabase, naming));
+        assertThat(e.getMessage(), containsString("backs index [logs]"));
     }
 }
