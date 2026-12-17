@@ -3011,27 +3011,30 @@ public final class InfinoNative {
 
     /**
      * Keep the connection the latest reads ({@link #latestRows},
-     * {@link #getSourceLatest}) go through open until {@link #releaseLatest},
-     * for a reader that reads the latest commit for each batch it writes.
-     * The connection holds a handle to each table it has read, each keeping
-     * that table's manifest in memory beside the one the node's own
-     * connection holds, so it closes after each read no one holds it for.
+     * {@link #getSourceLatest}) of the tables in {@code database}
+     * ({@link #databaseOf}; {@code ""} for the node's own) go through open
+     * until {@link #releaseLatestOf}, for a reader that reads the latest
+     * commit for each batch it writes. Each database's connection has a
+     * latest connection of its own. It holds a handle to each table it has
+     * read, each keeping that table's manifest in memory beside the one the
+     * database's own connection holds, so it closes after each read no one
+     * holds it for.
      */
-    public static void holdLatest() {
+    public static void holdLatestOf(String database) {
         init();
-        lib.infino_hold_latest(conn);
+        lib.infino_hold_latest(connOf(database));
     }
 
-    /** {@link #holdLatest()} for the reads of {@code table}: through the connection of its database. */
+    /** {@link #holdLatestOf} for the reads of {@code table}: through the connection of its database. */
     public static void holdLatest(String table) {
         init();
         lib.infino_hold_latest(connFor(table));
     }
 
-    /** Let go of a hold {@link #holdLatest()} took. */
-    public static void releaseLatest() {
+    /** Let go of a hold {@link #holdLatestOf} took for {@code database}. */
+    public static void releaseLatestOf(String database) {
         init();
-        lib.infino_release_latest(conn);
+        lib.infino_release_latest(connOf(database));
     }
 
     /** Let go of a hold {@link #holdLatest(String)} took for {@code table}. */
@@ -3083,10 +3086,13 @@ public final class InfinoNative {
         return docsFrom(takeOrThrow(p, READ_FAILED));
     }
 
-    /** Close the connection the latest reads go through, so the next opens it afresh without the table handles it held. */
-    public static void forgetLatest() {
+    /**
+     * Close the connection the latest reads of the tables in {@code database}
+     * go through, so the next opens it afresh without the table handles it held.
+     */
+    public static void forgetLatestOf(String database) {
         init();
-        lib.infino_forget_latest(conn);
+        lib.infino_forget_latest(connOf(database));
     }
 
     /**
