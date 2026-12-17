@@ -2,6 +2,8 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+> We're live on Product Hunt today. Questions, feedback and bug reports are welcome there or in the issues: [Infino for OpenSearch on Product Hunt](https://www.producthunt.com/posts/infino-for-opensearch).
+
 An OpenSearch plugin that stores your indices in [Infino](https://github.com/infino-ai/infino) tables instead of Lucene. Infino is an Apache-2.0 retrieval engine, written in Rust, that keeps its tables on object storage and runs SQL, full-text and vector search over them. The documents live on storage you choose (a local disk, an S3 or GCS bucket, or a hosted Infino account), and OpenSearch's REST API, Dashboards, security plugin and cluster management work unchanged.
 
 - **The same APIs.** Clients and Dashboards talk to the node through OpenSearch's own REST API. An index keeps its name, mapping, settings and aliases.
