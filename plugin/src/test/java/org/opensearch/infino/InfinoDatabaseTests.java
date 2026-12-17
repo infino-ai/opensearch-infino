@@ -20,6 +20,8 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.shard.IndexSettingProvider;
+import org.opensearch.infino.InfinoApi.Answer;
+import org.opensearch.infino.InfinoSql.Reads;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.After;
 
@@ -27,8 +29,12 @@ import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
 
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -37,8 +43,9 @@ import static org.hamcrest.Matchers.containsString;
 /**
  * Tables kept in databases apart from the node's own: the node's settings
  * for them, how the node's memory budget is shared among their connections,
- * what a new index naming one is refused for, and which database a
- * statement runs in.
+ * what a new index naming one is refused for, which database a
+ * statement runs in, and which database a call of the Infino API reads and
+ * is sent to.
  */
 public class InfinoDatabaseTests extends OpenSearchTestCase {
 
@@ -459,5 +466,182 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
         assertFalse(e.getMessage(), e.getMessage().contains("[logs]"));
         e = expectThrows(IllegalArgumentException.class, () -> InfinoTables.claim("os_logs", sameDatabase, naming));
         assertThat(e.getMessage(), containsString("backs index [logs]"));
+    }
+
+    /**
+     * A call of the Infino API the plugin answers over an index in a
+     * database of its own reads it through that database's connection: the
+     * read, the columns {@code schema} marks full-text, and the statement a
+     * call sends the service over the caller's views.
+     */
+    @SuppressWarnings("unchecked")
+    public void testAnApiReadOfAnIndexInADatabaseGoesThroughItsConnection() {
+        assumeFalse("the node's tables are on the hosted service", InfinoNative.hosted());
+        String tenantUri = "file:///tmp/infino-database-" + DATABASE;
+        InfinoNative.databases(Map.of(DATABASE, new InfinoNative.Database(tenantUri, null, 0)));
+        List<String> calls = new CopyOnWriteArrayList<>();
+        InfinoNative.useLib(bridge(calls, Map.of(
+            "infino_sql_read", "{\"schema\":[{\"name\":\"msg\",\"type\":\"Utf8\"}],\"rows\":[{\"count\":2}]}",
+            "infino_columns", "[{\"name\":\"msg\",\"type\":\"Utf8\",\"fts\":true}]",
+            "infino_sql_rewrite", "{\"sql\":\"SELECT 1\",\"masked\":{}}"
+        )));
+        try {
+            String theirs = InfinoNative.tableFor("api-" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT), existing(DATABASE, true));
+            Reads reads = wholeReads(Map.of("logs", theirs));
+            assertEquals(DATABASE, InfinoApi.database("count", reads, false));
+
+            String count = InfinoApi.local("count", body("table_name", "logs", "field_name", "msg", "query", "x", "mode", "Or"), reads, List.of("logs"));
+            assertEquals("{\"count\":2}", count);
+            assertEquals(List.of("infino_sql_read " + tenantUri), calls);
+
+            calls.clear();
+            List<Object> described = (List<Object>) InfinoApiContext.parse(InfinoApi.local("schema", body("table_name", "logs"), reads, List.of("logs")));
+            assertEquals(List.of(Map.of("name", "msg", "type", "utf8", "nullable", true, "full_text", true)), described);
+            assertEquals(Set.of("infino_sql_read " + tenantUri, "infino_columns " + tenantUri), Set.copyOf(calls));
+
+            calls.clear();
+            assertEquals("SELECT 1", InfinoApiContext.overViews("SELECT * FROM logs", reads));
+            assertEquals(List.of("infino_sql_rewrite " + tenantUri), calls);
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
+     * A call the service answers over an index in a database of its own goes
+     * to that database on the node's service, with the database's key; over
+     * an index of the node's own, to the node's database with its key.
+     */
+    public void testAForwardedCallGoesToTheDatabaseOfItsIndexWithItsKey() {
+        assumeFalse("the node's tables are on the hosted service", InfinoNative.hosted());
+        InfinoNative.databases(Map.of(DATABASE, new InfinoNative.Database(null, "tenant-key", 0)));
+        List<String> calls = new CopyOnWriteArrayList<>();
+        Map<String, String> sent = new ConcurrentHashMap<>();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            if (m.getName().equals("infino_hosted_call")) {
+                calls.add(a[0] + " " + a[1] + " " + a[3]);
+                sent.put("body", String.valueOf(a[5]));
+                return cString(InfinoApi.json(Map.of("status", 200, "body", String.valueOf(a[5]))));
+            }
+            return m.getReturnType() == int.class ? (Object) 0 : m.getReturnType() == long.class ? (Object) 0L : null;
+        }));
+        InfinoNative.configure(InfinoNative.Target.hosted("https://service.invalid", "node_db", "node-key"));
+        try {
+            String theirs = InfinoNative.tableFor("cite-" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT), existing(DATABASE, true));
+            String own = InfinoNative.tableFor("cite-" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT), existing(null, true));
+
+            Answer answer = cite(wholeReads(Map.of("logs", theirs)));
+            assertEquals(List.of("https://service.invalid/" + DATABASE + " tenant-key cite"), calls);
+            // Sent by its table, answered by its index.
+            assertThat(sent.get("body"), containsString(theirs));
+            assertThat(answer.body(), containsString("logs"));
+            assertFalse(answer.body(), answer.body().contains(theirs));
+            assertEquals(DATABASE, InfinoNative.hostedDatabase(DATABASE));
+
+            calls.clear();
+            cite(wholeReads(Map.of("logs", own)));
+            assertEquals(List.of("https://service.invalid/node_db node-key cite"), calls);
+            assertEquals("node_db", InfinoNative.hostedDatabase(""));
+        } finally {
+            InfinoNative.configure(InfinoNative.Target.node());
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /** A node whose tables are on storage of its own sends no call to the service, for an index of any database (400). */
+    public void testANodeOnItsOwnStorageSendsNoDatabasesCallToTheService() {
+        InfinoNative.databases(Map.of(DATABASE, new InfinoNative.Database("file:///tmp/infino-database-" + DATABASE, null, 0)));
+        InfinoNative.InfinoException e = expectThrows(
+            InfinoNative.InfinoException.class,
+            () -> InfinoNative.hostedTarget(InfinoNative.Target.node(), DATABASE, "cite")
+        );
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertThat(e.getMessage(), containsString("answered by Infino Cloud"));
+    }
+
+    /**
+     * A call of the Infino API over indices of two databases is refused
+     * (400), as one statement over them is: it reads one database, and the
+     * service answers within one. A call over every index the caller reads
+     * says so.
+     */
+    public void testAnApiCallOverTwoDatabasesIsRefused() {
+        String theirs = InfinoNative.tableFor("span-theirs", existing(DATABASE, true));
+        String own = InfinoNative.tableFor("span-mine", existing(null, true));
+        Map<String, String> both = new LinkedHashMap<>();
+        both.put("theirs", theirs);
+        both.put("mine", own);
+        Reads reads = wholeReads(both);
+        for (String op : List.of("query_sql", "join_keys", "find")) {
+            InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoApi.database(op, reads, false));
+            assertEquals(RestStatus.BAD_REQUEST, e.status());
+            assertThat(e.getMessage(), containsString("different databases"));
+            assertThat(e.getMessage(), containsString("[theirs] in database [" + DATABASE + "] and [mine] in the node's own database"));
+        }
+        InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoApi.database("sub_agent", reads, true));
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertThat(e.getMessage(), containsString("reads every index you may read"));
+        // Indices of one database are read there; of none apart, in the node's own.
+        assertEquals(DATABASE, InfinoApi.database("find", wholeReads(Map.of("theirs", theirs)), false));
+        assertEquals("", InfinoApi.database("find", wholeReads(Map.of("mine", own)), false));
+    }
+
+    /** {@code cite} over {@code reads}' one name, sent through the service as it came. */
+    private static Answer cite(Reads reads) {
+        String name = reads.tables().keySet().iterator().next();
+        String body = "{\"table_name\":\"" + name + "\"}";
+        InfinoApiRequest request = new InfinoApiRequest("cite", "POST", Map.of(), body, new String[] { name });
+        String database = InfinoApi.database("cite", reads, false);
+        return InfinoApiContext.answer(new InfinoApiContext.Call(request, InfinoApi.object(body), reads, List.of(name), database));
+    }
+
+    /** What a caller reads of each name, each one table under no rule. */
+    private static Reads wholeReads(Map<String, String> tables) {
+        Map<String, String> views = new LinkedHashMap<>();
+        Map<String, List<String>> listed = new LinkedHashMap<>();
+        tables.forEach((name, table) -> {
+            views.put(name, "SELECT * FROM \"" + table + "\"");
+            listed.put(name, List.of(table));
+        });
+        return new Reads(views, views, Map.of(), Map.of(), tables, listed, tables.keySet());
+    }
+
+    /**
+     * A bridge that opens a connection for each URI, notes each call in
+     * {@code answers} as its name and the URI of the connection it went
+     * through, and answers it as {@code answers} says.
+     */
+    private static InfinoLib bridge(List<String> calls, Map<String, String> answers) {
+        Map<Pointer, String> opened = new ConcurrentHashMap<>();
+        return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            if (m.getName().equals("infino_open_with")) {
+                Pointer conn = new Memory(1);
+                opened.put(conn, (String) a[0]);
+                return conn;
+            }
+            if (answers.containsKey(m.getName())) {
+                calls.add(m.getName() + " " + opened.get((Pointer) a[0]));
+                return cString(answers.get(m.getName()));
+            }
+            return m.getReturnType() == int.class ? (Object) 0 : m.getReturnType() == long.class ? (Object) 0L : null;
+        });
+    }
+
+    /** {@code s} as the bridge returns a string: NUL-terminated UTF-8. */
+    private static Pointer cString(String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        Memory out = new Memory(bytes.length + 1L);
+        out.write(0, bytes, 0, bytes.length);
+        out.setByte(bytes.length, (byte) 0);
+        return out;
+    }
+
+    /** A body of alternating keys and values, in order. */
+    private static Map<String, Object> body(Object... kv) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) {
+            out.put((String) kv[i], kv[i + 1]);
+        }
+        return out;
     }
 }

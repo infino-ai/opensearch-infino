@@ -1372,6 +1372,15 @@ public final class InfinoNative {
         return uri.substring(uri.lastIndexOf('/') + 1);
     }
 
+    /**
+     * The hosted database a call of the API over tables in {@code database}
+     * is answered by: the node's own ({@link #hostedDatabase()}) for
+     * {@code ""}, else the database of that name on the node's service.
+     */
+    static String hostedDatabase(String database) {
+        return database.isEmpty() ? hostedDatabase() : database;
+    }
+
     /** How the tables are served, for a status report. */
     static String serving() {
         return wanted.name();
@@ -1399,22 +1408,17 @@ public final class InfinoNative {
     record HostedAnswer(int status, String body) {}
 
     /**
-     * Send one call of the hosted service's API to the database the node is
-     * on, with the node's key: {@code method} to {@code /v1/<op>/<database>},
-     * {@code query} as its query string (null for none), {@code body} as its
-     * JSON body (null for none), waiting up to {@code timeoutSecs}. Any
-     * answer the service gave comes back, a refusal included; a call no
-     * answer came for throws 503. A node not on the hosted service has no
-     * such API: 400.
+     * Send one call of the hosted service's API to the hosted database the
+     * tables it reads live in ({@code database}, {@code ""} for the node's
+     * own; see {@link #hostedTarget}): {@code method} to
+     * {@code /v1/<op>/<database>}, {@code query} as its query string (null
+     * for none), {@code body} as its JSON body (null for none), waiting up to
+     * {@code timeoutSecs}. Any answer the service gave comes back, a refusal
+     * included; a call no answer came for throws 503. A node not on the
+     * hosted service has no such API: 400.
      */
-    static HostedAnswer hostedCall(String method, String op, Map<String, String> query, String body, long timeoutSecs) {
-        Target target = wanted;
-        if (!target.hosted()) {
-            throw new InfinoException(
-                "[infino] [" + op + "] is answered by Infino Cloud, and this node keeps its tables in storage of its own",
-                RestStatus.BAD_REQUEST
-            );
-        }
+    static HostedAnswer hostedCall(String database, String method, String op, Map<String, String> query, String body, long timeoutSecs) {
+        Target target = hostedTarget(wanted, database, op);
         InfinoLib loaded = lib();
         String params = null;
         if (query != null && !query.isEmpty()) {
@@ -1434,6 +1438,24 @@ public final class InfinoNative {
             throw new InfinoException(String.valueOf(answer.get("error")), statusOf(answer));
         }
         return new HostedAnswer(((Number) answer.get("status")).intValue(), String.valueOf(answer.get("body")));
+    }
+
+    /**
+     * Where a call of the hosted service's API over tables in
+     * {@code database} goes, on a node configured for {@code node}: the
+     * node's own database, with the node's key, for {@code ""}; else the
+     * database of that name on the node's service, with the database's own
+     * key when it has one ({@link #databaseTarget}), as every other call on
+     * its tables goes. A node not on the hosted service has no such API: 400.
+     */
+    static Target hostedTarget(Target node, String database, String op) {
+        if (!node.hosted()) {
+            throw new InfinoException(
+                "[infino] [" + op + "] is answered by Infino Cloud, and this node keeps its tables in storage of its own",
+                RestStatus.BAD_REQUEST
+            );
+        }
+        return database.isEmpty() ? node : databaseTarget(database, node);
     }
 
     /**
@@ -3386,11 +3408,14 @@ public final class InfinoNative {
      * {@code sql}, a caller's read-only statement, with each index replaced by
      * its view in {@code views}, unrun: the statement over the tables and the
      * result columns to mask ({@code {"sql", "masked"}}), or a throw with the
-     * status a read of it would have been refused with.
+     * status a read of it would have been refused with. Like a read, it is
+     * of the one database {@code tables}, those the views read, live in.
      */
-    static Map<String, Object> sqlRewrite(String sql, String views) {
+    static Map<String, Object> sqlRewrite(String sql, String views, Collection<String> tables) {
         init();
-        return object(takeOrThrow(lib.infino_sql_rewrite(conn, sql, views)));
+        // Rewritten against the catalog of the database the views' tables live in, as a read of it runs.
+        Pointer through = anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+        return object(takeOrThrow(lib.infino_sql_rewrite(through, sql, views)));
     }
 
     public static List<Map<String, Object>> sqlRows(String q) {

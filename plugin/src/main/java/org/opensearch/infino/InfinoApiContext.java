@@ -38,8 +38,9 @@ import java.util.regex.Pattern;
  * {@code cite}, {@code graph_expand}, {@code graph_facts}, {@code sub_agent},
  * {@code page}, and a search or statement with a {@code rerank}, a
  * {@code validate} check or another of the service's own options), sent to
- * the hosted database the node is on and held to the caller's rules, as a
- * SQL read is.
+ * the hosted database the call's indices keep their tables in (the node's
+ * own, or a database of its own on the node's service, with its key) and
+ * held to the caller's rules, as a SQL read is.
  *
  * <p>A call over indices the caller reads under no rule, each one table, goes
  * to the service as it came, each index named by its table (a statement
@@ -81,8 +82,12 @@ import java.util.regex.Pattern;
  */
 final class InfinoApiContext {
 
-    /** A call, its body as read, what the caller may read of each name, and the names. */
-    record Call(InfinoApiRequest request, Map<String, Object> body, Reads reads, List<String> names) {
+    /**
+     * A call, its body as read, what the caller may read of each name, the
+     * names, and the one database their tables are in ({@code ""} for the
+     * node's own; see {@link InfinoApi#database}), which the call is sent to.
+     */
+    record Call(InfinoApiRequest request, Map<String, Object> body, Reads reads, List<String> names, String database) {
         String op() {
             return request.op();
         }
@@ -153,6 +158,7 @@ final class InfinoApiContext {
 
     /**
      * Refuse a call whose answer may come from any table of the database
+     * (the call's own, {@link Call#database}, whose tables the service lists)
      * unless the caller reads every table the database holds under no rule,
      * each as a table of an index the caller was authorized for. A table no
      * such index is served from (one of a closed or hidden index, a table of
@@ -163,7 +169,7 @@ final class InfinoApiContext {
      * ({@link InfinoApi#CLUSTER_MANAGED_OPS}), reads already.
      */
     private static void everyIndexWhole(Call call) {
-        HostedAnswer listed = InfinoNative.hostedCall("POST", "list_tables", null, "{}", InfinoApi.CALL_TIMEOUT_SECS);
+        HostedAnswer listed = InfinoNative.hostedCall(call.database(), "POST", "list_tables", null, "{}", InfinoApi.CALL_TIMEOUT_SECS);
         Object tables = listed.status() == RestStatus.OK.getStatus() ? parse(listed.body()) : null;
         if (!(tables instanceof List<?> list)) {
             throw everyTableRefused(call.op(), "the database's tables could not be listed");
@@ -245,7 +251,7 @@ final class InfinoApiContext {
             }
         }
         String method = call.op().equals("table_card") ? "GET" : "POST";
-        HostedAnswer answer = InfinoNative.hostedCall(method, call.op(), query, method.equals("GET") ? null : InfinoApi.json(body), timeout(call));
+        HostedAnswer answer = InfinoNative.hostedCall(call.database(), method, call.op(), query, method.equals("GET") ? null : InfinoApi.json(body), timeout(call));
         return new Answer(answer.status(), renamedBody(answer.body(), inverse(toTable)), JSON);
     }
 
@@ -673,7 +679,7 @@ final class InfinoApiContext {
             v.put("table_name", tableOf(InfinoApi.validateTable(body), call.reads()));
             sent.put("validate", v);
         }
-        HostedAnswer answer = InfinoNative.hostedCall("POST", "query_sql", null, InfinoApi.json(sent), InfinoApi.CALL_TIMEOUT_SECS);
+        HostedAnswer answer = InfinoNative.hostedCall(call.database(), "POST", "query_sql", null, InfinoApi.json(sent), InfinoApi.CALL_TIMEOUT_SECS);
         Map<String, String> back = fromTables(call.reads());
         if (answer.status() != RestStatus.OK.getStatus()) {
             return new Answer(answer.status(), renamedBody(answer.body(), back), JSON);
@@ -691,7 +697,7 @@ final class InfinoApiContext {
 
     /** {@code sql}, which names indices, as the statement over the caller's views of them: SQL over the tables. */
     static String overViews(String sql, Reads reads) {
-        Map<String, Object> rewritten = InfinoNative.sqlRewrite(sql, InfinoSql.readsJson(reads));
+        Map<String, Object> rewritten = InfinoNative.sqlRewrite(sql, InfinoSql.readsJson(reads), reads.allTables());
         return String.valueOf(rewritten.get("sql"));
     }
 
@@ -796,7 +802,7 @@ final class InfinoApiContext {
         Map<String, String> toTable = firstTables(call.reads());
         Map<String, Object> body = new LinkedHashMap<>(call.body());
         renameRequest(body, toTable);
-        HostedAnswer answer = InfinoNative.hostedCall("POST", "validate", null, InfinoApi.json(body), InfinoApi.CALL_TIMEOUT_SECS);
+        HostedAnswer answer = InfinoNative.hostedCall(call.database(), "POST", "validate", null, InfinoApi.json(body), InfinoApi.CALL_TIMEOUT_SECS);
         Map<String, String> back = fromTables(call.reads());
         if (answer.status() != RestStatus.OK.getStatus()) {
             return new Answer(answer.status(), renamedBody(answer.body(), back), JSON);
@@ -838,7 +844,7 @@ final class InfinoApiContext {
         // As the service renders the cards of several tables for a prompt,
         // each card held to the caller's rules; unranked, in the order named.
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("database", InfinoNative.hostedDatabase());
+        out.put("database", InfinoNative.hostedDatabase(call.database()));
         out.put("tier", query.getOrDefault("tier", "lean"));
         out.put("cards", InfinoApi.json(cards));
         out.put("vocabulary", "");
@@ -861,7 +867,7 @@ final class InfinoApiContext {
         Map<String, String> query = new LinkedHashMap<>(call.request().query());
         query.remove("tables");
         query.put("table", reads.tables().get(name).get(0));
-        HostedAnswer answer = InfinoNative.hostedCall("GET", "table_card", query, null, InfinoApi.CALL_TIMEOUT_SECS);
+        HostedAnswer answer = InfinoNative.hostedCall(call.database(), "GET", "table_card", query, null, InfinoApi.CALL_TIMEOUT_SECS);
         if (answer.status() != RestStatus.OK.getStatus()) {
             return new Answer(answer.status(), renamedBody(answer.body(), fromTables(reads)), JSON);
         }
@@ -1060,7 +1066,7 @@ final class InfinoApiContext {
         Map<String, String> toTable = firstTables(reads);
         Map<String, Object> body = new LinkedHashMap<>(call.body());
         renameRequest(body, toTable);
-        HostedAnswer answer = InfinoNative.hostedCall("POST", "join_keys", null, InfinoApi.json(body), InfinoApi.CALL_TIMEOUT_SECS);
+        HostedAnswer answer = InfinoNative.hostedCall(call.database(), "POST", "join_keys", null, InfinoApi.json(body), InfinoApi.CALL_TIMEOUT_SECS);
         Map<String, String> back = fromTables(reads);
         if (answer.status() != RestStatus.OK.getStatus()) {
             return new Answer(answer.status(), renamedBody(answer.body(), back), JSON);
@@ -1164,7 +1170,7 @@ final class InfinoApiContext {
             Map<String, Object> sent = new LinkedHashMap<>();
             sent.put("query", overViews(sql, call.reads()));
             sent.put("rerank", rerank);
-            HostedAnswer answer = InfinoNative.hostedCall("POST", "query_sql", null, InfinoApi.json(sent), InfinoApi.CALL_TIMEOUT_SECS);
+            HostedAnswer answer = InfinoNative.hostedCall(call.database(), "POST", "query_sql", null, InfinoApi.json(sent), InfinoApi.CALL_TIMEOUT_SECS);
             if (answer.status() != RestStatus.OK.getStatus()) {
                 return new Answer(answer.status(), renamedBody(answer.body(), fromTables(call.reads())), JSON);
             }

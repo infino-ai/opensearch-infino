@@ -209,3 +209,77 @@
         index: dbx_shard
         body:
           settings: { index.infino.database: tenant_a, index.infino.mode: shard }
+
+---
+"The Infino API reads an index in its own database, and one call over two databases is refused":
+  - skip:
+      features: [ contains ]
+  - do:
+      indices.create:
+        index: dbx_api_theirs
+        body:
+          settings: { index.infino.database: tenant_a, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { msg: { type: text }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: dbx_api_mine
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { msg: { type: text }, n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "dbx_api_theirs", "_id": "a"}}'
+          - '{"msg": "disk full", "n": 1}'
+          - '{"index": {"_index": "dbx_api_theirs", "_id": "b"}}'
+          - '{"msg": "disk quiet", "n": 2}'
+          - '{"index": {"_index": "dbx_api_mine", "_id": "c"}}'
+          - '{"msg": "disk full", "n": 3}'
+  - match: { errors: false }
+
+  # Each index is read through its own database's connection.
+  - do:
+      infino.api:
+        op: query_sql
+        database: any
+        body: { query: "SELECT n FROM dbx_api_theirs ORDER BY n" }
+  - length: { $body: 2 }
+  - match: { 0.n: 1 }
+  - match: { 1.n: 2 }
+  - do:
+      infino.api:
+        op: count
+        database: any
+        body: { table_name: dbx_api_theirs, field_name: msg, query: disk, mode: Or }
+  - match: { count: 2 }
+  - do:
+      infino.api:
+        op: count
+        database: any
+        body: { table_name: dbx_api_mine, field_name: msg, query: disk, mode: Or }
+  - match: { count: 1 }
+  - do:
+      infino.api:
+        op: schema
+        database: any
+        body: { table_name: dbx_api_theirs }
+  - contains: { $body: { name: msg, type: utf8, nullable: true, full_text: true } }
+
+  # One call reads one database: a statement over both, and a call the service would answer, are refused.
+  - do:
+      catch: /different\sdatabases/
+      infino.api:
+        op: query_sql
+        database: any
+        body: { query: "SELECT n FROM dbx_api_theirs UNION ALL SELECT n FROM dbx_api_mine" }
+  - do:
+      catch: /different\sdatabases/
+      infino.api:
+        op: join_keys
+        database: any
+        body: { tables: [ dbx_api_theirs, dbx_api_mine ] }
+
+  - do:
+      indices.delete:
+        index: dbx_api_theirs,dbx_api_mine
