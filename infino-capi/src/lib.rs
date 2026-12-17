@@ -1952,13 +1952,8 @@ pub unsafe extern "C" fn infino_hosted_call(
     .unwrap_or(ptr::null_mut())
 }
 
-/// The op that reads the account's features (`GET /v1/account/features`),
-/// the one route of the account rather than of its database.
-const ACCOUNT_FEATURES_OP: &str = "account_features";
-
 /// The URL of `op` on the service whose database URI is `uri`: the URI's
 /// last segment is the database, what comes before it the service's base.
-/// [`ACCOUNT_FEATURES_OP`] is the account's route, under the same base.
 fn hosted_url(uri: &str, op: &str) -> Result<String, String> {
     if op.is_empty() || !op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
         return Err(format!("[{op}] is not an API route"));
@@ -1969,9 +1964,6 @@ fn hosted_url(uri: &str, op: &str) -> Result<String, String> {
     };
     if database.is_empty() || base.ends_with(':') || base.ends_with('/') {
         return Err("the hosted URI names no database".to_string());
-    }
-    if op == ACCOUNT_FEATURES_OP {
-        return Ok(format!("{base}{API_PREFIX}/account/features"));
     }
     Ok(format!("{base}{API_PREFIX}/{op}/{database}"))
 }
@@ -10187,10 +10179,6 @@ mod tests {
         assert_eq!(
             hosted_url("https://api.example.com/prefix/support/", "find").unwrap(),
             "https://api.example.com/prefix/v1/find/support"
-        );
-        assert_eq!(
-            hosted_url("https://api.example.com/support", ACCOUNT_FEATURES_OP).unwrap(),
-            "https://api.example.com/v1/account/features"
         );
         assert!(hosted_url("https://api.example.com/", "find").is_err());
         assert!(hosted_url("https://api.example.com/support", "../admin").is_err());
