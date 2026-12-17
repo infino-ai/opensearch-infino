@@ -6,7 +6,9 @@ package org.opensearch.infino;
 
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.rest.RestRequest;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.rest.FakeRestRequest;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 
@@ -39,6 +41,23 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(List.of("logs", "users"), InfinoApi.indices("join_keys", Map.of(), body("tables", List.of("logs", "users"))));
         assertEquals(List.of("logs"), InfinoApi.indices("table_card", Map.of("table", "logs"), Map.of()));
         assertEquals(List.of("logs", "users"), InfinoApi.indices("table_card", Map.of("tables", "logs, users"), Map.of()));
+    }
+
+    public void testABodySentAsTheSourceParameterIsTheCallsBody() {
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("op", "count");
+        params.put("database", "any");
+        params.put("source", "{\"table_name\":\"logs\",\"field_name\":\"title\",\"query\":\"scarf\",\"mode\":\"Or\"}");
+        params.put("source_content_type", "application/json");
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
+            .withPath("/_plugins/_infino/v1/count/any")
+            .withParams(params)
+            .build();
+        InfinoApiRequest call = InfinoApiRoute.call(request);
+        assertEquals("scarf", InfinoApi.object(call.body()).get("query"));
+        assertArrayEquals(new String[] { "logs" }, call.indices());
+        // Neither parameter is one of the call's own.
+        assertTrue(call.query().isEmpty());
     }
 
     public void testACallThatNamesNoIndexReadsEveryIndexTheCallerMay() {

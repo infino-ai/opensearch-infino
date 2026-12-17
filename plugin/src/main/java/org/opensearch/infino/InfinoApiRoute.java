@@ -81,9 +81,11 @@ final class InfinoApiRoute {
             }
         }
         String body = null;
-        if (request.hasContent()) {
+        // The body, or the source parameter a client sends it in instead (as on a GET).
+        if (request.hasContentOrSourceParam()) {
+            var content = request.contentOrSourceParam();
             try {
-                body = XContentHelper.convertToJson(request.content(), false);
+                body = XContentHelper.convertToJson(content.v2(), false, content.v1());
             } catch (IOException e) {
                 throw new IllegalArgumentException("[infino] the body is not JSON: " + e.getMessage(), e);
             }
