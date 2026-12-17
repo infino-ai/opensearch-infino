@@ -343,7 +343,10 @@
   # v1 0.02, v3 0.05, v4 0.32, v5 1.62, v6 2.26, v7 3.62, v8 4.82: the
   # nearest row is one the rule hides, and the rule keeps only three of the
   # eight, so a rule applied after the k nearest were taken would leave
-  # fewer than k.
+  # fewer than k. The Lucene twin shows how stock answers: under the security
+  # plugin's default document-rule mode the rule filters the k nearest the
+  # k-NN plugin found, so stock can give fewer than k, while an Infino-backed
+  # index picks the k nearest from the documents the user may read.
   - skip:
       features: headers
   - do:
@@ -427,17 +430,17 @@
   - match: { hits.hits.1._id: "v1" }
   - match: { hits.hits.2._id: "v3" }
 
-  # The restricted user gets the k nearest of the rows the rule keeps, as the
-  # Lucene twin gives them: all k, none the rule hides.
+  # Stock: the rule removes v2 from the 3 nearest (v2, v1, v3), leaving two.
   - do:
       headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
       search:
         index: sec_knn_luc
         body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
-  - match: { hits.total.value: 3 }
-  - set: { hits.hits.0._id: l0 }
-  - set: { hits.hits.1._id: l1 }
-  - set: { hits.hits.2._id: l2 }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "v1" }
+  - match: { hits.hits.1._id: "v3" }
+  # The restricted user gets the k nearest of the rows the rule keeps: all k,
+  # none the rule hides.
   - do:
       headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
       search:
@@ -445,9 +448,6 @@
         body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
   - match: { hits.total.value: 3 }
   - length: { hits.hits: 3 }
-  - match: { hits.hits.0._id: $l0 }
-  - match: { hits.hits.1._id: $l1 }
-  - match: { hits.hits.2._id: $l2 }
   - match: { hits.hits.0._id: "v1" }
   - match: { hits.hits.1._id: "v3" }
   - match: { hits.hits.2._id: "v5" }
