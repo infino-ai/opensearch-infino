@@ -57,6 +57,7 @@ import org.opensearch.threadpool.ThreadPool;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -200,6 +201,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * starts a node with one at most.
      */
     static final String NEURAL_SEARCH_PLUGIN = "opensearch-neural-search";
+    /** This plugin's name, as build.gradle gives it: the directory it installs into. */
+    static final String PLUGIN_NAME = "infino-engine";
 
     /**
      * Set by the registry on an index it recreates on a fresh cluster (see
@@ -567,6 +570,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             );
         }
         this.account = new InfinoAccount(PLATFORM_DEFAULT_URL.get(settings));
+        InfinoNative.pluginDir(pluginDir(settings));
         InfinoNative.cacheDir(cacheDir(settings));
         InfinoNative.cacheBudgetBytes(CACHE_SIZE.get(settings).getBytes());
         ByteSizeValue memoryBudget = MEMORY_BUDGET.get(settings);
@@ -612,6 +616,18 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         }
         account.configuredAtBoot(url, database, key != null);
         InfinoNative.configure(InfinoNative.Target.hosted(url, database, key));
+    }
+
+    /**
+     * The plugin's own directory, where its zip unpacks the bundled native
+     * bridges: {@link #PLUGIN_NAME} under the node's plugins directory. Null
+     * without a home, as on a node built for a unit test.
+     */
+    static Path pluginDir(Settings settings) {
+        if (Environment.PATH_HOME_SETTING.get(settings).isEmpty()) {
+            return null;
+        }
+        return new Environment(settings, null).pluginsDir().resolve(PLUGIN_NAME);
     }
 
     /**

@@ -1,0 +1,402 @@
+name: Release
+
+# Publishes a release from a vX.Y.Z tag (vX.Y.Z-rc.N for a pre-release):
+#   - the native bridge, built once per Linux arch on native runners, against glibc 2.28;
+#   - a plugin zip per supported OpenSearch release, carrying both arches' bridges,
+#     attached to the GitHub release as infino-engine-<version>-os<release>.zip;
+#   - a multi-arch image per OpenSearch release on GHCR, smoke-tested before it is tagged.
+# Run by hand (workflow_dispatch), or on a pull request that changes what the
+# release is built from, it is a dry run: it builds and smoke-tests everything
+# and publishes nothing.
+#
+# Supported releases live in the zip, image and manifest matrices below (and the
+# README's compatibility table); NEWEST_OPENSEARCH is the one :latest points at.
+# A final release's tag must match the README's table, which the release PR
+# updates: the version job checks that it names the tag's zips.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - docker/**
+      - scripts/smoke-image.sh
+      - infino-capi/**
+      - plugin/build.gradle
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its dry run; a tag's run is never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The engine's toolchain, as ci.yml and the Dockerfile use it.
+  RUST_TOOLCHAIN: 1.95.0
+  NEWEST_OPENSEARCH: 3.10.1
+
+jobs:
+  meta:
+    name: version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To read the CI result of the commit a tag names.
+      checks: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      latest: ${{ steps.v.outputs.latest }}
+      image: ${{ steps.v.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # publish: a tag, not a dry run. latest: a final release that is the highest
+      # final tag, so a patch to an older line never moves :latest, :opensearch-<release>
+      # or the release marked latest backwards.
+      - id: v
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+              || { echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-<pre>"; exit 1; }
+            publish=true
+          else
+            version="0.0.0-dryrun.${GITHUB_SHA::7}"
+            publish=false
+          fi
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          newest="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)"
+          # A final release's README must already list its zips (the release PR updates the table).
+          if [ "$publish" = true ] && [ "$prerelease" = false ] \
+            && ! grep -q "releases/download/v$version/infino-engine-$version-os" README.md; then
+            echo "::error::README.md's compatibility table does not list v$version's zips; update it before tagging"
+            exit 1
+          fi
+          latest=false
+          if [ "$publish" = true ] && [ "$prerelease" = false ] && [ "v$version" = "$newest" ]; then
+            latest=true
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+            echo "latest=$latest"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+          } | tee -a "$GITHUB_OUTPUT"
+      # Before anything is pushed, a tag publishes only:
+      #   - a commit on main whose CI check passed on every supported release
+      #     (a CI run on main that a later merge cancelled leaves no result:
+      #     re-run it, or tag a later commit);
+      #   - a version not released yet, so a second run of a released tag
+      #     cannot push images that differ from the release's zips;
+      #   - for a final release, to an image anyone can pull: a pre-release
+      #     creates the package without moving :latest, and an org admin makes
+      #     it public before the first final release.
+      - name: Check that this tag may publish
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+          IMAGE: ${{ steps.v.outputs.image }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME names ${GITHUB_SHA::7}, which is not on main; tag a commit on main"; exit 1; }
+          checks="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.name | test("^check( \\(.+\\))?$")) | "\(.name)=\(.conclusion)"')"
+          echo "CI checks of ${GITHUB_SHA::7}:"
+          echo "${checks:-  none}"
+          if ! grep -qx 'check=success' <<<"$checks" || grep -vq '=success$' <<<"$checks"; then
+            echo "::error::CI's check has not passed on ${GITHUB_SHA::7} for every supported release; re-run it on main, or tag a commit where it passed"
+            exit 1
+          fi
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already released; a release is never rebuilt, so tag a new version"
+            exit 1
+          fi
+          repo="${IMAGE#ghcr.io/}"
+          token="$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull" | jq -r '.token // empty' || true)"
+          if [ -n "$token" ] && curl -fsS -o /dev/null -H "Authorization: Bearer $token" "https://ghcr.io/v2/$repo/tags/list"; then
+            echo "$IMAGE can be pulled by anyone"
+          elif [ "$PRERELEASE" = true ]; then
+            echo "::warning::$IMAGE cannot be pulled without signing in; have an org admin make the package public before the first final release"
+          else
+            echo "::error::$IMAGE cannot be pulled without signing in, so the README's docker run would fail; publish a pre-release first and have an org admin make the package public"
+            exit 1
+          fi
+
+  native:
+    name: bridge (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Built in a manylinux_2_28 container (glibc 2.28), so the bridge loads on
+      # every distribution from RHEL 8, Ubuntu 20.04 and Amazon Linux 2023 on,
+      # not only on the runner's own, newer glibc.
+      - name: Build the bridge
+        run: |
+          docker run --rm -e RUST_TOOLCHAIN -v "$PWD/infino-capi:/src" -w /src \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" bash -euo pipefail -c '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --no-modify-path
+              "$HOME/.cargo/bin/cargo" build --release --locked
+            '
+      - name: Check the bridge
+        run: |
+          lib=infino-capi/target/release/libinfino_capi.so
+          file "$lib"
+          ls -l "$lib"
+          needs="$(objdump -T "$lib" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+          echo "needs $needs"
+          [ "$(printf '%s\n' "$needs" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] \
+            || { echo "::error::the bridge needs $needs, newer than glibc 2.28"; exit 1; }
+          nm -D --defined-only "$lib" | grep -q ' infino_open_with$'
+          mkdir -p "out/linux-${{ matrix.arch }}"
+          cp "$lib" "out/linux-${{ matrix.arch }}/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-linux-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  zip:
+    name: zip (OpenSearch ${{ matrix.opensearch }})
+    needs: [meta, native]
+    strategy:
+      matrix:
+        # The Gradle each release's build tools want (README "Build and test").
+        include:
+          - { opensearch: 3.9.0, gradle: 9.4.1 }
+          - { opensearch: 3.10.1, gradle: 9.4.1 }
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENSEARCH: ${{ matrix.opensearch }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bridge-linux-*
+          merge-multiple: true
+          path: native
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ matrix.gradle }}
+      - name: Build the zip
+        working-directory: plugin
+        run: >-
+          gradle --no-daemon -Dopensearch.version="$OPENSEARCH" -Dinfino.version="$VERSION"
+          -Dinfino.native="$GITHUB_WORKSPACE/native" bundlePlugin
+      - name: Check the zip
+        run: |
+          mkdir -p dist
+          zip="dist/infino-engine-$VERSION-os$OPENSEARCH.zip"
+          cp plugin/build/distributions/infino-engine.zip "$zip"
+          unzip -l "$zip"
+          for arch in x86_64 aarch64; do
+            unzip -l "$zip" | grep -q " native/linux-$arch/libinfino_capi.so$" \
+              || { echo "::error::$zip carries no bridge for $arch"; exit 1; }
+          done
+          descriptor="$(unzip -p "$zip" plugin-descriptor.properties)"
+          echo "$descriptor" | grep -qx "version=$VERSION"
+          echo "$descriptor" | grep -qx "opensearch.version=$OPENSEARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zip-opensearch-${{ matrix.opensearch }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  # Each release and arch on its own native runner. The image is smoke-tested as
+  # loaded locally, then pushed by digest only; the manifest job tags it.
+  image:
+    name: image (OpenSearch ${{ matrix.opensearch }}, ${{ matrix.platform.arch }})
+    needs: [meta, zip]
+    strategy:
+      fail-fast: false
+      matrix:
+        opensearch: [3.9.0, 3.10.1]
+        platform:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.meta.outputs.image }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zip-opensearch-${{ matrix.opensearch }}
+          path: dist
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          build-args: |
+            OPENSEARCH_VERSION=${{ matrix.opensearch }}
+            ZIP_SOURCE=release
+          labels: org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+          tags: opensearch-infino:smoke
+          load: true
+      - name: Smoke test
+        run: scripts/smoke-image.sh opensearch-infino:smoke "$VERSION"
+      - if: needs.meta.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # The same build, from the builder's cache: the image just tested.
+      - name: Push by digest
+        id: push
+        if: needs.meta.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          build-args: |
+            OPENSEARCH_VERSION=${{ matrix.opensearch }}
+            ZIP_SOURCE=release
+          labels: org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+          outputs: type=image,name=${{ needs.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+      - if: needs.meta.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+      - if: needs.meta.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.opensearch }}-${{ matrix.platform.arch }}
+          path: digests/
+          if-no-files-found: error
+
+  manifest:
+    name: tag images (OpenSearch ${{ matrix.opensearch }})
+    needs: [meta, image]
+    if: needs.meta.outputs.publish == 'true'
+    strategy:
+      matrix:
+        opensearch: [3.9.0, 3.10.1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.meta.outputs.image }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      LATEST: ${{ needs.meta.outputs.latest }}
+      OPENSEARCH: ${{ matrix.opensearch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.opensearch }}-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # <plugin>-opensearch-<release> always; opensearch-<release> and latest only
+      # for the highest final release.
+      - name: Tag the multi-arch image
+        working-directory: digests
+        run: |
+          tags=(-t "$IMAGE:$VERSION-opensearch-$OPENSEARCH")
+          if [ "$LATEST" = true ]; then
+            tags+=(-t "$IMAGE:opensearch-$OPENSEARCH")
+            [ "$OPENSEARCH" != "$NEWEST_OPENSEARCH" ] || tags+=(-t "$IMAGE:latest")
+          fi
+          sources=()
+          for d in *; do sources+=("$IMAGE@sha256:$d"); done
+          [ "${#sources[@]}" -eq 2 ] || { echo "::error::expected 2 digests, got ${#sources[@]}"; exit 1; }
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$VERSION-opensearch-$OPENSEARCH"
+
+  # Last, so the release's stable download URLs only ever point at zips whose
+  # images passed the smoke test.
+  release:
+    name: GitHub release
+    needs: [meta, zip, manifest]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      IMAGE: ${{ needs.meta.outputs.image }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+      LATEST: ${{ needs.meta.outputs.latest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zip-opensearch-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        working-directory: dist
+        run: |
+          sha512sum ./*.zip | sed 's# \./# #' > SHA512SUMS
+          cat SHA512SUMS
+          {
+            echo "## Install"
+            echo
+            echo "Run it: \`docker run -d -p 9200:9200 -e discovery.type=single-node -e OPENSEARCH_INITIAL_ADMIN_PASSWORD=<password> $IMAGE:$VERSION-opensearch-$NEWEST_OPENSEARCH\`"
+            echo
+            echo "Install into your own cluster (Linux, x86_64 or aarch64), on every node:"
+            echo
+            echo "\`bin/opensearch-plugin install https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/infino-engine-$VERSION-os<release>.zip\`"
+            echo
+            echo "| OpenSearch | Zip | Image |"
+            echo "|---|---|---|"
+            for zip in infino-engine-*.zip; do
+              os="${zip##*-os}"; os="${os%.zip}"
+              echo "| $os | [$zip](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$zip) | \`$IMAGE:$VERSION-opensearch-$os\` |"
+            done
+          } > notes.md
+          flags=(--verify-tag --title "$TAG" --notes-file notes.md --generate-notes)
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          [ "$LATEST" = true ] && flags+=(--latest) || flags+=(--latest=false)
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${flags[@]}" ./*.zip SHA512SUMS

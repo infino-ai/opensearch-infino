@@ -6,7 +6,7 @@
 services:
   opensearch:
     container_name: app-suite-opensearch
-    image: app-suite-opensearch-infino:${OPENSEARCH_VERSION:-3.9.0}
+    image: app-suite-opensearch-infino:${OPENSEARCH_VERSION:-3.10.1}
     environment:
       DISABLE_SECURITY_PLUGIN: "true"
       DISABLE_INSTALL_DEMO_CONFIG: "true"

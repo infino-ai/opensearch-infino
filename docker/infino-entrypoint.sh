@@ -23,7 +23,9 @@ PLATFORM_URL="${INFINO_PLATFORM_URL:-https://api.platform.infino.ws}"
 # Records which storage this node's data volume belongs to (see below).
 STORAGE_MARKER=/usr/share/opensearch/data/.infino-storage
 
-java_opts="-Dinfino.lib=$INFINO_HOME/lib/libinfino_capi.so"
+# The plugin loads the bridge its zip bundles for this arch; a -Dinfino.lib in
+# OPENSEARCH_JAVA_OPTS still names another.
+java_opts=""
 extra_args=()
 
 case "$INFINO_STORAGE" in
@@ -96,7 +98,7 @@ fi
 
 # mimalloc reads an empty value as 1, not as unset; leave the bridge's default.
 [ -n "${MIMALLOC_PURGE_DELAY:-}" ] || unset MIMALLOC_PURGE_DELAY
-export OPENSEARCH_JAVA_OPTS="$java_opts ${OPENSEARCH_JAVA_OPTS:-}"
+export OPENSEARCH_JAVA_OPTS="${java_opts# } ${OPENSEARCH_JAVA_OPTS:-}"
 
 # Same argument convention as the stock entrypoint: no args or flags -> opensearch.
 if [ $# -eq 0 ] || [ "${1:0:1}" = '-' ]; then

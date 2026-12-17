@@ -2,25 +2,55 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+> We're live on Product Hunt today. Questions, feedback and bug reports are welcome there or in the issues: [Infino for OpenSearch on Product Hunt](https://www.producthunt.com/posts/infino-for-opensearch).
+
 An OpenSearch plugin that stores your indices in [Infino](https://github.com/infino-ai/infino) tables instead of Lucene. Infino is an Apache-2.0 retrieval engine, written in Rust, that keeps its tables on object storage and runs SQL, full-text and vector search over them. The documents live on storage you choose (a local disk, an S3 or GCS bucket, or a hosted Infino account), and OpenSearch's REST API, Dashboards, security plugin and cluster management work unchanged.
 
 - **The same APIs.** Clients and Dashboards talk to the node through OpenSearch's own REST API. An index keeps its name, mapping, settings and aliases.
 - **One engine for every query.** Full-text search (BM25), vector search (kNN and hybrid) and SQL run on the same tables.
 - **Stateless nodes.** A node with an empty data directory brings every index back from storage, with its mapping and aliases.
-- **Not a fork.** The plugin installs into a released OpenSearch: 2.19.6, 3.0.0, 3.3.2, 3.6.0 or 3.9.0.
+- **Not a fork.** The plugin installs into a released OpenSearch: 3.9.0 or 3.10.1.
 
-**Status.** Settings and behaviour may still change between versions without a migration path: try it on data you can rebuild before relying on it. A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on the releases above with local storage and Dashboards; cloud buckets are not tested yet. CI runs `gradle check` on 3.9.0 only; the other releases are checked by running `check-all.sh` by hand.
+**Status.** A query the table does not serve yet is refused with an error that names it, though some searches it does serve can still answer differently from stock OpenSearch with no error. OpenSearch's own YAML REST suite runs against the plugin in both modes, and the tests it does not pass yet are listed, each with its reason, in `plugin/src/yamlRestTest/core-denylist.txt`. The plugin is tested on the releases above with local storage and Dashboards (3.10.1 so far by CI and the release workflow's smoke test only); cloud buckets are not tested yet. CI runs `gradle check` on both.
 
 **Contents:** [Quick start](#quick-start) · [Getting started guide](docs/getting-started.md) · [How it works](#how-it-works) · [Install on a cluster](#install-on-a-cluster) · [Hosted account and stateless nodes](#hosted-account-and-stateless-nodes) · [Settings](#settings) · [Configuration](docs/configuration.md) · [SQL](#sql) · [What is supported](#what-is-supported) · [Writes](#writes) · [Build and test](#build-and-test) · [Repository layout](#repository-layout) · [License](#license) · [Contributing and security](#contributing-and-security)
 
 ## Quick start
 
-There are two ways to run a node with the plugin:
+Run OpenSearch 3.10.1 with the plugin from the published image. You need only Docker:
+
+```bash
+docker run -d --name opensearch-infino -p 9200:9200 \
+  -e discovery.type=single-node \
+  -e OPENSEARCH_INITIAL_ADMIN_PASSWORD='<password>' \
+  ghcr.io/infino-ai/opensearch-infino:latest
+until curl -sk -o /dev/null -w '%{http_code}' -u "admin:<password>" https://localhost:9200/_cluster/health | grep -q 200; do sleep 5; done
+curl -sk -u "admin:<password>" https://localhost:9200/_cat/plugins
+```
+
+The password needs an upper-case letter, a lower-case letter, a digit and a symbol. The node serves HTTPS with the security plugin's demo certificate, hence `-k`. For its first seconds it answers `OpenSearch Security not initialized`, while the security plugin reads its configuration from the table; the loop waits that out.
+
+- **OpenSearch 3.9.0:** `ghcr.io/infino-ai/opensearch-infino:opensearch-3.9.0`. To pin the plugin's version too, use `:<version>-opensearch-<release>`, such as `:1.0.0-opensearch-3.10.1`.
+- **Keeping the data:** the tables live inside the container and go with `docker rm`. To keep them, add `-v opensearch-data:/usr/share/opensearch/data -v infino-data:/usr/share/opensearch/infino/data`.
+- **Where the tables live:** the `INFINO_*` variables pick it, as in Docker Compose below: `-e INFINO_STORAGE=cloud -e INFINO_API_KEY=<key>` for an [Infino account](#hosted-account-and-stateless-nodes), or `-e INFINO_URI=s3://bucket/prefix` for a bucket. `docker/infino-entrypoint.sh` lists them all.
+- **Shard mode:** the image leaves out the neural search plugin, so the node serves both modes (see [Neural search](#neural-search)).
+
+**Into your own cluster.** On every node, install the zip for its OpenSearch release (Linux on x86_64 or aarch64), here 3.10.1:
+
+```bash
+bin/opensearch-plugin install https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.10.1.zip
+```
+
+[Install on a cluster](#install-on-a-cluster) has the zip for every release and the settings to choose where the tables live.
+
+### Build from source
+
+Two ways to build the plugin from this checkout and run a node with it:
 
 - **a) Docker Compose:** builds the plugin and runs OpenSearch in a container. You need only Docker.
 - **b) Local build:** builds the plugin on your machine and installs it into an OpenSearch distribution you've downloaded.
 
-### a) Docker Compose
+#### a) Docker Compose
 
 Docker builds the bridge and the plugin inside the image, so you need neither Rust nor a JDK. Copy `env.example` to `.env` and fill it in before the first start:
 
@@ -37,11 +67,11 @@ The node answers `OpenSearch Security not initialized` for its first seconds, wh
 
 The node's data volume belongs to the storage it was first started with, so to change `INFINO_STORAGE` (or the account, database or URI), run `docker compose down -v` first. This deletes the local volumes, including tables kept on `infino-data`. Use it between `memory` runs too.
 
-### b) Local build
+#### b) Local build
 
-You need a Rust toolchain (the Docker build uses 1.95.0), a JDK 21, Gradle 9, and an [OpenSearch 3.9.0 distribution](https://opensearch.org/downloads/) to run it in. For another release, set `OPENSEARCH_VERSION` and use the Gradle that release wants (see [Build and test](#build-and-test)).
+You need a Rust toolchain (the Docker build uses 1.95.0), a JDK 21, Gradle 9, and an [OpenSearch 3.10.1 distribution](https://opensearch.org/downloads/) to run it in. For another release, set `OPENSEARCH_VERSION` and use the Gradle that release wants (see [Build and test](#build-and-test)).
 
-**Using the full OpenSearch bundle.** The standard 3.9.0 download includes the security plugin. With an empty `opensearch.yml`, the security plugin stops the node at startup with `No SSL configuration found`. For a local node that answers plain HTTP, turn security off in `$DISTRO/config/opensearch.yml`:
+**Using the full OpenSearch bundle.** The standard 3.10.1 download includes the security plugin. With an empty `opensearch.yml`, the security plugin stops the node at startup with `No SSL configuration found`. For a local node that answers plain HTTP, turn security off in `$DISTRO/config/opensearch.yml`:
 
 ```yaml
 plugins.security.disabled: true
@@ -53,7 +83,7 @@ The bundle also includes neural search, so the node serves proxy mode only (see 
 
 ```bash
 ./scripts/build.sh                                      # the native bridge and the plugin zip
-DISTRO=/path/to/opensearch-3.9.0 ./scripts/run.sh       # install the plugin and start the node
+DISTRO=/path/to/opensearch-3.10.1 ./scripts/run.sh      # install the plugin and start the node
 ```
 
 OpenSearch 3.3 and later need Gradle 9.4.1 or later: an older Gradle stops with `Gradle 9.4.1+ is required`. [Build and test](#build-and-test) lists the Gradle for older releases.
@@ -105,30 +135,36 @@ Writes are group-committed, and each table is compacted every 60 seconds (`index
 
 ## Install on a cluster
 
-Build the two artifacts first (`./scripts/build.sh`):
+Each release of the plugin publishes a zip for every supported OpenSearch release, and an image of each. A zip installs only into the OpenSearch release it was built for. It carries the native bridge for Linux on x86_64 and aarch64, with glibc 2.28 or later (RHEL 8, Ubuntu 20.04, Debian 11 and Amazon Linux 2023 or later). The current release, 1.0.0:
 
-- the native bridge: `infino-capi/target/release/libinfino_capi.so` (`.dylib` on macOS);
-- the plugin zip for one OpenSearch release: `plugin/build/distributions/infino-engine.zip`. It installs only into the release it was built for (`OPENSEARCH_VERSION`, default 3.9.0).
+| OpenSearch | Plugin zip | Image |
+|---|---|---|
+| 3.10.1 | [`infino-engine-1.0.0-os3.10.1.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.10.1.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-3.10.1` (also `:latest`) |
+| 3.9.0 | [`infino-engine-1.0.0-os3.9.0.zip`](https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.9.0.zip) | `ghcr.io/infino-ai/opensearch-infino:opensearch-3.9.0` |
+
+Zips are named `infino-engine-<version>-os<release>.zip`. [Releases](https://github.com/infino-ai/opensearch-infino/releases) has every version's zips, with their SHA-512 sums in `SHA512SUMS`. An image tag `:opensearch-<release>` follows the newest version of the plugin; `:<version>-opensearch-<release>` pins one.
 
 Then, on every node:
 
-**1. Install the plugin.**
+**1. Install the plugin**, with the zip for the node's OpenSearch release:
 
 ```bash
-bin/opensearch-plugin install -b file:///path/infino-engine.zip
+bin/opensearch-plugin install -b https://github.com/infino-ai/opensearch-infino/releases/download/v1.0.0/infino-engine-1.0.0-os3.10.1.zip
 ```
 
-**2. Point the JVM at the bridge**, in `config/jvm.options` or `OPENSEARCH_JAVA_OPTS`:
+The plugin loads the bridge its zip carries for the node's arch, and logs which one at start. To load a bridge of your own build instead, as on macOS or on a Linux older than glibc 2.28 such as Amazon Linux 2, build it with `./scripts/build.sh` (see [Build and test](#build-and-test)) and name it in `config/jvm.options` or `OPENSEARCH_JAVA_OPTS`:
 
 ```
 -Dinfino.lib=/path/libinfino_capi.so
 ```
 
-**Memory beyond the heap.** The bridge's memory is native: it is not in the JVM heap, and `-Xmx` does not bound it, so leave room for it beside the heap on the machine or in the container's limit. The bridge's allocator is mimalloc 3.x. The bridge sets its purge delay to 1 ms instead of mimalloc's default of 1000, so freed memory goes back to the system a thousand times sooner (memory held for the allocator's shared arenas waits ten times the delay: 10 ms instead of 10 s), for a few percent of ingest speed and more system CPU. `MIMALLOC_PURGE_DELAY` in the node's environment, a whole number of milliseconds, overrides it (a value that is not one is ignored with a warning, and 1 applies): `0` keeps the least resident but costs more ingest speed and system CPU, and `1000` restores mimalloc's default. It must be set before `java` starts, since a `-D` property does not reach the allocator; under systemd, put it in `/etc/default/opensearch` (deb) or `/etc/sysconfig/opensearch` (rpm), or a unit drop-in.
+A zip built from source with `./scripts/build.sh` installs the same way, from `file:///path/infino-engine.zip`. On Linux it carries the bridge built with it, for that machine's arch only; on macOS it carries none, so name the `.dylib` with `-Dinfino.lib`.
+
+**Memory beyond the heap.** The bridge's memory is native: it is not in the JVM heap, and `-Xmx` does not bound it, so leave room for it beside the heap on the machine or in the container's limit. The bridge's allocator is mimalloc 3.x. The bridge sets its purge delay to 1 ms instead of mimalloc's default of 1000, so freed memory goes back to the system a thousand times sooner (memory held for the allocator's shared arenas waits four times the delay: 4 ms instead of 4 s), for a few percent of ingest speed and more system CPU. `MIMALLOC_PURGE_DELAY` in the node's environment, a whole number of milliseconds, overrides it (a value that is not one is ignored with a warning, and 1 applies): `0` keeps the least resident but costs more ingest speed and system CPU, and `1000` restores mimalloc's default. It must be set before `java` starts, since a `-D` property does not reach the allocator; under systemd, put it in `/etc/default/opensearch` (deb) or `/etc/sysconfig/opensearch` (rpm), or a unit drop-in.
 
 **Memory for writes and searches.** The engine holds the rows a commit builds, a SQL statement's sorts, joins and aggregations, a vector search, and what it reads from storage in native memory, outside the JVM heap. The node setting `infino.connection.memory_budget` bounds what those hold at once: the engine refuses a call that would take it past 90%, and the plugin answers it with a 429 to send again later, instead of letting those calls grow the node's memory. Reads from storage are charged too, but with no room they skip reading ahead and caching instead of being refused; in shard mode a write already acknowledged is kept, and the shard tries it again after a pause. Unset, the node sizes it from its memory: what is left after the heap, 1 GB for the rest of the JVM and a quarter for the files a search has open at once, and never under 1 GB. At OpenSearch's recommended heap of half the node's memory that is about 3 GB on a 16 GB node and about 7 GB on a 32 GB one; a smaller heap leaves more. The default leaves no room of its own for what the budget does not count, on any node; where that runs near a container's limit, set it lower. Where several nodes share a machine without a container limit each, set it on each node. The node logs the size it uses at start, in whole megabytes. `0` sets no bound. Like every size OpenSearch reads, the setting takes no fraction: `1536mb`, not `1.5gb`. The engine charges a write by an estimate of the rows it builds, so on today's engine it rarely refuses one. It does not bound the node's memory: outside it are, among others, compaction past what the budget has room for (a merge charges its files while there is room and then runs uncharged), the batches a SQL statement streams between its steps, the file metadata, files mapped from disk and memory freed but not yet returned to the system. A document already acknowledged that alone needs more than the setting allows (it was lowered, or the shard moved to a smaller node) is set aside, not written outside it, and the shard goes on: a get by id returns it, a search does not find it, and the node logs which setting to raise. Until then the shard keeps its history from that document, and every primary move, promotion or restart of the primary writes all of it to the table again with the shard's operations blocked; the document stays in the JVM heap. Raise it on the nodes that hold the shard's copies and restart them to write it. See [Configuration](docs/configuration.md#node-settings-opensearchyml).
 
-**3. Choose where the tables live.** Every option serves the same OpenSearch APIs, and none writes anything to Lucene.
+**2. Choose where the tables live.** Every option serves the same OpenSearch APIs, and none writes anything to Lucene.
 
 | Where | How | |
 |---|---|---|
@@ -151,7 +187,7 @@ When the node starts, it checks once that it can use its storage, and waits at m
 
 `GET _cluster/allocation/explain` gives the same reason for each copy left unassigned. The 503 tells the caller only that the node does not see the cluster's storage; where each storage is stays in the log and the explanation. During a rolling upgrade into this check, a node still on the earlier plugin version never reports, so it gets no new Infino shard until it is upgraded. The copy stays unassigned rather than answering short: an index whose only copy could go to such a node is red. To fix it, point every node at one storage (a bucket, a hosted account, or one directory every node mounts) and restart the nodes that differ. If the cluster moved to other storage on purpose, clear the recorded token with `PUT _cluster/settings {"persistent":{"infino.storage.id":null}}`: the cluster then records a token from the data nodes' reports again. Switching nodes to other storage through the [account route](#hosted-account-and-stateless-nodes) moves the cluster's token only once every data node sees that storage. Until then the nodes already switched are refused, and the others keep their shards.
 
-**4. Start the node.** Every index is Infino-backed unless its settings say `index.infino.enabled: false`. To make the default off, set `infino.index.default_enabled: false` on the node. Give an index one shard and no replicas: the engine scales reads itself.
+**3. Start the node.** Every index is Infino-backed unless its settings say `index.infino.enabled: false`. To make the default off, set `infino.index.default_enabled: false` on the node. Give an index one shard and no replicas: the engine scales reads itself.
 
 ### Neural search
 
@@ -411,12 +447,12 @@ In proxy mode, Infino answers a search, count, multi-search, get and bulk on the
 ## Build and test
 
 ```bash
-./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.9.0)
+./scripts/build.sh          # the bridge and the plugin zip, for OPENSEARCH_VERSION (default 3.10.1)
 cd plugin && gradle check   # precommit, unit tests, and the REST suites on a test cluster with the bridge
 ./scripts/check-all.sh      # the same check on every supported release
 ```
 
-`gradle check` loads the bridge as `libinfino_capi.so`; on macOS pass `-Dinfino.lib=$PWD/../infino-capi/target/release/libinfino_capi.dylib`. `check-all.sh` reads the bridge from `INFINO_LIB` and the releases from `RELEASES` (default `3.9.0 3.6.0 3.3.2 3.0.0 2.19.6`).
+`gradle check` loads the bridge as `libinfino_capi.so`; on macOS pass `-Dinfino.lib=$PWD/../infino-capi/target/release/libinfino_capi.dylib`. `check-all.sh` reads the bridge from `INFINO_LIB` and the releases from `RELEASES` (default `3.10.1 3.9.0`).
 
 OpenSearch's own YAML REST suites (index, get, bulk, update, delete, search, aggregations, scroll and the rest of the document and search APIs, from the release's `rest-api-spec` artifact) run in tasks of their own, outside `check`. CI does not run them, so run them before a change to how documents are written or searched:
 
@@ -453,7 +489,9 @@ No OpenSearch checkout is needed: the plugin builds against the release named by
 |---|---|
 | `plugin/` | The OpenSearch plugin (`org.opensearch.infino`): the engine and query phase of shard mode, the bulk, search and get filters of proxy mode, the query translator, aggregations, the batching writer, kNN and hybrid queries, and the SQL route. |
 | `infino-capi/` | The native bridge, a Rust `cdylib` over the `infino` crate: JSON in, JSON out, with every document checked against the declared columns. |
-| `scripts/` | `build.sh`, `run.sh` (install into a distribution and start a node) and `check-all.sh`. |
+| `scripts/` | `build.sh`, `run.sh` (install into a distribution and start a node), `check-all.sh`, and `smoke-image.sh` (run an image and check that the plugin serves it). |
+| `docker/` | The image's Dockerfile and entrypoint, for Docker Compose and the published images. |
+| `.github/workflows/` | `ci.yml`, the check every pull request passes, and `release.yml`, which publishes a release from a `vX.Y.Z` tag. |
 | `bench/` | `bench.py` (`python3 bench.py 3000000`, with `INFINO_BENCH_ITERS=3` and, to print the node's RSS around each query, `INFINO_BENCH_PID=<pid>`): indexing and query latency against stock Lucene. `local-nodes.sh` starts a stock, a shard-mode and a proxy-mode node side by side, and `big5.py` loads big5 documents into them and times big5's searches against stock's answers (both Linux only). |
 
 ## License
