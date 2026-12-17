@@ -102,6 +102,8 @@ final class InfinoSql {
     static final IndicesOptions OPTIONS = IndicesOptions.strictExpandOpenAndForbidClosed();
     /** What a refusal calls the request. */
     private static final String WHAT = "a SQL read";
+    /** What a refusal calls what reads the indices. */
+    private static final String READER = "SQL";
     /** Joins the parts of the indices one name resolves to, row set after row set. */
     private static final String UNION = " UNION ALL ";
     /**
@@ -177,22 +179,47 @@ final class InfinoSql {
 
     /** Run the request's statement as its caller may read it: the result as JSON. */
     static String run(InfinoSqlRequest request) {
+        return read(request.query(), reads(InfinoNative.sqlIndices(request.query()), request.indices(), WHAT, READER, false));
+    }
+
+    /** Run {@code query}, a read-only statement, over {@code reads}: the result as JSON, masked as the reads say. */
+    static String read(String query, Reads reads) {
+        String answer = InfinoNative.sqlRead(query, readsJson(reads));
+        return reads.onOutput().isEmpty() ? answer : maskResult(answer, reads.onOutput());
+    }
+
+    /**
+     * What a caller may read of each name in {@code named}: for each, the
+     * view of the Infino-backed indices it resolves to among those the
+     * security plugin authorized ({@code requested}, as the request named
+     * them), and the view of an engine search over them (see {@link #view}).
+     * {@code what} names the request in a refusal, {@code reader} what reads
+     * the indices.
+     *
+     * <p>With {@code forwarded}, the views are for the hosted service to read
+     * through on the caller's behalf, where the plugin does not see the
+     * result to mask it: a field masked by a rule SQL has no function for is
+     * left out of the view, as a hidden one is, rather than given as stored.
+     */
+    static Reads reads(List<String> named, String[] requested, String what, String reader, boolean forwarded) {
         ClusterState state = InfinoServices.clusterService().state();
         IndexNameExpressionResolver resolver = InfinoServices.indexNameExpressionResolver();
-        List<String> named = InfinoNative.sqlIndices(request.query());
         // The indices the security plugin authorized, as concrete indices: the
         // statement reads no other, whatever a caller put in the request.
         Set<String> authorized = new LinkedHashSet<>();
-        for (String expression : request.indices()) {
+        for (String expression : requested) {
             authorized.addAll(Arrays.asList(resolver.concreteIndexNames(state, OPTIONS, true, expression)));
         }
         long now = System.currentTimeMillis();
         Map<String, String> views = new LinkedHashMap<>();
         Map<String, String> searches = new LinkedHashMap<>();
         Map<String, Set<String>> unsearchable = new LinkedHashMap<>();
+        Map<String, List<String>> tables = new LinkedHashMap<>();
         // The one table of each name the caller reads whole: what a graph walk
         // may take as its edges or seeds, since it reads them whole.
         Map<String, String> whole = new LinkedHashMap<>();
+        // The names the caller reads under no rule at all, however many tables each is.
+        Set<String> unrestricted = new LinkedHashSet<>();
         // The fields masked in the result, each with the security plugin's mask
         // (one rule per field, as the result does not say which index a value
         // came from), and those masked in SQL: one field is not masked both ways.
@@ -207,8 +234,8 @@ final class InfinoSql {
                 if (!authorized.contains(index)) {
                     continue; // as a search over a pattern reads only the indices it may
                 }
-                IndexMetadata md = infinoIndex(state, name, index);
-                InfinoAccess access = InfinoAccess.reading(index, WHAT);
+                IndexMetadata md = infinoIndex(state, name, index, reader);
+                InfinoAccess access = InfinoAccess.reading(index, what);
                 // An index in shard mode keeps its rows in a table per shard: each is a part.
                 for (String table : InfinoPlugin.tables().ensureAll(md)) {
                     Map<String, Column> columns = InfinoNative.columns(table);
@@ -218,7 +245,7 @@ final class InfinoSql {
                     // The rows a filtering alias the name reached the index through
                     // keep, read as a search through it reads them.
                     InfinoAccess read = access.filteredBy(InfinoAliasFilter.of(state, resolver, md, new String[] { name }, table, now));
-                    Part part = part(table, columns, read, now);
+                    Part part = part(table, columns, read, now, forwarded);
                     parts.add(part);
                     readWhole &= read.unrestricted();
                     for (Map.Entry<String, UnaryOperator<String>> e : part.onOutput().entrySet()) {
@@ -233,12 +260,16 @@ final class InfinoSql {
                 }
             }
             if (parts.isEmpty()) {
-                throw InfinoAccess.refused("the statement reads [" + name + "], and no index it names was authorized for the request");
+                throw InfinoAccess.refused("the " + (what.equals(WHAT) ? "statement" : "request") + " reads [" + name + "], and no index it names was authorized for the request");
             }
             views.put(name, view(parts, false));
             searches.put(name, view(parts, true));
+            tables.put(name, parts.stream().map(Part::table).toList());
             if (readWhole && parts.size() == 1) {
                 whole.put(name, parts.get(0).table());
+            }
+            if (readWhole) {
+                unrestricted.add(name);
             }
             Set<String> closed = new LinkedHashSet<>();
             parts.forEach(p -> closed.addAll(p.unsearchable()));
@@ -251,9 +282,26 @@ final class InfinoSql {
                 throw InfinoAccess.refused("[" + field + "] is masked for you by rules SQL reads two ways in the indices the statement reads");
             }
         }
-        String answer = InfinoNative.sqlRead(request.query(), readsJson(views, searches, unsearchable, onOutput.keySet(), whole));
-        return onOutput.isEmpty() ? answer : maskResult(answer, onOutput);
+        return new Reads(views, searches, unsearchable, onOutput, whole, tables, unrestricted);
     }
+
+    /**
+     * What a request may read, by the name it gives each index expression
+     * ({@link #reads}): each name's view and search view, the columns a
+     * search over it may not name, its tables, the one table of each name
+     * the caller reads whole, the fields masked in the result, each with
+     * its mask, and the names the caller reads under no rule (whatever
+     * number of tables each is).
+     */
+    record Reads(
+        Map<String, String> views,
+        Map<String, String> searches,
+        Map<String, Set<String>> unsearchable,
+        Map<String, UnaryOperator<String>> onOutput,
+        Map<String, String> whole,
+        Map<String, List<String>> tables,
+        Set<String> unrestricted
+    ) {}
 
     /**
      * The bridge's answer with each result column it names under
@@ -307,7 +355,7 @@ final class InfinoSql {
      * Infino-backed, and not a system index. A name starting with {@code .}
      * counts as one, except a data stream's backing index.
      */
-    private static IndexMetadata infinoIndex(ClusterState state, String name, String index) {
+    private static IndexMetadata infinoIndex(ClusterState state, String name, String index, String reader) {
         IndexMetadata md = state.metadata().index(index);
         if (md == null) {
             throw new IndexNotFoundException(index);
@@ -315,10 +363,10 @@ final class InfinoSql {
         IndexAbstraction found = state.metadata().getIndicesLookup().get(index);
         boolean backing = found != null && found.getParentDataStream() != null;
         if (md.isSystem() || (index.startsWith(".") && !backing)) {
-            throw InfinoAccess.refused("[" + index + "] is a system index, which SQL does not read");
+            throw InfinoAccess.refused("[" + index + "] is a system index, which " + reader + " does not read");
         }
         if (!md.getSettings().getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
-            throw new IllegalArgumentException("[infino] [" + index + "] (from [" + name + "]) is not backed by Infino; SQL reads Infino-backed indices only");
+            throw new IllegalArgumentException("[infino] [" + index + "] (from [" + name + "]) is not backed by Infino; " + reader + " reads Infino-backed indices only");
         }
         return md;
     }
@@ -355,6 +403,15 @@ final class InfinoSql {
      * filter keep ({@link InfinoAccess#documentsWhere}).
      */
     static Part part(String table, Map<String, Column> columns, InfinoAccess access, long nowMillis) {
+        return part(table, columns, access, nowMillis, false);
+    }
+
+    /**
+     * {@link #part}; with {@code forwarded}, a column whose mask SQL has no
+     * function for is left out, as a hidden one is, since no one masks the
+     * result (see {@link #reads}).
+     */
+    static Part part(String table, Map<String, Column> columns, InfinoAccess access, long nowMillis, boolean forwarded) {
         boolean restricted = access.restrictsFields() || access.masks();
         Set<String> copied = copied(table, columns);
         boolean whole = !restricted && Collections.disjoint(columns.keySet(), STAMPS) && copied.isEmpty();
@@ -385,7 +442,6 @@ final class InfinoSql {
                 projected.put(c.name(), quoted);
                 continue;
             }
-            masked.add(c.name());
             unsearchable.add(c.name());
             String rule = access.maskRuleOf() == null ? null : access.maskRuleOf().apply(c.name());
             if (rule == null) {
@@ -393,9 +449,14 @@ final class InfinoSql {
             }
             String expr = masked(quoted, rule, access.maskAlgorithm());
             if (expr != null) {
+                masked.add(c.name());
                 projected.put(c.name(), expr);
                 continue;
             }
+            if (forwarded) {
+                continue; // no one masks what the service reads: left out, as a hidden field is
+            }
+            masked.add(c.name());
             onOutput.put(c.name(), c.mask());
             projected.put(c.name(), quoted);
         }
@@ -570,20 +631,14 @@ final class InfinoSql {
     }
 
     /** What the statement may read, as the bridge takes it (its {@code Reads}). */
-    private static String readsJson(
-        Map<String, String> views,
-        Map<String, String> searches,
-        Map<String, Set<String>> unsearchable,
-        Set<String> outputOnly,
-        Map<String, String> whole
-    ) {
+    static String readsJson(Reads reads) {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {
             b.startObject();
-            b.field("relations", views);
-            b.field("searches", searches);
-            b.field("unsearchable", unsearchable);
-            b.field("output_only", outputOnly);
-            b.field("whole", whole);
+            b.field("relations", reads.views());
+            b.field("searches", reads.searches());
+            b.field("unsearchable", reads.unsearchable());
+            b.field("output_only", reads.onOutput().keySet());
+            b.field("whole", reads.whole());
             b.field("max_result_bytes", maxResultBytes);
             b.endObject();
             return BytesReference.bytes(b).utf8ToString();

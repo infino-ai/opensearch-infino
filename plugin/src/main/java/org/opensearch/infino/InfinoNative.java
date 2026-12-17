@@ -1123,6 +1123,16 @@ public final class InfinoNative {
         return writtenAt + window - now;
     }
 
+    /** The hosted database the node is on: its URI's last segment. */
+    static String hostedDatabase() {
+        String uri = wanted.uri() == null ? "" : wanted.uri().replaceAll("/+$", "");
+        int query = uri.indexOf('?');
+        if (query >= 0) {
+            uri = uri.substring(0, query);
+        }
+        return uri.substring(uri.lastIndexOf('/') + 1);
+    }
+
     /** How the tables are served, for a status report. */
     static String serving() {
         return wanted.name();
@@ -1144,6 +1154,47 @@ public final class InfinoNative {
             throw new InfinoException(String.valueOf(response.get("error")), statusOf(response));
         }
         return response;
+    }
+
+    /** What the hosted service answered a call of its API: the HTTP status and the body as it wrote it. */
+    record HostedAnswer(int status, String body) {}
+
+    /**
+     * Send one call of the hosted service's API to the database the node is
+     * on, with the node's key: {@code method} to {@code /v1/<op>/<database>},
+     * {@code query} as its query string (null for none), {@code body} as its
+     * JSON body (null for none), waiting up to {@code timeoutSecs}. Any
+     * answer the service gave comes back, a refusal included; a call no
+     * answer came for throws 503. A node not on the hosted service has no
+     * such API: 400.
+     */
+    static HostedAnswer hostedCall(String method, String op, Map<String, String> query, String body, long timeoutSecs) {
+        Target target = wanted;
+        if (!target.hosted()) {
+            throw new InfinoException(
+                "[infino] [" + op + "] is answered by Infino Cloud, and this node keeps its tables in storage of its own",
+                RestStatus.BAD_REQUEST
+            );
+        }
+        InfinoLib loaded = lib();
+        String params = null;
+        if (query != null && !query.isEmpty()) {
+            try (XContentBuilder b = XContentFactory.jsonBuilder()) {
+                b.map(query);
+                params = BytesReference.bytes(b).utf8ToString();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        String out = take(loaded, loaded.infino_hosted_call(target.uri(), target.apiKey(), method, op, params, body, timeoutSecs));
+        if (out == null) {
+            throw new InfinoException("the hosted call returned nothing");
+        }
+        Map<String, Object> answer = object(out);
+        if (answer.containsKey("error")) {
+            throw new InfinoException(String.valueOf(answer.get("error")), statusOf(answer));
+        }
+        return new HostedAnswer(((Number) answer.get("status")).intValue(), String.valueOf(answer.get("body")));
     }
 
     /**
@@ -3042,6 +3093,17 @@ public final class InfinoNative {
     static String sqlRead(String sql, String views) {
         init();
         return takeOrThrow(lib.infino_sql_read(conn, sql, views));
+    }
+
+    /**
+     * {@code sql}, a caller's read-only statement, with each index replaced by
+     * its view in {@code views}, unrun: the statement over the tables and the
+     * result columns to mask ({@code {"sql", "masked"}}), or a throw with the
+     * status a read of it would have been refused with.
+     */
+    static Map<String, Object> sqlRewrite(String sql, String views) {
+        init();
+        return object(takeOrThrow(lib.infino_sql_rewrite(conn, sql, views)));
     }
 
     public static List<Map<String, Object>> sqlRows(String q) {
