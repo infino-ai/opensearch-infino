@@ -3,12 +3,12 @@
 #
 # Env you may override:
 #   DISTRO              path to an OpenSearch install of the version the zip was built for
-#   OPENSEARCH_VERSION  the version the zip was built for (default 3.9.0)
+#   OPENSEARCH_VERSION  the version the zip was built for (default 3.10.1)
 #   INFINO_LIB          path to the native bridge         (-Dinfino.lib)
 #   INFINO_URI          Infino catalog URI                (-Dinfino.uri: file:///abs/path, s3://bucket/prefix, ...)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-OPENSEARCH_VERSION="${OPENSEARCH_VERSION:-3.9.0}"
+OPENSEARCH_VERSION="${OPENSEARCH_VERSION:-3.10.1}"
 DISTRO="${DISTRO:?set DISTRO to an OpenSearch $OPENSEARCH_VERSION install}"
 case "$(uname -s)" in
   Darwin) DEFAULT_LIB="$HERE/infino-capi/target/release/libinfino_capi.dylib" ;;

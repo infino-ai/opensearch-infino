@@ -32,6 +32,8 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -40,6 +42,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -71,9 +74,12 @@ import java.util.regex.Pattern;
  */
 public final class InfinoNative {
     private static final Logger log = InfinoLog.getLogger(InfinoNative.class);
-    // Path to the native bridge, set with -Dinfino.lib=/abs/path (see scripts/run.sh);
-    // the bare name only resolves if it is on java.library.path.
-    private static final String LIB = System.getProperty("infino.lib", "libinfino_capi.so");
+    /** The native bridge's file name, bundled in the plugin's zip and looked for on {@code java.library.path}. */
+    static final String LIB_NAME = "libinfino_capi.so";
+    /** The bridge -Dinfino.lib=/abs/path names (see scripts/run.sh), which wins over the bundled one; null when unset. */
+    private static final String LIB_PROPERTY = System.getProperty("infino.lib");
+    /** The plugin's own directory, where the zip unpacks its bundled bridges; null before the plugin is constructed. */
+    private static volatile Path pluginDir;
     // Where the tables live when the cluster has no hosted account: the node's own
     // URI, -Dinfino.uri=file:///abs/path or s3://bucket/prefix for tables that
     // survive restart. The default is in-process and non-persistent.
@@ -652,7 +658,25 @@ public final class InfinoNative {
                     // default is the platform encoding, which under LANG=C turns every
                     // non-ASCII character of a statement into '?'.
                     Map<String, Object> options = Map.of(Library.OPTION_STRING_ENCODING, StandardCharsets.UTF_8.name());
-                    loaded = Native.load(LIB, InfinoLib.class, options);
+                    Bridge bridge = bridge(LIB_PROPERTY, pluginDir, System.getProperty("os.name"), System.getProperty("os.arch"));
+                    log.info("[infino] loading the native bridge {} ({})", bridge.path(), bridge.source());
+                    try {
+                        loaded = Native.load(bridge.path(), InfinoLib.class, options);
+                    } catch (UnsatisfiedLinkError e) {
+                        UnsatisfiedLinkError named = new UnsatisfiedLinkError(
+                            "the native bridge "
+                                + bridge.path()
+                                + " ("
+                                + bridge.source()
+                                + ") did not load: "
+                                + e.getMessage()
+                                + ". The release zip bundles the bridge for Linux on x86_64 and aarch64 with glibc 2.28 or later; "
+                                + "elsewhere, build it (scripts/build.sh) and name it with -Dinfino.lib=/abs/path/"
+                                + LIB_NAME
+                        );
+                        named.initCause(e);
+                        throw named;
+                    }
                     if (READ_STALENESS_MS > 0) {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
@@ -660,7 +684,7 @@ public final class InfinoNative {
                     // The bridge's own lines lead with the caller's request id, as the plugin's do.
                     loaded = InfinoBridgeRequest.tagging(
                         loaded,
-                        Native.load(LIB, InfinoBridgeRequest.TagLib.class, options),
+                        Native.load(bridge.path(), InfinoBridgeRequest.TagLib.class, options),
                         InfinoRequestId::current
                     );
                     lib = loaded;
@@ -769,6 +793,50 @@ public final class InfinoNative {
     /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 for no bound. */
     static void memoryBudgetBytes(long bytes) {
         memoryBudgetBytes = bytes;
+    }
+
+    /** Take {@code dir} as the plugin's own directory, at boot, before the bridge is loaded; null for none. */
+    static void pluginDir(Path dir) {
+        pluginDir = dir;
+    }
+
+    /** The bridge to load, and how it was chosen, for the node's log. */
+    record Bridge(String path, String source) {}
+
+    /**
+     * The bridge to load: the one {@code -Dinfino.lib} names; else, on Linux,
+     * the one the plugin's zip bundles for the machine's arch
+     * ({@code native/linux-<arch>/libinfino_capi.so} in the plugin's directory),
+     * when it is there; else the bare name, which resolves only on
+     * {@code java.library.path}.
+     */
+    static Bridge bridge(String property, Path pluginDir, String osName, String osArch) {
+        if (property != null && !property.isEmpty()) {
+            return new Bridge(property, "-Dinfino.lib");
+        }
+        String arch = linuxArch(osName, osArch);
+        if (pluginDir != null && arch != null) {
+            Path bundled = pluginDir.resolve("native").resolve("linux-" + arch).resolve(LIB_NAME);
+            if (Files.isRegularFile(bundled)) {
+                return new Bridge(bundled.toString(), "bundled with the plugin for linux-" + arch);
+            }
+        }
+        return new Bridge(
+            LIB_NAME,
+            "on java.library.path: -Dinfino.lib is unset and the plugin bundles no bridge for " + osName + " on " + osArch
+        );
+    }
+
+    /** The arch a bundled bridge is named by, for a JVM's {@code os.name} and {@code os.arch}; null for none. */
+    static String linuxArch(String osName, String osArch) {
+        if (osName == null || osArch == null || !osName.toLowerCase(Locale.ROOT).startsWith("linux")) {
+            return null;
+        }
+        return switch (osArch.toLowerCase(Locale.ROOT)) {
+            case "amd64", "x86_64" -> "x86_64";
+            case "aarch64", "arm64" -> "aarch64";
+            default -> null;
+        };
     }
 
     /** Take {@code dir} as the node's cache directory, at boot, before the first open; null for none. */
