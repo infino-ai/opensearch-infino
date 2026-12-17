@@ -4,7 +4,18 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.Version;
+import org.opensearch.action.admin.indices.create.CreateIndexRequest;
+import org.opensearch.action.admin.indices.rollover.RolloverRequest;
+import org.opensearch.action.admin.indices.shrink.ResizeRequest;
+import org.opensearch.action.admin.indices.template.put.PutComponentTemplateAction;
+import org.opensearch.action.admin.indices.template.put.PutComposableIndexTemplateAction;
+import org.opensearch.action.admin.indices.template.put.PutIndexTemplateRequest;
+import org.opensearch.cluster.metadata.ComponentTemplate;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.rest.RestStatus;
@@ -180,5 +191,76 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
         assertNotNull(InfinoNative.keptColumns(table));
         InfinoNative.tableFor("moving", existing(DATABASE, true));
         assertNull(InfinoNative.keptColumns(table));
+    }
+
+    /** An Infino-backed proxy-mode index created at {@code created}, in {@code database} (null for the node's own). */
+    private static IndexMetadata index(String name, String uuid, long created, String database) {
+        Settings.Builder b = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexMetadata.SETTING_INDEX_UUID, uuid)
+            .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_PROXY);
+        if (database != null) {
+            b.put(InfinoPlugin.INFINO_DATABASE.getKey(), database);
+        }
+        return IndexMetadata.builder(name).settings(b).creationDate(created).build();
+    }
+
+    /** Naming a database chooses whose storage and memory an index's rows take: like naming a table, it asks for cluster management. */
+    public void testNamingADatabaseAsksForClusterManagement() {
+        String key = InfinoPlugin.INFINO_DATABASE.getKey();
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(new CreateIndexRequest("a").settings(Settings.builder().put(key, DATABASE))));
+        // The cluster gives an index setting written without its prefix the prefix.
+        assertTrue(
+            InfinoExplicitTableActionFilter.picksStorage(new CreateIndexRequest("a").settings(Settings.builder().put("infino.database", DATABASE)))
+        );
+        // The node's own, named to override a template's database, chooses too.
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(new CreateIndexRequest("a").settings(Settings.builder().put(key, ""))));
+        ResizeRequest resize = new ResizeRequest("target", "source");
+        resize.getTargetIndexRequest().settings(Settings.builder().put(key, DATABASE));
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(resize));
+        RolloverRequest rollover = new RolloverRequest("alias", null);
+        rollover.getCreateIndexRequest().settings(Settings.builder().put(key, DATABASE));
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(rollover));
+        Settings inDatabase = inDatabase(DATABASE);
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(new PutIndexTemplateRequest("t").patterns(List.of("logs-*")).settings(inDatabase)));
+        PutComposableIndexTemplateAction.Request composable = new PutComposableIndexTemplateAction.Request("t");
+        composable.indexTemplate(new ComposableIndexTemplate(List.of("logs-*"), new Template(inDatabase, null, null), null, null, null, null));
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(composable));
+        PutComponentTemplateAction.Request component = new PutComponentTemplateAction.Request("c");
+        component.componentTemplate(new ComponentTemplate(new Template(inDatabase, null, null), null, null));
+        assertTrue(InfinoExplicitTableActionFilter.picksStorage(component));
+        // A table names where the rows are as before; settings that name neither choose nothing.
+        assertTrue(
+            InfinoExplicitTableActionFilter.picksStorage(
+                new CreateIndexRequest("a").settings(Settings.builder().put(InfinoPlugin.INFINO_TABLE.getKey(), "os_x"))
+            )
+        );
+        assertFalse(
+            InfinoExplicitTableActionFilter.picksStorage(
+                new CreateIndexRequest("a").settings(Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true))
+            )
+        );
+        assertFalse(InfinoExplicitTableActionFilter.picksStorage(new CreateIndexRequest("a")));
+    }
+
+    /**
+     * A resize copies its source's settings to the target without the
+     * checks a create runs on a database: an index in a database is not
+     * resized, and no resize names one.
+     */
+    public void testAnIndexInADatabaseIsNotResized() {
+        Metadata metadata = Metadata.builder()
+            .put(index("tenant-logs", "u1", 1, DATABASE), false)
+            .put(index("own-logs", "u2", 1, null), false)
+            .build();
+        String refused = InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "tenant-logs"), null, metadata);
+        assertNotNull(refused);
+        assertThat(refused, containsString("tenant-logs"));
+        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), null, metadata));
+        assertNotNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), inDatabase(DATABASE), metadata));
+        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "missing"), null, metadata));
     }
 }
