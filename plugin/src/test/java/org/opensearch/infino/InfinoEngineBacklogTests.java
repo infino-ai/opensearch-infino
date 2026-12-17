@@ -61,6 +61,8 @@ public class InfinoEngineBacklogTests extends EngineTestCase {
     @Override
     public void setUp() throws Exception {
         super.setUp();
+        // The test framework's random term may not fit the epoch the engine takes its table over at.
+        primaryTerm.set(InfinoEngineFenceTests.FIRST_TERM);
         InfinoNative.useLib(failingLib(InfinoNative.lib()));
         String data = "file://" + createTempDir().toAbsolutePath();
         InfinoNative.configure(new InfinoNative.Target(data, null, false, data));

@@ -11379,6 +11379,107 @@ mod tests {
         close(reader);
     }
 
+    /// A rewrite of an id that holds several rows, by a node another took
+    /// the table over from, fails whole as fenced: its append is refused,
+    /// and so the plugin answers 503 and stops writing the table. Before, the
+    /// refused append was split down to single documents and each reported
+    /// as refused for what it carries, the call answered as a success, and
+    /// the node wrote on. A write split in halves meets the same refusal.
+    #[test]
+    fn a_rewrite_by_a_writer_another_node_took_over_from_fails_as_fenced() {
+        /// The epoch of the node that wrote first, and of the node that took over from it.
+        const OLD_EPOCH: u64 = 7;
+        const NEW_EPOCH: u64 = 8;
+        let dir = std::env::temp_dir().join(format!(
+            "infino-capi-test-fenced-rewrite-{}-{}",
+            std::process::id(),
+            OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = c(&format!("file://{}", dir.display()));
+        let old = unsafe { infino_open(uri.as_ptr()) };
+        let new = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!old.is_null() && !new.is_null());
+        assert!(ensure(old, MAPPING).contains("\"created\":true"));
+        let scope = "index-uuid/0";
+        assert_eq!(
+            take_over(old, scope, OLD_EPOCH)["seq"],
+            json!(OLD_EPOCH << COUNTER_BITS)
+        );
+        assert_eq!(
+            append_through(old, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            take_over(new, scope, NEW_EPOCH)["seq"],
+            json!(NEW_EPOCH << COUNTER_BITS)
+        );
+
+        let conn = bridge_ref(old).expect("an open bridge");
+        let table = conn.table("logs").expect("the table opens");
+        let gate = conn.gate("logs");
+        let held = |_: &[String]| -> Result<Vec<OldRow>, InfinoError> {
+            Ok(vec![OldRow {
+                id: "a".to_string(),
+                row: 0,
+                written: None,
+            }])
+        };
+        let mut failed = Vec::new();
+        let doc = json!({ OSID: "a", "level": "late" });
+        let out = rewrite_rows(
+            &table,
+            None,
+            &gate,
+            Some(&held),
+            &[(0, doc)],
+            &mut failed,
+            usize::MAX,
+        );
+        assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert_eq!(failed.len(), 1, "the document is reported: {failed:?}");
+        // The document is reported untried with 503, which a client sends
+        // again to the new writer; it is never blamed with a 400.
+        assert!(
+            failed
+                .iter()
+                .all(|f| f["status"] == json!(SERVICE_UNAVAILABLE)),
+            "no document is blamed: {failed:?}"
+        );
+
+        let rows: Vec<(usize, Value)> = (0..4)
+            .map(|i| (i, json!({ OSID: i.to_string() })))
+            .collect();
+        let mut failed = Vec::new();
+        let calls = std::cell::Cell::new(0);
+        let out = write_checked(&rows, &mut failed, &|_| {
+            calls.set(calls.get() + 1);
+            Err(taken_over(scope, None))
+        });
+        assert!(matches!(out, Err(InfinoError::Fenced(_))), "{out:?}");
+        assert_eq!(calls.get(), 1, "not split");
+        assert_eq!(
+            failed.len(),
+            rows.len(),
+            "every document is reported: {failed:?}"
+        );
+        assert!(
+            failed
+                .iter()
+                .all(|f| f["status"] == json!(SERVICE_UNAVAILABLE)),
+            "no document blamed: {failed:?}"
+        );
+
+        let rows = sql(new, r#"SELECT osid, level FROM "logs" ORDER BY osid"#);
+        assert_eq!(
+            rows,
+            json!([{"osid": "a", "level": "one"}]),
+            "none of the old writer's late rows"
+        );
+        close(old);
+        close(new);
+    }
+
     /// A writer that starts again at its epoch (a node restarted while the
     /// shard kept its primary term) goes on past its own last commit, so it
     /// never commits a number the table holds already, which the engine
@@ -11418,6 +11519,94 @@ mod tests {
             "the restarted writer's append landed"
         );
         close(after);
+    }
+
+    /// Why a primary that moved to another node must take the table over at
+    /// a later epoch than the copy it moved from, not at the same one (a
+    /// move keeps the primary term). Two connections stand for the two
+    /// nodes. At one epoch they share one run of numbers: the old copy's
+    /// late commits take numbers the new copy's appends then carry, so the
+    /// table skips those appends as retries and answers them as taken, and
+    /// they never land. At a later epoch the old copy's late commit is
+    /// refused as fenced, and every append of the new copy lands.
+    #[test]
+    fn a_moved_writer_at_the_old_writers_epoch_loses_its_appends_and_at_a_later_one_keeps_them() {
+        /// The epoch of the copy the writes moved from, and of the one they moved to under the fix.
+        const SOURCE_EPOCH: u64 = 5;
+        const TARGET_EPOCH: u64 = 6;
+        let open = |what: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "infino-capi-test-moved-{what}-{}-{}",
+                std::process::id(),
+                OPENED_LOGS.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let uri = c(&format!("file://{}", dir.display()));
+            let source = unsafe { infino_open(uri.as_ptr()) };
+            let target = unsafe { infino_open(uri.as_ptr()) };
+            assert!(!source.is_null() && !target.is_null());
+            assert!(ensure(source, MAPPING).contains("\"created\":true"));
+            (source, target)
+        };
+        let ids = |h| sql(h, r#"SELECT osid FROM "logs" ORDER BY osid"#);
+
+        // One epoch for both: the target's acknowledged appends are lost.
+        let (source, target) = open("same-epoch");
+        take_over(source, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        take_over(target, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("b", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(source, &[("c", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("d", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("e", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            ids(target),
+            json!([{"osid": "a"}, {"osid": "b"}, {"osid": "c"}]),
+            "d and e were answered as taken but skipped as retries"
+        );
+        close(source);
+        close(target);
+
+        // A later epoch for the target: the source's late commit is refused, and the target's appends land.
+        let (source, target) = open("later-epoch");
+        take_over(source, "s", SOURCE_EPOCH);
+        assert_eq!(
+            append_through(source, &[("a", r#"{"level":"one"}"#)], &[])["ok"],
+            1
+        );
+        take_over(target, "s", TARGET_EPOCH);
+        let late = append_through(source, &[("b", r#"{"level":"one"}"#)], &[]);
+        assert_eq!(late["fenced"], json!(true), "{late}");
+        assert_eq!(
+            append_through(target, &[("d", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            append_through(target, &[("e", r#"{"level":"two"}"#)], &[])["ok"],
+            1
+        );
+        assert_eq!(
+            ids(target),
+            json!([{"osid": "a"}, {"osid": "d"}, {"osid": "e"}]),
+            "every append of the target landed, and none of the source's late ones"
+        );
+        close(source);
+        close(target);
     }
 
     /// On a hosted connection the schema document a batch is prepared

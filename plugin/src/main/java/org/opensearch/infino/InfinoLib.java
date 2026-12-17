@@ -133,7 +133,8 @@ public interface InfinoLib extends Library {
     /**
      * Tombstone every row under one of {@code osids}: 0, or a negative code,
      * -3 when the hosted service turned the delete away for the account's
-     * request rate, -4 when it could not be reached or did not answer, and
+     * request rate, -4 when it could not be reached or did not answer, -5
+     * when the engine had no room for it in the node's memory budget, and
      * -6 when another node has taken over the table's writes
      * (see {@link InfinoNative#deleteFailed}).
      */

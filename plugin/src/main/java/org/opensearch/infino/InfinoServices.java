@@ -119,6 +119,9 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         // A node that becomes a proxy-mode table's writer takes its writes over at once (see InfinoWriter#onClusterChanged).
         InfinoWriter proxyWriter = InfinoServices.writer;
         clusterService.addListener(proxyWriter::onClusterChanged);
+        // And a shard-mode primary that held its takeover off takes its table over once every node can read it.
+        clusterService.addListener(InfinoEngine::onClusterChanged);
+        clusterService.addListener(InfinoFence::onClusterChanged);
     }
 
     /** The node's snapshot repositories, or null before the services are injected. */

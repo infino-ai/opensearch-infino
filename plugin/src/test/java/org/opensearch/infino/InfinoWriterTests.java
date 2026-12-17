@@ -1620,7 +1620,8 @@ public class InfinoWriterTests extends OpenSearchTestCase {
             ClusterState none = ClusterState.builder(elsewhere).routingTable(RoutingTable.builder().build()).build();
             writer.onClusterChanged(new ClusterChangedEvent("test", elsewhere, none), m -> "t");
             assertEquals("took over as another node's copy: " + calls, List.of(), takeOvers(calls));
-            ClusterState here = primaryMovedTo(elsewhere, md, "node");
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), primaryMovedTo(elsewhere, md, "node"));
+            ClusterState here = InfinoServices.clusterService().state();
             writer.onClusterChanged(new ClusterChangedEvent("test", here, elsewhere), m -> "t");
             assertTrue(here.version() > elsewhere.version());
             assertEquals(List.of("infino_take_over " + TAKEN_UUID + " " + here.version()), takeOvers(calls));
@@ -1912,6 +1913,26 @@ public class InfinoWriterTests extends OpenSearchTestCase {
         });
     }
 
+    /** A takeover that waited for a thread is not made when a node of an earlier build joined again meanwhile, or the copy moved on. */
+    public void testAQueuedTakeoverIsCheckedAgainBeforeItRuns() {
+        IndexMetadata md = takenProxyIndex();
+        List<String> calls = new ArrayList<>();
+        asTheWriter(md, takesEverything(Map.of()), calls, () -> {
+            List<Runnable> queued = new ArrayList<>();
+            InfinoWriter writer = new InfinoWriter(() -> queued::add, 100, Long.MAX_VALUE);
+            ClusterState named = InfinoServices.clusterService().state();
+            ClusterState before = ClusterState.builder(named).routingTable(RoutingTable.builder().build()).build();
+            for (ClusterState meanwhile : List.of(withAnEarlierNode(named), primaryMovedTo(named, md, "other"))) {
+                queued.clear();
+                writer.onClusterChanged(new ClusterChangedEvent("test", named, before), m -> "t");
+                assertEquals(1, queued.size());
+                ClusterServiceUtils.setState(InfinoServices.clusterService(), ClusterState.builder(meanwhile).incrementVersion().build());
+                queued.get(0).run();
+                assertEquals(List.of(), takeOvers(calls));
+            }
+        });
+    }
+
     /** {@code state} with one more node, whose build is from before fences. */
     private static ClusterState withAnEarlierNode(ClusterState state) {
         DiscoveryNode earlier = new DiscoveryNode("earlier", buildNewFakeTransportAddress(), Version.CURRENT);
@@ -1936,14 +1957,15 @@ public class InfinoWriterTests extends OpenSearchTestCase {
                 .settings(Settings.builder().put(md.getSettings()).put(IndexMetadata.SETTING_INDEX_UUID, "second-uuid"))
                 .build();
             ShardId shard = new ShardId(second.getIndex(), 0);
-            ClusterState both = ClusterState.builder(one)
+            ClusterServiceUtils.setState(InfinoServices.clusterService(), ClusterState.builder(one)
                 .metadata(Metadata.builder(one.metadata()).put(second, false))
                 .routingTable(
                     RoutingTable.builder(one.routingTable())
                         .add(IndexRoutingTable.builder(second.getIndex()).addShard(TestShardRouting.newShardRouting(shard, "node", true, ShardRoutingState.STARTED)))
                         .build()
                 )
-                .build();
+                .build());
+            ClusterState both = InfinoServices.clusterService().state();
             ClusterState before = ClusterState.builder(both).routingTable(RoutingTable.builder().build()).build();
             writer.onClusterChanged(new ClusterChangedEvent("test", both, before), m -> m.getIndex().getName());
             assertEquals("both indices were tried", 2, asked.get());
