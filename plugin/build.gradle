@@ -392,6 +392,10 @@ testClusters.matching { it.name == multiNodeTask }.all {
     plugin(tasks.named('bundlePlugin').flatMap { it.archiveFile })
     systemProperty 'infino.uri', System.getProperty('infino.uri', "file://${multiNodeData}")
     systemProperty 'infino.data', System.getProperty('infino.data', multiNodeData)
+    // Small shard-mode batches: a write is refused once four of them wait for
+    // a commit, so the backlog test passes that bound with a bulk these
+    // nodes' 512 MB heap holds.
+    systemProperty 'infino.engine.batch.docs', '1000'
 }
 
 testClusters.maybeCreate(nonIngestTask)

@@ -227,8 +227,12 @@ public final class InfinoNative {
     private static volatile Runnable columnsKept = () -> {};
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
-    /** Each table's text fields indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}), as its mapping lists them. */
-    private static final Map<String, Set<String>> PATTERNS = new ConcurrentHashMap<>();
+    /**
+     * Each table's text fields indexed with the engine's {@code pattern} or
+     * {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}), as
+     * its mapping lists them, each with its analyzer.
+     */
+    private static final Map<String, Map<String, InfinoPatternAnalyzer.Split>> PATTERNS = new ConcurrentHashMap<>();
     /** A mapping's key for a field's multi-fields. */
     private static final String MULTI_FIELDS = "fields";
     /** A text field's mapping parameter: the positions between two of a document's values. */
@@ -583,6 +587,7 @@ public final class InfinoNative {
         private final RestStatus status;
         private final boolean unavailable;
         private final boolean overBudget;
+        private final boolean fenced;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -597,24 +602,37 @@ public final class InfinoNative {
         }
 
         InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget) {
+            this(message, status, unavailable, overBudget, false);
+        }
+
+        private InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget, boolean fenced) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
             this.overBudget = overBudget;
+            this.fenced = fenced;
         }
 
         /**
          * {@code message} with the status of the bridge's error object
-         * {@code error}, else {@code fallback}, and its {@code unavailable}
-         * mark.
+         * {@code error}, else {@code fallback}, and its {@code unavailable},
+         * {@code over_budget} and {@code fenced} marks. A fenced commit is
+         * answered 503.
          */
         static InfinoException of(String message, Map<String, Object> error, RestStatus fallback) {
+            boolean fenced = Boolean.TRUE.equals(error.get("fenced"));
             return new InfinoException(
                 message,
-                statusOf(error, fallback),
+                fenced ? RestStatus.SERVICE_UNAVAILABLE : statusOf(error, fallback),
                 Boolean.TRUE.equals(error.get("unavailable")),
-                Boolean.TRUE.equals(error.get("over_budget"))
+                Boolean.TRUE.equals(error.get("over_budget")),
+                fenced
             );
+        }
+
+        /** A write the table refused because another node has taken over its writes ({@link InfinoFence}). */
+        static InfinoException fenced(String message) {
+            return new InfinoException(message, RestStatus.SERVICE_UNAVAILABLE, false, false, true);
         }
 
         /**
@@ -623,6 +641,16 @@ public final class InfinoNative {
          */
         public boolean overBudget() {
             return overBudget;
+        }
+
+        /**
+         * Whether the table refused the call because another node has taken
+         * over its writes ({@link InfinoFence}): this node no longer writes
+         * the table, and nothing of the call was committed. Not retried
+         * here: every later try is refused the same way.
+         */
+        public boolean fenced() {
+            return fenced;
         }
 
         /**
@@ -1513,34 +1541,70 @@ public final class InfinoNative {
      * {@code attached} index ({@link InfinoPlugin#INFINO_ATTACHED}) declare
      * the table it reads without creating or changing it: a missing table,
      * or a mapped field the table has no column for, is refused.
+     *
+     * <p>A table is not made from a mapping whose analyzers it cannot serve
+     * ({@link InfinoTables#REFUSED_ANALYSIS}): an
+     * {@link IllegalArgumentException} with the reason. A text field an
+     * existing table indexes with {@code standard}, though the mapping lists
+     * it for another engine analyzer, came from a release that did not read
+     * its analyzer: the bridge names it as {@code kept}, and it is queried as
+     * that release queried it, not as one of {@link #patternFields}.
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
         forgetColumns(name);
         InfinoRequestCache.changed(name);
+        Map<String, Object> declared;
         try {
-            takeOrThrow(attached ? lib.infino_attach_table(connFor(name), name, mappingJson) : lib.infino_ensure_table(connFor(name), name, mappingJson));
+            declared = object(
+                takeOrThrow(
+                    attached ? lib.infino_attach_table(connFor(name), name, mappingJson) : lib.infino_ensure_table(connFor(name), name, mappingJson)
+                )
+            );
         } finally {
             InfinoRequestCache.changed(name);
             wrote(name);
         }
-        keepMapping(name, mappingJson, defaultBm25);
+        if (declared.get("refused") instanceof String why) {
+            throw new IllegalArgumentException(why);
+        }
+        List<?> kept = declared.get("kept") instanceof List<?> fields ? fields : List.of();
+        if (!kept.isEmpty()) {
+            log.warn(
+                "[infino] table {} was made by a release that indexed the fields {} with the standard analyzer, and keeps serving them so; reindex into a new index for the words their own analyzer makes",
+                name,
+                kept
+            );
+        }
+        keepMapping(name, mappingJson, defaultBm25, kept);
+    }
+
+    /** {@link #keepMapping(String, String, boolean, List)}, with every field indexed as the mapping lists it. */
+    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+        keepMapping(name, mappingJson, defaultBm25, List.of());
     }
 
     /**
      * Keep what {@code mappingJson} declares beyond the columns of table
      * {@code name} ({@link Mapping}), read under the index's default
-     * similarity being the default BM25 when {@code defaultBm25}.
+     * similarity being the default BM25 when {@code defaultBm25}, and which
+     * fields another analyzer than {@code standard} indexes: those it lists
+     * but {@code kept}, which the table indexes with {@code standard}.
      */
-    static void keepMapping(String name, String mappingJson, boolean defaultBm25) {
+    private static void keepMapping(String name, String mappingJson, boolean defaultBm25, List<?> kept) {
         MAPPINGS.put(name, Mapping.of(mappingJson, defaultBm25));
-        Set<String> pattern = new HashSet<>();
-        if (object(mappingJson).get(InfinoPatternAnalyzer.KEY) instanceof List<?> listed) {
-            for (Object f : listed) {
-                pattern.add(String.valueOf(f));
+        Map<String, Object> declared = object(mappingJson);
+        Map<String, InfinoPatternAnalyzer.Split> pattern = new HashMap<>();
+        for (InfinoPatternAnalyzer.Split split : InfinoPatternAnalyzer.Split.values()) {
+            if (declared.get(split.key) instanceof List<?> listed) {
+                for (Object f : listed) {
+                    if (!kept.contains(f)) {
+                        pattern.put(String.valueOf(f), split);
+                    }
+                }
             }
         }
-        PATTERNS.put(name, Set.copyOf(pattern));
+        PATTERNS.put(name, Map.copyOf(pattern));
         // A lookup while the table was declared cached its columns without what the mapping adds.
         forgetColumns(name);
     }
@@ -1554,26 +1618,31 @@ public final class InfinoNative {
         return mapping == null || field == null ? null : mapping.analyzers().get(field);
     }
 
-    /** The text fields of {@code table} indexed with the engine's {@code pattern} analyzer ({@link InfinoPatternAnalyzer}); empty for none. */
-    static Set<String> patternFields(String table) {
-        return PATTERNS.getOrDefault(table, Set.of());
+    /**
+     * The text fields of {@code table} indexed with the engine's {@code pattern}
+     * or {@code split_by_non_alpha} analyzer ({@link InfinoPatternAnalyzer}),
+     * each with its analyzer; empty for none.
+     */
+    static Map<String, InfinoPatternAnalyzer.Split> patternFields(String table) {
+        return PATTERNS.getOrDefault(table, Map.of());
     }
 
     /**
-     * Whether {@code field} of {@code table} is one of its {@link #patternFields},
-     * directly or through a field alias, which OpenSearch analyzes as the
-     * field it names.
+     * The analyzer {@code field} of {@code table} is listed with among its
+     * {@link #patternFields}, directly or through a field alias, which
+     * OpenSearch analyzes as the field it names; null when it is not listed.
      */
-    static boolean patternField(String table, String field) {
+    static InfinoPatternAnalyzer.Split patternField(String table, String field) {
         if (table == null || field == null) {
-            return false;
+            return null;
         }
-        Set<String> fields = patternFields(table);
-        if (fields.contains(field)) {
-            return true;
+        Map<String, InfinoPatternAnalyzer.Split> fields = patternFields(table);
+        InfinoPatternAnalyzer.Split split = fields.get(field);
+        if (split != null) {
+            return split;
         }
         Mapping mapping = MAPPINGS.get(table);
-        return mapping != null && mapping.aliases().get(field) instanceof String target && fields.contains(target);
+        return mapping != null && mapping.aliases().get(field) instanceof String target ? fields.get(target) : null;
     }
 
     /**
@@ -1601,9 +1670,10 @@ public final class InfinoNative {
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
      * each typed field reads a value the fields option takes from the source
-     * ({@link InfinoSourceRule}), by its path. {@code analyzers} are the
-     * index analyzer each field names ({@code analyzer}), by its path, for
-     * the fields that name one.
+     * ({@link InfinoSourceRule}), by its path. {@code textFields} are each
+     * text field's mapping by its path, which names its analyzers.
+     * {@code analyzers} are the index analyzer each field names
+     * ({@code analyzer}), by its path, for the fields that name one.
      */
     record Mapping(
         Set<String> paths,
@@ -1622,6 +1692,7 @@ public final class InfinoNative {
         Map<String, String> types,
         Set<String> noValueGap,
         Map<String, InfinoSourceRule> sourceRules,
+        Map<String, Map<String, Object>> textFields,
         Map<String, String> analyzers,
         boolean defaultBm25
     ) {
@@ -1661,6 +1732,7 @@ public final class InfinoNative {
                 new HashSet<>(),
                 new LinkedHashMap<>(),
                 new LinkedHashMap<>(),
+                new LinkedHashMap<>(),
                 defaultBm25
             );
             Object root = mapping;
@@ -1697,6 +1769,9 @@ public final class InfinoNative {
                 if (field.get(TYPE) instanceof String type) {
                     types.put(path, type);
                     sourceRules.put(path, InfinoSourceRule.of(field));
+                }
+                if (InfinoPatternAnalyzer.text(field.get(TYPE))) {
+                    textFields.put(path, (Map<String, Object>) field);
                 }
                 if (field.get(ANALYZER) instanceof String analyzer) {
                     analyzers.put(path, analyzer);
@@ -1986,6 +2061,20 @@ public final class InfinoNative {
     static boolean noValueGap(String table, String field) {
         Mapping mapping = MAPPINGS.get(table);
         return mapping != null && mapping.noValueGap().contains(field);
+    }
+
+    /**
+     * The index, search and quoted-search analyzers of text field
+     * {@code field} of {@code table} under the index's {@code settings}
+     * ({@link InfinoPatternAnalyzer#analyzers}). A text field the mapping
+     * does not declare, such as one dynamic mapping added, names no analyzer
+     * of its own, so it reads the index's {@code default} and
+     * {@code default_search} analyzers, as stock does.
+     */
+    static String[] analyzers(String table, String field, Settings settings) {
+        Mapping mapping = MAPPINGS.get(table);
+        Map<String, Object> declared = mapping == null ? null : mapping.textFields().get(field);
+        return InfinoPatternAnalyzer.analyzers(declared == null ? Map.of() : declared, settings);
     }
 
     /**
@@ -2335,6 +2424,41 @@ public final class InfinoNative {
         }
     }
 
+    /** What {@link #optimize} returns when another node took over the table's writes ({@link InfinoFence}), and compacts it. */
+    static final int OPTIMIZE_FENCED = -3;
+
+    /**
+     * Take over {@code table}'s writes as the writer of {@code epoch} under
+     * {@code scope} ({@link InfinoFence}): the bridge commits no rows under
+     * this writer's first sequence number, past every number of the writers
+     * before it, and every later write of this node to the table carries the
+     * next number. From that commit on the table refuses every commit of an
+     * earlier writer, whatever it had in flight. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when a
+     * writer of a later epoch took the table over: this node is not its
+     * writer any more. A table the engine keeps no sequence for (in memory,
+     * or hosted) is taken over with nothing written.
+     */
+    public static void takeOver(String table, String scope, long epoch) {
+        init();
+        takeOrThrow(lib.infino_take_over(connFor(table), table, scope, epoch));
+    }
+
+    /**
+     * Make sure this node still writes {@code table}: no later writer has
+     * committed to it since this node took it over. Asked before writes this
+     * node did not commit are answered (deletes of absent documents,
+     * conflicts): a node that was paused, or cut off, answers them from what
+     * it read of the table, which a later writer may have changed. Reads the
+     * table's latest commit and writes nothing. Throws an
+     * {@link InfinoException} that is {@link InfinoException#fenced} when
+     * another node has taken the table over.
+     */
+    public static void checkWriter(String table) {
+        init();
+        takeOrThrow(lib.infino_check_writer(connFor(table), table));
+    }
+
     // ---- documents ----
 
     /**
@@ -2501,8 +2625,13 @@ public final class InfinoNative {
         return reason != null && reason.startsWith(NOT_MAPPED_YET);
     }
 
-    /** Outcome of appending prepared batches. */
-    public record PreparedResult(int ok, List<PreparedFailure> failed) {}
+    /**
+     * Outcome of appending prepared batches. {@code fenced} says another node
+     * took the table's writes over partway: the documents not in
+     * {@code failed} are stored, and the others were refused
+     * ({@link InfinoFence}).
+     */
+    public record PreparedResult(int ok, List<PreparedFailure> failed, boolean fenced) {}
 
     /**
      * Parse and convert a batch ahead of its append, so the work overlaps the
@@ -2658,7 +2787,7 @@ public final class InfinoNative {
                 )
             );
         }
-        return new PreparedResult(((Number) out.get("ok")).intValue(), failed);
+        return new PreparedResult(((Number) out.get("ok")).intValue(), failed, Boolean.TRUE.equals(out.get("fenced")));
     }
 
     public static void freePrepared(Pointer prepared) {
@@ -2717,13 +2846,19 @@ public final class InfinoNative {
     static final int DELETE_UNAVAILABLE = -4;
     /** What {@link #deleteOsids} returns for a delete the engine had no room for in the node's memory budget. */
     static final int DELETE_OVER_BUDGET = -5;
+    /**
+     * What {@link #deleteOsids} returns for a delete the table refused because another node took over its writes. It may
+     * have removed some of the rows first; the 503 it is answered with has the client send it again to the new writer.
+     */
+    static final int DELETE_FENCED = -6;
 
     /**
      * Why a delete of {@code ids} ids from {@code table} failed with the code
      * {@code rc} from {@link #deleteOsids}: a 429 or a 503 the client sends
      * again when the hosted service turned it away or did not answer, a 429
-     * when the engine had no room for it in the node's memory budget, else
-     * an internal error.
+     * when the engine had no room for it in the node's memory budget, a 503
+     * when another node has taken over the table's writes, else an internal
+     * error.
      */
     public static RuntimeException deleteFailed(String table, int ids, int rc) {
         String what = "[infino] delete of " + ids + " ids from " + table;
@@ -2743,6 +2878,7 @@ public final class InfinoNative {
                 RestStatus.SERVICE_UNAVAILABLE,
                 true
             );
+            case DELETE_FENCED -> InfinoException.fenced(what + " was refused: another node has taken over the table's writes");
             default -> new IllegalStateException(what + " returned " + rc);
         };
     }

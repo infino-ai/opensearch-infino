@@ -62,7 +62,8 @@ final class InfinoLuceneQuery {
     /**
      * A term or phrase; {@code field} is null for the default fields. {@code fuzzy} is the edit distance asked for (0 when none):
      * the number after a {@code ~} as written ({@code disk~1}), or {@link #QUERY_FUZZINESS} for a {@code ~} with no number,
-     * which asks for the query's own {@code fuzziness} read against the term, as stock's parser reads it.
+     * which asks for the query's own {@code fuzziness} read against the term, as stock's parser reads it. {@code slop} is a phrase's,
+     * read the same way: the number as written ({@code "disk full"~2}), or {@link #QUERY_SLOP} where it has none.
      * {@code run} when the term is a run of bare words with no operator between them, joined by a space, which stock's
      * parser (not splitting on whitespace) reads as one text for each field: on a field that keeps a value whole,
      * such as {@code _index}, the run is one value with spaces in it, never one of its words.
@@ -70,6 +71,9 @@ final class InfinoLuceneQuery {
     record Term(String field, String text, boolean quoted, int slop, int fuzzy, boolean run) implements Node {
         /** {@link #fuzzy} of a {@code ~} with no number: the query's own {@code fuzziness} (AUTO unless it sets one), read against the term. */
         static final int QUERY_FUZZINESS = -1;
+
+        /** {@link #slop} of a phrase with no number after it: the query's own {@code phrase_slop} (0 unless it sets one). */
+        static final int QUERY_SLOP = Integer.MIN_VALUE;
 
         Term(String field, String text, boolean quoted, int slop, int fuzzy) {
             this(field, text, quoted, slop, fuzzy, false);
@@ -880,13 +884,14 @@ final class InfinoLuceneQuery {
             return out;
         }
 
+        /** The slop a phrase asks for: the number's whole part, {@link Term#QUERY_SLOP} with none (no {@code ~}, or one with no number, as in stock). */
         private static int slop(String suffix) {
             int tilde = suffix == null ? -1 : suffix.indexOf('~');
             if (tilde < 0) {
-                return 0;
+                return Term.QUERY_SLOP;
             }
             String digits = suffix.substring(tilde + 1).split("\\^")[0];
-            return digits.isEmpty() ? 0 : (int) Double.parseDouble(digits);
+            return digits.isEmpty() ? Term.QUERY_SLOP : (int) Double.parseDouble(digits);
         }
 
         /**

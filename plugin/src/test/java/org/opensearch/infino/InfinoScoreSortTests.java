@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A sort by {@code _score} beside a field, read through the engine. A
@@ -237,6 +238,41 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
     }
 
     /**
+     * A band no row of the table falls in returns no hit: the statement does
+     * not read it, and a full page that kept a row from every band it read
+     * is not read again for it. A band some row falls in is still read and
+     * waited for.
+     */
+    public void testABandNoRowFallsInIsNeitherReadNorWaitedFor() {
+        InfinoSearch.Plan none = plan(new SearchSourceBuilder().query(diskKept().should(QueryBuilders.termQuery("status", "none"))));
+        assertEquals(2, InfinoSearch.rankedBands(none.query()));
+        assertEquals(Set.of(0), InfinoSearch.heldBands(none));
+        String all = InfinoSearch.hitStatement(none, 3, false, InfinoSearch.Keyset.WHOLE, 4, true, null);
+        String held = InfinoSearch.hitStatement(none, 3, false, InfinoSearch.Keyset.WHOLE, 4, true, Set.of(0));
+        assertTrue(all, all.contains("1 AS infino_band"));
+        assertFalse(held, held.contains("1 AS infino_band"));
+        // Every hit the statement over both bands finds, the one over the held band finds too.
+        assertEquals(
+            InfinoNative.sqlRows(InfinoSearch.hitStatement(none, DOCS, false, InfinoSearch.Keyset.WHOLE, DOCS, true, null)).size(),
+            InfinoNative.sqlRows(InfinoSearch.hitStatement(none, DOCS, false, InfinoSearch.Keyset.WHOLE, DOCS, true, Set.of(0))).size()
+        );
+        Map<String, Object> row = new HashMap<>();
+        row.put(InfinoQueryTranslator.OSID, "4");
+        row.put(InfinoSearch.SCORE, 2.0);
+        row.put(InfinoSearch.SCORE_FLOOR, 1.0);
+        row.put(InfinoSearch.SCORE_BANDS, 1L);
+        assertTrue(InfinoSearch.windowCutsPage(none, List.of(row), 1));
+        assertFalse(InfinoSearch.windowCutsPage(none, List.of(row), 1, 1));
+        // A page left short still asks, whatever the bands hold.
+        assertTrue(InfinoSearch.windowCutsPage(none, List.of(row), 2, 1));
+        // Rows with status ok take the bonus: both bands are read.
+        InfinoSearch.Plan ok = plan(new SearchSourceBuilder().query(diskKept().should(QueryBuilders.termQuery("status", "ok"))));
+        assertEquals(Set.of(0, 1), InfinoSearch.heldBands(ok));
+        // A page read in one band has none to probe.
+        assertNull(InfinoSearch.heldBands(plan(disk().sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC))));
+    }
+
+    /**
      * A match in filter context scores nothing, as in stock: its hits all
      * score 0, so a sort by the score then seq orders them by seq alone.
      */
@@ -307,11 +343,11 @@ public class InfinoScoreSortTests extends OpenSearchTestCase {
                 .should(QueryBuilders.termQuery("status", "ok"))
         );
         assertRefused(unrankable.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "whose score the table does not rank");
-        // Two match clauses sum their BM25 only on an unsorted page.
+        // Two match clauses on one field are one search, whose score a sort reads as a lone match's.
         SearchSourceBuilder summed = new SearchSourceBuilder().query(
             QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).must(QueryBuilders.matchQuery("message", "full"))
         );
-        assertRefused(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC), "ranked across several text fields");
+        assertTrue(plan(summed.sort(new ScoreSortBuilder()).sort("seq", SortOrder.ASC)).ranksByScore());
         // So does a multi_match whose one other field weighs 0: one column ranks, through the same search.
         SearchSourceBuilder zero = new SearchSourceBuilder().query(QueryBuilders.multiMatchQuery("disk").field("note", 0f).field("message"));
         assertNotNull(plan(zero).query().scoring().across());

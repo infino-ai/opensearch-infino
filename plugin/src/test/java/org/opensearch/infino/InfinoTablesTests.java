@@ -39,6 +39,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Which index a table backs when two live indices name it, and the tables no index is served from. */
 public class InfinoTablesTests extends OpenSearchTestCase {
@@ -512,24 +513,43 @@ public class InfinoTablesTests extends OpenSearchTestCase {
     }
 
     /**
-     * An index whose mapping uses a pattern analyzer the table cannot serve
-     * never has its table declared, however it got that mapping (a snapshot
-     * restore, the registry recreating it, a release before the requests
-     * were judged): each use fails with the reason, rather than the field
-     * being indexed with another analyzer. Before, the table was declared
-     * and the field quietly indexed with the standard analyzer.
+     * An index whose mapping uses an analyzer the table cannot serve is
+     * declared with the reason beside its mapping. The bridge answers with it
+     * when there is no table, and each use fails with it, as a 400; it serves
+     * a table that exists, made from the mapping by a release before the
+     * check. Before, the node refused both, so an index whose custom analyzer
+     * the last release served failed every write and search.
      */
-    public void testATableIsNotDeclaredForAMappingWithARefusedPatternAnalyzer() throws Exception {
-        AtomicInteger declarations = new AtomicInteger();
-        countDeclarations(declarations);
+    public void testOnlyAnIndexWithNoTableIsRefusedForItsAnalyzer() throws Exception {
+        AtomicReference<String> answer = new AtomicReference<>();
+        AtomicReference<Map<String, Object>> declared = new AtomicReference<>();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "infino_open_with":
+                    return new Memory(1);
+                case "infino_ensure_table":
+                    declared.set(InfinoNative.object((String) args[2]));
+                    return nativeString(answer.get());
+                default:
+                    return null;
+            }
+        }));
         try {
-            Settings upper = Settings.builder().put("index.analysis.analyzer.a.type", "pattern").put("index.analysis.analyzer.a.lowercase", false).build();
-            IndexMetadata refused = IndexMetadata.builder(index("restored", "u1", 1, upper))
+            Settings folding = Settings.builder()
+                .put("index.analysis.analyzer.a.tokenizer", "standard")
+                .putList("index.analysis.analyzer.a.filter", "lowercase", "asciifolding")
+                .build();
+            IndexMetadata md = IndexMetadata.builder(index("restored", "u1", 1, folding))
                 .putMapping("{\"_doc\":{\"properties\":{\"msg\":{\"type\":\"text\",\"analyzer\":\"a\"}}}}")
                 .build();
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new InfinoTables().ensure(refused));
-            assertTrue(e.getMessage(), e.getMessage().startsWith("[infino] field [msg] uses analyzer [a], a pattern analyzer with [lowercase: false]"));
-            assertEquals(0, declarations.get());
+            InfinoTables tables = new InfinoTables();
+            answer.set("{\"refused\":\"the reason\"}");
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> tables.ensure(md));
+            assertEquals("the reason", e.getMessage());
+            String why = String.valueOf(declared.get().get(InfinoTables.REFUSED_ANALYSIS));
+            assertTrue(why, why.startsWith("[infino] field [msg] uses analyzer [a], a custom analyzer with tokenizer [standard]"));
+            answer.set("{\"created\":false,\"added\":0}");
+            assertEquals("os_restored", tables.ensure(md));
         } finally {
             InfinoNative.useLib(null);
         }
