@@ -42,17 +42,19 @@ import java.util.regex.Pattern;
  * SQL read is.
  *
  * <p>A call over indices the caller reads under no rule, each one table, goes
- * to the service as it came, each index named by its table, and comes back
- * with each table named by its index.
+ * to the service as it came, each index named by its table (a statement
+ * with each index read through its view, as a read here runs it), and
+ * comes back with each table named by its index.
  *
  * <p>Under a rule (a document rule, a filtering alias, a field rule, a mask)
  * the caller sees only what a SQL read would give it:
  *
  * <ul>
- *   <li>a table's card keeps only the columns the caller may read, its
- *       counts, ranges, common values and sample rows read again over the
- *       caller's view; a model's reading of values the caller may not see
- *       (a value's meaning, a column's kinds and prefixes) is left out;</li>
+ *   <li>a table's card is built of what is read again over the caller's
+ *       view: the columns the caller may read, their counts, ranges, common
+ *       values and sample rows; what the service wrote over the whole table
+ *       (descriptions, synonyms, a value's meaning, the joins and the graph)
+ *       is left out;</li>
  *   <li>the keys tables join on keep only the columns the caller may read on
  *       both sides, each share counted again over the caller's views;</li>
  *   <li>{@code find} runs over the caller's view: the rows the engine's
@@ -61,18 +63,21 @@ import java.util.regex.Pattern;
  *       statement over the caller's views, so the service reads only what
  *       they give; a check's terms absent from the searched column are
  *       counted again over the caller's view;</li>
- *   <li>{@code validate} has its absent terms counted again over the
- *       caller's view.</li>
+ *   <li>{@code validate}'s verdict is what is decided over the caller's
+ *       view: its absent terms counted again there, and whether the result
+ *       stands judged on them; the service's wording of it, written over
+ *       the whole table, is left out.</li>
  * </ul>
  *
- * <p>{@code find} without a {@code rerank} is answered on any node: on one
- * whose tables are in storage of its own, the plugin finds the lines itself.
+ * <p>{@code find} is answered on any node: on one whose tables are in storage
+ * of its own, or under a rule, the plugin finds the lines itself.
  *
  * <p>A call that reads the tables itself in ways the plugin cannot hold to a
  * rule ({@code cite}, {@code page}) is refused over an index the caller reads
  * under one. A call whose answer may come from any table of the database
  * ({@code graph_expand}, {@code graph_facts}, {@code sub_agent}) is served to
- * a caller who reads every Infino-backed index under no rule.
+ * a caller who reads every table of the database under no rule, each as an
+ * index's.
  */
 final class InfinoApiContext {
 
@@ -148,20 +153,50 @@ final class InfinoApiContext {
 
     /**
      * Refuse a call whose answer may come from any table of the database
-     * unless the caller reads every Infino-backed index under no rule.
+     * unless the caller reads every table the database holds under no rule,
+     * each as a table of an index the caller was authorized for. A table no
+     * such index is served from (one of a closed or hidden index, the
+     * registry of the indices, a table of no index) is one the caller is not
+     * known to read, so the call is refused, as it is when the tables
+     * cannot be listed.
      */
     private static void everyIndexWhole(Call call) {
-        List<String> every = InfinoApi.readable(new String[] { InfinoApi.EVERY_INDEX });
-        if (!call.names().containsAll(every) || !whole(call)) {
-            throw InfinoAccess.refused(
-                "[" + call.op() + "] may answer from any table of the database, so it is served to a caller who reads every "
-                    + "Infino-backed index under no document, field or masking rule or filtering alias"
+        HostedAnswer listed = InfinoNative.hostedCall("POST", "list_tables", null, "{}", InfinoApi.CALL_TIMEOUT_SECS);
+        Object tables = listed.status() == RestStatus.OK.getStatus() ? parse(listed.body()) : null;
+        if (!(tables instanceof List<?> list)) {
+            throw everyTableRefused(call.op(), "the database's tables could not be listed");
+        }
+        List<String> database = list.stream().map(String::valueOf).toList();
+        List<String> unread = unreadTables(database, call.reads());
+        if (!unread.isEmpty()) {
+            throw everyTableRefused(
+                call.op(),
+                "the database holds " + (unread.size() == 1 ? "a table" : unread.size() + " tables") + " you do not read so"
             );
         }
         String table = call.body().get("table_name") instanceof String t ? t : null;
         if (table != null && !call.reads().whole().containsKey(table)) {
             throw InfinoAccess.refused("[" + call.op() + "] names [" + table + "], which is not an index you read whole");
         }
+    }
+
+    /** The tables of {@code database} the caller does not read under no rule as a table of a name it reads ({@code reads}). */
+    static List<String> unreadTables(List<String> database, Reads reads) {
+        Set<String> read = new HashSet<>();
+        for (String name : reads.unrestricted()) {
+            read.addAll(reads.tables().getOrDefault(name, List.of()));
+        }
+        return database.stream().filter(t -> !read.contains(t)).toList();
+    }
+
+    private static OpenSearchSecurityException everyTableRefused(String op, String why) {
+        return InfinoAccess.refused(
+            "["
+                + op
+                + "] may answer from any table of the database, so it is served to a caller who reads every one of them as an index's, "
+                + "under no document, field or masking rule or filtering alias; "
+                + why
+        );
     }
 
     /** The refusal of a call the plugin cannot hold to the caller's rules over the names it reads under one. */
@@ -185,9 +220,16 @@ final class InfinoApiContext {
     static Answer passThrough(Call call) {
         Map<String, String> toTable = new LinkedHashMap<>(call.reads().whole());
         Map<String, Object> body = new LinkedHashMap<>(call.body());
+        if (call.op().equals("page")) {
+            // The service's page call names its table as [table] and takes no other field.
+            body.put("table", InfinoApi.pageTable(call.body()));
+            body.remove("table_name");
+        }
         renameRequest(body, toTable);
-        if (call.op().equals("query_sql") && body.get("query") instanceof String statement) {
-            body.put("query", renamed(statement, toTable));
+        if (call.op().equals("query_sql")) {
+            // As a read here runs it: each index the statement reads, where
+            // the engine resolves it as one, through the caller's view of it.
+            body.put("query", overViews(InfinoApi.string(call.body(), "query", true), call.reads()));
         }
         Map<String, String> query = new LinkedHashMap<>(call.request().query());
         for (String param : List.of("table", "tables")) {
@@ -457,23 +499,69 @@ final class InfinoApiContext {
         return Character.isLetterOrDigit(c) || c == '_' || c == '$';
     }
 
-    /** A JSON value with every name in its strings and keys replaced (see {@link #renamed(String, Map)}). */
-    @SuppressWarnings("unchecked")
+    /** The fields of an answer whose value, or each item of it, is a table's name. */
+    private static final Set<String> NAME_FIELDS = Set.of(
+        "table",
+        "table_name",
+        "tables",
+        "from_table",
+        "to_table",
+        "source_table",
+        "shown",
+        "listed",
+        "missing"
+    );
+    /** The fields of an answer that hold a statement or the service's own text, which name tables as SQL does. */
+    private static final Set<String> TEXT_FIELDS = Set.of(
+        "query",
+        "sql",
+        "statement",
+        "predicate",
+        "expression",
+        "from_expression",
+        "to_expression",
+        "suggestion",
+        "reason",
+        "note",
+        "answer",
+        "cards",
+        "error",
+        "message"
+    );
+    /** The fields of an answer that hold the tables' rows, which are the caller's data and never renamed. */
+    private static final Set<String> ROW_FIELDS = Set.of("rows", "sample_rows", "lines");
+
+    /**
+     * A JSON value with each name in {@code names} replaced where it names
+     * a table: a key that is one, a value of a field that names tables
+     * ({@link #NAME_FIELDS}) that is one, and a name in a statement or the
+     * service's text ({@link #TEXT_FIELDS}, see {@link #renamed(String,
+     * Map)}). Any other value is data, the tables' rows above all, and
+     * comes back as it is.
+     */
     static Object renamedValue(Object value, Map<String, String> names) {
+        return renamedValue(value, names, null);
+    }
+
+    private static Object renamedValue(Object value, Map<String, String> names, String field) {
         if (value instanceof String s) {
-            return renamed(s, names);
+            if (field != null && TEXT_FIELDS.contains(field)) {
+                return renamed(s, names);
+            }
+            return field != null && NAME_FIELDS.contains(field) ? names.getOrDefault(s, s) : s;
         }
         if (value instanceof Map<?, ?> map) {
             Map<String, Object> out = new LinkedHashMap<>();
             for (Map.Entry<?, ?> e : map.entrySet()) {
-                out.put(renamed(String.valueOf(e.getKey()), names), renamedValue(e.getValue(), names));
+                String key = String.valueOf(e.getKey());
+                out.put(names.getOrDefault(key, key), ROW_FIELDS.contains(key) ? e.getValue() : renamedValue(e.getValue(), names, key));
             }
             return out;
         }
         if (value instanceof List<?> list) {
             List<Object> out = new ArrayList<>(list.size());
             for (Object item : list) {
-                out.add(renamedValue(item, names));
+                out.add(renamedValue(item, names, field));
             }
             return out;
         }
@@ -537,15 +625,19 @@ final class InfinoApiContext {
      * A statement or search with a {@code rerank} or a {@code validate}
      * check: under no rule, as it came; else the statement over the caller's
      * views, sent as SQL over the tables, so the service reads only what the
-     * views give, and the check's absent terms counted again over the
-     * caller's view.
+     * views give, and the check's verdict held to the caller's view (see
+     * {@link #heldVerdict}). A search with a check goes as its statement
+     * under no rule too: the service checks a statement's result, not a
+     * search's.
      */
     static Answer checkedRows(Call call) {
-        if (whole(call)) {
-            return passThrough(call);
-        }
         String op = call.op();
         Map<String, Object> body = call.body();
+        Map<String, Object> validate = mapOf(body.get("validate"));
+        boolean checkedSearch = !op.equals("query_sql") && !validate.isEmpty();
+        if (whole(call) && !checkedSearch) {
+            return passThrough(call);
+        }
         boolean asSql = body.get("k1") == null
             && body.get("b") == null
             && body.get("filter") == null
@@ -553,6 +645,12 @@ final class InfinoApiContext {
             && body.get("vector_text") == null
             && (!op.equals("hybrid_search") || InfinoApi.mode(body).equals("or"));
         if (!asSql) {
+            if (whole(call)) {
+                throw new IllegalArgumentException(
+                    "[infino] the service checks the result of a statement, and [" + op + "] with the service's own search options is "
+                        + "not one; search without them, or without [validate]"
+                );
+            }
             throw InfinoAccess.refused(
                 "[" + op + "] with the service's own search options reads the tables itself, and you read " + call.names()
                     + " under a document, field or masking rule or a filtering alias, or as several tables; search without them"
@@ -563,12 +661,9 @@ final class InfinoApiContext {
         if (body.get("rerank") != null) {
             sent.put("rerank", body.get("rerank"));
         }
-        Map<String, Object> validate = mapOf(body.get("validate"));
         if (!validate.isEmpty()) {
             Map<String, Object> v = new LinkedHashMap<>(validate);
-            if (v.get("table_name") instanceof String t) {
-                v.put("table_name", firstTables(call.reads()).getOrDefault(t, t));
-            }
+            v.put("table_name", tableOf(InfinoApi.validateTable(body), call.reads()));
             sent.put("validate", v);
         }
         HostedAnswer answer = InfinoNative.hostedCall("POST", "query_sql", null, InfinoApi.json(sent), InfinoApi.CALL_TIMEOUT_SECS);
@@ -581,7 +676,7 @@ final class InfinoApiContext {
             Map<String, Object> out = new LinkedHashMap<>(mapOf(envelope));
             String name = InfinoApi.string(validate, "table_name", true);
             String field = InfinoApi.string(validate, "field_name", true);
-            out.put("validation", recountAbsent(mapOf(out.get("validation")), name, field, call.reads()));
+            out.put("validation", heldVerdict(mapOf(out.get("validation")), name, field, call.reads()));
             return new Answer(answer.status(), InfinoApi.json(renamedValue(out, back)), JSON);
         }
         return new Answer(answer.status(), answer.body(), JSON);
@@ -593,28 +688,83 @@ final class InfinoApiContext {
         return String.valueOf(rewritten.get("sql"));
     }
 
-    /**
-     * {@code validation} with its {@code absent} terms (those of its anchors
-     * the searched column holds nowhere) counted over the caller's view of
-     * {@code name}, and its per-group facts, which the service counts over
-     * the whole table, left out.
-     */
-    static Map<String, Object> recountAbsent(Map<String, Object> validation, String name, String field, Reads reads) {
-        if (!reads.views().containsKey(name) || reads.unrestricted().contains(name)) {
-            return validation;
+    /** The first table of {@code name}, which a check of a result over it is sent with; refused for a name the call did not authorize. */
+    private static String tableOf(String name, Reads reads) {
+        List<String> tables = reads.tables().get(name);
+        if (tables == null || tables.isEmpty()) {
+            throw InfinoAccess.refused("the check names [" + name + "], which was not authorized for the request");
         }
-        Map<String, Object> out = new LinkedHashMap<>(validation);
+        return tables.get(0);
+    }
+
+    /**
+     * {@code verdict}, the service's verdict on a result checked against
+     * {@code name}'s {@code field}, held to the caller's view of
+     * {@code name}. Under no rule, as it came. Under one, only what holds
+     * over the view: the question's {@code anchors} and the result's
+     * {@code rows}, which the request gave; the anchors the view holds
+     * nowhere ({@code absent}), counted again over it, where the service
+     * diagnoses them; and {@code valid} and {@code check}, decided again
+     * on those. The service's wording ({@code reason}, {@code note},
+     * {@code suggestion}) and its facts about groups are read over the
+     * whole table, so they are left out, as is any field this does not
+     * know to hold.
+     *
+     * <p>The service decides on the rows alone a result with no rows, which
+     * never stands, and an aggregate; a result whose rows name one of the
+     * anchors stands. One whose rows name none stands only when no anchor is
+     * held anywhere in the column: then nothing could have been found
+     * ({@code unchecked}). That last turns on the view's rows, so it is
+     * decided again over them.
+     */
+    static Map<String, Object> heldVerdict(Map<String, Object> verdict, String name, String field, Reads reads) {
+        if (!reads.views().containsKey(name)) {
+            throw InfinoAccess.refused("the check names [" + name + "], which was not authorized for the request");
+        }
+        if (reads.unrestricted().contains(name)) {
+            return verdict;
+        }
+        List<String> anchors = new ArrayList<>();
+        if (verdict.get("anchors") instanceof List<?> listed) {
+            listed.forEach(a -> anchors.add(String.valueOf(a)));
+        }
+        String check = verdict.get("check") instanceof String c ? c : "";
+        boolean stood = Boolean.TRUE.equals(verdict.get("valid"));
+        boolean diagnosed = !anchors.isEmpty() && switch (check) {
+            case "no_rows", "unchecked" -> true;
+            case "anchors" -> !stood;
+            default -> false;
+        };
         List<String> absent = new ArrayList<>();
-        if (validation.get("anchors") instanceof List<?> anchors) {
-            for (Object anchor : anchors) {
-                String term = String.valueOf(anchor);
+        if (diagnosed) {
+            for (String term : anchors) {
                 if (count(reads, name, field, term) == 0) {
                     absent.add(term);
                 }
             }
         }
-        out.put("absent", absent);
-        out.remove("groups");
+        Boolean valid = switch (check) {
+            case "no_rows", "aggregate", "unchecked" -> stood;
+            case "anchors" -> stood || absent.size() == anchors.size();
+            default -> null;
+        };
+        if (check.equals("anchors") && !stood && Boolean.TRUE.equals(valid)) {
+            check = "unchecked";
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (valid != null) {
+            out.put("valid", valid);
+        }
+        if (!check.isEmpty()) {
+            out.put("check", check);
+        }
+        out.put("anchors", anchors);
+        if (!absent.isEmpty()) {
+            out.put("absent", absent);
+        }
+        if (verdict.containsKey("rows")) {
+            out.put("rows", verdict.get("rows"));
+        }
         return out;
     }
 
@@ -634,7 +784,7 @@ final class InfinoApiContext {
 
     // --- validate ------------------------------------------------------------------------------
 
-    /** {@code validate} under a rule: the service's verdict, its absent terms counted again over the caller's view. */
+    /** {@code validate} under a rule: the service's verdict held to the caller's view (see {@link #heldVerdict}). */
     static Answer validate(Call call) {
         Map<String, String> toTable = firstTables(call.reads());
         Map<String, Object> body = new LinkedHashMap<>(call.body());
@@ -646,8 +796,8 @@ final class InfinoApiContext {
         }
         String name = InfinoApi.string(call.body(), "table_name", true);
         String field = InfinoApi.string(call.body(), "field_name", true);
-        Map<String, Object> verdict = recountAbsent(mapOf(parse(answer.body())), name, field, call.reads());
-        return new Answer(answer.status(), InfinoApi.json(renamedValue(verdict, back)), JSON);
+        Map<String, Object> verdict = heldVerdict(mapOf(parse(answer.body())), name, field, call.reads());
+        return new Answer(answer.status(), InfinoApi.json(verdict), JSON);
     }
 
     // --- table_card ----------------------------------------------------------------------------
@@ -693,6 +843,11 @@ final class InfinoApiContext {
         return new Answer(RestStatus.OK.getStatus(), InfinoApi.json(out), JSON);
     }
 
+    /** The fields of the service's card record kept beside a card rebuilt under a rule: what says which card it is, not what the table holds. */
+    private static final List<String> RECORD_FIELDS = List.of("tier", "built_ms", "scanned_ms", "card_version");
+    /** A column's statistics a rebuilt card reads again over the caller's view, each where the service's card has it. */
+    private static final List<String> COLUMN_STATS = List.of("count", "distinct", "min", "max", "max_chars");
+
     /** One index's card held to the caller's rules (see {@link #tableCard}). */
     private static Answer card(Call call, String name) {
         Reads reads = call.reads();
@@ -700,18 +855,31 @@ final class InfinoApiContext {
         query.remove("tables");
         query.put("table", reads.tables().get(name).get(0));
         HostedAnswer answer = InfinoNative.hostedCall("GET", "table_card", query, null, InfinoApi.CALL_TIMEOUT_SECS);
-        Map<String, String> back = fromTables(reads);
         if (answer.status() != RestStatus.OK.getStatus()) {
-            return new Answer(answer.status(), renamedBody(answer.body(), back), JSON);
+            return new Answer(answer.status(), renamedBody(answer.body(), fromTables(reads)), JSON);
         }
-        Map<String, Object> record = new LinkedHashMap<>(mapOf(renamedValue(parse(answer.body()), back)));
-        Map<String, Object> card = new LinkedHashMap<>(mapOf(record.get("card")));
-        record.put("card", rebuildCard(card, name, reads));
-        // What the table is on storage, and value samples of its keys, are the whole table's.
-        record.put("storage_bytes", 0);
-        record.remove("logical_bytes");
-        record.remove("sketches");
-        return new Answer(RestStatus.OK.getStatus(), InfinoApi.json(record), JSON);
+        return new Answer(RestStatus.OK.getStatus(), InfinoApi.json(heldRecord(mapOf(parse(answer.body())), name, reads)), JSON);
+    }
+
+    /**
+     * The service's card record of {@code name}'s table held to the
+     * caller's view: the card rebuilt over it ({@link #rebuildCard}), and of
+     * the rest only what says which card it is ({@link #RECORD_FIELDS}).
+     * What the table is on storage, samples of its values, how the model
+     * enriched it, and any field this does not know to hold are the whole
+     * table's, so they are left out; {@code storage_bytes}, which a card
+     * always carries, is 0.
+     */
+    static Map<String, Object> heldRecord(Map<String, Object> record, String name, Reads reads) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("card", rebuildCard(mapOf(record.get("card")), name, reads));
+        for (String field : RECORD_FIELDS) {
+            if (record.containsKey(field)) {
+                out.put(field, record.get(field));
+            }
+        }
+        out.put("storage_bytes", 0);
+        return out;
     }
 
     /** The columns of the caller's view of {@code name}, by name, each an Arrow type. */
@@ -728,25 +896,31 @@ final class InfinoApiContext {
     }
 
     /**
-     * {@code card}, a card of the service's for {@code name}'s table, held to
-     * the caller's view: its columns those the view gives, each one's
-     * counts, distinct values, range, longest text and common values, the
-     * row count and the sample rows read again over the view; a value's
-     * meaning, a column's kinds and prefixes, the joins and the graph, which
-     * the service reads off every row, left out. A field the caller reads
-     * only masked in the result has its values masked in the samples and no
+     * {@code card}, a card of the service's for {@code name}'s table, built
+     * again over the caller's view of it, of what holds there: the table's
+     * name and row count; each column the view gives, its type, its index
+     * role (a column a search may not name for the caller as a scalar), the
+     * columns it is made from that the view gives, and the counts, distinct
+     * values, range, longest text and common values the service's card
+     * gives it, read again over the view; the prose column, if the caller
+     * may search it; and sample rows read over the view. Everything else
+     * the service's card says (a column's description, format, structure,
+     * synonyms, references, a value's meaning, its kinds and prefixes, what
+     * the table is about, the joins and the graph) the service wrote over
+     * the whole table, so it is left out. A field the caller reads only
+     * masked in the result has its values masked in the samples and no
      * statistics.
      */
-    @SuppressWarnings("unchecked")
     static Map<String, Object> rebuildCard(Map<String, Object> card, String name, Reads reads) {
         Map<String, String> visible = viewColumns(name, reads);
         Set<String> outputOnly = reads.onOutput().keySet();
-        List<Map<String, Object>> columns = new ArrayList<>();
+        Set<String> unsearchable = reads.unsearchable().getOrDefault(name, Set.of());
+        List<Map<String, Object>> given = new ArrayList<>();
         if (card.get("schema") instanceof List<?> schema) {
             for (Object entry : schema) {
-                Map<String, Object> column = new LinkedHashMap<>(mapOf(entry));
+                Map<String, Object> column = mapOf(entry);
                 if (visible.containsKey(String.valueOf(column.get("name")))) {
-                    columns.add(column);
+                    given.add(column);
                 }
             }
         }
@@ -755,16 +929,10 @@ final class InfinoApiContext {
         List<String> select = new ArrayList<>();
         select.add("count(*) AS " + InfinoQueryTranslator.quoteIdent(ROWS));
         Map<String, String> stats = new LinkedHashMap<>();
-        for (int i = 0; i < columns.size(); i++) {
-            Map<String, Object> column = columns.get(i);
+        for (int i = 0; i < given.size(); i++) {
+            Map<String, Object> column = given.get(i);
             String c = String.valueOf(column.get("name"));
-            for (String data : List.of("values", "kinds", "top_prefixes")) {
-                column.remove(data);
-            }
             if (outputOnly.contains(c)) {
-                for (String stat : List.of("count", "distinct", "min", "max", "max_chars", "top_values")) {
-                    column.remove(stat);
-                }
                 continue;
             }
             String q = InfinoQueryTranslator.quoteIdent(c);
@@ -797,48 +965,53 @@ final class InfinoApiContext {
                 }
             }
         }
-        card.put("rows", read.get(ROWS));
-        for (int i = 0; i < columns.size(); i++) {
-            Map<String, Object> column = columns.get(i);
-            String c = String.valueOf(column.get("name"));
-            if (outputOnly.contains(c)) {
-                continue;
+        List<Map<String, Object>> columns = new ArrayList<>();
+        for (int i = 0; i < given.size(); i++) {
+            Map<String, Object> theirs = given.get(i);
+            String c = String.valueOf(theirs.get("name"));
+            boolean searchable = !unsearchable.contains(c);
+            Map<String, Object> column = new LinkedHashMap<>();
+            column.put("name", c);
+            // A masked column's type is its mask's, as the view gives it.
+            column.put("type", searchable && theirs.get("type") instanceof String type ? type : visible.get(c));
+            column.put("index", searchable && theirs.get("index") instanceof String role ? role : "scalar");
+            if (theirs.get("derived_from") instanceof String source && visible.containsKey(source)) {
+                column.put("derived_from", source);
             }
-            putStat(column, "count", read, "c" + i);
-            putStat(column, "distinct", read, "d" + i);
-            putStat(column, "min", read, "lo" + i);
-            putStat(column, "max", read, "hi" + i);
-            putStat(column, "max_chars", read, "m" + i);
-            if (column.get("top_values") instanceof List<?> top && !top.isEmpty()) {
-                column.put("top_values", topValues(name, c, top.size(), reads));
+            if (theirs.get("embedded_from") instanceof List<?> sources) {
+                List<String> kept = sources.stream().map(String::valueOf).filter(visible::containsKey).toList();
+                if (!kept.isEmpty()) {
+                    column.put("embedded_from", kept);
+                }
             }
+            if (!outputOnly.contains(c)) {
+                String[] aliases = { "c" + i, "d" + i, "lo" + i, "hi" + i, "m" + i };
+                for (int s = 0; s < COLUMN_STATS.size(); s++) {
+                    String stat = COLUMN_STATS.get(s);
+                    if (theirs.containsKey(stat) && read.containsKey(aliases[s])) {
+                        column.put(stat, read.get(aliases[s]));
+                    }
+                }
+                if (theirs.get("top_values") instanceof List<?> top && !top.isEmpty()) {
+                    column.put("top_values", topValues(name, c, top.size(), reads));
+                }
+            }
+            columns.add(column);
         }
-        card.put("schema", columns);
-        card.put("table", name);
-        for (String role : List.of("text_column", "kind_column")) {
-            if (card.get(role) instanceof String column && !visible.containsKey(column)) {
-                card.remove(role);
-            }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("table", name);
+        out.put("rows", read.get(ROWS));
+        out.put("schema", columns);
+        if (card.get("text_column") instanceof String column && visible.containsKey(column) && !unsearchable.contains(column)) {
+            out.put("text_column", column);
         }
-        card.remove("joins");
-        card.remove("graph");
         int samples = card.get("sample_rows") instanceof List<?> rows && !rows.isEmpty() ? rows.size() : SAMPLE_ROWS;
         List<String> shown = columns.stream().map(c -> InfinoQueryTranslator.quoteIdent(String.valueOf(c.get("name")))).toList();
-        card.put(
+        out.put(
             "sample_rows",
             shown.isEmpty() ? List.of() : InfinoApi.rows(InfinoSql.read("SELECT " + String.join(", ", shown) + from + " LIMIT " + samples, reads))
         );
-        return card;
-    }
-
-    private static void putStat(Map<String, Object> column, String stat, Map<String, Object> read, String alias) {
-        if (column.containsKey(stat)) {
-            if (read.containsKey(alias)) {
-                column.put(stat, read.get(alias));
-            } else {
-                column.remove(stat);
-            }
-        }
+        return out;
     }
 
     /** The first row of a read over the caller's views, or null when the engine refuses it. */

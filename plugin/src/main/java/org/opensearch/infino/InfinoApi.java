@@ -155,8 +155,9 @@ final class InfinoApi {
     /**
      * The index expressions a call reads, as the security plugin authorizes
      * them: those it names (its {@code table_name}, {@code tables} or
-     * {@code table}, the indices its statement reads), or every index
-     * ({@link #EVERY_INDEX}) for a call that names none.
+     * {@code table}, the indices its statement reads, the table its
+     * {@code validate} check names), or every index ({@link #EVERY_INDEX})
+     * for a call that names none.
      */
     static List<String> indices(String op, Map<String, String> query, Map<String, Object> body) {
         Set<String> out = new LinkedHashSet<>();
@@ -164,12 +165,8 @@ final class InfinoApi {
             return List.of(EVERY_INDEX);
         }
         switch (op) {
-            case "query_sql" -> {
-                out.addAll(InfinoNative.sqlIndices(string(body, "query", true)));
-                if (body.get("validate") instanceof Map<?, ?> validate && validate.get("table_name") instanceof String t) {
-                    out.add(t);
-                }
-            }
+            case "query_sql" -> out.addAll(InfinoNative.sqlIndices(string(body, "query", true)));
+            case "page" -> out.add(pageTable(body));
             case "table_card" -> {
                 String table = query.get("table");
                 String tables = query.get("tables");
@@ -192,7 +189,41 @@ final class InfinoApi {
                 }
             }
         }
+        // A check of the result reads the table it names, a search's as a statement's.
+        String validated = validateTable(body);
+        if (validated != null) {
+            out.add(validated);
+        }
         return new ArrayList<>(out);
+    }
+
+    /** The table a call's {@code validate} check names, or null for a call with no check. */
+    static String validateTable(Map<String, Object> body) {
+        Object validate = body.get("validate");
+        if (validate == null) {
+            return null;
+        }
+        if (!(validate instanceof Map<?, ?> check) || !(check.get("table_name") instanceof String table) || table.isBlank()) {
+            throw new IllegalArgumentException("[infino] [validate] names the table it checks against as [table_name], a string");
+        }
+        return table;
+    }
+
+    /**
+     * The table a {@code page} call reads: its {@code table}, as the service
+     * takes it, or its {@code table_name}, as the other calls name theirs.
+     * Both may be sent only naming the same table.
+     */
+    static String pageTable(Map<String, Object> body) {
+        String table = string(body, "table", false);
+        String tableName = string(body, "table_name", false);
+        if (table == null && tableName == null) {
+            throw new IllegalArgumentException("[infino] [table] is required, as a string");
+        }
+        if (table != null && tableName != null && !table.equals(tableName)) {
+            throw new IllegalArgumentException("[infino] page reads the table it names as [table]; [table_name] names another");
+        }
+        return table != null ? table : tableName;
     }
 
     /** Answer the request as its caller may read: the call's indices read through the caller's views. */

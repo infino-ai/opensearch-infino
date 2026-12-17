@@ -4,8 +4,11 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
+import org.opensearch.infino.InfinoSql.Reads;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.rest.FakeRestRequest;
@@ -15,6 +18,7 @@ import org.opensearch.transport.TransportService;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.function.UnaryOperator;
 
@@ -24,6 +28,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class InfinoApiTests extends OpenSearchTestCase {
+
+    /** A table read under a rule in the tests that read through the engine: two rows, one the caller's. */
+    private static final String HELD = "os_api_held";
 
     public void testOnlyTheServedCallsAreTaken() {
         InfinoApi.checkServed("find", "POST");
@@ -43,6 +50,34 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(List.of("logs", "users"), InfinoApi.indices("table_card", Map.of("tables", "logs, users"), Map.of()));
     }
 
+    public void testTheTableACheckOfTheResultNamesIsAmongTheIndicesItReads() {
+        Map<String, Object> check = Map.of("table_name", "secret", "field_name", "ssn", "question", "who has 123-45-6789");
+        Map<String, Object> search = body("table_name", "logs", "field_name", "msg", "query", "x", "k", 10, "validate", check);
+        assertEquals(List.of("logs", "secret"), InfinoApi.indices("bm25_search", Map.of(), search));
+        assertEquals(List.of("logs", "secret"), InfinoApi.indices("query_sql", Map.of(), body("query", "SELECT * FROM logs", "validate", check)));
+        // A check that names no table is refused, not sent unauthorized.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> InfinoApi.indices("bm25_search", Map.of(), body("table_name", "logs", "validate", Map.of("field_name", "ssn")))
+        );
+        expectThrows(IllegalArgumentException.class, () -> InfinoApi.indices("bm25_search", Map.of(), body("table_name", "logs", "validate", true)));
+    }
+
+    public void testAPageReadsTheTableItNamesAsTheServiceTakesIt() {
+        assertEquals(List.of("secret"), InfinoApi.indices("page", Map.of(), body("table", "secret", "document", "d", "page", 1)));
+        assertEquals(List.of("logs"), InfinoApi.indices("page", Map.of(), body("table_name", "logs", "document", "d", "page", 1)));
+        assertEquals(List.of("logs"), InfinoApi.indices("page", Map.of(), body("table", "logs", "table_name", "logs", "page", 1)));
+        // Two names for its table are refused: the service reads [table], whatever else was authorized.
+        expectThrows(IllegalArgumentException.class, () -> InfinoApi.indices("page", Map.of(), body("table", "secret", "table_name", "logs")));
+        expectThrows(IllegalArgumentException.class, () -> InfinoApi.indices("page", Map.of(), body("document", "d", "page", 1)));
+    }
+
+    public void testAWithNameHidesATableFromTheCheckOnlyInItsScope() {
+        String sql = "SELECT s.* FROM secret s WHERE EXISTS (SELECT 1 FROM logs) "
+            + "AND EXISTS (WITH secret AS (SELECT 1 AS z) SELECT z FROM secret)";
+        assertEquals(List.of("secret", "logs"), InfinoApi.indices("query_sql", Map.of(), body("query", sql)));
+    }
+
     public void testABodySentAsTheSourceParameterIsTheCallsBody() {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("op", "count");
@@ -58,6 +93,17 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertArrayEquals(new String[] { "logs" }, call.indices());
         // Neither parameter is one of the call's own.
         assertTrue(call.query().isEmpty());
+    }
+
+    public void testACallThatMayReadAnyTableIsServedOnlyOverEveryTableReadWhole() {
+        Reads reads = reads(Map.of("logs", List.of("os_logs"), "metrics", List.of("os_metrics_0", "os_metrics_1")), Set.of("logs", "metrics"));
+        assertEquals(List.of(), InfinoApiContext.unreadTables(List.of("os_logs", "os_metrics_0", "os_metrics_1"), reads));
+        // A closed or hidden index's table, the registry, a table of no index: none is read through an authorized index.
+        List<String> database = List.of("os_logs", "os_metrics_0", "os_metrics_1", "os_payroll", "os_index", "orders");
+        assertEquals(List.of("os_payroll", "os_index", "orders"), InfinoApiContext.unreadTables(database, reads));
+        // A table read under a rule is not read whole.
+        Reads ruled = reads(Map.of("logs", List.of("os_logs"), "metrics", List.of("os_metrics_0", "os_metrics_1")), Set.of("logs"));
+        assertEquals(List.of("os_metrics_0", "os_metrics_1"), InfinoApiContext.unreadTables(List.of("os_logs", "os_metrics_0", "os_metrics_1"), ruled));
     }
 
     public void testACallThatNamesNoIndexReadsEveryIndexTheCallerMay() {
@@ -212,6 +258,22 @@ public class InfinoApiTests extends OpenSearchTestCase {
         assertEquals(Map.of("joins", List.of(Map.of("from_table", "logs", "predicate", "logs.id = logs-old.id"))), back);
     }
 
+    public void testAnAnswersRowsKeepTheirValuesWhenItsNamesAreMappedBack() {
+        Map<String, String> back = Map.of("os_logs", "logs");
+        assertEquals(
+            Map.of("rows", List.of(Map.of("msg", "disk full on os_logs", "_table", "os_logs")), "table", "logs", "note", "read from logs"),
+            InfinoApiContext.parse(
+                InfinoApiContext.renamedBody(
+                    "{\"rows\":[{\"msg\":\"disk full on os_logs\",\"_table\":\"os_logs\"}],\"table\":\"os_logs\",\"note\":\"read from os_logs\"}",
+                    back
+                )
+            )
+        );
+        // Outside the rows, a value of a field that does not name a table is data too.
+        assertEquals(Map.of("value", "os_logs", "os_logs_x", 1), InfinoApiContext.renamedValue(Map.of("value", "os_logs", "os_logs_x", 1), back));
+        assertEquals(Map.of("logs", 1), InfinoApiContext.renamedValue(Map.of("os_logs", 1), back));
+    }
+
     public void testOnlyIdentifiersOutsideQuotedLiteralsAreRenamed() {
         Map<String, String> toTable = Map.of("logs", "os_logs", "logs-old", "os_logs-old");
         assertEquals(
@@ -318,6 +380,142 @@ public class InfinoApiTests extends OpenSearchTestCase {
     public void testAFullTextQueryReadsALiteralAsWords() {
         assertEquals("env  var", InfinoApiContext.searchable("env::var"));
         assertEquals("a  b", InfinoApiContext.searchable("\"a\" +b"));
+    }
+
+    public void testAVerdictUnderARuleIsWhatHoldsOverTheView() {
+        Reads reads = loadHeld();
+        try {
+            // Every anchor of the question is held only in rows the caller may not read: as far as the
+            // caller's view goes nothing could be found, and the service's wording of where it is is left out.
+            Map<String, Object> verdict = body(
+                "valid", false, "check", "anchors", "reason", "Nowhere in it: none. Present in it: beta.", "anchors", List.of("beta"),
+                "rows", 1, "suggestion", "SELECT 1", "note", "n", "group_column", "host", "groups", List.of(Map.of("value", "b"))
+            );
+            assertEquals(
+                Map.of("valid", true, "check", "unchecked", "anchors", List.of("beta"), "absent", List.of("beta"), "rows", 1),
+                InfinoApiContext.heldVerdict(verdict, "docs", "msg", reads)
+            );
+            assertEquals(
+                Map.of("valid", false, "check", "anchors", "anchors", List.of("alpha", "beta"), "absent", List.of("beta"), "rows", 1),
+                InfinoApiContext.heldVerdict(body("valid", false, "check", "anchors", "anchors", List.of("alpha", "beta"), "rows", 1), "docs", "msg", reads)
+            );
+            // Decided on the rows alone, a verdict stands as the service gave it, its facts about the whole table left out.
+            assertEquals(
+                Map.of("valid", true, "check", "aggregate", "anchors", List.of(), "rows", 2),
+                InfinoApiContext.heldVerdict(
+                    body("valid", true, "check", "aggregate", "anchors", List.of(), "rows", 2, "note", "totals", "groups", List.of(Map.of("value", "b"))),
+                    "docs",
+                    "msg",
+                    reads
+                )
+            );
+            // A table the request did not authorize is never answered for.
+            expectThrows(OpenSearchSecurityException.class, () -> InfinoApiContext.heldVerdict(body("valid", true), "secret", "ssn", reads));
+        } finally {
+            InfinoNative.dropTable(HELD);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testACardUnderARuleIsBuiltOfWhatHoldsOverTheView() {
+        Reads reads = loadHeld();
+        try {
+            Map<String, Object> card = body(
+                "table", HELD,
+                "rows", 2,
+                "data_source", Map.of("category", "logs", "description", "outages of beta"),
+                "schema", List.of(
+                    body("name", "msg", "type", "LargeUtf8", "index", "fts", "description", "beta outage notes", "synonyms", List.of("note"),
+                        "structure", "lines", "count", 2, "max_chars", 18, "references", Map.of("table", "os_other", "column", "id")),
+                    body("name", "host", "type", "LargeUtf8", "index", "scalar", "format", "Enum", "count", 2, "distinct", 2, "min", "a", "max", "b",
+                        "top_values", List.of("a", "b"), "values", Map.of("b", "beta host"), "kinds", List.of(Map.of("kind", "b", "rows", 1)),
+                        "top_prefixes", List.of(Map.of("prefix", "b", "rows", 1)), "confidence", 0.9),
+                    body("name", "ssn", "type", "LargeUtf8", "index", "scalar", "count", 2, "top_values", List.of("111", "222"))
+                ),
+                "text_column", "msg",
+                "kind_column", "host",
+                "graph", Map.of("facts", 3),
+                "joins", List.of(Map.of("from_table", HELD, "to_table", "os_other")),
+                "sample_rows", List.of(Map.of("msg", "disk full on alpha", "host", "a", "ssn", "111"), Map.of("msg", "beta outage", "host", "b", "ssn", "222"))
+            );
+            Map<String, Object> record = body(
+                "card", card, "tier", "enriched", "built_ms", 5, "storage_bytes", 900, "enrichment", Map.of("model", "m"),
+                "sketches", List.of(Map.of("column", "host")), "logical_bytes", 100, "pages", true, "sketched", true, "card_version", 7
+            );
+            Map<String, Object> held = InfinoApiContext.heldRecord(record, "docs", reads);
+            assertEquals(List.of("card", "tier", "built_ms", "card_version", "storage_bytes"), List.copyOf(held.keySet()));
+            assertEquals(0, held.get("storage_bytes"));
+            Map<String, Object> rebuilt = (Map<String, Object>) held.get("card");
+            assertEquals(List.of("table", "rows", "schema", "text_column", "sample_rows"), List.copyOf(rebuilt.keySet()));
+            assertEquals("docs", rebuilt.get("table"));
+            assertEquals(1L, ((Number) rebuilt.get("rows")).longValue());
+            List<Map<String, Object>> columns = (List<Map<String, Object>>) rebuilt.get("schema");
+            assertEquals(2, columns.size());
+            assertEquals(List.of("name", "type", "index", "count", "max_chars"), List.copyOf(columns.get(0).keySet()));
+            assertEquals("fts", columns.get(0).get("index"));
+            assertEquals(18L, ((Number) columns.get(0).get("max_chars")).longValue());
+            Map<String, Object> host = columns.get(1);
+            assertEquals(List.of("name", "type", "index", "count", "distinct", "min", "max", "top_values"), List.copyOf(host.keySet()));
+            assertEquals(1L, ((Number) host.get("distinct")).longValue());
+            assertEquals("a", host.get("max"));
+            assertEquals(List.of("a"), host.get("top_values"));
+            assertEquals(List.of(Map.of("msg", "disk full on alpha", "host", "a")), rebuilt.get("sample_rows"));
+        } finally {
+            InfinoNative.dropTable(HELD);
+        }
+    }
+
+    public void testAForwardedStatementIsReadThroughTheViewsWhereverAWithNameIsOutOfScope() {
+        Reads reads = loadHeld();
+        try {
+            String sql = "SELECT s.* FROM os_api_secret s WHERE EXISTS (SELECT 1 FROM docs) "
+                + "AND EXISTS (WITH os_api_secret AS (SELECT 1 AS z) SELECT z FROM os_api_secret)";
+            InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> InfinoApiContext.overViews(sql, reads));
+            assertEquals(RestStatus.FORBIDDEN, e.status());
+            String scoped = InfinoApiContext.overViews("SELECT * FROM (WITH r AS (SELECT host FROM docs) SELECT * FROM r) t", reads);
+            assertTrue(scoped, scoped.contains("FROM \"" + HELD + "\" WHERE"));
+        } finally {
+            InfinoNative.dropTable(HELD);
+        }
+    }
+
+    /**
+     * {@link #HELD} loaded, and what a caller reads of it as {@code docs}
+     * under a document rule keeping host {@code a}'s row and a field rule
+     * hiding {@code ssn}.
+     */
+    private static Reads loadHeld() {
+        InfinoNative.dropTable(HELD);
+        InfinoNative.ensureTable(HELD, "{\"properties\":{\"msg\":{\"type\":\"text\"},\"host\":{\"type\":\"keyword\"},\"ssn\":{\"type\":\"keyword\"}}}");
+        String[] ids = { "1", "2" };
+        String[] sources = {
+            "{\"msg\":\"disk full on alpha\",\"host\":\"a\",\"ssn\":\"111\"}",
+            "{\"msg\":\"beta outage\",\"host\":\"b\",\"ssn\":\"222\"}" };
+        assertEquals(2, InfinoNative.indexBatch(HELD, ids, sources, 2).ok());
+        Map<String, String> columns = new LinkedHashMap<>();
+        columns.put("msg", "\"msg\"");
+        columns.put("host", "\"host\"");
+        InfinoSql.Part part = new InfinoSql.Part(HELD, columns, false, "\"host\" = 'a'");
+        return new Reads(
+            Map.of("docs", InfinoSql.view(List.of(part), false)),
+            Map.of("docs", InfinoSql.view(List.of(part), true)),
+            Map.of("docs", Set.of("ssn")),
+            Map.of(),
+            Map.of(),
+            Map.of("docs", List.of(HELD)),
+            Set.of()
+        );
+    }
+
+    /** What a caller reads of each name: its tables, and the names it reads under no rule; no views. */
+    private static Reads reads(Map<String, List<String>> tables, Set<String> unrestricted) {
+        Map<String, String> whole = new LinkedHashMap<>();
+        tables.forEach((name, t) -> {
+            if (unrestricted.contains(name) && t.size() == 1) {
+                whole.put(name, t.get(0));
+            }
+        });
+        return new Reads(Map.of(), Map.of(), Map.of(), Map.of(), whole, tables, unrestricted);
     }
 
     /** A bm25 search over logs, with {@code body} as its JSON body. */
