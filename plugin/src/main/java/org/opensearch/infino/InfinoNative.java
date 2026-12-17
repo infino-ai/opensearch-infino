@@ -842,12 +842,19 @@ public final class InfinoNative {
      * Why an index cannot keep its table in the database {@code name} on this
      * node, or null when it can: on the node's own storage, the database must
      * be configured with storage of its own; on the hosted service, it is the
-     * database of that name on the node's service, and must not be the node's
-     * own database.
+     * database of that name on the node's service, must be configured on the
+     * node ({@code infino.databases.<name>}), so an index reaches only the
+     * databases the node's operator listed and not every one the node's key
+     * reaches, and must not be the node's own database.
      */
     static String databaseRefusal(String name) {
+        return databaseRefusal(name, wanted);
+    }
+
+    /** {@link #databaseRefusal(String)} on a node configured for {@code node}. */
+    static String databaseRefusal(String name, Target node) {
         try {
-            databaseTarget(name);
+            databaseTarget(name, node);
             return null;
         } catch (InfinoException e) {
             return e.getMessage();
@@ -856,8 +863,11 @@ public final class InfinoNative {
 
     /** What a connection to the database {@code name} is opened to; throws when the node cannot open one ({@link #databaseRefusal}). */
     static Target databaseTarget(String name) {
+        return databaseTarget(name, wanted);
+    }
+
+    private static Target databaseTarget(String name, Target node) {
         Database database = databases.get(name);
-        Target node = wanted;
         if (node.hosted()) {
             if (database != null && database.uri() != null) {
                 throw new InfinoException(
@@ -868,7 +878,16 @@ public final class InfinoNative {
                         + "]), but the node's tables are on the hosted service: a database is kept where the node keeps its own tables"
                 );
             }
-            String key = database != null && database.apiKey() != null ? database.apiKey() : node.apiKey();
+            if (database == null) {
+                throw new InfinoException(
+                    "[infino] database ["
+                        + name
+                        + "] is not configured on this node: add ["
+                        + InfinoPlugin.DATABASE_API_KEY.getConcreteSettingForNamespace(name).getKey()
+                        + "] to the keystore of every node, with a key of the database's own"
+                );
+            }
+            String key = database.apiKey() != null ? database.apiKey() : node.apiKey();
             Target target = Target.hosted(node.service(), name, key);
             if (target.uri().equals(node.uri())) {
                 throw new InfinoException("[infino] database [" + name + "] is the node's own database on the hosted service, so it keeps no table apart from the node's");

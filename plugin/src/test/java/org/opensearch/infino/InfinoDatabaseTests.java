@@ -76,24 +76,65 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
         return b.build();
     }
 
+    private static final long MB = 1L << 20;
+
     /** Unset, each database's connection and the node's own take an even share; the node's own keeps the remainder. */
     public void testTheNodesBudgetIsSharedNotMultiplied() {
-        assertEquals(Map.of("a", 300L, "b", 300L, "", 300L), InfinoPlugin.sharedBudgets(900, List.of("a", "b"), Map.of()));
-        assertEquals(Map.of("a", 333L, "b", 333L, "", 334L), InfinoPlugin.sharedBudgets(1000, List.of("a", "b"), Map.of()));
+        assertEquals(
+            Map.of("a", 1000 * MB, "b", 1000 * MB, "", 1000 * MB),
+            InfinoPlugin.sharedBudgets(3000 * MB, List.of("a", "b"), Map.of())
+        );
+        long node = 3000 * MB + 2;
+        assertEquals(Map.of("a", 1000 * MB, "b", 1000 * MB, "", 1000 * MB + 2), InfinoPlugin.sharedBudgets(node, List.of("a", "b"), Map.of()));
     }
 
     /** An explicit budget is taken as given, and the node's own connection keeps what the databases leave. */
     public void testAnExplicitBudgetIsTakenAndTheNodesOwnKeepsTheRest() {
-        assertEquals(Map.of("a", 100L, "b", 300L, "", 500L), InfinoPlugin.sharedBudgets(900, List.of("a", "b"), Map.of("a", 100L)));
+        assertEquals(
+            Map.of("a", 600 * MB, "b", 1000 * MB, "", 1400 * MB),
+            InfinoPlugin.sharedBudgets(3000 * MB, List.of("a", "b"), Map.of("a", 600 * MB))
+        );
     }
 
-    /** Budgets that leave the node's own connection nothing are refused, rather than passing the node's budget together. */
+    /** Budgets that leave the node's own connection nothing, or less than a connection takes at least, are refused. */
     public void testBudgetsThatLeaveTheNodeNoneAreRefused() {
+        for (long given : List.of(1024 * MB, 768 * MB)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoPlugin.sharedBudgets(1024 * MB, List.of("a"), Map.of("a", given))
+            );
+            assertThat(e.getMessage(), containsString(InfinoPlugin.MEMORY_BUDGET_KEY));
+        }
+    }
+
+    /**
+     * While the node's budget bounds it, a database's explicit 0 is refused
+     * rather than taken as no bound beside the node's, and so is any budget
+     * under the least a connection takes.
+     */
+    public void testADatabaseBudgetUnderTheLeastIsRefused() {
+        for (long given : List.of(0L, 100 * MB)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> InfinoPlugin.sharedBudgets(3000 * MB, List.of("a"), Map.of("a", given))
+            );
+            assertThat(e.getMessage(), containsString(InfinoPlugin.DATABASES_PREFIX + "a.memory_budget"));
+        }
+    }
+
+    /** An even share under the least a connection takes fails the start: the 1 GB floor holds one database, not two. */
+    public void testAnEvenShareUnderTheLeastIsRefused() {
+        assertEquals(Map.of("a", 512 * MB, "", 512 * MB), InfinoPlugin.sharedBudgets(1024 * MB, List.of("a"), Map.of()));
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> InfinoPlugin.sharedBudgets(900, List.of("a"), Map.of("a", 900L))
+            () -> InfinoPlugin.sharedBudgets(1024 * MB, List.of("a", "b"), Map.of())
         );
-        assertThat(e.getMessage(), containsString(InfinoPlugin.MEMORY_BUDGET_KEY));
+        assertThat(e.getMessage(), containsString("even share"));
+        // Budgets of their own lift it.
+        assertEquals(
+            Map.of("a", 512 * MB, "b", 512 * MB, "", 1024 * MB),
+            InfinoPlugin.sharedBudgets(2048 * MB, List.of("a", "b"), Map.of("a", 512 * MB, "b", 512 * MB))
+        );
     }
 
     /** A node budget of 0 bounds nothing: a database takes only a budget of its own. */
@@ -116,6 +157,65 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
             expectThrows(IllegalArgumentException.class, () -> new InfinoPlugin(settings));
         }
         expectThrows(IllegalArgumentException.class, () -> new InfinoPlugin(node("_a")));
+    }
+
+    /** Storage is compared as paths: the same one written another way, or one within or around another, is the same storage. */
+    public void testStorageWithinOrAroundAnotherOverlapsIt() {
+        assertTrue(InfinoPlugin.overlaps("file:///data/x", "file:///data/x/"));
+        assertTrue(InfinoPlugin.overlaps("file:///data/x", "file:///data/./x//"));
+        assertTrue(InfinoPlugin.overlaps("file:///data/x/tenant_a", "file:///data/x"));
+        assertTrue(InfinoPlugin.overlaps("s3://bucket", "s3://bucket/tenant_a/"));
+        assertTrue(InfinoPlugin.overlaps("S3://bucket/a", "s3://bucket/a"));
+        assertFalse(InfinoPlugin.overlaps("file:///data/x", "file:///data/xy"));
+        assertFalse(InfinoPlugin.overlaps("s3://bucket", "s3://bucket2"));
+        assertFalse(InfinoPlugin.overlaps("s3://bucket/a", "gs://bucket/a"));
+    }
+
+    /** A database on the node's own storage, written another way or within it, keeps nothing apart either. */
+    public void testADatabaseWithinTheNodesOwnStorageFailsTheStart() {
+        String own = InfinoNative.Target.node().uri();
+        for (String uri : List.of(own + "/", own + "/tenant_a")) {
+            Settings settings = Settings.builder().put(InfinoPlugin.DATABASES_PREFIX + "a.uri", uri).build();
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new InfinoPlugin(settings));
+            assertThat(e.getMessage(), containsString("the node's own storage"));
+        }
+    }
+
+    /** Two databases on one storage, or one within the other's, would be one catalog under two names: the node does not start. */
+    public void testTwoDatabasesOnOneStorageFailTheStart() {
+        for (String other : List.of("file:///tmp/infino-shared-db/", "file:///tmp/infino-shared-db/b")) {
+            Settings settings = Settings.builder()
+                .put(InfinoPlugin.DATABASES_PREFIX + "a.uri", "file:///tmp/infino-shared-db")
+                .put(InfinoPlugin.DATABASES_PREFIX + "b.uri", other)
+                .build();
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new InfinoPlugin(settings));
+            assertThat(e.getMessage(), containsString("share storage"));
+        }
+    }
+
+    /** Two database names that differ only in case would share a cache directory where the file system folds case. */
+    public void testDatabaseNamesDifferingOnlyInCaseFailTheStart() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new InfinoPlugin(node("tenant_a", "Tenant_A")));
+        assertThat(e.getMessage(), containsString("differ only in case"));
+    }
+
+    /**
+     * On the hosted service, a database is one the node is configured with
+     * ({@code infino.databases.<name>}): any other name is refused, so an
+     * index reaches only the databases the operator listed, not every one
+     * the node's key reaches.
+     */
+    public void testOnTheHostedServiceOnlyAConfiguredDatabaseIsTaken() {
+        InfinoNative.Target hosted = InfinoNative.Target.hosted("https://service.invalid", "node_db", "k");
+        String refused = InfinoNative.databaseRefusal("someone_elses_db", hosted);
+        assertNotNull(refused);
+        assertThat(refused, containsString(InfinoPlugin.DATABASES_PREFIX + "someone_elses_db.api_key"));
+        InfinoNative.databases(Map.of(DATABASE, new InfinoNative.Database(null, "tenant-key", 0)));
+        assertNull(InfinoNative.databaseRefusal(DATABASE, hosted));
+        assertNotNull(InfinoNative.databaseRefusal("someone_elses_db", hosted));
+        // The node's own database is still refused, configured or not.
+        InfinoNative.databases(Map.of("node_db", new InfinoNative.Database(null, "k2", 0)));
+        assertNotNull(InfinoNative.databaseRefusal("node_db", hosted));
     }
 
     /** An index naming a configured database is created in proxy mode, even on a node that creates new indices in shard mode. */

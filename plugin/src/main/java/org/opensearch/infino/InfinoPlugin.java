@@ -54,9 +54,13 @@ import org.opensearch.threadpool.ExecutorBuilder;
 import org.opensearch.threadpool.FixedExecutorBuilder;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -287,7 +291,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * node's own connection and each configured database's. The node's own
      * connection keeps what the databases leave, so the budgets together never
      * pass the node's, and a database that runs out is refused (429) without
-     * taking memory from the others.
+     * taking memory from the others. While the node's budget bounds it, each
+     * connection's budget, set or shared, is at least
+     * {@link #MEMORY_BUDGET_MIN}, so {@code 0} is refused rather than taken
+     * as no bound; budgets under it fail the node's start.
      */
     public static final Setting.AffixSetting<ByteSizeValue> DATABASE_MEMORY_BUDGET = Setting.affixKeySetting(
         DATABASES_PREFIX,
@@ -1007,10 +1014,22 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         Map<String, String> uris = new TreeMap<>();
         Map<String, String> keys = new TreeMap<>();
         Map<String, Long> explicit = new TreeMap<>();
+        // A database's cache directory is named by the database, and a file system may not tell case apart.
+        Map<String, String> byFoldedName = new HashMap<>();
         for (String name : names) {
             String refused = databaseNameRefusal(name);
             if (refused != null) {
                 throw new IllegalArgumentException("[infino] [" + DATABASES_PREFIX + name + "]: " + refused);
+            }
+            String folded = byFoldedName.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
+            if (folded != null) {
+                throw new IllegalArgumentException(
+                    "[infino] databases ["
+                        + folded
+                        + "] and ["
+                        + name
+                        + "] differ only in case: their cache directories would be one on a file system that does not tell case apart"
+                );
             }
             String uri = DATABASE_URI.getConcreteSettingForNamespace(name).get(settings);
             if (!uri.isEmpty()) {
@@ -1021,12 +1040,24 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                             + "] names the hosted service: a database there is the one of its name on the node's account, so leave the URI unset"
                     );
                 }
-                if (uri.equals(InfinoNative.Target.node().uri())) {
+                if (overlaps(uri, InfinoNative.Target.node().uri())) {
                     throw new IllegalArgumentException(
                         "[infino] ["
                             + DATABASE_URI.getConcreteSettingForNamespace(name).getKey()
-                            + "] is the node's own storage: a database keeps its tables apart from the node's, on storage of its own"
+                            + "] is the node's own storage, or lies within it or around it: a database keeps its tables apart from the node's, "
+                            + "on storage of its own"
                     );
+                }
+                for (Map.Entry<String, String> other : uris.entrySet()) {
+                    if (overlaps(uri, other.getValue())) {
+                        throw new IllegalArgumentException(
+                            "[infino] databases ["
+                                + other.getKey()
+                                + "] and ["
+                                + name
+                                + "] share storage (or one lies within the other's): each database keeps its tables on storage of its own"
+                        );
+                    }
                 }
                 uris.put(name, uri);
             }
@@ -1055,13 +1086,50 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     }
 
     /**
+     * Whether storage URIs {@code a} and {@code b} are one, or one lies within
+     * the other, compared as paths: {@code file:///data/x}, {@code file:///data/x/}
+     * and {@code file:///data/./x} are one storage, and {@code file:///data/x/t}
+     * lies within it.
+     */
+    static boolean overlaps(String a, String b) {
+        String x = storagePath(a);
+        String y = storagePath(b);
+        return x.equals(y) || x.startsWith(y + "/") || y.startsWith(x + "/");
+    }
+
+    /** {@code uri} with its path normalized, runs of {@code /} made one and none at the end, its scheme in lower case. */
+    private static String storagePath(String uri) {
+        String out;
+        try {
+            URI parsed = new URI(uri).normalize();
+            String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(Locale.ROOT) + "://";
+            String authority = parsed.getRawAuthority() == null ? "" : parsed.getRawAuthority();
+            String path = parsed.getRawPath() == null ? "" : parsed.getRawPath();
+            out = scheme + authority + path;
+        } catch (URISyntaxException e) {
+            out = uri;
+        }
+        int scheme = out.indexOf("://");
+        int from = scheme < 0 ? 0 : scheme + 3;
+        out = out.substring(0, from) + out.substring(from).replaceAll("/{2,}", "/");
+        while (out.length() > from && out.endsWith("/")) {
+            out = out.substring(0, out.length() - 1);
+        }
+        return out;
+    }
+
+    /**
      * Each database's memory budget among {@code local} (those on storage of
      * the node's own, whose connections build rows on the node), and under
      * {@code ""} the node's own connection's: a database's explicit budget,
      * else an even share of {@code nodeBudget} among the node's connection and
      * each of {@code local}; the node's own keeps the rest. A {@code nodeBudget}
-     * of 0 bounds nothing, so each database takes only its explicit budget. A
-     * set of explicit budgets that leaves the node's own connection nothing is
+     * of 0 bounds nothing, so each database takes only its explicit budget.
+     * Under a bound, each connection's budget is at least
+     * {@link #MEMORY_BUDGET_MIN}, as the node's own setting is, so each still
+     * builds a full commit: an explicit budget under it (0 included, which
+     * would bound nothing while the node's budget does), an even share under
+     * it, or explicit budgets that leave the node's own connection less, are
      * refused.
      */
     static Map<String, Long> sharedBudgets(long nodeBudget, Collection<String> local, Map<String, Long> explicit) {
@@ -1073,22 +1141,60 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             out.put("", 0L);
             return out;
         }
+        long least = MEMORY_BUDGET_MIN.getBytes();
         long share = nodeBudget / (local.size() + 1);
         long given = 0;
         for (String name : local) {
-            long budget = explicit.getOrDefault(name, share);
+            Long set = explicit.get(name);
+            if (set != null && set < least) {
+                throw new IllegalArgumentException(
+                    "[infino] ["
+                        + DATABASE_MEMORY_BUDGET.getConcreteSettingForNamespace(name).getKey()
+                        + "] is "
+                        + new ByteSizeValue(set)
+                        + ": while ["
+                        + MEMORY_BUDGET_KEY
+                        + "] bounds the node, a database's budget is at least "
+                        + MEMORY_BUDGET_MIN
+                        + ", within which the engine still builds a full commit, or unset for an even share"
+                );
+            }
+            if (set == null && share < least) {
+                throw new IllegalArgumentException(
+                    "[infino] an even share of ["
+                        + MEMORY_BUDGET_KEY
+                        + "] ("
+                        + new ByteSizeValue(nodeBudget)
+                        + ") among the node's own connection and "
+                        + local.size()
+                        + " databases is "
+                        + new ByteSizeValue(share)
+                        + ", under the "
+                        + MEMORY_BUDGET_MIN
+                        + " a connection takes at least: raise ["
+                        + MEMORY_BUDGET_KEY
+                        + "], or set ["
+                        + DATABASES_PREFIX
+                        + "<name>.memory_budget] for each database"
+                );
+            }
+            long budget = set == null ? share : set;
             out.put(name, budget);
             given += budget;
         }
-        if (given >= nodeBudget) {
+        if (nodeBudget - given < least) {
             throw new IllegalArgumentException(
                 "[infino] the databases' memory budgets ("
                     + new ByteSizeValue(given)
-                    + ") leave the node's own connection none of ["
+                    + ") leave the node's own connection "
+                    + new ByteSizeValue(Math.max(0, nodeBudget - given))
+                    + " of ["
                     + MEMORY_BUDGET_KEY
                     + "] ("
                     + new ByteSizeValue(nodeBudget)
-                    + ")"
+                    + "), under the "
+                    + MEMORY_BUDGET_MIN
+                    + " a connection takes at least"
             );
         }
         out.put("", nodeBudget - given);
