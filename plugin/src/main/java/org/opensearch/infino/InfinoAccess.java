@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -293,30 +294,65 @@ record InfinoAccess(
      * on a stock index, where the filter runs over the user's reader.
      */
     String documentsWhere(Map<String, Column> fullCols, String table, long nowMillis) {
-        String rules = rulesWhere(fullCols, table, nowMillis);
+        return documentsWhere(fullCols, table, nowMillis, false);
+    }
+
+    /**
+     * {@link #documentsWhere(Map, String, long)}; with {@code vector}, as a
+     * predicate a vector search narrows by, which compares column values
+     * only ({@link InfinoQueryTranslator#vectorRulePredicate}): the engine
+     * applies it inside the search, so the k nearest are ranked among the
+     * rows the user may read. A rule that matches text is refused there, as
+     * a knn filter's text match is.
+     */
+    String documentsWhere(Map<String, Column> fullCols, String table, long nowMillis, boolean vector) {
+        String rules = rulesWhere(fullCols, table, nowMillis, vector);
         if (aliasFilter == null) {
             return rules;
         }
-        String alias = InfinoQueryTranslator.rulePredicate(aliasFilter, columns(fullCols), table, nowMillis);
+        String alias = predicate(aliasFilter, columns(fullCols), table, nowMillis, vector);
         if (alias == null) {
             throw new IllegalArgumentException(
-                "[infino] a filtering alias the search reads through uses a query an Infino-backed index does not serve in an alias filter: "
+                "[infino] a filtering alias the search reads through uses a query an Infino-backed index does not serve in an alias filter"
+                    + (vector ? " with a vector query, which takes column values only: " : ": ")
                     + aliasFilter
             );
         }
         return rules == null ? alias : "(" + rules + ") AND (" + alias + ")";
     }
 
+    /**
+     * A rule or alias filter as a predicate ({@link InfinoQueryTranslator#rulePredicate}),
+     * or with {@code vector} as one a vector search narrows by; null when it is
+     * not one.
+     */
+    private static String predicate(QueryBuilder qb, Map<String, Column> cols, String table, long nowMillis, boolean vector) {
+        return vector
+            ? InfinoQueryTranslator.vectorRulePredicate(qb, cols, table, nowMillis)
+            : InfinoQueryTranslator.rulePredicate(qb, cols, table, nowMillis);
+    }
+
     /** The predicate the document rule adds to a plan (see {@link #documentsWhere}); null when there is no rule. */
-    private String rulesWhere(Map<String, Column> fullCols, String table, long nowMillis) {
+    private String rulesWhere(Map<String, Column> fullCols, String table, long nowMillis, boolean vector) {
         if (documents == null) {
             return null;
         }
+        String unserved = "the document-level security rule %s is not served %s; the request is refused rather than served without it";
         List<String> any = new ArrayList<>();
         for (QueryBuilder qb : documents) {
-            String p = InfinoQueryTranslator.rulePredicate(qb, fullCols, table, nowMillis);
+            String p;
+            try {
+                p = predicate(qb, fullCols, table, nowMillis, vector);
+            } catch (IllegalArgumentException e) {
+                if (!vector) {
+                    throw e;
+                }
+                // The user did not write the rule: refused as one the search cannot take, with the reason.
+                String why = e.getMessage().replace("[infino] ", "");
+                throw refused(String.format(Locale.ROOT, unserved, qb, "with a vector query (" + why + ")"));
+            }
             if (p == null) {
-                throw refused("the document-level security rule " + qb + " is not served by the table; the request is refused rather than served without it");
+                throw refused(String.format(Locale.ROOT, unserved, qb, vector ? "with a vector query" : "by the table"));
             }
             any.add(p);
         }

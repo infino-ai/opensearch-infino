@@ -211,7 +211,31 @@ public class InfinoStockKnnTests extends OpenSearchTestCase {
         VectorRequest v = new VectorRequest(false, null, null, "emb", new float[] { 1f, 0.5f }, 3, true, "\"tag\" = 'x'");
         assertEquals(
             "SELECT osid, source, score FROM vector_search('os_items', 'emb', '1.0,0.5', 3) WHERE \"tag\" = 'x' ORDER BY score ASC LIMIT 3",
-            InfinoSearch.filteredKnnStatement(TABLE, v)
+            InfinoSearch.filteredVectorStatement(TABLE, v, 3)
+        );
+    }
+
+    public void testADocumentRuleNarrowsTheSearchBesideTheFilter() {
+        VectorRequest v = new VectorRequest(false, null, null, "emb", new float[] { 1f, 0.5f }, 3, true, "\"n\" >= 2");
+        assertEquals("(\"n\" >= 2) AND \"tag\" = 'x'", v.narrowedBy("\"tag\" = 'x'").filter());
+        VectorRequest bare = VectorRequest.of(false, null, null, "emb", new float[] { 1f, 0.5f }, 3);
+        assertEquals("\"tag\" = 'x'", bare.narrowedBy("\"tag\" = 'x'").filter());
+    }
+
+    public void testFilteredInfinoKnnRanksAsManyAsThePageReaches() {
+        VectorRequest v = VectorRequest.of(false, null, null, "emb", new float[] { 1f, 0.5f }, 3).narrowedBy("\"tag\" = 'x'");
+        assertEquals(
+            "SELECT osid, source, score FROM vector_search('os_items', 'emb', '1.0,0.5', 5) WHERE \"tag\" = 'x' ORDER BY score ASC LIMIT 5",
+            InfinoSearch.filteredVectorStatement(TABLE, v, 5)
+        );
+    }
+
+    public void testFilteredHybridRanksBothRetrieversAmongTheKeptRows() {
+        VectorRequest v = VectorRequest.of(true, "title", "wool's", "emb", new float[] { 1f, 0.5f }, 3).narrowedBy("\"tag\" = 'x'");
+        assertEquals(
+            "SELECT osid, source, score FROM hybrid_search('os_items', 'title', 'wool''s', 'emb', '1.0,0.5', 3)"
+                + " WHERE \"tag\" = 'x' ORDER BY score DESC LIMIT 3",
+            InfinoSearch.filteredVectorStatement(TABLE, v, 3)
         );
     }
 }
