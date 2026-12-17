@@ -103,6 +103,8 @@ public final class InfinoNative {
      * commit before every time rather than now and then.
      */
     private static final long READ_STALENESS_MS = Long.getLong("infino.engine.read.staleness.ms", 0L);
+    /** The Azure storage account an {@code az://} node URI's container lives in; the URI names only the container. */
+    private static final String AZURE_ACCOUNT = System.getProperty("infino.azure.account", "");
 
     /**
      * What a connection is opened to: the URI, its bearer key (null for none:
@@ -641,6 +643,21 @@ public final class InfinoNative {
 
     private InfinoNative() {}
 
+    /**
+     * Pass a set Azure account to the bridge; an unset one is not sent, so a bridge without the call still loads.
+     * A set account on a bridge without the call fails with a message that says so.
+     */
+    static void nameAzureAccount(InfinoLib loaded, String account) {
+        if (account == null || account.isBlank()) {
+            return;
+        }
+        try {
+            loaded.infino_set_azure_account(account.strip());
+        } catch (UnsatisfiedLinkError e) {
+            throw new IllegalStateException("[infino] -Dinfino.azure.account is set, but this bridge cannot open az:// containers", e);
+        }
+    }
+
     /** The bridge library, loaded once per node (tests wrap it with {@link #useLib}). */
     static InfinoLib lib() {
         InfinoLib loaded = lib;
@@ -657,6 +674,7 @@ public final class InfinoNative {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
                     }
+                    nameAzureAccount(loaded, AZURE_ACCOUNT);
                     // The bridge's own lines lead with the caller's request id, as the plugin's do.
                     loaded = InfinoBridgeRequest.tagging(
                         loaded,

@@ -514,6 +514,29 @@ public class InfinoNativeTests extends OpenSearchTestCase {
         assertEquals("file:///data", InfinoNative.scrubbed(s3, "file:///data"));
     }
 
+    /** A set Azure account reaches the bridge trimmed; an unset or blank one makes no call. */
+    public void testTheAzureAccountIsSentOnlyWhenSet() {
+        List<Object> sent = new ArrayList<>();
+        InfinoLib bridge = (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            sent.add(m.getName() + "=" + a[0]);
+            return null;
+        });
+        InfinoNative.nameAzureAccount(bridge, null);
+        InfinoNative.nameAzureAccount(bridge, " ");
+        assertEquals(List.of(), sent);
+        InfinoNative.nameAzureAccount(bridge, " acct ");
+        assertEquals(List.of("infino_set_azure_account=acct"), sent);
+    }
+
+    /** A set Azure account on a bridge without the call fails naming what it cannot do, not with the link error. */
+    public void testAnAzureAccountOnAnOlderBridgeSaysItCannotOpenAzure() {
+        InfinoLib older = (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (p, m, a) -> {
+            throw new UnsatisfiedLinkError(m.getName());
+        });
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> InfinoNative.nameAzureAccount(older, "acct"));
+        assertTrue(e.getMessage(), e.getMessage().contains("cannot open az://"));
+    }
+
     /**
      * A lookup that read a table's columns before a write added a field, and
      * keeps them once the write is done, does not hide the field: a search

@@ -780,6 +780,7 @@ struct LatestFrom {
     uri: String,
     api_key: Option<String>,
     cache_dir: Option<String>,
+    azure_account: Option<String>,
 }
 
 impl Bridge {
@@ -1063,7 +1064,10 @@ impl Bridge {
         if let Some(dir) = &from.cache_dir {
             options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
         }
-        let conn = connect_with(&from.uri, options)?;
+        let conn = connect_with(
+            &from.uri,
+            with_azure_account(options, &from.uri, from.azure_account.as_deref())?,
+        )?;
         *latest = Some(conn.clone());
         Ok(conn)
     }
@@ -1522,11 +1526,19 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
             Duration::from_millis(staleness),
         ));
     }
-    let conn = connect_with(uri, options)?;
+    let azure_account = AZURE_ACCOUNT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let conn = connect_with(
+        uri,
+        with_azure_account(options, uri, azure_account.as_deref())?,
+    )?;
     let latest_from = (!hosted && !uri.starts_with(MEMORY_SCHEME)).then(|| LatestFrom {
         uri: uri.to_string(),
         api_key: api_key.map(str::to_string),
         cache_dir: cache_dir.map(str::to_string),
+        azure_account,
     });
     if hosted {
         match conn.list_tables() {
@@ -1665,6 +1677,41 @@ static READ_STALENESS_MS: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn infino_set_read_staleness_ms(ms: u64) {
     READ_STALENESS_MS.store(ms, Ordering::SeqCst);
+}
+
+/// The Azure storage account an `az://` URI's container lives in
+/// ([`infino_set_azure_account`]); the URI names only the container.
+static AZURE_ACCOUNT: RwLock<Option<String>> = RwLock::new(None);
+
+/// Name the Azure storage account the connections opened from here on find
+/// an `az://` container in; null or empty clears it. The machine's managed
+/// identity signs the requests, so no key is passed.
+#[no_mangle]
+pub unsafe extern "C" fn infino_set_azure_account(account: *const c_char) {
+    let account = unsafe { cstr(account) }.filter(|a| !a.is_empty());
+    let mut slot = AZURE_ACCOUNT
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *slot = account.map(str::to_string);
+}
+
+/// `options` with Azure `account` added when `uri` is `az://` (or
+/// `azure://`); other URIs pass through. An `az://` URI with no account
+/// fails here with an error that names the setting.
+fn with_azure_account(
+    options: ConnectOptions,
+    uri: &str,
+    account: Option<&str>,
+) -> Result<ConnectOptions, InfinoError> {
+    if !(uri.starts_with("az://") || uri.starts_with("azure://")) {
+        return Ok(options);
+    }
+    match account {
+        Some(account) => Ok(options.with_storage_option("azure_storage_account_name", account)),
+        None => Err(InfinoError::Unsupported(format!(
+            "{uri} names an Azure container but no storage account: set -Dinfino.azure.account (INFINO_AZURE_ACCOUNT in Docker)"
+        ))),
+    }
 }
 
 /// Lead the lines this thread writes from here on with `tag`, the caller's
@@ -19751,6 +19798,36 @@ mod tests {
             why["error"].as_str().is_some_and(|e| !e.is_empty()),
             "{why}"
         );
+    }
+
+    /// An `az://` URI opens once the Azure account is set, and without one
+    /// fails with the reason naming the setting. The connection that reads
+    /// the latest commit is opened with the handle's account too. One test,
+    /// as the account is the process's.
+    #[test]
+    fn an_azure_uri_opens_with_the_account_and_names_the_setting_without_it() {
+        let uri = c("az://container/prefix");
+        unsafe { infino_set_azure_account(ptr::null()) };
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(h.is_null());
+        let why: Value = serde_json::from_str(&take(unsafe { infino_open_error() })).unwrap();
+        assert!(
+            why["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("-Dinfino.azure.account")),
+            "{why}"
+        );
+
+        let account = c("someaccount");
+        unsafe { infino_set_azure_account(account.as_ptr()) };
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!h.is_null(), "{}", take(unsafe { infino_open_error() }));
+        // `latest` opens its own connection to the same container with the
+        // account the handle was opened with, even once the setting is cleared.
+        unsafe { infino_set_azure_account(ptr::null()) };
+        let latest = bridge_ref(h).unwrap().latest();
+        assert!(latest.is_ok(), "{:?}", latest.err());
+        unsafe { infino_close(h) };
     }
 
     /// A result's JSON is built up to the bound and no further, and within
