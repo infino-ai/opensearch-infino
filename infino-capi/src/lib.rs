@@ -1567,19 +1567,19 @@ fn with_cache(options: ConnectOptions, dir: &str, budget_bytes: u64) -> ConnectO
 
 /// How long the allocator waits before it returns freed memory to the
 /// system, in milliseconds, unless `MIMALLOC_PURGE_DELAY` sets it. Its own
-/// default of 10 keeps far more resident once a load ends; 1 costs a few
+/// default of 1000 keeps far more resident once a load ends; 1 costs a few
 /// percent of ingest speed.
 const PURGE_DELAY_MS: c_long = 1;
 
-/// mimalloc 2.x's `mi_option_purge_delay` (its `mimalloc.h`), which the
+/// mimalloc's `mi_option_purge_delay` (its `mimalloc.h`), which the
 /// binding names no constant for. The test that sets the variable to 37
 /// fails if this names another option.
 const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
 
-/// mimalloc 2.x's own default for its purge delay, in milliseconds: what
+/// mimalloc's own default for its purge delay, in milliseconds: what
 /// [`MI_OPTION_PURGE_DELAY`] reads before the bridge sets it, when no
 /// variable sets it.
-const MIMALLOC_DEFAULT_PURGE_DELAY_MS: c_long = 10;
+const MIMALLOC_DEFAULT_PURGE_DELAY_MS: c_long = 1000;
 
 /// The variables mimalloc reads its purge delay from: the name and the
 /// older name it still takes.
