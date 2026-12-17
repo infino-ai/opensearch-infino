@@ -165,11 +165,11 @@ fn refuse(message: impl Into<String>, status: u16) -> Box<Refusal> {
 }
 
 /// The indices `sql` reads, each once, in the order it names them: every
-/// table it names that is not one of its own `WITH` names, and the table
-/// each engine search function in it searches.
+/// table it names where no `WITH` name of that name is in scope, and the
+/// table each engine search function in it searches.
 pub(crate) fn indices(sql: &str) -> Result<Vec<String>, Box<Refusal>> {
     let mut query = parse_query(sql)?;
-    let mut walk = Walk::new(ctes(&query), Mode::Collect);
+    let mut walk = Walk::new(Mode::Collect);
     if let ControlFlow::Break(refusal) = VisitMut::visit(&mut query, &mut walk) {
         return Err(refusal);
     }
@@ -210,8 +210,9 @@ pub(crate) struct Rewritten {
 /// over an index by its search view, from `reads`, rendered for the engine.
 /// An index with no view is refused, as is a search naming a column it may
 /// not, and a use of a column the caller may read only as output other than
-/// as output. A `WITH` name that is one of `tables` is refused too: where
-/// that name is out of the `WITH`'s scope it would read the table itself.
+/// as output. A `WITH` name that is one of `tables` is refused too, so no
+/// name in a statement is a table's in one place and the `WITH`'s in
+/// another.
 pub(crate) fn rewrite(
     sql: &str,
     reads: &Reads,
@@ -236,15 +237,12 @@ pub(crate) fn rewrite(
     for (index, search) in &reads.searches {
         searches.insert(index.clone(), parse_query(search)?);
     }
-    let mut walk = Walk::new(
-        ctes,
-        Mode::Rewrite {
-            views,
-            searches,
-            unsearchable: &reads.unsearchable,
-            whole: &reads.whole,
-        },
-    );
+    let mut walk = Walk::new(Mode::Rewrite {
+        views,
+        searches,
+        unsearchable: &reads.unsearchable,
+        whole: &reads.whole,
+    });
     if let ControlFlow::Break(refusal) = VisitMut::visit(&mut query, &mut walk) {
         return Err(refusal);
     }
@@ -495,7 +493,7 @@ fn ctes(query: &Query) -> HashSet<String> {
 
 /// A name as the engine's SQL layer folds it: in quotes, as written; else
 /// in lower case.
-fn folded(ident: &Ident) -> String {
+pub(crate) fn folded(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
     } else {
@@ -589,7 +587,7 @@ fn table_arg(table: &str) -> FunctionArg {
 }
 
 /// A string an argument gives, as written.
-fn string_arg(arg: &FunctionArg) -> Option<&str> {
+pub(crate) fn string_arg(arg: &FunctionArg) -> Option<&str> {
     let (FunctionArg::Unnamed(a)
     | FunctionArg::Named { arg: a, .. }
     | FunctionArg::ExprNamed { arg: a, .. }) = arg;
@@ -603,19 +601,59 @@ fn string_arg(arg: &FunctionArg) -> Option<&str> {
 }
 
 /// The walk over a query and every query inside it.
+///
+/// A `WITH` name is a name of its own only where the engine resolves it so:
+/// in the body of the query that declares it, in the queries inside that
+/// body, and in the definitions declared after it in the same `WITH`. Out
+/// of that scope the same name is a table's, so it is read as an index
+/// there (and authorized, or replaced by its view, as any other). A
+/// definition's own name is a table's inside it too, as in a `WITH` that is
+/// not recursive; inside a recursive one it reads as an index, which no
+/// view gives, so such a definition is refused rather than read around.
 struct Walk<'a> {
-    ctes: HashSet<String>,
+    /// The `WITH` names in scope at each query the walk is inside, innermost last.
+    scopes: Vec<HashSet<String>>,
+    /// The names in scope at a `WITH` definition the walk has yet to reach,
+    /// by the address of its query: those declared around its `WITH`, and
+    /// before it in the same one.
+    pending: HashMap<*const Query, HashSet<String>>,
     mode: Mode<'a>,
     found: Vec<String>,
 }
 
 impl<'a> Walk<'a> {
-    fn new(ctes: HashSet<String>, mode: Mode<'a>) -> Self {
+    fn new(mode: Mode<'a>) -> Self {
         Self {
-            ctes,
+            scopes: Vec::new(),
+            pending: HashMap::new(),
             mode,
             found: Vec::new(),
         }
+    }
+
+    /// Whether `name` is a `WITH` name where the walk is.
+    fn in_scope(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|scope| scope.contains(name))
+    }
+
+    /// Enter `query`: what is in scope in its body, and in each definition
+    /// of its `WITH`.
+    fn enter(&mut self, query: &Query) {
+        let key: *const Query = query;
+        let outer = self
+            .pending
+            .remove(&key)
+            .or_else(|| self.scopes.last().cloned())
+            .unwrap_or_default();
+        let mut scope = outer;
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                let defined: *const Query = cte.query.as_ref();
+                self.pending.insert(defined, scope.clone());
+                scope.insert(folded(&cte.alias.name));
+            }
+        }
+        self.scopes.push(scope);
     }
 
     fn note(&mut self, index: String) {
@@ -647,7 +685,7 @@ impl<'a> Walk<'a> {
             Err(refusal) => return ControlFlow::Break(refusal),
         };
         let index = folded(&ident);
-        if self.ctes.contains(&index) {
+        if self.in_scope(&index) {
             return ControlFlow::Continue(());
         }
         if !with_hints.is_empty()
@@ -868,7 +906,13 @@ impl VisitorMut for Walk<'_> {
         if !query.pipe_operators.is_empty() {
             return ControlFlow::Break(refuse("pipe syntax is not served", BAD_REQUEST));
         }
+        self.enter(query);
         check_body(&query.body)
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
     }
 
     // The view goes in after the walk has left the factor, so the walk never
@@ -937,6 +981,35 @@ mod tests {
                    WHERE r.id IN (SELECT osid FROM token_match('logs', 'msg', 'disk')) \
                    AND EXISTS (SELECT 1 FROM Audit)";
         assert_eq!(indices(sql).unwrap(), ["logs", "Users", "audit"]);
+    }
+
+    #[test]
+    fn a_with_name_hides_a_table_only_in_its_scope() {
+        // Declared inside one subquery, the name is the table's everywhere else.
+        let sql = "SELECT s.* FROM os_secret s \
+                   WHERE EXISTS (SELECT 1 FROM logs) \
+                   AND EXISTS (WITH os_secret AS (SELECT 1 AS z) SELECT z FROM os_secret)";
+        assert_eq!(indices(sql).unwrap(), ["os_secret", "logs"]);
+        let reads = reading(&[("logs", "SELECT * FROM os_logs")]);
+        // With no view of it, the table is not read, whether or not the
+        // engine lists it.
+        assert_eq!(refusal(rewritten(sql, &reads, &[])).status, FORBIDDEN);
+        let tables = vec!["os_logs".to_string(), "os_secret".to_string()];
+        assert_eq!(refusal(rewritten(sql, &reads, &tables)).status, BAD_REQUEST);
+        // A definition sees the names declared before it, not those after it
+        // or its own.
+        let sql = "WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS z) SELECT * FROM a, b";
+        assert_eq!(indices(sql).unwrap(), ["b"]);
+        let sql = "WITH a AS (SELECT * FROM logs), b AS (SELECT * FROM a) SELECT * FROM b";
+        assert_eq!(indices(sql).unwrap(), ["logs"]);
+        let sql = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT * FROM n";
+        assert_eq!(indices(sql).unwrap(), ["n"]);
+        assert_eq!(refusal(rewritten(sql, &reads, &[])).status, FORBIDDEN);
+        // In scope, a name declared in a subquery is the subquery's own.
+        let sql = "SELECT * FROM (WITH r AS (SELECT * FROM logs) SELECT * FROM r) t";
+        assert_eq!(indices(sql).unwrap(), ["logs"]);
+        let out = rewritten(sql, &reads, &["os_logs".to_string()]).unwrap();
+        assert!(out.contains("SELECT * FROM r"), "{out}");
     }
 
     #[test]

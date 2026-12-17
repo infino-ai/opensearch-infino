@@ -155,6 +155,24 @@ public class InfinoAccessTests extends OpenSearchTestCase {
         assertTrue(hidden.restrictsDocuments());
     }
 
+    public void testDocumentRuleOverAVectorQueryIsAColumnPredicate() {
+        Map<String, Column> cols = cols();
+        InfinoAccess either = new InfinoAccess(List.of(QueryBuilders.termQuery("tag", "x"), QueryBuilders.termsQuery("n", new int[] { 3, 4 })), null, null);
+        assertEquals("(\"tag\" = 'x' OR \"n\" IN (3, 4))", either.documentsWhere(cols, "t", 0, true));
+        assertEquals(either.documentsWhere(cols, "t", 0), either.documentsWhere(cols, "t", 0, true));
+        assertNull(InfinoAccess.NONE.documentsWhere(cols, "t", 0, true));
+    }
+
+    public void testATextMatchRuleOverAVectorQueryRefuses() {
+        Map<String, Column> cols = new LinkedHashMap<>(cols());
+        cols.put("title", new Column("title", "str", true, false));
+        InfinoAccess access = new InfinoAccess(List.of(QueryBuilders.matchQuery("title", "wool")), null, null);
+        OpenSearchSecurityException e = expectThrows(OpenSearchSecurityException.class, () -> access.documentsWhere(cols, "t", 0, true));
+        assertEquals(RestStatus.FORBIDDEN, e.status());
+        assertTrue(e.getMessage(), e.getMessage().contains("is not served with a vector query"));
+        assertTrue(e.getMessage(), e.getMessage().contains("matching text on [title]"));
+    }
+
     public void testDocumentRuleTheTableCannotAnswerRefuses() {
         // A fuzzy query has no counterpart over the table's columns.
         InfinoAccess access = new InfinoAccess(List.of(QueryBuilders.fuzzyQuery("tag", "x")), null, null);

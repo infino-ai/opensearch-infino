@@ -966,14 +966,15 @@ public class InfinoEngine extends InternalEngine {
     private volatile boolean leaseRefreshStopped;
 
     /**
-     * Whether this engine holds open the connection the latest reads go
-     * through ({@link InfinoNative#holdLatest}). While a rebuilt index's
-     * skeleton is rebuilt, each commit with a write the skeleton took as new,
+     * The database ({@link InfinoNative#databaseOf}) whose latest connection
+     * this engine holds open, null for none: the connection the latest reads
+     * of its table go through ({@link InfinoNative#holdLatestOf}). While a
+     * rebuilt index's skeleton is rebuilt, each commit with a write the skeleton took as new,
      * and each delete it did not find, reads the table's latest commit, as
      * each commit of a replay does; without a hold, each would open the table
      * again. Under {@link #latestHoldLock}.
      */
-    private boolean holdsLatest;
+    private String heldLatestOf;
 
     /**
      * Whether an update's merge on this primary reads the table's latest
@@ -1415,7 +1416,7 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
-     * Hold the latest connection open ({@link #holdsLatest}) while the
+     * Hold the latest connection open ({@link #heldLatestOf}) while the
      * skeleton cannot say which ids the table holds, while a primary's
      * update merges read the latest commit ({@link #readsLatest}) or, as
      * {@code lookingUp} says, the commits look ids up; let it go once none
@@ -1424,14 +1425,16 @@ public class InfinoEngine extends InternalEngine {
     private void holdLatestWhileLookingUp(boolean lookingUp) {
         synchronized (latestHoldLock) {
             boolean wanted = (lookingUp || looksUpIds() || (readsLatest && primaryCopy())) && !leaseRefreshStopped;
-            if (wanted == holdsLatest) {
+            if (wanted == (heldLatestOf != null)) {
                 return;
             }
-            holdsLatest = wanted;
             if (wanted) {
-                InfinoNative.holdLatest();
+                // The latest connection of the table's database, let go of where it was taken.
+                heldLatestOf = InfinoNative.databaseOf(table);
+                InfinoNative.holdLatestOf(heldLatestOf);
             } else {
-                InfinoNative.releaseLatest();
+                InfinoNative.releaseLatestOf(heldLatestOf);
+                heldLatestOf = null;
             }
         }
     }
@@ -1963,8 +1966,12 @@ public class InfinoEngine extends InternalEngine {
      */
     private static final TimeValue REALTIME_LATEST_LINGER = TimeValue.timeValueSeconds(30);
     private static final Object REALTIME_HOLD_LOCK = new Object();
-    /** Whether realtime reads hold the latest connection open; under {@link #REALTIME_HOLD_LOCK}. */
-    private static boolean realtimeHolds;
+    /**
+     * The databases ({@link InfinoNative#databaseOf}) whose latest connection
+     * realtime reads hold open, each database's reads through its own; under
+     * {@link #REALTIME_HOLD_LOCK}.
+     */
+    private static final Set<String> REALTIME_HELD = new HashSet<>();
     /**
      * When a realtime read last read each table through the latest connection
      * ({@link System#nanoTime}), while realtime reads hold it. The connection
@@ -1976,61 +1983,88 @@ public class InfinoEngine extends InternalEngine {
     private static final Map<String, Long> REALTIME_TABLES = new ConcurrentHashMap<>();
 
     /**
-     * Hold the latest connection open for realtime reads of {@code table}
-     * until {@link #REALTIME_LATEST_LINGER} passes with none. Without a
-     * thread pool to time the release (a unit test), each read opens it alone.
+     * Hold the latest connection of {@code table}'s database open for
+     * realtime reads of it until {@link #REALTIME_LATEST_LINGER} passes with
+     * none of that database's tables read. Without a thread pool to time the
+     * release (a unit test), each read opens it alone.
      */
     private static void holdLatestForRealtime(String table) {
         ThreadPool pool = InfinoServices.threadPool();
         if (pool == null) {
             return;
         }
+        String database = InfinoNative.databaseOf(table);
         REALTIME_TABLES.put(table, System.nanoTime());
         synchronized (REALTIME_HOLD_LOCK) {
-            if (realtimeHolds) {
+            if (REALTIME_HELD.contains(database)) {
                 return;
             }
-            InfinoNative.holdLatest();
-            realtimeHolds = true;
+            boolean first = REALTIME_HELD.isEmpty();
+            InfinoNative.holdLatestOf(database);
+            REALTIME_HELD.add(database);
+            if (first == false) {
+                // The release already scheduled lets go of this one too.
+                return;
+            }
         }
         releaseWhenIdle(pool);
     }
 
     /**
      * Each {@link #REALTIME_LATEST_LINGER}: forget the tables no realtime read
-     * has read for that long, opening the connection afresh so it lets go of
-     * their handles when realtime reads still hold it, and letting go of the
-     * hold when none is left.
+     * has read for that long, opening their database's latest connection
+     * afresh so it lets go of their handles when realtime reads still hold
+     * it, and letting go of the hold of each database none of whose tables is
+     * left.
      */
     private static void releaseWhenIdle(ThreadPool pool) {
         try {
             pool.schedule(() -> {
-                boolean idle;
-                boolean forgot;
+                Set<String> release = new HashSet<>();
+                Set<String> forget = new HashSet<>();
                 synchronized (REALTIME_HOLD_LOCK) {
                     long now = System.nanoTime();
+                    Set<String> stale = new HashSet<>();
                     // Removed only when still that old: a read since keeps its table.
-                    forgot = REALTIME_TABLES.values().removeIf(read -> now - read >= REALTIME_LATEST_LINGER.nanos());
-                    idle = REALTIME_TABLES.isEmpty();
-                    if (idle) {
-                        realtimeHolds = false;
-                    } else {
+                    REALTIME_TABLES.entrySet().removeIf(read -> {
+                        boolean old = now - read.getValue() >= REALTIME_LATEST_LINGER.nanos();
+                        if (old) {
+                            stale.add(read.getKey());
+                        }
+                        return old;
+                    });
+                    Set<String> reading = new HashSet<>();
+                    for (String table : REALTIME_TABLES.keySet()) {
+                        reading.add(InfinoNative.databaseOf(table));
+                    }
+                    for (String held : REALTIME_HELD) {
+                        if (reading.contains(held) == false) {
+                            release.add(held);
+                        }
+                    }
+                    REALTIME_HELD.removeAll(release);
+                    for (String table : stale) {
+                        String database = InfinoNative.databaseOf(table);
+                        if (REALTIME_HELD.contains(database)) {
+                            forget.add(database);
+                        }
+                    }
+                    if (REALTIME_HELD.isEmpty() == false) {
                         releaseWhenIdle(pool);
                     }
                 }
-                if (idle) {
-                    InfinoNative.releaseLatest();
-                } else if (forgot) {
-                    InfinoNative.forgetLatest();
-                }
+                release.forEach(InfinoNative::releaseLatestOf);
+                forget.forEach(InfinoNative::forgetLatestOf);
             }, REALTIME_LATEST_LINGER, ThreadPool.Names.GENERIC);
         } catch (Exception e) {
             // The pool is shutting down: let go now.
+            Set<String> release;
             synchronized (REALTIME_HOLD_LOCK) {
-                realtimeHolds = false;
+                release = new HashSet<>(REALTIME_HELD);
+                REALTIME_HELD.clear();
                 REALTIME_TABLES.clear();
             }
-            InfinoNative.releaseLatest();
+            release.forEach(InfinoNative::releaseLatestOf);
         }
     }
 

@@ -147,6 +147,9 @@ test {
 def defaultLib = file("${projectDir}/../infino-capi/target/release/libinfino_capi.so").absolutePath
 def defaultData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog"
 def defaultUri = "file://${defaultData}"
+// A database besides the node's own (index.infino.database), on storage of its
+// own, which the plugin's own suites' cluster knows as tenant_a.
+def databaseData = "${layout.buildDirectory.get().asFile.absolutePath}/infino-catalog-database"
 // The same Rust build leaves a program that makes a table as one outside the plugin
 // would (infino-capi/src/bin/outside_table.rs); -Dinfino.fixture points elsewhere.
 def defaultFixture = file("${projectDir}/../infino-capi/target/release/outside_table").absolutePath
@@ -365,6 +368,12 @@ testClusters.all {
     extraConfigFile 'opensearch-security/config.yml', file(apiTokens ? "${securityResources}/config-api-tokens.yml" : "${securityResources}/opensearch-security/config.yml")
 }
 
+// The plugin's own suites' cluster keeps tables in one database besides the
+// node's own, for the suite that checks an index kept in one (infino/220_databases).
+testClusters.matching { it.name == 'yamlRestTest' }.all {
+    setting 'infino.databases.tenant_a.uri', "file://${databaseData}"
+}
+
 // The cluster is made while the build is evaluated, as the YAML suites' own is:
 // one made later, when the task is first configured, misses its distribution.
 testClusters.maybeCreate(knnTask)
@@ -515,11 +524,17 @@ tasks.named('yamlRestTest').configure {
     def fixture = System.getProperty('infino.fixture', defaultFixture)
     doFirst {
         delete layout.buildDirectory.dir('infino-catalog')
+        delete databaseData
         // Tables made outside the plugin, in the catalog the node will open, for the suite that
         // attaches indices to them: the node itself only ever makes the plugin's tables. One a
         // test, so a test that fails with its index still there leaves the other's table free.
         fixtureRunner.execOps.exec {
             commandLine fixture, catalog, 'outside_pages', 'outside_pages_templated'
+        }
+        // One that only tenant_a holds, so a create there checks the attach against the database
+        // the index names rather than the node's own.
+        fixtureRunner.execOps.exec {
+            commandLine fixture, "file://${databaseData}", 'outside_pages_tenant'
         }
     }
 }

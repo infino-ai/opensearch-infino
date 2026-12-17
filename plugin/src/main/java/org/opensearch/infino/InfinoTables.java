@@ -299,10 +299,20 @@ public final class InfinoTables {
         if (InfinoRegistry.TABLE.equals(table)) {
             throw registryTable(name, table);
         }
-        Index owner = owner(naming.getOrDefault(table, List.of()));
+        List<IndexMetadata> named = naming.getOrDefault(table, List.of());
+        Index owner = owner(named);
         if (owner != null && !owner.equals(md.getIndex())) {
+            String database = InfinoPlugin.INFINO_DATABASE.get(md.getSettings());
+            boolean sameDatabase = named.stream()
+                .anyMatch(o -> o.getIndex().equals(owner) && database.equals(InfinoPlugin.INFINO_DATABASE.get(o.getSettings())));
+            // An index of another database is another tenant's, so its name is not told.
             throw new IllegalArgumentException(
-                "[infino] index [" + name + "] would be served from table [" + table + "], which backs index [" + owner.getName() + "]"
+                "[infino] index ["
+                    + name
+                    + "] would be served from table ["
+                    + table
+                    + "], which "
+                    + (sameDatabase ? "backs index [" + owner.getName() + "]" : "backs an index of another database")
             );
         }
         if (!free(md)) {
@@ -387,14 +397,17 @@ public final class InfinoTables {
     }
 
     /**
-     * Whether deleting {@code gone} must leave {@code table}: it is the
-     * registry's, or a live index other than {@code gone} that the table
-     * could back names it, as the metadata last applied holds them (the
-     * delete runs on the applier, before the state without {@code gone} is
-     * the node's). An index created refused beside {@code gone} keeps
-     * nothing: the table's rows were never its own.
+     * Whether deleting {@code gone}, whose table was in {@code database}
+     * ({@link InfinoPlugin#INFINO_DATABASE}), must leave {@code table}: it is
+     * the registry's, or a live index other than {@code gone} that the table
+     * could back names it in the same database, as the metadata last applied
+     * holds them (the delete runs on the applier, before the state without
+     * {@code gone} is the node's). An index created refused beside
+     * {@code gone} keeps nothing: the table's rows were never its own. Nor
+     * does an index of another database: a table of the same name there is
+     * another table.
      */
-    boolean keptAfterDelete(String table, Index gone) {
+    boolean keptAfterDelete(String table, String database, Index gone) {
         if (InfinoRegistry.TABLE.equals(table)) {
             return true;
         }
@@ -403,7 +416,7 @@ public final class InfinoTables {
             return false;
         }
         for (IndexMetadata md : known.byTable().getOrDefault(table, List.of())) {
-            if (!md.getIndex().equals(gone) && free(md)) {
+            if (!md.getIndex().equals(gone) && free(md) && database.equals(InfinoPlugin.INFINO_DATABASE.get(md.getSettings()))) {
                 return true;
             }
         }

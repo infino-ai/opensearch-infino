@@ -12,8 +12,10 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.FloatPoint;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
 import org.opensearch.OpenSearchException;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
+import org.opensearch.common.io.PathUtils;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -109,6 +111,8 @@ public final class InfinoNative {
      * commit before every time rather than now and then.
      */
     private static final long READ_STALENESS_MS = Long.getLong("infino.engine.read.staleness.ms", 0L);
+    /** The Azure storage account an {@code az://} node URI's container lives in; the URI names only the container. */
+    private static final String AZURE_ACCOUNT = System.getProperty("infino.azure.account", "");
 
     /**
      * What a connection is opened to: the URI, its bearer key (null for none:
@@ -126,7 +130,25 @@ public final class InfinoNative {
             String base = InfinoAccount.baseUrl(url);
             return new Target(base + "/" + database, apiKey, true, base + " database " + database);
         }
+
+        /** The hosted service this target's database is on: its URI without the database. Only for a hosted target. */
+        String service() {
+            return uri.substring(0, uri.lastIndexOf('/'));
+        }
     }
+
+    /**
+     * A database an index's table may live in apart from the node's own
+     * ({@link InfinoPlugin#INFINO_DATABASE}), as {@code infino.databases.<name>}
+     * configures it. On the node's own storage, {@code uri} is the database's
+     * storage, a catalog of its own; on the hosted service it is null, and the
+     * database is the one of that name on the node's service, opened with
+     * {@code apiKey} when the database has a key of its own (null for the
+     * node's). {@code memoryBudgetBytes} is what its connection may hold at
+     * once, as {@link InfinoPlugin#MEMORY_BUDGET} is the node's own (0 for no
+     * bound).
+     */
+    record Database(String uri, String apiKey, long memoryBudgetBytes) {}
 
     /**
      * The status a read by id that fails is answered with: 503, as a stock
@@ -158,6 +180,35 @@ public final class InfinoNative {
     private static volatile Target opened;
     /** The target the node is configured for: its own URI until the settings or the account route say otherwise. */
     private static volatile Target wanted = Target.node();
+    /** The databases configured on the node besides its own ({@link #databases(Map)}), by name. */
+    private static volatile Map<String, Database> databases = Map.of();
+    /**
+     * Each database's connection, by name, opened when a table in it is first
+     * used ({@link #databaseConn}); emptied when the node's own target moves,
+     * since a database on the hosted service is one of the node's account.
+     */
+    private static final Map<String, Pointer> DATABASE_CONNS = new ConcurrentHashMap<>();
+    /**
+     * The database each table lives in, by table, as {@link #tableFor(String, Settings)}
+     * read it from the settings of the newest index that named the table:
+     * {@link #NODE_DATABASE} for the node's own. A table no index has named on
+     * this node is the node's own: the registry's, the storage marker's.
+     */
+    private static final Map<String, Route> TABLE_DATABASES = new ConcurrentHashMap<>();
+
+    /**
+     * Where a table lives ({@link #TABLE_DATABASES}): its database, and the
+     * index whose settings said so, by UUID and creation time.
+     */
+    private record Route(String database, String uuid, long created) {}
+    /** {@link #TABLE_DATABASES}' name for the node's own database. */
+    private static final String NODE_DATABASE = "";
+    /**
+     * Set once a table in a database apart from the node's is named: until then
+     * every call goes through {@link #conn} without looking its tables up, so a
+     * node that uses no other database pays nothing for them.
+     */
+    private static volatile boolean anyDatabase;
     /** How long a read on the hosted service may trail a write ({@link InfinoPlugin#PLATFORM_READ_WINDOW}), in nanoseconds. */
     private static volatile long readWindowNanos = InfinoPlugin.PLATFORM_READ_WINDOW.get(Settings.EMPTY).nanos();
     /** When each table was last written on the hosted service ({@link System#nanoTime}), until a wait sees the window pass. */
@@ -647,6 +698,21 @@ public final class InfinoNative {
 
     private InfinoNative() {}
 
+    /**
+     * Pass a set Azure account to the bridge; an unset one is not sent, so a bridge without the call still loads.
+     * A set account on a bridge without the call fails with a message that says so.
+     */
+    static void nameAzureAccount(InfinoLib loaded, String account) {
+        if (account == null || account.isBlank()) {
+            return;
+        }
+        try {
+            loaded.infino_set_azure_account(account.strip());
+        } catch (UnsatisfiedLinkError e) {
+            throw new IllegalStateException("[infino] -Dinfino.azure.account is set, but this bridge cannot open az:// containers", e);
+        }
+    }
+
     /** The bridge library, loaded once per node (tests wrap it with {@link #useLib}). */
     static InfinoLib lib() {
         InfinoLib loaded = lib;
@@ -681,6 +747,7 @@ public final class InfinoNative {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
                     }
+                    nameAzureAccount(loaded, AZURE_ACCOUNT);
                     // The bridge's own lines lead with the caller's request id, as the plugin's do.
                     loaded = InfinoBridgeRequest.tagging(
                         loaded,
@@ -702,6 +769,7 @@ public final class InfinoNative {
         lib = bridge;
         conn = null;
         opened = null;
+        DATABASE_CONNS.clear();
     }
 
     /**
@@ -743,6 +811,9 @@ public final class InfinoNative {
             COLUMNS.clear();
             SOURCES.invalidateAll();
             InfinoRequestCache.changedAll();
+            // A database on the hosted service is one of the node's account, so
+            // each opens again, from the new target, when a table in it is next used.
+            DATABASE_CONNS.clear();
             conn = p;
             opened = target;
             if (switched) {
@@ -852,6 +923,260 @@ public final class InfinoNative {
     /** The target the node is configured for. */
     static Target target() {
         return wanted;
+    }
+
+    /** Take {@code configured} as the databases the node knows besides its own ({@link InfinoPlugin#DATABASE_URI}), by name, at boot. */
+    static void databases(Map<String, Database> configured) {
+        databases = Map.copyOf(configured);
+    }
+
+    /**
+     * Why an index cannot keep its table in the database {@code name} on this
+     * node, or null when it can: on the node's own storage, the database must
+     * be configured with storage of its own; on the hosted service, it is the
+     * database of that name on the node's service, must be configured on the
+     * node ({@code infino.databases.<name>}), so an index reaches only the
+     * databases the node's operator listed and not every one the node's key
+     * reaches, and must not be the node's own database.
+     */
+    static String databaseRefusal(String name) {
+        return databaseRefusal(name, wanted);
+    }
+
+    /** {@link #databaseRefusal(String)} on a node configured for {@code node}. */
+    static String databaseRefusal(String name, Target node) {
+        try {
+            databaseTarget(name, node);
+            return null;
+        } catch (InfinoException e) {
+            return e.getMessage();
+        }
+    }
+
+    /** What a connection to the database {@code name} is opened to; throws when the node cannot open one ({@link #databaseRefusal}). */
+    static Target databaseTarget(String name) {
+        return databaseTarget(name, wanted);
+    }
+
+    private static Target databaseTarget(String name, Target node) {
+        Database database = databases.get(name);
+        if (node.hosted()) {
+            if (database != null && database.uri() != null) {
+                throw new InfinoException(
+                    "[infino] database ["
+                        + name
+                        + "] is configured with storage of its own (["
+                        + InfinoPlugin.DATABASE_URI.getConcreteSettingForNamespace(name).getKey()
+                        + "]), but the node's tables are on the hosted service: a database is kept where the node keeps its own tables"
+                );
+            }
+            if (database == null) {
+                throw new InfinoException(
+                    "[infino] database ["
+                        + name
+                        + "] is not configured on this node: add ["
+                        + InfinoPlugin.DATABASE_API_KEY.getConcreteSettingForNamespace(name).getKey()
+                        + "] to the keystore of every node, with a key of the database's own"
+                );
+            }
+            String key = database.apiKey() != null ? database.apiKey() : node.apiKey();
+            Target target = Target.hosted(node.service(), name, key);
+            if (target.uri().equals(node.uri())) {
+                throw new InfinoException("[infino] database [" + name + "] is the node's own database on the hosted service, so it keeps no table apart from the node's");
+            }
+            return target;
+        }
+        if (database == null || database.uri() == null) {
+            throw new InfinoException(
+                "[infino] database ["
+                    + name
+                    + "] is not configured on this node: set ["
+                    + InfinoPlugin.DATABASE_URI.getConcreteSettingForNamespace(name).getKey()
+                    + "] to its storage, the same on every node"
+            );
+        }
+        return new Target(database.uri(), null, false, "database " + name + " (" + database.uri() + ")");
+    }
+
+    /**
+     * Where the connection to the database {@code name} caches what it reads:
+     * a directory of its own beside the node's, never the node's or another
+     * database's, since two storages may hold files under the same paths and
+     * a shared cache would answer one database's reads with the other's
+     * blocks. Null when the node caches nothing.
+     */
+    static String databaseCacheDir(String name) {
+        return cacheDir == null
+            ? null
+            : cacheDir + "-databases" + PathUtils.getDefaultFileSystem().getSeparator() + name;
+    }
+
+    /**
+     * The connection to the database {@code name}, opened on first use with
+     * its own memory budget and cache directory. Like the node's own, a
+     * connection is never closed while the node runs: a call in flight may
+     * hold it.
+     */
+    private static Pointer databaseConn(String name) {
+        Pointer p = DATABASE_CONNS.get(name);
+        if (p != null) {
+            return p;
+        }
+        synchronized (InfinoNative.class) {
+            p = DATABASE_CONNS.get(name);
+            if (p != null) {
+                return p;
+            }
+            Target target = databaseTarget(name);
+            Database database = databases.get(name);
+            InfinoLib loaded = lib();
+            loaded.infino_set_cache_budget_bytes(cacheBudgetBytes);
+            loaded.infino_set_memory_budget_bytes(database == null ? memoryBudgetBytes : database.memoryBudgetBytes());
+            try {
+                p = loaded.infino_open_with(target.uri(), target.apiKey(), target.hosted() ? null : databaseCacheDir(name));
+            } finally {
+                loaded.infino_set_memory_budget_bytes(memoryBudgetBytes);
+            }
+            if (p == null) {
+                throw openFailure(loaded, target);
+            }
+            log.info("[infino] the tables of database [{}] are served from {}", name, target.name());
+            DATABASE_CONNS.put(name, p);
+            return p;
+        }
+    }
+
+    /**
+     * Note which database {@code table} lives in, from the settings of the
+     * index it backs ({@link InfinoPlugin#INFINO_DATABASE}). Only the settings
+     * of an index that exists say so: a create's request and templates
+     * (which carry no UUID yet) may still be refused, and an index that was
+     * not free to take its table ({@link InfinoPlugin#INFINO_TABLE_CLAIMED})
+     * is never served from it. Nor do the settings of an index created
+     * before the one the table was last noted for: only one live index at a
+     * time is free to take a table's name, so that one was deleted, and its
+     * settings (which a late shard delete reads) never move the table away
+     * from the live index's database. When the table's name moves to another
+     * database, what the node keeps of the table by name is forgotten.
+     */
+    private static void noteDatabase(String table, Settings indexSettings) {
+        String uuid = indexSettings.get(IndexMetadata.SETTING_INDEX_UUID);
+        if (uuid == null || !InfinoPlugin.INFINO_TABLE_CLAIMED.get(indexSettings)) {
+            return;
+        }
+        String database = InfinoPlugin.INFINO_DATABASE.get(indexSettings);
+        Route noted = new Route(database, uuid, indexSettings.getAsLong(IndexMetadata.SETTING_CREATION_DATE, -1L));
+        Route[] before = new Route[1];
+        Route now = TABLE_DATABASES.compute(table, (t, held) -> {
+            before[0] = held;
+            return held != null && !held.uuid().equals(uuid) && noted.created() < held.created() ? held : noted;
+        });
+        if (now != noted) {
+            return;
+        }
+        if (!database.isEmpty()) {
+            anyDatabase = true;
+        }
+        if (before[0] != null && !before[0].database().equals(database)) {
+            // Two databases may each hold a table of this name, and what is kept
+            // here is kept by name: nothing read from the other database's table
+            // may answer for this one.
+            forgetColumns(table);
+            SOURCES.invalidateAll();
+            WRITTEN.remove(table);
+            InfinoRequestCache.changed(table);
+        }
+    }
+
+    /** For tests: forget which database each table lives in, as a node that has named none apart from its own. */
+    static void forgetDatabases() {
+        TABLE_DATABASES.clear();
+        anyDatabase = false;
+    }
+
+    /** The database {@code table} lives in, as {@link #noteDatabase} last noted it: {@link #NODE_DATABASE} for the node's own. */
+    static String databaseOf(String table) {
+        Route route = TABLE_DATABASES.get(table);
+        return route == null ? NODE_DATABASE : route.database();
+    }
+
+    /** The connection a call on {@code table} goes through: its database's, else the node's own. After {@link #init}. */
+    private static Pointer connFor(String table) {
+        if (!anyDatabase) {
+            return conn;
+        }
+        return connOf(databaseOf(table));
+    }
+
+    /** The connection of the database {@code database} ({@link #NODE_DATABASE} for the node's own). After {@link #init}. */
+    private static Pointer connOf(String database) {
+        return database.isEmpty() ? conn : databaseConn(database);
+    }
+
+    /**
+     * The connection a statement goes through: that of the database the
+     * tables it names live in ({@link #databaseOfAll}). The engine resolves a
+     * statement's tables in the catalog of the connection that runs it, so a
+     * statement runs in one database. After {@link #init}.
+     */
+    private static Pointer connForSql(String sql) {
+        if (!anyDatabase) {
+            return conn;
+        }
+        return connOf(databaseOfAll(statementTables(sql)));
+    }
+
+    /** The names {@code sql} reads relations by, as the bridge parses it (see {@link InfinoLib#infino_sql_tables}). */
+    static List<String> statementTables(String sql) {
+        Object listed = object(takeOrThrow(lib().infino_sql_tables(sql))).get("tables");
+        List<String> out = new ArrayList<>();
+        if (listed instanceof List<?> names) {
+            for (Object name : names) {
+                out.add(String.valueOf(name));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The one database the tables among {@code names} live in: the node's own
+     * when none of them is a table an index has named here (a name may be a
+     * {@code WITH} name, or a table of the node's own such as the registry's).
+     * Tables of two databases are refused (400): a statement runs in one.
+     */
+    static String databaseOfAll(Collection<String> names) {
+        String found = null;
+        String first = null;
+        for (String name : names) {
+            Route route = TABLE_DATABASES.get(name);
+            if (route == null) {
+                continue;
+            }
+            String database = route.database();
+            if (found == null) {
+                found = database;
+                first = name;
+            } else if (!found.equals(database)) {
+                throw new InfinoException(
+                    "[infino] one statement over tables ["
+                        + first
+                        + "] and ["
+                        + name
+                        + "] is not served: they are in different databases ("
+                        + describeDatabase(found)
+                        + " and "
+                        + describeDatabase(database)
+                        + "), and a statement reads one database; read the indices of each database apart",
+                    RestStatus.BAD_REQUEST
+                );
+            }
+        }
+        return found == null ? NODE_DATABASE : found;
+    }
+
+    /** A database as a message names it. */
+    private static String describeDatabase(String database) {
+        return database.isEmpty() ? "the node's own" : "[" + database + "]";
     }
 
     /** Why the node's storage check failed, and whether the failure will not pass on its own. */
@@ -1115,12 +1440,31 @@ public final class InfinoNative {
             return true;
         }
         init();
-        return lib.infino_refresh_view(conn, name) == 0;
+        return lib.infino_refresh_view(connFor(name), name) == 0;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */
     static long untilVisible(long writtenAt, long window, long now) {
         return writtenAt + window - now;
+    }
+
+    /** The hosted database the node is on: its URI's last segment. */
+    static String hostedDatabase() {
+        String uri = wanted.uri() == null ? "" : wanted.uri().replaceAll("/+$", "");
+        int query = uri.indexOf('?');
+        if (query >= 0) {
+            uri = uri.substring(0, query);
+        }
+        return uri.substring(uri.lastIndexOf('/') + 1);
+    }
+
+    /**
+     * The hosted database a call of the API over tables in {@code database}
+     * is answered by: the node's own ({@link #hostedDatabase()}) for
+     * {@code ""}, else the database of that name on the node's service.
+     */
+    static String hostedDatabase(String database) {
+        return database.isEmpty() ? hostedDatabase() : database;
     }
 
     /** How the tables are served, for a status report. */
@@ -1144,6 +1488,60 @@ public final class InfinoNative {
             throw new InfinoException(String.valueOf(response.get("error")), statusOf(response));
         }
         return response;
+    }
+
+    /** What the hosted service answered a call of its API: the HTTP status and the body as it wrote it. */
+    record HostedAnswer(int status, String body) {}
+
+    /**
+     * Send one call of the hosted service's API to the hosted database the
+     * tables it reads live in ({@code database}, {@code ""} for the node's
+     * own; see {@link #hostedTarget}): {@code method} to
+     * {@code /v1/<op>/<database>}, {@code query} as its query string (null
+     * for none), {@code body} as its JSON body (null for none), waiting up to
+     * {@code timeoutSecs}. Any answer the service gave comes back, a refusal
+     * included; a call no answer came for throws 503. A node not on the
+     * hosted service has no such API: 400.
+     */
+    static HostedAnswer hostedCall(String database, String method, String op, Map<String, String> query, String body, long timeoutSecs) {
+        Target target = hostedTarget(wanted, database, op);
+        InfinoLib loaded = lib();
+        String params = null;
+        if (query != null && !query.isEmpty()) {
+            try (XContentBuilder b = XContentFactory.jsonBuilder()) {
+                b.map(query);
+                params = BytesReference.bytes(b).utf8ToString();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        String out = take(loaded, loaded.infino_hosted_call(target.uri(), target.apiKey(), method, op, params, body, timeoutSecs));
+        if (out == null) {
+            throw new InfinoException("the hosted call returned nothing");
+        }
+        Map<String, Object> answer = object(out);
+        if (answer.containsKey("error")) {
+            throw new InfinoException(String.valueOf(answer.get("error")), statusOf(answer));
+        }
+        return new HostedAnswer(((Number) answer.get("status")).intValue(), String.valueOf(answer.get("body")));
+    }
+
+    /**
+     * Where a call of the hosted service's API over tables in
+     * {@code database} goes, on a node configured for {@code node}: the
+     * node's own database, with the node's key, for {@code ""}; else the
+     * database of that name on the node's service, with the database's own
+     * key when it has one ({@link #databaseTarget}), as every other call on
+     * its tables goes. A node not on the hosted service has no such API: 400.
+     */
+    static Target hostedTarget(Target node, String database, String op) {
+        if (!node.hosted()) {
+            throw new InfinoException(
+                "[infino] [" + op + "] is answered by Infino Cloud, and this node keeps its tables in storage of its own",
+                RestStatus.BAD_REQUEST
+            );
+        }
+        return database.isEmpty() ? node : databaseTarget(database, node);
     }
 
     /**
@@ -1185,13 +1583,18 @@ public final class InfinoNative {
 
     /** The Infino table of an index of this name and these settings, as {@link #tableFor(Index, Settings)} names it. */
     public static String tableFor(String indexName, Settings indexSettings) {
-        String explicit = InfinoPlugin.INFINO_TABLE.get(indexSettings);
-        if (!explicit.isEmpty()) {
-            return explicit;
+        String table = InfinoPlugin.INFINO_TABLE.get(indexSettings);
+        if (table.isEmpty()) {
+            table = tableFor(indexName);
+            // A shard's table adds to this name, so only an index served from one table can land on the registry's.
+            if (InfinoTables.oneTable(indexSettings)) {
+                table = unreserved(table);
+            }
         }
-        String table = tableFor(indexName);
-        // A shard's table adds to this name, so only an index served from one table can land on the registry's.
-        return InfinoTables.oneTable(indexSettings) ? unreserved(table) : table;
+        // Every call on the table goes through the connection of its database,
+        // and every table the plugin uses for an index is named here first.
+        noteDatabase(table, indexSettings);
+        return table;
     }
 
     /**
@@ -1312,19 +1715,19 @@ public final class InfinoNative {
     }
 
     /**
-     * Why an index with this mapping cannot be attached to table
-     * {@code name} ({@link InfinoPlugin#INFINO_ATTACHED}), or null when it
-     * can: the table is missing, is one the plugin wrote, or disagrees with
-     * the mapping. Asked when the index is created, so the request is
-     * answered with the reason; nothing is declared and nothing changes.
-     * Null too when the table could not be read at all, which says nothing
-     * about it: the index's shard declares the table when it starts and
-     * reports what it finds then.
+     * Why an index in {@code database} with this mapping cannot be attached
+     * to table {@code name} ({@link InfinoPlugin#INFINO_ATTACHED}), or null
+     * when it can: the table is missing, is one the plugin wrote, or
+     * disagrees with the mapping. Asked when the index is created, so the
+     * request is answered with the reason; nothing is declared and nothing
+     * changes. Null too when the table could not be read at all, which says
+     * nothing about it: the index's shard declares the table when it starts
+     * and reports what it finds then.
      */
-    public static String attachRefusal(String name, String mappingJson) {
+    public static String attachRefusal(String database, String name, String mappingJson) {
         init();
         try {
-            Object refused = object(takeOrThrow(lib.infino_attach_check(conn, name, mappingJson))).get("refused");
+            Object refused = object(takeOrThrow(lib.infino_attach_check(connOf(database), name, mappingJson))).get("refused");
             return refused == null ? null : refused.toString();
         } catch (InfinoException e) {
             log.warn("[infino] table {} could not be read to check an attach to it: {}", name, e.getMessage());
@@ -1353,7 +1756,9 @@ public final class InfinoNative {
         Map<String, Object> declared;
         try {
             declared = object(
-                takeOrThrow(attached ? lib.infino_attach_table(conn, name, mappingJson) : lib.infino_ensure_table(conn, name, mappingJson))
+                takeOrThrow(
+                    attached ? lib.infino_attach_table(connFor(name), name, mappingJson) : lib.infino_ensure_table(connFor(name), name, mappingJson)
+                )
             );
         } finally {
             InfinoRequestCache.changed(name);
@@ -1939,7 +2344,7 @@ public final class InfinoNative {
             return cached;
         }
         long seen = COLUMNS_FORGETS.get();
-        String json = take(lib.infino_columns(conn, name));
+        String json = take(lib.infino_columns(connFor(name), name));
         // A table that could not be read lists no columns here, as one that does not exist.
         if (json == null || json.isEmpty() || json.startsWith("{\"error\"")) {
             return Collections.emptyMap();
@@ -2069,7 +2474,7 @@ public final class InfinoNative {
      */
     static List<String> columnNames(String name) {
         init();
-        String json = takeOrThrow(lib.infino_columns(conn, name), RestStatus.SERVICE_UNAVAILABLE);
+        String json = takeOrThrow(lib.infino_columns(connFor(name), name), RestStatus.SERVICE_UNAVAILABLE);
         if (json.isEmpty()) {
             return List.of();
         }
@@ -2116,9 +2521,29 @@ public final class InfinoNative {
         return COLUMNS.get(name);
     }
 
+    /** For tests: keep {@code columns} as table {@code name}'s, as a lookup would. */
+    static void keepColumnsForTest(String name, Map<String, Column> columns) {
+        COLUMNS.put(name, columns);
+    }
+
     /** Forget what {@link #keepMapping} kept of table {@code name}. */
     static void forgetMapping(String name) {
         MAPPINGS.remove(name);
+    }
+
+    /**
+     * Drop table {@code name} of a deleted index whose table was in
+     * {@code database}. When the name is now noted in another database (a
+     * newer index of that name lives there), only the deleted index's table
+     * is dropped, through its own database's connection: what the node keeps
+     * by the name is the live table's, and stays.
+     */
+    public static int dropTable(String name, String database) {
+        init();
+        if (databaseOf(name).equals(database)) {
+            return dropTable(name);
+        }
+        return lib.infino_drop(connOf(database), name);
     }
 
     public static int dropTable(String name) {
@@ -2127,7 +2552,7 @@ public final class InfinoNative {
         InfinoRequestCache.changed(name);
         boolean gone = false;
         try {
-            int dropped = lib.infino_drop(conn, name);
+            int dropped = lib.infino_drop(connFor(name), name);
             gone = dropped == 0;
             return dropped;
         } finally {
@@ -2207,7 +2632,7 @@ public final class InfinoNative {
         boolean edges = InfinoPlugin.INFINO_EDGES.get(indexSettings);
         InfinoRequestCache.changed(name);
         try {
-            return edges ? lib.infino_optimize_edges(conn, name) : lib.infino_optimize(conn, name);
+            return edges ? lib.infino_optimize_edges(connFor(name), name) : lib.infino_optimize(connFor(name), name);
         } finally {
             InfinoRequestCache.changed(name);
         }
@@ -2230,7 +2655,7 @@ public final class InfinoNative {
      */
     public static void takeOver(String table, String scope, long epoch) {
         init();
-        takeOrThrow(lib.infino_take_over(conn, table, scope, epoch));
+        takeOrThrow(lib.infino_take_over(connFor(table), table, scope, epoch));
     }
 
     /**
@@ -2245,7 +2670,7 @@ public final class InfinoNative {
      */
     public static void checkWriter(String table) {
         init();
-        takeOrThrow(lib.infino_check_writer(conn, table));
+        takeOrThrow(lib.infino_check_writer(connFor(table), table));
     }
 
     // ---- documents ----
@@ -2286,7 +2711,7 @@ public final class InfinoNative {
     private static String checkDoc(String name, String source, List<String> ignored, boolean fits) {
         init();
         String paths = ignored.isEmpty() ? null : InfinoIgnored.join(ignored);
-        Pointer p = fits ? lib.infino_check_doc_fits(conn, name, source, paths) : lib.infino_check_doc(conn, name, source, paths);
+        Pointer p = fits ? lib.infino_check_doc_fits(connFor(name), name, source, paths) : lib.infino_check_doc(connFor(name), name, source, paths);
         if (p == null) {
             throw new InfinoException("the bridge failed while checking the document", RestStatus.SERVICE_UNAVAILABLE);
         }
@@ -2442,7 +2867,7 @@ public final class InfinoNative {
     public static Pointer prepare(String name, List<String> osids, List<String> sources, List<List<String>> ignored) {
         init();
         Packed p = Packed.of(osids, sources, ignored);
-        return prepared(name, lib.infino_prepare_batch(conn, name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), p.igEnds(), osids.size()));
+        return prepared(name, lib.infino_prepare_batch(connFor(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), p.igEnds(), osids.size()));
     }
 
     /** The prepared handle, or the reason there is none thrown. */
@@ -2489,7 +2914,7 @@ public final class InfinoNative {
         init();
         Packed p = Packed.of(osids, sources, routings, ignored);
         return prepared(name, lib.infino_prepare_batch_meta(
-            conn,
+            connFor(name),
             name,
             p.buf(),
             p.buf().length,
@@ -2553,7 +2978,7 @@ public final class InfinoNative {
         Map<String, Object> out;
         try {
             out = object(
-                takeOrThrow(lib.infino_append_prepared(conn, name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
+                takeOrThrow(lib.infino_append_prepared(connFor(name), name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
             );
         } finally {
             InfinoRequestCache.changed(name);
@@ -2616,7 +3041,7 @@ public final class InfinoNative {
         InfinoRequestCache.changed(name);
         Map<String, Object> out;
         try {
-            out = object(takeOrThrow(lib.infino_index_batch_buf(conn, name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
+            out = object(takeOrThrow(lib.infino_index_batch_buf(connFor(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
         } finally {
             InfinoRequestCache.changed(name);
             forgetColumns(name); // and the paths it added, once they are there
@@ -2680,7 +3105,7 @@ public final class InfinoNative {
         init();
         InfinoRequestCache.changed(name);
         try {
-            return lib.infino_delete_osids(conn, name, osids, n);
+            return lib.infino_delete_osids(connFor(name), name, osids, n);
         } finally {
             InfinoRequestCache.changed(name);
             wrote(name);
@@ -2710,7 +3135,7 @@ public final class InfinoNative {
      */
     public static String getSourceFresh(String name, String osid) {
         init();
-        return sourceOf(takeOrThrow(lib.infino_get(conn, name, osid), READ_FAILED));
+        return sourceOf(takeOrThrow(lib.infino_get(connFor(name), name, osid), READ_FAILED));
     }
 
     /**
@@ -2736,7 +3161,7 @@ public final class InfinoNative {
      */
     public static String getSourceLatest(String name, String osid) {
         init();
-        Pointer p = lib.infino_get_latest(conn, name, osid);
+        Pointer p = lib.infino_get_latest(connFor(name), name, osid);
         if (p == null) {
             throw new InfinoException("reading " + osid + " from the latest commit of " + name + " failed", RestStatus.SERVICE_UNAVAILABLE);
         }
@@ -2745,21 +3170,36 @@ public final class InfinoNative {
 
     /**
      * Keep the connection the latest reads ({@link #latestRows},
-     * {@link #getSourceLatest}) go through open until {@link #releaseLatest},
-     * for a reader that reads the latest commit for each batch it writes.
-     * The connection holds a handle to each table it has read, each keeping
-     * that table's manifest in memory beside the one the node's own
-     * connection holds, so it closes after each read no one holds it for.
+     * {@link #getSourceLatest}) of the tables in {@code database}
+     * ({@link #databaseOf}; {@code ""} for the node's own) go through open
+     * until {@link #releaseLatestOf}, for a reader that reads the latest
+     * commit for each batch it writes. Each database's connection has a
+     * latest connection of its own. It holds a handle to each table it has
+     * read, each keeping that table's manifest in memory beside the one the
+     * database's own connection holds, so it closes after each read no one
+     * holds it for.
      */
-    public static void holdLatest() {
+    public static void holdLatestOf(String database) {
         init();
-        lib.infino_hold_latest(conn);
+        lib.infino_hold_latest(connOf(database));
     }
 
-    /** Let go of a hold {@link #holdLatest} took. */
-    public static void releaseLatest() {
+    /** {@link #holdLatestOf} for the reads of {@code table}: through the connection of its database. */
+    public static void holdLatest(String table) {
         init();
-        lib.infino_release_latest(conn);
+        lib.infino_hold_latest(connFor(table));
+    }
+
+    /** Let go of a hold {@link #holdLatestOf} took for {@code database}. */
+    public static void releaseLatestOf(String database) {
+        init();
+        lib.infino_release_latest(connOf(database));
+    }
+
+    /** Let go of a hold {@link #holdLatest(String)} took for {@code table}. */
+    public static void releaseLatest(String table) {
+        init();
+        lib.infino_release_latest(connFor(table));
     }
 
     /**
@@ -2783,7 +3223,7 @@ public final class InfinoNative {
      */
     public static Doc getDoc(String name, String osid) {
         init();
-        return docOf(takeOrThrow(lib.infino_get_doc(conn, name, osid), READ_FAILED));
+        return docOf(takeOrThrow(lib.infino_get_doc(connFor(name), name, osid), READ_FAILED));
     }
 
     /**
@@ -2801,14 +3241,17 @@ public final class InfinoNative {
         }
         init();
         String[] ids = osids.toArray(new String[0]);
-        Pointer p = latest ? lib.infino_get_docs_latest(conn, name, ids, ids.length) : lib.infino_get_docs(conn, name, ids, ids.length);
+        Pointer p = latest ? lib.infino_get_docs_latest(connFor(name), name, ids, ids.length) : lib.infino_get_docs(connFor(name), name, ids, ids.length);
         return docsFrom(takeOrThrow(p, READ_FAILED));
     }
 
-    /** Close the connection the latest reads go through, so the next opens it afresh without the table handles it held. */
-    public static void forgetLatest() {
+    /**
+     * Close the connection the latest reads of the tables in {@code database}
+     * go through, so the next opens it afresh without the table handles it held.
+     */
+    public static void forgetLatestOf(String database) {
         init();
-        lib.infino_forget_latest(conn);
+        lib.infino_forget_latest(connOf(database));
     }
 
     /**
@@ -2915,7 +3358,7 @@ public final class InfinoNative {
         }
         // One call for the page: the bridge runs its lookups side by side.
         init();
-        String json = takeOrThrow(lib.infino_get_many(conn, name, osids.toArray(new String[0]), osids.size()));
+        String json = takeOrThrow(lib.infino_get_many(connFor(name), name, osids.toArray(new String[0]), osids.size()));
         return sourcesOf(json);
     }
 
@@ -2989,7 +3432,7 @@ public final class InfinoNative {
         init();
         String out;
         try {
-            out = takeOrThrow(lib.infino_sql(conn, q));
+            out = takeOrThrow(lib.infino_sql(connForSql(q), q));
         } catch (InfinoException e) {
             throw tooManyConnectives(e);
         }
@@ -3037,11 +3480,39 @@ public final class InfinoNative {
     /**
      * A caller's read-only statement, each index it reads replaced by its
      * view in {@code views} (see {@link InfinoSql}): its schema and rows as
-     * JSON, or a throw with the status that says why it was not run.
+     * JSON, or a throw with the status that says why it was not run. It runs
+     * in the database {@code tables}, those the views read, live in; tables of
+     * two databases are refused ({@link #databaseOfAll}).
      */
-    static String sqlRead(String sql, String views) {
+    static String sqlRead(String sql, String views, Collection<String> tables) {
         init();
-        return takeOrThrow(lib.infino_sql_read(conn, sql, views));
+        Pointer through = anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+        return takeOrThrow(lib.infino_sql_read(through, sql, views));
+    }
+
+    /**
+     * {@code sql}, a caller's read-only statement, with each index replaced by
+     * its view in {@code views}, unrun: the statement over the tables and the
+     * result columns to mask ({@code {"sql", "masked"}}), or a throw with the
+     * status a read of it would have been refused with. Like a read, it is
+     * of the one database {@code tables}, those the views read, live in.
+     */
+    static Map<String, Object> sqlRewrite(String sql, String views, Collection<String> tables) {
+        init();
+        // Rewritten against the catalog of the database the views' tables live in, as a read of it runs.
+        Pointer through = anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+        return object(takeOrThrow(lib.infino_sql_rewrite(through, sql, views)));
+    }
+
+    /**
+     * {@code sql}, a caller's read-only statement, with each index replaced by
+     * its view in {@code views}, unrun: the statement over the tables and the
+     * result columns to mask ({@code {"sql", "masked"}}), or a throw with the
+     * status a read of it would have been refused with.
+     */
+    static Map<String, Object> sqlRewrite(String sql, String views) {
+        init();
+        return object(takeOrThrow(lib.infino_sql_rewrite(conn, sql, views)));
     }
 
     public static List<Map<String, Object>> sqlRows(String q) {
@@ -3062,7 +3533,7 @@ public final class InfinoNative {
      */
     static List<Map<String, Object>> latestRows(String q) {
         init();
-        String out = takeOrThrow(lib.infino_sql_latest(conn, q));
+        String out = takeOrThrow(lib.infino_sql_latest(connForSql(q), q));
         log.debug("[infino] latest sql: {} -> {} chars", q, out.length());
         return rows(out);
     }
@@ -3074,7 +3545,7 @@ public final class InfinoNative {
      */
     public static List<Map<String, Object>> bm25Hits(String n, String c, String q, String mode, int k) {
         init();
-        String out = takeOrThrow(lib.infino_bm25(conn, n, c, q, mode, k));
+        String out = takeOrThrow(lib.infino_bm25(connFor(n), n, c, q, mode, k));
         log.debug("[infino] bm25: {} {} {} k={} -> {} chars", n, c, q, k, out.length());
         return rows(out);
     }
@@ -3090,7 +3561,7 @@ public final class InfinoNative {
      */
     public static List<Map<String, Object>> sortedRows(String n, String column, boolean desc, int k, boolean withSource) {
         init();
-        String out = takeOrThrow(lib.infino_sorted(conn, n, column, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
+        String out = takeOrThrow(lib.infino_sorted(connFor(n), n, column, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
         log.debug("[infino] sorted: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
         return out.equals("null") ? null : rows(out);
     }
@@ -3098,7 +3569,7 @@ public final class InfinoNative {
     /** Count of rows matching a full-text query ({@code mode} "and" / "or"), without materializing them. */
     public static long count(String n, String c, String q, String mode) {
         init();
-        return Long.parseLong(takeOrThrow(lib.infino_count(conn, n, c, q, mode)).trim());
+        return Long.parseLong(takeOrThrow(lib.infino_count(connFor(n), n, c, q, mode)).trim());
     }
 
     /**
@@ -3109,7 +3580,7 @@ public final class InfinoNative {
      */
     public static long[] countWhere(String n, List<String> predicates) {
         init();
-        return longs(takeOrThrow(lib.infino_count_where(conn, n, jsonArray(predicates))));
+        return longs(takeOrThrow(lib.infino_count_where(connFor(n), n, jsonArray(predicates))));
     }
 
     /**
@@ -3128,7 +3599,7 @@ public final class InfinoNative {
         for (int i = 0; i < from.length; i++) {
             intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
         }
-        String out = takeOrThrow(lib.infino_count_intervals(conn, n, column, intervals.append(']').toString())).trim();
+        String out = takeOrThrow(lib.infino_count_intervals(connFor(n), n, column, intervals.append(']').toString())).trim();
         return "null".equals(out) ? null : longs(out);
     }
 
@@ -3155,7 +3626,7 @@ public final class InfinoNative {
      */
     public static Long countFromIndex(String n, String predicate) {
         init();
-        String out = takeOrThrow(lib.infino_count_from_index(conn, n, predicate)).trim();
+        String out = takeOrThrow(lib.infino_count_from_index(connFor(n), n, predicate)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
     }
 
@@ -3169,13 +3640,13 @@ public final class InfinoNative {
      */
     public static boolean mayMatch(String n, String predicate) {
         init();
-        return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(conn, n, predicate)).trim());
+        return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(connFor(n), n, predicate)).trim());
     }
 
     /** The bytes table {@code n}'s data takes on storage; null on a hosted connection, which has no storage of its own. */
     public static Long storageBytes(String n) {
         init();
-        String out = takeOrThrow(lib.infino_storage_bytes(conn, n)).trim();
+        String out = takeOrThrow(lib.infino_storage_bytes(connFor(n), n)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
     }
 
@@ -3204,7 +3675,7 @@ public final class InfinoNative {
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
         init();
-        String out = takeOrThrow(lib.infino_value_counts(conn, n, column, maxRows)).trim();
+        String out = takeOrThrow(lib.infino_value_counts(connFor(n), n, column, maxRows)).trim();
         return out.equals("null") ? null : rows(out);
     }
 
@@ -3221,7 +3692,7 @@ public final class InfinoNative {
      */
     public static Map<String, Object> valueCountsTop(String n, String column, int top) {
         init();
-        String out = takeOrThrow(lib.infino_value_counts_top(conn, n, column, top)).trim();
+        String out = takeOrThrow(lib.infino_value_counts_top(connFor(n), n, column, top)).trim();
         if (out.equals("null")) {
             return null;
         }
@@ -3314,7 +3785,7 @@ public final class InfinoNative {
         }
         init();
         String[] ids = new HashSet<>(osids).toArray(new String[0]);
-        String json = takeOrThrow(lib.infino_stored(conn, name, ids, ids.length, latest ? 1 : 0));
+        String json = takeOrThrow(lib.infino_stored(connFor(name), name, ids, ids.length, latest ? 1 : 0));
         return storedFrom(json);
     }
 
@@ -3425,7 +3896,7 @@ public final class InfinoNative {
     public static List<String> tokenMatchOsids(String n, String c, String q) {
         init();
         List<String> out = new ArrayList<>();
-        for (Map<String, Object> row : rows(takeOrThrow(lib.infino_token_match(conn, n, c, q)))) {
+        for (Map<String, Object> row : rows(takeOrThrow(lib.infino_token_match(connFor(n), n, c, q)))) {
             out.add((String) row.get(InfinoQueryTranslator.OSID));
         }
         return out;
@@ -3433,11 +3904,11 @@ public final class InfinoNative {
 
     public static String knn(String n, String c, String v, int k) {
         init();
-        return takeOrThrow(lib.infino_knn(conn, n, c, v, k));
+        return takeOrThrow(lib.infino_knn(connFor(n), n, c, v, k));
     }
 
     public static String hybrid(String n, String tc, String tq, String vc, String v, int k) {
         init();
-        return takeOrThrow(lib.infino_hybrid(conn, n, tc, tq, vc, v, k));
+        return takeOrThrow(lib.infino_hybrid(connFor(n), n, tc, tq, vc, v, k));
     }
 }

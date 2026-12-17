@@ -1,0 +1,30 @@
+{
+  "infino.api": {
+    "documentation": {
+      "description": "One call of the Infino Cloud API over Infino-backed indices, each index a table, read as the caller may read it."
+    },
+    "stability": "experimental",
+    "url": {
+      "paths": [
+        {
+          "path": "/_plugins/_infino/v1/{op}/{database}",
+          "methods": ["GET", "POST"],
+          "parts": {
+            "op": { "type": "string", "description": "The call: list_tables, schema, query_sql, count, a search, or a context call" },
+            "database": { "type": "string", "description": "The hosted API's database segment; the tables are the cluster's indices" }
+          }
+        }
+      ]
+    },
+    "params": {
+      "table": { "type": "string", "description": "table_card: the table" },
+      "tables": { "type": "string", "description": "table_card: the tables, comma-separated" },
+      "question": { "type": "string", "description": "table_card: what the cards are read for" },
+      "tier": { "type": "string", "description": "table_card: the card's depth" }
+    },
+    "body": {
+      "description": "The call's request, as the hosted API takes it",
+      "required": false
+    }
+  }
+}

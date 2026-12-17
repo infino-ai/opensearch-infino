@@ -38,6 +38,7 @@ mod attached;
 mod narrow;
 mod range_field;
 mod read_sql;
+mod tables;
 
 use std::borrow::Cow;
 #[cfg(test)]
@@ -780,6 +781,7 @@ struct LatestFrom {
     uri: String,
     api_key: Option<String>,
     cache_dir: Option<String>,
+    azure_account: Option<String>,
 }
 
 impl Bridge {
@@ -1063,7 +1065,10 @@ impl Bridge {
         if let Some(dir) = &from.cache_dir {
             options = with_cache(options, dir, CACHE_BUDGET_BYTES.load(Ordering::SeqCst));
         }
-        let conn = connect_with(&from.uri, options)?;
+        let conn = connect_with(
+            &from.uri,
+            with_azure_account(options, &from.uri, from.azure_account.as_deref())?,
+        )?;
         *latest = Some(conn.clone());
         Ok(conn)
     }
@@ -1522,11 +1527,19 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
             Duration::from_millis(staleness),
         ));
     }
-    let conn = connect_with(uri, options)?;
+    let azure_account = AZURE_ACCOUNT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let conn = connect_with(
+        uri,
+        with_azure_account(options, uri, azure_account.as_deref())?,
+    )?;
     let latest_from = (!hosted && !uri.starts_with(MEMORY_SCHEME)).then(|| LatestFrom {
         uri: uri.to_string(),
         api_key: api_key.map(str::to_string),
         cache_dir: cache_dir.map(str::to_string),
+        azure_account,
     });
     if hosted {
         match conn.list_tables() {
@@ -1665,6 +1678,41 @@ static READ_STALENESS_MS: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 pub extern "C" fn infino_set_read_staleness_ms(ms: u64) {
     READ_STALENESS_MS.store(ms, Ordering::SeqCst);
+}
+
+/// The Azure storage account an `az://` URI's container lives in
+/// ([`infino_set_azure_account`]); the URI names only the container.
+static AZURE_ACCOUNT: RwLock<Option<String>> = RwLock::new(None);
+
+/// Name the Azure storage account the connections opened from here on find
+/// an `az://` container in; null or empty clears it. The machine's managed
+/// identity signs the requests, so no key is passed.
+#[no_mangle]
+pub unsafe extern "C" fn infino_set_azure_account(account: *const c_char) {
+    let account = unsafe { cstr(account) }.filter(|a| !a.is_empty());
+    let mut slot = AZURE_ACCOUNT
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *slot = account.map(str::to_string);
+}
+
+/// `options` with Azure `account` added when `uri` is `az://` (or
+/// `azure://`); other URIs pass through. An `az://` URI with no account
+/// fails here with an error that names the setting.
+fn with_azure_account(
+    options: ConnectOptions,
+    uri: &str,
+    account: Option<&str>,
+) -> Result<ConnectOptions, InfinoError> {
+    if !(uri.starts_with("az://") || uri.starts_with("azure://")) {
+        return Ok(options);
+    }
+    match account {
+        Some(account) => Ok(options.with_storage_option("azure_storage_account_name", account)),
+        None => Err(InfinoError::Unsupported(format!(
+            "{uri} names an Azure container but no storage account: set -Dinfino.azure.account (INFINO_AZURE_ACCOUNT in Docker)"
+        ))),
+    }
 }
 
 /// Lead the lines this thread writes from here on with `tag`, the caller's
@@ -1915,6 +1963,139 @@ pub unsafe extern "C" fn infino_trial(
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Where the hosted service's API routes live, ahead of the op and the
+/// database (`/v1/<op>/<database>`).
+const API_PREFIX: &str = "/v1";
+/// The environment variable a connection opened with no key reads its key
+/// from, as the engine's hosted client does.
+const API_KEY_ENV: &str = "INFINO_API_KEY";
+
+/// Send one call of the hosted service's API for the plugin's mirror of it:
+/// `method` (`GET` or `POST`) to `/v1/<op>/<database>` of the service at
+/// `uri` (`https://host[/prefix]/<database>`, the node's hosted URI), with
+/// `query` (a JSON object of strings, or null) as its query string and
+/// `body` (JSON text, or null) as its body, under `key` (null: the key in
+/// `INFINO_API_KEY`, as a connection opened with none reads it), waiting up
+/// to `timeout_secs`. Answers `{"status": n, "body": "<text>"}` for any
+/// answer the service gave, a refusal included, the body as the service
+/// wrote it (so a 128-bit row id in it keeps every digit). An error, with
+/// its status, when no answer came.
+#[no_mangle]
+pub unsafe extern "C" fn infino_hosted_call(
+    uri: *const c_char,
+    key: *const c_char,
+    method: *const c_char,
+    op: *const c_char,
+    query: *const c_char,
+    body: *const c_char,
+    timeout_secs: i64,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(uri), Some(method), Some(op)) =
+            (unsafe { cstr(uri) }, unsafe { cstr(method) }, unsafe {
+                cstr(op)
+            })
+        else {
+            return err_json("null argument");
+        };
+        let key = unsafe { cstr(key) }
+            .map(str::to_string)
+            .or_else(|| env::var(API_KEY_ENV).ok())
+            .filter(|k| !k.is_empty());
+        let query: Option<Value> = match unsafe { cstr(query) } {
+            Some(text) => match serde_json::from_str(text) {
+                Ok(v) => Some(v),
+                Err(e) => return err_json(&format!("query: {e}")),
+            },
+            None => None,
+        };
+        let body = unsafe { cstr(body) };
+        match hosted_call(
+            uri,
+            key.as_deref(),
+            method,
+            op,
+            query.as_ref(),
+            body,
+            timeout_secs,
+        ) {
+            Ok(answer) => out_json(answer),
+            // No answer came: a later try may pass. Anything else is a call
+            // the mirror should not have made.
+            Err(e) if e.starts_with(UNANSWERED) => {
+                out_json(json!({ "error": e, "status": SERVICE_UNAVAILABLE }))
+            }
+            Err(e) => out_json(json!({ "error": e, "status": STATUS_BAD_REQUEST })),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// The URL of `op` on the service whose database URI is `uri`: the URI's
+/// last segment is the database, what comes before it the service's base.
+fn hosted_url(uri: &str, op: &str) -> Result<String, String> {
+    if op.is_empty() || !op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return Err(format!("[{op}] is not an API route"));
+    }
+    let trimmed = uri.trim_end_matches('/');
+    let Some((base, database)) = trimmed.rsplit_once('/') else {
+        return Err("the hosted URI names no database".to_string());
+    };
+    if database.is_empty() || base.ends_with(':') || base.ends_with('/') {
+        return Err("the hosted URI names no database".to_string());
+    }
+    Ok(format!("{base}{API_PREFIX}/{op}/{database}"))
+}
+
+/// [`infino_hosted_call`]'s call, made.
+fn hosted_call(
+    uri: &str,
+    key: Option<&str>,
+    method: &str,
+    op: &str,
+    query: Option<&Value>,
+    body: Option<&str>,
+    timeout_secs: i64,
+) -> Result<Value, String> {
+    let url = hosted_url(uri, op)?;
+    let method = match method {
+        "GET" | "POST" => method,
+        other => return Err(format!("{other} is not a method the API mirror sends")),
+    };
+    let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(0).max(1));
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    let mut request = agent
+        .request(method, &url)
+        .set("Accept", "application/json");
+    if let Some(key) = key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    if let Some(Value::Object(params)) = query {
+        for (name, value) in params {
+            let value = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            request = request.query(name, &value);
+        }
+    }
+    let sent = match body {
+        Some(body) => request
+            .set("Content-Type", "application/json")
+            .send_string(body),
+        None => request.call(),
+    };
+    let (status, response) = match sent {
+        Ok(response) => (response.status(), response),
+        Err(ureq::Error::Status(code, response)) => (code, response),
+        Err(ureq::Error::Transport(t)) => return Err(format!("{UNANSWERED}: {op}: {t}")),
+    };
+    let text = response
+        .into_string()
+        .map_err(|e| format!("{op}: reading the response: {e}"))?;
+    Ok(json!({ "status": status, "body": text }))
 }
 
 /// The service's message out of an error body: a JSON `{"error": "..."}`
@@ -9359,6 +9540,85 @@ pub unsafe extern "C" fn infino_sql_indices(sql: *const c_char) -> *mut c_char {
     .unwrap_or(ptr::null_mut())
 }
 
+/// The names `sql` reads relations by, as `{"tables": [..]}`
+/// ([`tables::tables`]), for the plugin to send a statement through the
+/// connection of the database its tables live in: each database is a
+/// catalog on a connection of its own. A statement that does not parse is
+/// an error.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_tables(sql: *const c_char) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sql) = (unsafe { cstr(sql) }) else {
+            return ptr::null_mut();
+        };
+        match tables::tables(sql) {
+            Ok(names) => out_json(json!({ "tables": names })),
+            Err(e) => err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// What a caller may read, as the plugin sends it with a statement (see
+/// [`infino_sql_read`]).
+fn reads_of(views: &Value) -> read_sql::Reads {
+    read_sql::Reads {
+        views: string_map(&views["relations"]),
+        searches: string_map(&views["searches"]),
+        unsearchable: views["unsearchable"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .map(|(index, columns)| (index.clone(), string_set(columns)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        output_only: string_set(&views["output_only"]),
+        whole: string_map(&views["whole"]),
+    }
+}
+
+/// A caller's read-only statement with each index it names replaced by its
+/// view, as [`infino_sql_read`] would run it, without running it: `{"sql":
+/// "<statement over the tables>", "masked": {column: field}}`, or the
+/// refusal [`infino_sql_read`] would answer. For a read the plugin sends to
+/// the hosted service as SQL over the tables (a rerank, a check of the
+/// result), which so reads only what the views give.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_rewrite(
+    h: *mut Bridge,
+    sql: *const c_char,
+    views: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(sql), Some(views)) =
+            (bridge_ref(h), unsafe { cstr(sql) }, unsafe { cstr(views) })
+        else {
+            return ptr::null_mut();
+        };
+        let views: Value = match serde_json::from_str(views) {
+            Ok(v) => v,
+            Err(e) => return err_json(&format!("views: {e}")),
+        };
+        let tables = match conn.conn.list_tables() {
+            Ok(tables) => tables,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        match read_sql::rewrite(sql, &reads_of(&views), &tables) {
+            Ok(statement) => {
+                let masked: Map<String, Value> = statement
+                    .masked
+                    .iter()
+                    .map(|(column, field)| (column.clone(), json!(field)))
+                    .collect();
+                out_json(json!({ "sql": statement.sql, "masked": masked }))
+            }
+            Err(refusal) => refused_json(&refusal),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Run a caller's read-only statement with each index it names read
 /// through the view `views` gives for it, as `{"relations": {index: query},
 /// "searches": {index: query}, "unsearchable": {index: [column]},
@@ -9390,20 +9650,7 @@ pub unsafe extern "C" fn infino_sql_read(
             Ok(tables) => tables,
             Err(e) => return err_json(&e.to_string()),
         };
-        let reads = read_sql::Reads {
-            views: string_map(&views["relations"]),
-            searches: string_map(&views["searches"]),
-            unsearchable: views["unsearchable"]
-                .as_object()
-                .map(|m| {
-                    m.iter()
-                        .map(|(index, columns)| (index.clone(), string_set(columns)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            output_only: string_set(&views["output_only"]),
-            whole: string_map(&views["whole"]),
-        };
+        let reads = reads_of(&views);
         let statement = match read_sql::rewrite(sql, &reads, &tables) {
             Ok(statement) => statement,
             Err(refusal) => return refused_json(&refusal),
@@ -10535,6 +10782,131 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
+
+    /// The plugin's views read as the rewrite reads them, each part in its place.
+    #[test]
+    fn the_views_a_rewrite_reads_are_the_plugins() {
+        let reads = reads_of(&json!({
+            "relations": {"logs": "(SELECT * FROM os_logs WHERE tag = 'x')"},
+            "searches": {"logs": "(SELECT * FROM infino_search('os_logs'))"},
+            "unsearchable": {"logs": ["secret"]},
+            "output_only": ["ip"],
+            "whole": {"users": "os_users"},
+        }));
+        assert_eq!(
+            reads.views["logs"],
+            "(SELECT * FROM os_logs WHERE tag = 'x')"
+        );
+        assert_eq!(
+            reads.searches["logs"],
+            "(SELECT * FROM infino_search('os_logs'))"
+        );
+        assert!(reads.unsearchable["logs"].contains("secret"));
+        assert!(reads.output_only.contains("ip"));
+        assert_eq!(reads.whole["users"], "os_users");
+        let empty = reads_of(&json!({}));
+        assert!(
+            empty.views.is_empty() && empty.unsearchable.is_empty() && empty.output_only.is_empty()
+        );
+    }
+
+    #[test]
+    fn an_api_call_goes_to_the_op_of_the_uris_database() {
+        assert_eq!(
+            hosted_url("https://api.example.com/support", "table_card").unwrap(),
+            "https://api.example.com/v1/table_card/support"
+        );
+        assert_eq!(
+            hosted_url("https://api.example.com/prefix/support/", "find").unwrap(),
+            "https://api.example.com/prefix/v1/find/support"
+        );
+        assert!(hosted_url("https://api.example.com/", "find").is_err());
+        assert!(hosted_url("https://api.example.com/support", "../admin").is_err());
+        assert!(hosted_url("https://api.example.com/support", "").is_err());
+    }
+
+    /// One HTTP exchange on a local port: the request as it came, and
+    /// `answer` sent back.
+    fn answer_once(answer: &'static str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                seen.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(head) = text.find("\r\n\r\n") {
+                    let length = text[..head]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            stream.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8_lossy(&seen).to_string()
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn an_api_call_sends_the_key_query_and_body_and_answers_any_status() {
+        let (address, served) = answer_once(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"nope\"}",
+        );
+        let query = json!({ "table": "logs" });
+        let answer = hosted_call(
+            &format!("{address}/support"),
+            Some("k1"),
+            "POST",
+            "find",
+            Some(&query),
+            Some("{\"table_name\":\"logs\"}"),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({ "status": 403, "body": "{\"error\":\"nope\"}" })
+        );
+        let request = served.join().unwrap();
+        assert!(
+            request.starts_with("POST /v1/find/support?table=logs HTTP/1.1"),
+            "{request}"
+        );
+        assert!(request.contains("Authorization: Bearer k1"), "{request}");
+        assert!(request.ends_with("{\"table_name\":\"logs\"}"), "{request}");
+    }
+
+    #[test]
+    fn an_api_call_no_answer_came_for_is_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let err = hosted_call(
+            &format!("{address}/support"),
+            None,
+            "GET",
+            "table_card",
+            None,
+            None,
+            2,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(UNANSWERED), "{err}");
+    }
 
     use datafusion::arrow::ipc::reader::StreamReader;
     use datafusion::arrow::ipc::writer::StreamWriter;
@@ -19751,6 +20123,36 @@ mod tests {
             why["error"].as_str().is_some_and(|e| !e.is_empty()),
             "{why}"
         );
+    }
+
+    /// An `az://` URI opens once the Azure account is set, and without one
+    /// fails with the reason naming the setting. The connection that reads
+    /// the latest commit is opened with the handle's account too. One test,
+    /// as the account is the process's.
+    #[test]
+    fn an_azure_uri_opens_with_the_account_and_names_the_setting_without_it() {
+        let uri = c("az://container/prefix");
+        unsafe { infino_set_azure_account(ptr::null()) };
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(h.is_null());
+        let why: Value = serde_json::from_str(&take(unsafe { infino_open_error() })).unwrap();
+        assert!(
+            why["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("-Dinfino.azure.account")),
+            "{why}"
+        );
+
+        let account = c("someaccount");
+        unsafe { infino_set_azure_account(account.as_ptr()) };
+        let h = unsafe { infino_open(uri.as_ptr()) };
+        assert!(!h.is_null(), "{}", take(unsafe { infino_open_error() }));
+        // `latest` opens its own connection to the same container with the
+        // account the handle was opened with, even once the setting is cleared.
+        unsafe { infino_set_azure_account(ptr::null()) };
+        let latest = bridge_ref(h).unwrap().latest();
+        assert!(latest.is_ok(), "{:?}", latest.err());
+        unsafe { infino_close(h) };
     }
 
     /// A result's JSON is built up to the bound and no further, and within

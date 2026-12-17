@@ -39,11 +39,13 @@ import java.util.Map;
 
 /**
  * Holds a request that names an index's table ({@code index.infino.table})
- * to the right to manage the cluster: an index created with the setting
- * (directly, as the target of a resize, or as the new index of a rollover),
- * or from a template that sets it, is served from the table it names, so a
- * caller who may create an index but not manage the cluster would otherwise
- * choose which rows that index reads and writes. The right is asked of the
+ * or its database ({@code index.infino.database}) to the right to manage the
+ * cluster: an index created with either setting (directly, as the target of
+ * a resize, or as the new index of a rollover), or from a template that sets
+ * it, is served from the table and database it names, so a caller who may
+ * create an index but not manage the cluster would otherwise choose which
+ * rows that index reads and writes, and in which tenant's storage and
+ * memory budget. The right is asked of the
  * cluster under the caller's own identity, as the account route asks it
  * ({@link InfinoClient#requireClusterManagement}). A request with no user
  * (no security plugin, or the node's own work, such as the registry
@@ -56,6 +58,11 @@ import java.util.Map;
  * when it is created. Whether an index was free to take its table
  * ({@link InfinoPlugin#INFINO_TABLE_CLAIMED}) is the cluster's to say: a
  * request or template that sets it is refused, from any caller.
+ *
+ * <p>An index whose table is in a database apart from the node's
+ * ({@code index.infino.database}) is not resized, nor is any index resized
+ * into one: a resize copies the source's settings to the target without the
+ * checks a create runs on a database ({@link InfinoPlugin#checkDatabase}).
  */
 public class InfinoExplicitTableActionFilter implements ActionFilter {
 
@@ -82,6 +89,14 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
         ActionFilterChain<Request, Response> chain
     ) {
         Settings settings = requestedSettings(request);
+        if (request instanceof ResizeRequest resize) {
+            ClusterService clusters = InfinoServices.clusterService();
+            String refused = resizeRefusal(resize, settings, clusters == null ? null : clusters.state().metadata());
+            if (refused != null) {
+                listener.onFailure(new IllegalArgumentException(refused));
+                return;
+            }
+        }
         if (settings != null && settings.keySet().contains(InfinoPlugin.INFINO_TABLE_CLAIMED.getKey())) {
             listener.onFailure(
                 new IllegalArgumentException(
@@ -106,8 +121,8 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
             listener.onFailure(new IllegalArgumentException(refused));
             return;
         }
-        // The right to manage the cluster is asked of a caller who names a table; one a template named
-        // was held to it when the template was stored.
+        // The right to manage the cluster is asked of a caller who names a table or a database; one a
+        // template named was held to it when the template was stored.
         String named = settings == null ? null : namedTable(settings);
         if (InfinoRegistry.TABLE.equals(named)) {
             listener.onFailure(
@@ -118,7 +133,7 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
             return;
         }
         Runnable proceed = () -> attachThenProceed(task, action, request, made, table, listener, chain);
-        if (named == null || InfinoScrollActionFilter.principal().isEmpty()) {
+        if (!picksStorage(settings) || InfinoScrollActionFilter.principal().isEmpty()) {
             proceed.run();
             return;
         }
@@ -275,14 +290,32 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
             chain.proceed(task, action, request, listener);
             return;
         }
+        String database = InfinoPlugin.INFINO_DATABASE.get(made.settings());
         InfinoServices.fork(ThreadPool.Names.GENERIC, listener::onFailure, () -> {
-            String refused = InfinoNative.attachRefusal(table, made.mapping());
+            String refused = InfinoNative.attachRefusal(database, table, made.mapping());
             if (refused != null) {
                 listener.onFailure(new IllegalArgumentException("[infino] " + refused));
                 return;
             }
             chain.proceed(task, action, request, listener);
         });
+    }
+
+    /**
+     * Why {@code resize} is refused, or null when it is not: its source's
+     * table, as {@code metadata} holds the source, or the target's settings
+     * {@code requested}, name a database ({@link InfinoPlugin#INFINO_DATABASE}).
+     */
+    static String resizeRefusal(ResizeRequest resize, Settings requested, Metadata metadata) {
+        String key = InfinoPlugin.INFINO_DATABASE.getKey();
+        IndexMetadata source = metadata == null || resize.getSourceIndex() == null ? null : metadata.index(resize.getSourceIndex());
+        if (source != null && !InfinoPlugin.INFINO_DATABASE.get(source.getSettings()).isEmpty()) {
+            return "[infino] index [" + resize.getSourceIndex() + "] keeps its table in a database ([" + key + "]), and is not resized";
+        }
+        if (requested != null && requested.keySet().contains(key)) {
+            return "[infino] a resize does not set [" + key + "]: an index in a database is created as a new index";
+        }
+        return null;
     }
 
     /** Whether the request stores a template, whose settings reach an index only when one is created from it. */
@@ -310,6 +343,22 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
             return "[infino] [" + attached + "] needs [" + InfinoPlugin.INFINO_MODE.getKey() + "] to be [" + InfinoPlugin.MODE_PROXY + "]";
         }
         return null;
+    }
+
+    /**
+     * Whether a create, resize, rollover or template request's own settings
+     * choose where the rows of the indices it makes are: the table they are
+     * served from ({@code index.infino.table}) or the database it is in
+     * ({@code index.infino.database}, set to any value, the node's own
+     * included, since it may override a template's database). Such a
+     * request needs the right to manage the cluster.
+     */
+    static boolean picksStorage(ActionRequest request) {
+        return picksStorage(requestedSettings(request));
+    }
+
+    private static boolean picksStorage(Settings requested) {
+        return requested != null && (namedTable(requested) != null || requested.keySet().contains(InfinoPlugin.INFINO_DATABASE.getKey()));
     }
 
     /** The table a create, resize, rollover or template request names in {@code index.infino.table}; null when it names none. */

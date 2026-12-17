@@ -281,6 +281,8 @@ public final class InfinoWriter {
 
     /** The pending writes of one table, and the appends running for it. */
     private static final class Batch {
+        /** The table the batch writes: its reads go through the connection of the table's database. */
+        final String table;
         final Lock lock = new ReentrantLock();
         final List<Staged> staged = new ArrayList<>();
         int docs = 0;
@@ -323,6 +325,10 @@ public final class InfinoWriter {
         /** How often {@link Reads#latest} was set, so an append clears only the setting it read under. Under {@link #seqLock}. */
         long readLatestSet;
 
+        Batch(String table) {
+            this.table = table;
+        }
+
         /**
          * Set this node's reads of the table to read its latest commit, as an
          * append does before it reads the table's highest sequence number, and
@@ -330,7 +336,7 @@ public final class InfinoWriter {
          */
         void readLatest() {
             if (!reads.latest()) {
-                InfinoNative.holdLatest();
+                InfinoNative.holdLatest(table);
             }
             reads = new Reads(reads.allocation(), true);
             readLatestSet++;
@@ -502,7 +508,7 @@ public final class InfinoWriter {
                 return;
             }
             String table = tableOf.apply(md);
-            Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+            Batch batch = batches.computeIfAbsent(table, Batch::new);
             synchronized (batch.seqLock) {
                 takeOverAs(batch, table, writer, shard);
             }
@@ -935,7 +941,7 @@ public final class InfinoWriter {
      */
     private Batch lockedBatch(String table) {
         while (true) {
-            Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+            Batch batch = batches.computeIfAbsent(table, Batch::new);
             batch.lock.lock();
             if (batches.get(table) == batch) {
                 return batch;
@@ -1728,7 +1734,7 @@ public final class InfinoWriter {
             }
             batch.readLatestSet++;
         }
-        InfinoNative.releaseLatest();
+        InfinoNative.releaseLatest(batch.table);
     }
 
     /**
@@ -1755,7 +1761,7 @@ public final class InfinoWriter {
      * {@link #committedUnder} takes.
      */
     long readingLatestAs(String table, String allocation) {
-        Batch batch = batches.computeIfAbsent(table, t -> new Batch());
+        Batch batch = batches.computeIfAbsent(table, Batch::new);
         synchronized (batch.seqLock) {
             batch.readLatest();
             batch.reads = new Reads(allocation, true);
@@ -1783,7 +1789,7 @@ public final class InfinoWriter {
         }
         // Outside the lock: the release waits for a latest read opening the
         // connection, which this table's appends need not wait for.
-        InfinoNative.releaseLatest();
+        InfinoNative.releaseLatest(batch.table);
     }
 
     /** What an append did: the documents the bridge did not take, by id, whether it committed any row, and whether another node took the table over partway. */

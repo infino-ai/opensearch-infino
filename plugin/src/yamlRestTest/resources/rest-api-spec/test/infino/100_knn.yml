@@ -231,7 +231,7 @@
   # match inside the filter is a search of its own, not a predicate the
   # vector search takes.
   - do:
-      catch: /knn filter matching text on \[title\]/
+      catch: /filter matching text on \[title\] \(wool\) is not served with a vector query/
       search:
         index: knn_inf
         body: { query: { knn: { emb: { vector: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 2, filter: { match: { title: wool } } } } } }
@@ -333,6 +333,185 @@
       search:
         index: sec6
         body: { size: 2, query: { infino_hybrid: { text_column: ip, query: wool, vector_column: secret, vector: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 2 } } }
+
+---
+"Security: a document rule narrows knn, infino_knn and infino_hybrid before the k nearest are taken":
+  # The documents of the first test, in sec* indices so the security suite's
+  # users apply: an Infino-backed index and a Lucene twin, whose k-NN plugin
+  # applies the document rule itself. dls_user reads only tag x (v1, v3, v5).
+  # From the query [0.9, 0.1, 0, ...] the squared l2 distances are v2 0,
+  # v1 0.02, v3 0.05, v4 0.32, v5 1.62, v6 2.26, v7 3.62, v8 4.82: the
+  # nearest row is one the rule hides, and the rule keeps only three of the
+  # eight, so a rule applied after the k nearest were taken would leave
+  # fewer than k. The Lucene twin shows how stock answers: under the security
+  # plugin's default document-rule mode the rule filters the k nearest the
+  # k-NN plugin found, so stock can give fewer than k, while an Infino-backed
+  # index picks the k nearest from the documents the user may read.
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: sec_knn_inf
+        body:
+          settings: { index.infino.enabled: true, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }
+              tag: { type: keyword }
+              title: { type: text }
+              n: { type: long }
+  - do:
+      indices.create:
+        index: sec_knn_luc
+        body:
+          settings: { index.infino.enabled: false, index.knn: true, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              emb: { type: knn_vector, dimension: 16, method: { name: hnsw, engine: lucene, space_type: l2 } }
+              tag: { type: keyword }
+              title: { type: text }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: sec_knn_inf
+        body:
+          - index: { _id: "v1" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "wool coat", n: 1 }
+          - index: { _id: "v2" }
+          - { emb: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "wool hat", n: 2 }
+          - index: { _id: "v3" }
+          - { emb: [ 0.8, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "silk scarf", n: 3 }
+          - index: { _id: "v4" }
+          - { emb: [ 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "felt hat", n: 4 }
+          - index: { _id: "v5" }
+          - { emb: [ 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "linen shirt", n: 5 }
+          - index: { _id: "v6" }
+          - { emb: [ 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "wool scarf", n: 6 }
+          - index: { _id: "v7" }
+          - { emb: [ -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: z, title: "cotton coat", n: 7 }
+          - index: { _id: "v8" }
+          - { emb: [ 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: z, title: "rain coat", n: 8 }
+  - match: { errors: false }
+  # Sent as JSON, as in the first test.
+  - do:
+      headers:
+        Content-Type: application/json
+      bulk:
+        refresh: true
+        index: sec_knn_luc
+        body:
+          - index: { _id: "v1" }
+          - { emb: [ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "wool coat", n: 1 }
+          - index: { _id: "v2" }
+          - { emb: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "wool hat", n: 2 }
+          - index: { _id: "v3" }
+          - { emb: [ 0.8, 0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "silk scarf", n: 3 }
+          - index: { _id: "v4" }
+          - { emb: [ 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "felt hat", n: 4 }
+          - index: { _id: "v5" }
+          - { emb: [ 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: x, title: "linen shirt", n: 5 }
+          - index: { _id: "v6" }
+          - { emb: [ 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: y, title: "wool scarf", n: 6 }
+          - index: { _id: "v7" }
+          - { emb: [ -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: z, title: "cotton coat", n: 7 }
+          - index: { _id: "v8" }
+          - { emb: [ 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], tag: z, title: "rain coat", n: 8 }
+  - match: { errors: false }
+
+  # A user who reads every row gets the nearest whatever its tag.
+  - do:
+      headers: { Authorization: "Basic cGxhaW5fdXNlcjphZG1pbg==" }
+      search:
+        index: sec_knn_inf
+        body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
+  - match: { hits.total.value: 3 }
+  - match: { hits.hits.0._id: "v2" }
+  - match: { hits.hits.1._id: "v1" }
+  - match: { hits.hits.2._id: "v3" }
+
+  # Stock: the rule removes v2 from the 3 nearest (v2, v1, v3), leaving two.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_luc
+        body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._id: "v1" }
+  - match: { hits.hits.1._id: "v3" }
+  # The restricted user gets the k nearest of the rows the rule keeps: all k,
+  # none the rule hides.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_inf
+        body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "v1" }
+  - match: { hits.hits.1._id: "v3" }
+  - match: { hits.hits.2._id: "v5" }
+  - match: { hits.hits.0._source.tag: x }
+  # l2 scores as the k-NN plugin gives them, 1 / (1 + squared distance): 0.98, 0.95, 0.38.
+  - gt: { hits.hits.0._score: 0.97 }
+  - lt: { hits.hits.2._score: 0.4 }
+
+  # The rule and the query's own filter together: tag x and n of 3 or more
+  # leave two rows, fewer than k, and both come back.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_luc
+        body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3, filter: { range: { n: { gte: 3 } } } } } } }
+  - match: { hits.total.value: 2 }
+  - set: { hits.hits.0._id: l0 }
+  - set: { hits.hits.1._id: l1 }
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_inf
+        body: { query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3, filter: { range: { n: { gte: 3 } } } } } } }
+  - match: { hits.total.value: 2 }
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0._id: $l0 }
+  - match: { hits.hits.1._id: $l1 }
+  - match: { hits.hits.0._id: "v3" }
+  - match: { hits.hits.1._id: "v5" }
+
+  # A page within the k: the window is over the rule's k nearest.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_inf
+        body: { from: 1, size: 1, query: { knn: { emb: { vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } } }
+  - match: { hits.total.value: 3 }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._id: "v3" }
+
+  # infino_knn: as many of the nearest kept rows as the page reaches.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_inf
+        body: { size: 3, query: { infino_knn: { field: emb, vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "v1" }
+  - match: { hits.hits.1._id: "v3" }
+  - match: { hits.hits.2._id: "v5" }
+
+  # infino_hybrid: both retrievers rank within the kept rows. wool matches
+  # v1, v2 and v6, of which the rule keeps v1, which the vector retriever
+  # ranks first too; v3 and v5 come from the vector retriever alone.
+  - do:
+      headers: { Authorization: "Basic ZGxzX3VzZXI6YWRtaW4=" }
+      search:
+        index: sec_knn_inf
+        body: { size: 3, query: { infino_hybrid: { text_column: title, query: wool, vector_column: emb, vector: [ 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 ], k: 3 } } }
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0._id: "v1" }
+  - match: { hits.hits.1._id: "v3" }
+  - match: { hits.hits.2._id: "v5" }
+  - match: { hits.hits.2._source.tag: x }
 
 ---
 "A knn_vector outside the engine's 16 to 4096 dimensions is refused at creation and on a mapping update, as a Lucene index takes it (#225)":
