@@ -125,15 +125,24 @@ final class InfinoViewRefresh {
      */
     static void here(Collection<String> tables) {
         InfinoTables known = InfinoPlugin.tables();
+        List<String> used = new ArrayList<>();
         for (String table : tables) {
-            if (!known.used(table)) {
-                continue;
+            if (known.used(table)) {
+                used.add(table);
             }
-            try {
-                InfinoNative.refreshView(table);
-            } catch (Exception e) {
-                log.debug("[infino] moving this node's view of {} to its latest commit failed", table, e);
+        }
+        if (used.isEmpty()) {
+            return;
+        }
+        try {
+            int unread = InfinoNative.refreshViews(used);
+            if (unread > 0) {
+                log.debug("[infino] moving this node's view of {} of {} tables to their latest commit failed", unread, used.size());
             }
+        } catch (Exception e) {
+            log.debug("[infino] moving this node's view of {} tables to their latest commit failed", used.size(), e);
+        }
+        for (String table : used) {
             InfinoRequestCache.changed(table);
         }
     }
