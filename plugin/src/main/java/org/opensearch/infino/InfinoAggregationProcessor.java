@@ -19,6 +19,7 @@ import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.Comparators;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -110,6 +111,7 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
+import org.opensearch.search.aggregations.support.AggregationPath;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
@@ -7567,12 +7569,13 @@ public class InfinoAggregationProcessor {
      * instead of through the window statement, which it does not: the groups
      * in the level's order, the first {@code size} kept, each carrying
      * keyed_total, the rows of every group, as the window statement's rows
-     * do. Null, for the window statement to answer, when the order reads a
-     * metric (a missing metric value sorts where the engine puts it) or the
-     * level has more groups than are worth picking here. With a
-     * {@code fusedKeyedTotal}, the groups read ahead are the level's best
-     * only, read with its foreground ({@link #fusedTopTerms}), however many,
-     * and that is the count of every group.
+     * do. An order by a metric sorts by the value the bucket shows
+     * ({@link #sortTermsOf}). Null, for the window statement to answer, when
+     * the order reads anything else or the level has more groups than are
+     * worth picking here. With a {@code fusedKeyedTotal}, the groups read
+     * ahead are the level's best only, read with its foreground
+     * ({@link #fusedTopTerms}), however many, and that is the count of every
+     * group.
      */
     static List<Map<String, Object>> pickTopTerms(
         Grouped level,
@@ -7580,7 +7583,7 @@ public class InfinoAggregationProcessor {
         Map<String, List<Map<String, Object>>> readAhead,
         Long fusedKeyedTotal
     ) {
-        Comparator<Map<String, Object>> order = termsOrder(level);
+        List<SortTerm> order = sortTermsOf(level);
         if (order == null) {
             return null;
         }
@@ -7606,7 +7609,7 @@ public class InfinoAggregationProcessor {
         if (fusedKeyedTotal != null) {
             keyedTotal = fusedKeyedTotal;
         }
-        sortTerms(level, groups);
+        sortTerms(level, order, groups);
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> group : groups.subList(0, Math.min(level.size, groups.size()))) {
             Map<String, Object> row = new HashMap<>(group);
@@ -7643,29 +7646,109 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code groups} sorted in {@code level}'s terms order ({@link #termsOrder},
-     * which must not be null), each group's count and key read once instead of
-     * at every comparison: a string key is compared by its UTF-8 bytes, so it
-     * is encoded once per group rather than twice per comparison.
+     * One term of a top terms level's order as it is sorted here: by count
+     * ({@code metric} and {@code path} null, {@code byCount}), by key (both
+     * null), or by the value of {@code metric} at the order's {@code path} as
+     * the bucket shows it.
      */
-    private static void sortTerms(Grouped level, List<Map<String, Object>> groups) {
-        record Keyed(Map<String, Object> group, long count, Comparable<Object> key) {}
-        Comparator<Keyed> order = null;
-        for (String term : level.orderTemplate.split(", ")) {
-            String[] parts = term.split(" ");
-            Comparator<Keyed> c = parts[0].equals("doc_count")
-                ? Comparator.comparingLong(Keyed::count)
-                : Comparator.comparing(Keyed::key, Comparator.nullsLast(Comparator.naturalOrder()));
-            if (parts[1].equals("DESC")) {
-                c = c.reversed();
+    record SortTerm(boolean byCount, Metric metric, String path, boolean asc) {}
+
+    /**
+     * A top terms level's order ({@link Grouped#orderTemplate}) as the terms
+     * it is sorted by here, or null when it reads anything else. Each term is
+     * read back from the template as {@link #orderClause} wrote it: by count,
+     * by key, or by one of the level's metrics where the window statement
+     * sorts by its value ({@link #orderTerm}).
+     */
+    static List<SortTerm> sortTermsOf(Grouped level) {
+        Map<String, SortTerm> known = new LinkedHashMap<>();
+        known.put("doc_count DESC", new SortTerm(true, null, null, false));
+        known.put("doc_count ASC", new SortTerm(true, null, null, true));
+        known.put("{key} ASC", new SortTerm(false, null, null, true));
+        known.put("{key} DESC", new SortTerm(false, null, null, false));
+        for (Metric m : level.metrics) {
+            String name = m.builder.getName();
+            sortTermsBy(known, m, name, m.orderExpr(), m.sortsNaNLast(null));
+            for (String stat : STATS_VALUES) {
+                sortTermsBy(known, m, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
             }
-            order = order == null ? c : order.thenComparing(c);
+        }
+        List<SortTerm> out = new ArrayList<>();
+        String rest = level.orderTemplate;
+        while (!rest.isEmpty()) {
+            String matched = null;
+            for (String term : known.keySet()) {
+                boolean whole = rest.startsWith(term) && (rest.length() == term.length() || rest.startsWith(", ", term.length()));
+                if (whole && (matched == null || term.length() > matched.length())) {
+                    matched = term;
+                }
+            }
+            if (matched == null) {
+                return null;
+            }
+            out.add(known.get(matched));
+            rest = rest.substring(matched.length());
+            if (rest.startsWith(", ")) {
+                rest = rest.substring(2);
+            }
+        }
+        return out;
+    }
+
+    /** The sort terms an order by {@code path} of {@code m} writes, ascending and descending, as {@link #orderTerm} writes them. */
+    private static void sortTermsBy(Map<String, SortTerm> known, Metric m, String path, String expr, boolean nullsLast) {
+        for (boolean asc : new boolean[] { true, false }) {
+            String term = sortedBy(BucketOrder.aggregation(path, asc), path, expr, nullsLast);
+            if (term != null) {
+                known.putIfAbsent(term, new SortTerm(false, m, path, asc));
+            }
+        }
+    }
+
+    /**
+     * {@code groups} sorted in {@code order} ({@link #sortTermsOf}), each
+     * group's count, key and metric values read once instead of at every
+     * comparison: a string key is compared by its UTF-8 bytes, so it is
+     * encoded once per group rather than twice per comparison. A metric
+     * value is the one the bucket shows, resolved and compared as stock's
+     * order by an aggregation does ({@link AggregationPath#resolveValue},
+     * {@link Comparators#compareDiscardNaN}): an empty sum is 0, an empty min
+     * and max are infinite, and an empty average, NaN, sorts last in either
+     * direction.
+     */
+    private static void sortTerms(Grouped level, List<SortTerm> order, List<Map<String, Object>> groups) {
+        record Keyed(Map<String, Object> group, long count, Comparable<Object> key, double[] values) {}
+        Comparator<Keyed> by = null;
+        List<AggregationPath> paths = new ArrayList<>();
+        for (SortTerm term : order) {
+            Comparator<Keyed> c;
+            if (term.metric() != null) {
+                int i = paths.size();
+                paths.add(AggregationPath.parse(term.path()));
+                c = (a, b) -> Comparators.compareDiscardNaN(a.values()[i], b.values()[i], term.asc());
+            } else {
+                c = term.byCount()
+                    ? Comparator.comparingLong(Keyed::count)
+                    : Comparator.comparing(Keyed::key, Comparator.nullsLast(Comparator.naturalOrder()));
+                if (!term.asc()) {
+                    c = c.reversed();
+                }
+            }
+            by = by == null ? c : by.thenComparing(c);
         }
         List<Keyed> keyed = new ArrayList<>(groups.size());
         for (Map<String, Object> group : groups) {
-            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(level.keyKind, group.get("k0"))));
+            double[] values = new double[paths.size()];
+            int i = 0;
+            for (SortTerm term : order) {
+                if (term.metric() != null) {
+                    values[i] = paths.get(i).resolveValue(InternalAggregations.from(List.of(term.metric().build(group))));
+                    i++;
+                }
+            }
+            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(level.keyKind, group.get("k0")), values));
         }
-        keyed.sort(order);
+        keyed.sort(by);
         for (int i = 0; i < keyed.size(); i++) {
             groups.set(i, keyed.get(i).group());
         }
