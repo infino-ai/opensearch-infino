@@ -234,6 +234,12 @@ public interface InfinoLib extends Library {
      */
     void infino_set_memory_budget_bytes(long bytes);
 
+    /**
+     * Keep up to {@code bytes} of decoded columns across statements, for the whole process (0 for none). Call it
+     * before any connection opens: 1 when it took effect, 0 when the cache was already built, keeping its size.
+     */
+    int infino_set_decoded_column_cache_bytes(long bytes);
+
     /** For tests: open the connections from here on under a read staleness window of {@code ms} milliseconds (0 for the engine's default). */
     void infino_set_read_staleness_ms(long ms);
 

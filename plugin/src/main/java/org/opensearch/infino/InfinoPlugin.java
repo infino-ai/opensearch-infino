@@ -427,6 +427,66 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     /** The key of {@link #MEMORY_BUDGET}. */
     static final String MEMORY_BUDGET_KEY = "infino.connection.memory_budget";
 
+    /** The key of {@link #COLUMN_CACHE_SIZE}. */
+    static final String COLUMN_CACHE_SIZE_KEY = "infino.column_cache.size";
+
+    /** The share of the node's memory {@link #COLUMN_CACHE_SIZE} takes when unset, as a divisor. */
+    static final long COLUMN_CACHE_DIVISOR = 16;
+
+    /**
+     * The decoded columns the engine keeps in native memory across searches,
+     * for the whole node: the arrays a search decompresses and decodes from a
+     * file's pages, which the next search over the same columns reads instead
+     * of decoding them again. The least recently read leave first. Unset, it
+     * is sized from the node ({@link #defaultColumnCache}); {@code 0} keeps
+     * none. Its memory is resident and outside {@link #MEMORY_BUDGET}, so the
+     * budget's default leaves it out.
+     */
+    public static final Setting<ByteSizeValue> COLUMN_CACHE_SIZE = new Setting<>(
+        COLUMN_CACHE_SIZE_KEY,
+        settings -> defaultColumnCache(
+            OsProbe.getInstance().getTotalPhysicalMemorySize(),
+            JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()
+        ).getStringRep(),
+        InfinoPlugin::parseColumnCache,
+        Setting.Property.NodeScope
+    );
+
+    /** {@code value} as {@link #COLUMN_CACHE_SIZE}: a size of 0 or more. */
+    static ByteSizeValue parseColumnCache(String value) {
+        ByteSizeValue size = ByteSizeValue.parseBytesSizeValue(value, COLUMN_CACHE_SIZE_KEY);
+        if (size.getBytes() < 0) {
+            throw new IllegalArgumentException("[" + COLUMN_CACHE_SIZE_KEY + "] is " + value + ": it must be 0, for none, or a size");
+        }
+        return size;
+    }
+
+    /**
+     * What {@link #COLUMN_CACHE_SIZE} takes when unset, on a node that sees
+     * {@code totalBytes} of memory and whose JVM may take {@code heapBytes}
+     * of heap: 1/{@link #COLUMN_CACHE_DIVISOR} of the node's memory, but no
+     * more than what the JVM and the files a search has open leave above
+     * {@link #MEMORY_BUDGET_FLOOR}, so the memory budget's default is never
+     * lowered to its floor by the cache. None on a node with no such room. In
+     * whole megabytes, as the node logs it.
+     */
+    static ByteSizeValue defaultColumnCache(long totalBytes, long heapBytes) {
+        long room = engineMemory(totalBytes, heapBytes) - MEMORY_BUDGET_FLOOR.getBytes();
+        long bytes = Math.max(0, Math.min(totalBytes / COLUMN_CACHE_DIVISOR, room));
+        return new ByteSizeValue(bytes / ByteSizeUnit.MB.toBytes(1), ByteSizeUnit.MB);
+    }
+
+    /**
+     * The node's memory the engine has for its budget and its decoded
+     * columns: {@code totalBytes} less the JVM's (its heap and
+     * {@link #JVM_OVERHEAD}) and the files a search has open
+     * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's).
+     */
+    private static long engineMemory(long totalBytes, long heapBytes) {
+        long jvm = Math.max(0, heapBytes) + JVM_OVERHEAD.getBytes();
+        return totalBytes - jvm - totalBytes / ENGINE_METADATA_DIVISOR;
+    }
+
     /**
      * The engine's connection memory budget on this node: the native memory
      * its writes and searches may hold at once, outside the JVM heap, for
@@ -447,7 +507,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         MEMORY_BUDGET_KEY,
         settings -> defaultMemoryBudget(
             OsProbe.getInstance().getTotalPhysicalMemorySize(),
-            JvmInfo.jvmInfo().getMem().getHeapMax().getBytes()
+            JvmInfo.jvmInfo().getMem().getHeapMax().getBytes(),
+            COLUMN_CACHE_SIZE.get(settings).getBytes()
         ).getStringRep(),
         InfinoPlugin::parseMemoryBudget,
         Setting.Property.NodeScope
@@ -476,8 +537,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * else the machine's) and whose JVM may take {@code heapBytes} of heap.
      * From the node's memory it takes away the JVM's (its heap and
      * {@link #JVM_OVERHEAD}) and the files a search has open
-     * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's), and gives the
-     * budget the rest. What the engine holds outside the budget (a
+     * (1/{@link #ENGINE_METADATA_DIVISOR} of the node's) and
+     * {@code columnCacheBytes}, the decoded columns it keeps
+     * ({@link #COLUMN_CACHE_SIZE}), and gives the budget the rest. What else
+     * the engine holds outside the budget (a
      * compaction's merges, the batches a SQL statement streams between its
      * steps, files it maps from disk, memory it has freed but not yet
      * returned) is left no share of its own. At least
@@ -486,9 +549,8 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
      * logs can be set as it reads: the setting, as every size OpenSearch
      * reads, takes no fraction.
      */
-    static ByteSizeValue defaultMemoryBudget(long totalBytes, long heapBytes) {
-        long jvm = Math.max(0, heapBytes) + JVM_OVERHEAD.getBytes();
-        long rest = totalBytes - jvm - totalBytes / ENGINE_METADATA_DIVISOR;
+    static ByteSizeValue defaultMemoryBudget(long totalBytes, long heapBytes, long columnCacheBytes) {
+        long rest = engineMemory(totalBytes, heapBytes) - Math.max(0, columnCacheBytes);
         long bytes = Math.max(rest, MEMORY_BUDGET_FLOOR.getBytes());
         return new ByteSizeValue(bytes / ByteSizeUnit.MB.toBytes(1), ByteSizeUnit.MB);
     }
@@ -573,6 +635,22 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
         InfinoNative.pluginDir(pluginDir(settings));
         InfinoNative.cacheDir(cacheDir(settings));
         InfinoNative.cacheBudgetBytes(CACHE_SIZE.get(settings).getBytes());
+        ByteSizeValue columnCache = COLUMN_CACHE_SIZE.get(settings);
+        if (columnCache.getBytes() == 0) {
+            log.info("[infino] the engine keeps no decoded columns across searches ([{}] is 0)", COLUMN_CACHE_SIZE_KEY);
+        } else if (COLUMN_CACHE_SIZE.exists(settings)) {
+            log.info("[infino] the engine keeps up to {} of decoded columns across searches ([{}])", columnCache.getStringRep(), COLUMN_CACHE_SIZE_KEY);
+        } else {
+            log.info(
+                "[infino] the engine keeps up to {} of decoded columns across searches ([{}] unset: a sixteenth of the node's {}, "
+                    + "within what the JVM and the files a search has open leave above a {} memory budget)",
+                columnCache.getStringRep(),
+                COLUMN_CACHE_SIZE_KEY,
+                new ByteSizeValue(OsProbe.getInstance().getTotalPhysicalMemorySize()),
+                MEMORY_BUDGET_FLOOR
+            );
+        }
+        InfinoNative.columnCacheBytes(columnCache.getBytes());
         ByteSizeValue memoryBudget = MEMORY_BUDGET.get(settings);
         if (memoryBudget.getBytes() == 0) {
             log.info("[infino] the engine measures its memory for writes and searches and refuses none ([{}] is 0)", MEMORY_BUDGET_KEY);
@@ -586,12 +664,13 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             long heap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes();
             log.info(
                 "[infino] the engine's writes and searches hold at most {} at once ([{}] unset: the node's {} less a heap of {}, "
-                    + "{} for the rest of the JVM and a quarter for the files a search has open, and at least {})",
+                    + "{} for the rest of the JVM, a quarter for the files a search has open and {} of decoded columns, and at least {})",
                 memoryBudget.getStringRep(),
                 MEMORY_BUDGET_KEY,
                 new ByteSizeValue(OsProbe.getInstance().getTotalPhysicalMemorySize()),
                 new ByteSizeValue(heap),
                 JVM_OVERHEAD,
+                columnCache.getStringRep(),
                 MEMORY_BUDGET_FLOOR
             );
         }
@@ -1387,6 +1466,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             PLATFORM_DEFAULT_URL,
             CACHE_DIR,
             MEMORY_BUDGET,
+            COLUMN_CACHE_SIZE,
             CACHE_SIZE,
             PLATFORM_READ_WINDOW,
             SQL_MAX_RESULT_SIZE,
