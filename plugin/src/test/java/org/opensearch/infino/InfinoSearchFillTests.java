@@ -40,6 +40,9 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         super.setUp();
         real = InfinoNative.lib();
         InfinoNative.useLib(recording(real));
+        // On storage that keeps its tables: a table served from memory takes no delete.
+        String data = "file://" + createTempDir().toAbsolutePath();
+        InfinoNative.configure(new InfinoNative.Target(data, null, false, data));
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
         String[] ids = new String[DOCS];
@@ -57,6 +60,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         try {
             InfinoNative.dropTable(TABLE);
         } finally {
+            InfinoNative.configure(InfinoNative.Target.node());
             InfinoNative.useLib(real);
             super.tearDown();
         }
