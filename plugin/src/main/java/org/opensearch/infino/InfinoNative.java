@@ -1425,22 +1425,34 @@ public final class InfinoNative {
     }
 
     /**
-     * Move this node's view of {@code name} to the table's latest commit: a
-     * read of the table's pointer, and of its new manifest when it moved. A
-     * node reads another node's commit under the engine's staleness bound,
-     * up to its window after the commit; a refresh asks every node that
-     * answers searches of the table for this ({@link InfinoViewRefresh}), so
-     * the search after it finds the writes. Nothing to do on the hosted
-     * service, which {@link #awaitVisible} waits on instead. Whether the view
-     * moved, or had nothing to move to; false when the pointer could not be
-     * read, which leaves the view where it was.
+     * Move this node's view of each of {@code names} to the table's latest
+     * commit: a read of each table's pointer, and of its new manifest when it
+     * moved. A node reads another node's commit under the engine's staleness
+     * bound, up to its window after the commit; a refresh asks every node
+     * that answers searches of the tables for this ({@link InfinoViewRefresh}),
+     * so the search after it finds the writes. The bridge reads the pointers
+     * side by side: a refresh of every index costs about what a few pointer
+     * reads do, not one read per table in turn. Nothing to do on the hosted
+     * service, which {@link #awaitVisible} waits on instead. How many tables'
+     * pointers could not be read, which leaves their views where they were.
      */
-    static boolean refreshView(String name) {
-        if (hosted()) {
-            return true;
+    static int refreshViews(Collection<String> names) {
+        if (hosted() || names.isEmpty()) {
+            return 0;
         }
         init();
-        return lib.infino_refresh_view(connFor(name), name) == 0;
+        // Each database is a connection of its own; most nodes have one.
+        Map<Pointer, List<String>> byConn = new LinkedHashMap<>();
+        for (String name : names) {
+            byConn.computeIfAbsent(connFor(name), c -> new ArrayList<>()).add(name);
+        }
+        int unread = 0;
+        for (Map.Entry<Pointer, List<String>> conn : byConn.entrySet()) {
+            String[] tables = conn.getValue().toArray(String[]::new);
+            int failed = lib.infino_refresh_views(conn.getKey(), tables, tables.length);
+            unread += failed < 0 ? tables.length : failed;
+        }
+        return unread;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */

@@ -218,11 +218,12 @@ public interface InfinoLib extends Library {
     void infino_forget_latest(Pointer h);
 
     /**
-     * Move the connection's view of table {@code name} to its latest commit,
-     * for a refresh: 0 when done or nothing to do, -2 when the table's
-     * pointer could not be read.
+     * Move the connection's view of each of the {@code count} tables
+     * {@code names} to its latest commit, for a refresh, the tables side by
+     * side: how many tables' pointers could not be read, or -1 for a bad
+     * argument.
      */
-    int infino_refresh_view(Pointer h, String name);
+    int infino_refresh_views(Pointer h, String[] names, int count);
 
     /** Keep at most {@code bytes} in each table's disk cache on the connections opened from here on (0 for 90% of the cache's disk). */
     void infino_set_cache_budget_bytes(long bytes);

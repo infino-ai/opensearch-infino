@@ -49,8 +49,8 @@ public class InfinoViewRefreshTests extends OpenSearchTestCase {
         List<String> moved = Collections.synchronizedList(new ArrayList<>());
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
-            case "infino_refresh_view" -> {
-                moved.add((String) args[1]);
+            case "infino_refresh_views" -> {
+                moved.addAll(List.of((String[]) args[1]));
                 yield 0;
             }
             default -> null; // the budgets and the frees

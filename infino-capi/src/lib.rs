@@ -9499,23 +9499,44 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     }
 }
 
-/// Move this node's view of table `name` to its latest commit
-/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
-/// answers searches of the table, so a search after it finds the writes it
-/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
-/// the table's pointer could not be read (the view stays where it was, and
-/// the next read past the staleness bound tries again).
+/// Move this node's view of each of the `count` tables `names` to its latest
+/// commit ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the tables, so a search after it finds the writes it
+/// covered. Each view costs a read of its table's pointer, and the views are
+/// moved side by side ([`side_by_side`]), so a refresh of every index costs
+/// about what its slowest few pointer reads do, not the sum of them all.
+/// Returns how many tables' pointers could not be read (each view stays where
+/// it was, and the next read past the staleness bound tries again; the reason
+/// is noted), or -1 for a bad argument.
 #[no_mangle]
-pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+pub unsafe extern "C" fn infino_refresh_views(
+    h: *mut Bridge,
+    names: *const *const c_char,
+    count: c_int,
+) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+        let Some(bridge) = bridge_ref(h) else {
             return -1;
         };
-        match bridge.refresh_view(name) {
-            Ok(()) => 0,
-            Err(e) => {
-                note!("[capi] refresh view of {name}: {e}");
-                -2
+        let names = unsafe { cstrs(names, count) };
+        let moved = side_by_side(
+            &names,
+            |name| {
+                Ok::<_, String>(match bridge.refresh_view(name) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        note!("[capi] refresh view of {name}: {e}");
+                        false
+                    }
+                })
+            },
+            |panicked| panicked,
+        );
+        match moved {
+            Ok(moved) => moved.iter().filter(|ok| !**ok).count() as c_int,
+            Err(panicked) => {
+                note!("[capi] refresh views: {panicked}");
+                -99
             }
         }
     }))
@@ -19712,8 +19733,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// [`infino_refresh_views`] of `names` on `h`.
+    fn refresh_views(h: *mut Bridge, names: &[&str]) -> c_int {
+        let owned: Vec<CString> = names.iter().map(|n| c(n)).collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|n| n.as_ptr()).collect();
+        unsafe { infino_refresh_views(h, ptrs.as_ptr(), ptrs.len() as c_int) }
+    }
+
     /// A refresh moves a node's own view of a table to another node's latest
-    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// commit: a search through `infino_sql` after `infino_refresh_views`
     /// finds the rows that commit wrote, where before it may answer from the
     /// commit it last read for up to the engine's staleness window. A table
     /// that does not exist has no view to move.
@@ -19751,17 +19779,14 @@ mod tests {
                 "the default read answers from the commit it last read"
             );
         }
-        assert_eq!(
-            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
-            0
-        );
+        assert_eq!(refresh_views(reader, &["logs"]), 0);
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
             "a read after the refresh finds the other node's commit"
         );
         assert_eq!(
-            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            refresh_views(reader, &["no_such_table", "logs"]),
             0,
             "a table that does not exist has nothing to refresh"
         );
