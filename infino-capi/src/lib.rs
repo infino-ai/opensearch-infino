@@ -710,6 +710,10 @@ pub struct Bridge {
     /// Each table's columns by name as a document's check last read them
     /// ([`Bridge::columns`]), reused while the table's schema is the same.
     columns: RwLock<HashMap<String, Arc<Columns>>>,
+    /// Each table's Arrow schema as the [`DFSchema`] a predicate is parsed
+    /// against ([`Bridge::parse_schema`]), with the schema it was built
+    /// from, reused while the table's schema is that one.
+    parse_schemas: RwLock<HashMap<String, (SchemaRef, Arc<DFSchema>)>>,
     /// The tables an index is attached to rather than owns: tables that
     /// existed before the index, declared through `infino_attach_table`.
     /// Such a table is read as it is and never changed: it holds none of
@@ -1188,7 +1192,37 @@ impl Bridge {
             if let Ok(mut columns) = self.columns.write() {
                 columns.remove(name);
             }
+            if let Ok(mut parse_schemas) = self.parse_schemas.write() {
+                parse_schemas.remove(name);
+            }
         });
+    }
+
+    /// `table`'s Arrow schema as the [`DFSchema`] a predicate over it is
+    /// parsed against, kept while the table's schema is the same one: built
+    /// for each call, a schema of a wide table's every column cost more than
+    /// the prune or count the predicate is for.
+    fn parse_schema(
+        &self,
+        name: &str,
+        table: &Supertable,
+    ) -> Result<Arc<DFSchema>, datafusion::error::DataFusionError> {
+        let schema = table.schema();
+        let kept = self
+            .parse_schemas
+            .read()
+            .ok()
+            .and_then(|all| all.get(name).cloned());
+        if let Some((built_from, parsed)) = kept {
+            if Arc::ptr_eq(&built_from, &schema) {
+                return Ok(parsed);
+            }
+        }
+        let parsed = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
+        if let Ok(mut all) = self.parse_schemas.write() {
+            all.insert(name.to_string(), (schema, Arc::clone(&parsed)));
+        }
+        Ok(parsed)
     }
 
     /// Drop `name`'s kept handle and keep its schema document: the handle
@@ -1559,6 +1593,7 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         engine: RwLock::new(HashMap::new()),
         indexed: RwLock::new(HashMap::new()),
         columns: RwLock::new(HashMap::new()),
+        parse_schemas: RwLock::new(HashMap::new()),
         attached: RwLock::new(HashMap::new()),
         gates: Mutex::new(HashMap::new()),
         latest_from,
@@ -9975,7 +10010,7 @@ pub unsafe extern "C" fn infino_count_where(
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -10131,7 +10166,7 @@ pub unsafe extern "C" fn infino_count_from_index(
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -10178,21 +10213,23 @@ pub unsafe extern "C" fn infino_may_match(
         if conn.is_attached(name) {
             return possible();
         }
-        // Describe the table first, as infino_count_from_index does: over
-        // storage, that checks the open handle against the table's latest
-        // commit (within the connection's read window), so rows another
-        // connection wrote are seen and never ruled out. A false here skips a
-        // statement, so it must come from the snapshot that statement would
-        // read, not an older one. A hosted connection answers from the
-        // document it keeps, and its tables rule nothing out.
-        if let Err(e) = conn.table_schema(name) {
-            return query_err_json(&e);
+        // A false here skips a statement, so it must come from the snapshot
+        // that statement would read, not an older one. Over storage the
+        // engine's prune checks the open handle against the table's latest
+        // commit (within the connection's read window) before it reads the
+        // statistics, as a statement does, so rows another connection wrote
+        // are seen and never ruled out. A hosted connection is described
+        // first, from the document it keeps, and its tables rule nothing out.
+        if conn.hosted {
+            if let Err(e) = conn.table_schema(name) {
+                return query_err_json(&e);
+            }
         }
         let table = match conn.table(name) {
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -13093,6 +13130,26 @@ mod tests {
         assert!(may(
             r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
         ));
+        close(h);
+    }
+
+    /// The schema a table's predicates are parsed against is built once
+    /// and kept while the table's schema is the same; forgetting the table
+    /// drops it, and the next predicate builds it again.
+    #[test]
+    fn a_tables_parse_schema_is_kept_until_the_table_is_forgotten() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"status":200}"#)]);
+        let bridge = unsafe { &*h };
+        let table = bridge.table("logs").unwrap();
+        let first = bridge.parse_schema("logs", &table).unwrap();
+        let again = bridge.parse_schema("logs", &table).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
+        bridge.forget("logs");
+        let table = bridge.table("logs").unwrap();
+        let rebuilt = bridge.parse_schema("logs", &table).unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
+        assert_eq!(first.fields().len(), rebuilt.fields().len());
         close(h);
     }
 
