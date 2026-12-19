@@ -3566,6 +3566,23 @@ public final class InfinoNative {
         return out.equals("null") ? null : rows(out);
     }
 
+    /**
+     * The first {@code k} rows of table {@code n} that {@code predicate} (a
+     * SQL condition over its columns) keeps, each with its id and, when
+     * {@code withSource}, its source, in the order a statement with that
+     * {@code WHERE} and no {@code ORDER BY} reads them: the table's files in
+     * order, each in row order. Read in one engine call with no statement to
+     * plan. Null when the engine leaves the page to the statement (a
+     * condition only a statement checks, or more rows than a short read
+     * walks), for the caller to plan it.
+     */
+    public static List<Map<String, Object>> rowsWhere(String n, String predicate, int k, boolean withSource) {
+        init();
+        String out = takeOrThrow(lib.infino_rows_where(connFor(n), n, predicate, k, withSource ? 1 : 0)).trim();
+        log.debug("[infino] rows where: {} k={} -> {} chars", n, k, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
     /** Count of rows matching a full-text query ({@code mode} "and" / "or"), without materializing them. */
     public static long count(String n, String c, String q, String mode) {
         init();

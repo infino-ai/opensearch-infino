@@ -9889,6 +9889,60 @@ pub unsafe extern "C" fn infino_sorted(
     .unwrap_or(ptr::null_mut())
 }
 
+/// The first `k` live rows of table `name` that `predicate` (a SQL boolean
+/// expression over its columns) keeps, as `SELECT osid[, source] FROM name
+/// WHERE predicate LIMIT k` reads them, with `source` when `with_source`:
+/// the table's files in order, each in row order. Read with no statement
+/// planned ([`Supertable::rows_where`]). `null` when the engine cannot read
+/// the page so, and the statement reads it: a predicate that does not parse
+/// here or the engine leaves to a statement, or a table this process does
+/// not read itself (attached, or hosted).
+#[no_mangle]
+pub unsafe extern "C" fn infino_rows_where(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+    k: c_int,
+    with_source: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let statement = || out_string("null".to_string());
+        if conn.is_attached(name) || conn.hosted {
+            return statement();
+        }
+        let table = match conn.table(name) {
+            Ok(t) => t,
+            Err(e) => return query_err_json(&e),
+        };
+        let schema = match conn.parse_schema(name, &table) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e.to_string()),
+        };
+        let Some(expr) = predicate_expr(predicate, &schema) else {
+            return statement();
+        };
+        let with = [OSID, SOURCE];
+        let projection = if with_source != 0 {
+            &with[..]
+        } else {
+            &with[..1]
+        };
+        match table.rows_where(&expr, k.max(0) as usize, Some(projection)) {
+            Ok(Some(b)) => out_string(batches_to_json(&without_column(&b, SCORE))),
+            Ok(None) => statement(),
+            Err(e) => query_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// `batches` without their column `name`, when they have one.
 fn without_column(batches: &[RecordBatch], name: &str) -> Vec<RecordBatch> {
     batches

@@ -1247,10 +1247,11 @@ public final class InfinoSearch {
         int[] inStatement
     ) {
         inStatement[0] = 0;
-        if (readsUnsorted(plan, resumed)) {
-            return InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, wantsSource(source)));
-        }
         boolean withSource = wantsSource(source);
+        if (readsUnsorted(plan, resumed)) {
+            List<Map<String, Object>> walked = seqNoAndPrimaryTerm ? null : walkedUnsortedRows(plan, fetch, withSource);
+            return walked != null ? walked : InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, withSource));
+        }
         List<Map<String, Object>> rows;
         // The leading rows that carry their sources from the hit statement.
         int sourced;
@@ -2206,6 +2207,22 @@ public final class InfinoSearch {
         Unranked read = unranked(plan.query(), plan.hitWhere());
         String order = read.scansTable(plan.query().table()) ? "" : " ORDER BY " + ROW_ID_ORDER;
         return "SELECT " + hit + " FROM " + read.from() + " WHERE " + read.where() + order + " LIMIT " + fetch;
+    }
+
+    /**
+     * The page {@link #unsortedStatement} reads, read by the engine with no
+     * statement planned ({@link InfinoNative#rowsWhere}), when that statement
+     * is a plain scan of the table: both read the rows the predicate keeps in
+     * file order. Null for any other read (a filter joined by id, read in row
+     * id order), for a page that numbers its hits, and when the engine leaves
+     * the page to the statement.
+     */
+    private static List<Map<String, Object>> walkedUnsortedRows(Plan plan, int fetch, boolean withSource) {
+        Unranked read = unranked(plan.query(), plan.hitWhere());
+        if (!read.scansTable(plan.table())) {
+            return null;
+        }
+        return InfinoNative.rowsWhere(plan.table(), read.where(), fetch, withSource);
     }
 
     /** The relation and predicate a page with no score reads its rows from. */
