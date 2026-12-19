@@ -88,7 +88,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         assertEquals("a deferred page reads no source", List.of(), lookups);
         assertEquals("a deferred page reads no copy_to target values", List.of(), targetReads());
         for (SearchHit h : deferred.hits()) {
-            assertNull(h.getId(), h.getSourceRef());
+            assertNull(h.getSourceRef());
         }
 
         SearchHit[] kept = { deferred.hits().get(0), deferred.hits().get(1) };
@@ -100,7 +100,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
             assertTrue(reads.get(0).contains(InfinoQueryTranslator.literal(h.getId())));
         }
         for (SearchHit h : deferred.hits().subList(2, DOCS)) {
-            assertNull(h.getId(), h.getSourceRef());
+            assertNull(h.getSourceRef());
             assertFalse(reads.get(0).contains(InfinoQueryTranslator.literal(h.getId())));
         }
 
