@@ -139,6 +139,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -6035,6 +6036,226 @@ public class InfinoAggregationProcessor {
         return rows;
     }
 
+    /** A metric {@link #walkedHistogram} computes: its kind, the alias its columns are named by, and the column it reads. */
+    record WalkedMetric(MetricKind kind, String alias, String column) {}
+
+    /**
+     * A histogram's groups, as {@link #boundedByMaxBuckets} reads them from the
+     * level's grouped statement, computed from the rows the query keeps, read
+     * in one engine call with no statement planned
+     * ({@link InfinoNative#rowsWhereColumns}). Each statement costs the engine
+     * its planning whatever rows it reads, which over a small table is most of
+     * its time. Only where the computed groups are the statement's, value for
+     * value: a histogram (not a date histogram) of a field that is the
+     * column itself, an integer or a date, with no hard bounds, child level,
+     * top hits or missing value, over the plain table, whose metrics are
+     * value counts of a column, or sums, averages, minimums, maximums or stats
+     * of an integer column. Null, and the statement reads the groups, for any
+     * other histogram, when the engine leaves the rows to a statement, or when
+     * {@link #histogramOfRows} cannot answer as the statement would.
+     */
+    private List<Map<String, Object>> walkedHistogram(Grouped level, String from, String where) {
+        if (table == null
+            || level.hist == null
+            || level.date != null
+            || level.child != null
+            || !level.hits.isEmpty()
+            || level.within != null
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
+            || !plainColumn(level.source)
+            || !(level.source.isTimestamp() || level.source.type() == SqlType.INT)) {
+            return null;
+        }
+        List<WalkedMetric> metrics = new ArrayList<>();
+        for (Metric m : level.metrics) {
+            boolean integral = switch (m.kind) {
+                case SUM, AVG, MIN, MAX, STATS -> m.source.type() == SqlType.INT;
+                default -> false;
+            };
+            if (m.hdr() || !plainColumn(m.source) || !(m.kind == MetricKind.VALUE_COUNT || integral)) {
+                return null;
+            }
+            metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
+        }
+        Set<String> columns = new LinkedHashSet<>();
+        columns.add(level.source.column());
+        for (WalkedMetric m : metrics) {
+            columns.add(m.column());
+        }
+        List<Map<String, Object>> rows = InfinoNative.rowsWhereColumns(table, where, new ArrayList<>(columns));
+        if (rows == null) {
+            return null;
+        }
+        return histogramOfRows(
+            rows,
+            level.source.column(),
+            level.source.isTimestamp(),
+            level.hist.interval(),
+            level.hist.offset(),
+            metrics,
+            level.minDocCount,
+            InfinoSearch.maxBuckets()
+        );
+    }
+
+    /** Whether {@code source} reads its column as it is: one value per document, no missing value or condition standing in. */
+    private static boolean plainColumn(Source source) {
+        return source.column() != null
+            && !source.multi()
+            && !source.masked()
+            && source.onlyWhere() == null
+            && source.expr().equals(InfinoQueryTranslator.quoteIdent(source.column()));
+    }
+
+    /**
+     * The groups the histogram level's grouped statement gives over
+     * {@code rows} (each the {@code keyColumn} value and the metrics' columns
+     * of one row the query keeps), in key order, as
+     * {@link #boundedByMaxBuckets} returns them: each row's key as the
+     * statement computes it ({@link Grouped#histExpr}: its value, as a double,
+     * less the offset, divided by the interval, floored, times the interval,
+     * plus the offset), the rows missing a key in no group, the groups under
+     * {@code minDocCount} left out, and each value typed as the statement's
+     * JSON row types it (an integral number as an Integer or a Long). Null,
+     * for the statement to read them, when a value is not an integer as read,
+     * when a date key is before 1970 (the engine hands a finer date over in
+     * whole milliseconds, toward zero, where the statement floors it), when a
+     * sum passes a long, or when there are more than {@code maxBuckets}
+     * groups, for the statement to raise stock's error.
+     */
+    static List<Map<String, Object>> histogramOfRows(
+        List<Map<String, Object>> rows,
+        String keyColumn,
+        boolean dateKey,
+        double interval,
+        double offset,
+        List<WalkedMetric> metrics,
+        long minDocCount,
+        int maxBuckets
+    ) {
+        // Per group: its row count, then for each metric its values' count, sum, least and greatest.
+        int width = 1 + WALKED_METRIC_FIGURES * metrics.size();
+        TreeMap<Double, long[]> groups = new TreeMap<>();
+        for (Map<String, Object> row : rows) {
+            Object key = row.get(keyColumn);
+            if (key == null) {
+                continue;
+            }
+            if (!(key instanceof Integer || key instanceof Long)) {
+                return null;
+            }
+            long value = ((Number) key).longValue();
+            if (dateKey && value < 0) {
+                return null;
+            }
+            double start = Math.floor(((double) value - offset) / interval) * interval + offset;
+            long[] group = groups.computeIfAbsent(start, k -> {
+                long[] fresh = new long[width];
+                for (int m = 0; m < metrics.size(); m++) {
+                    fresh[2 + WALKED_METRIC_FIGURES * m] = 0;
+                    fresh[3 + WALKED_METRIC_FIGURES * m] = Long.MAX_VALUE;
+                    fresh[4 + WALKED_METRIC_FIGURES * m] = Long.MIN_VALUE;
+                }
+                return fresh;
+            });
+            group[0]++;
+            for (int m = 0; m < metrics.size(); m++) {
+                Object figure = row.get(metrics.get(m).column());
+                if (figure == null) {
+                    continue;
+                }
+                int at = 1 + WALKED_METRIC_FIGURES * m;
+                group[at]++;
+                if (metrics.get(m).kind() == MetricKind.VALUE_COUNT) {
+                    continue;
+                }
+                if (!(figure instanceof Integer || figure instanceof Long)) {
+                    return null;
+                }
+                long x = ((Number) figure).longValue();
+                try {
+                    group[at + 1] = Math.addExact(group[at + 1], x);
+                } catch (ArithmeticException overflow) {
+                    return null;
+                }
+                group[at + 2] = Math.min(group[at + 2], x);
+                group[at + 3] = Math.max(group[at + 3], x);
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map.Entry<Double, long[]> entry : groups.entrySet()) {
+            long[] group = entry.getValue();
+            if (minDocCount > 1 && group[0] < minDocCount) {
+                continue;
+            }
+            Object key = jsonNumber(entry.getKey());
+            if (key == null) {
+                return null;
+            }
+            Map<String, Object> row = new HashMap<>();
+            row.put("k0", key);
+            row.put("doc_count", jsonInteger(group[0]));
+            for (int m = 0; m < metrics.size(); m++) {
+                WalkedMetric metric = metrics.get(m);
+                int at = 1 + WALKED_METRIC_FIGURES * m;
+                long values = group[at];
+                Object sum = values == 0 ? null : jsonInteger(group[at + 1]);
+                Object least = values == 0 ? null : jsonInteger(group[at + 2]);
+                Object greatest = values == 0 ? null : jsonInteger(group[at + 3]);
+                String alias = metric.alias();
+                switch (metric.kind()) {
+                    case VALUE_COUNT -> row.put(alias + "_c", jsonInteger(values));
+                    case SUM -> row.put(alias + "_s", sum);
+                    case AVG -> {
+                        row.put(alias + "_s", sum);
+                        row.put(alias + "_c", jsonInteger(values));
+                    }
+                    case MIN -> row.put(alias + "_v", least);
+                    case MAX -> row.put(alias + "_v", greatest);
+                    case STATS -> {
+                        row.put(alias + "_s", sum);
+                        row.put(alias + "_c", jsonInteger(values));
+                        row.put(alias + "_mn", least);
+                        row.put(alias + "_mx", greatest);
+                    }
+                    default -> throw new IllegalStateException("a " + metric.kind() + " metric is not computed from rows");
+                }
+            }
+            out.add(row);
+        }
+        return out.size() > maxBuckets ? null : out;
+    }
+
+    /** The figures {@link #histogramOfRows} keeps for each metric of a group: its values' count, sum, least and greatest. */
+    private static final int WALKED_METRIC_FIGURES = 4;
+
+    /**
+     * {@code value} as the JSON row of a statement types it: the engine
+     * writes an integral double with no fraction, which is read back as an
+     * Integer, or a Long past one; any other as a Double. Null for an integral
+     * value past a long.
+     */
+    static Object jsonNumber(double value) {
+        if (value != Math.rint(value) || Double.isInfinite(value)) {
+            return value;
+        }
+        if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+            return (int) value;
+        }
+        if (value >= Long.MIN_VALUE && value < LONG_PAST_MAX) {
+            return (long) value;
+        }
+        return null;
+    }
+
+    /** 2^63, the first double past every long. */
+    private static final double LONG_PAST_MAX = 0x1p63;
+
+    /** {@code value} as the JSON row of a statement types an integer: an Integer where one holds it, else a Long. */
+    static Object jsonInteger(long value) {
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? (Object) (int) value : (Object) value;
+    }
+
     /**
      * Whether {@code buckets} buckets over {@code [from, until)} of the date
      * column hold {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average,
@@ -6284,6 +6505,9 @@ public class InfinoAggregationProcessor {
             }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);
+                if (rows == null) {
+                    rows = walkedHistogram(level, from, where);
+                }
             }
             if (rows == null) {
                 if (level.terms) {
