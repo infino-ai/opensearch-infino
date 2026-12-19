@@ -12,14 +12,17 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
- * A histogram's groups computed from the rows the query keeps
- * ({@link InfinoAggregationProcessor#histogramOfRows}) are the ones its grouped
+ * A histogram's or terms level's groups computed from the rows the query keeps
+ * ({@link InfinoAggregationProcessor#histogramOfRows},
+ * {@link InfinoAggregationProcessor#termsOfRows}) are the ones its grouped
  * statement gives: the same keys, counts and figures, typed as the statement's
  * JSON rows type them, or none when they cannot be.
  */
-public class InfinoWalkedHistogramTests extends OpenSearchTestCase {
+public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
 
     /** One row of the key column {@code t} and the integer column {@code n}. */
     private static Map<String, Object> row(Object t, Object n) {
@@ -132,5 +135,51 @@ public class InfinoWalkedHistogramTests extends OpenSearchTestCase {
         assertEquals(1, groups.size());
         assertEquals(0, groups.get(0).get("k0"));
         assertEquals(2, groups.get(0).get("doc_count"));
+    }
+
+    /** Groups by their key, the missing key's under the text "null". */
+    private static Map<String, Map<String, Object>> byKey(List<Map<String, Object>> groups) {
+        return groups.stream().collect(Collectors.toMap(g -> String.valueOf(g.get("k0")), Function.identity()));
+    }
+
+    public void testTermsAreTheStatementsGroupsWithOrWithoutTheMissingKey() {
+        List<Map<String, Object>> rows = List.of(row("a", 3), row("b", 1), row("a", null), row(null, 7), row(null, 2), row("c", 4));
+        List<WalkedMetric> sum = List.of(new WalkedMetric(MetricKind.SUM, "m0", "n"));
+        // With the presence check: the rows missing a key are in no group.
+        Map<String, Map<String, Object>> present = byKey(InfinoAggregationProcessor.termsOfRows(rows, "t", false, sum));
+        assertEquals(3, present.size());
+        assertEquals(2, present.get("a").get("doc_count"));
+        assertEquals(3, present.get("a").get("m0_s"));
+        assertEquals(1, present.get("b").get("doc_count"));
+        assertEquals(4, present.get("c").get("m0_s"));
+        // Without it, as the GROUP BY the request total is read from: one more group, keyed null.
+        Map<String, Map<String, Object>> all = byKey(InfinoAggregationProcessor.termsOfRows(rows, "t", true, sum));
+        assertEquals(4, all.size());
+        assertNull(all.get("null").get("k0"));
+        assertEquals(2, all.get("null").get("doc_count"));
+        assertEquals(9, all.get("null").get("m0_s"));
+        // Integer and boolean keys group by value, as read.
+        Map<String, Map<String, Object>> numbers = byKey(
+            InfinoAggregationProcessor.termsOfRows(List.of(row(5, 1), row(5, 1), row(1L << 40, 1), row(true, 1)), "t", false, List.of())
+        );
+        assertEquals(2, numbers.get("5").get("doc_count"));
+        assertEquals(1, numbers.get(String.valueOf(1L << 40)).get("doc_count"));
+        assertEquals(Boolean.TRUE, numbers.get("true").get("k0"));
+    }
+
+    public void testTermsTheStatementMustGroupAreLeftToIt() {
+        // A float key, whose zeros and NaNs a statement may group apart.
+        assertNull(InfinoAggregationProcessor.termsOfRows(List.of(row(1.5, 1)), "t", false, List.of()));
+        // A key that is a list or an object.
+        assertNull(InfinoAggregationProcessor.termsOfRows(List.of(row(List.of("a"), 1)), "t", false, List.of()));
+        // A sum past a long.
+        assertNull(
+            InfinoAggregationProcessor.termsOfRows(
+                List.of(row("a", Long.MAX_VALUE), row("a", 1)),
+                "t",
+                false,
+                List.of(new WalkedMetric(MetricKind.SUM, "m0", "n"))
+            )
+        );
     }
 }
