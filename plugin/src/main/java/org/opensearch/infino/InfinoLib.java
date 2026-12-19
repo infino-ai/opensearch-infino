@@ -261,6 +261,8 @@ public interface InfinoLib extends Library {
 
     Pointer infino_rows_where(Pointer h, String name, String predicate, int k, int withSource);
 
+    Pointer infino_rows_where_columns(Pointer h, String name, String predicate, String columns);
+
     Pointer infino_sorted_where(Pointer h, String name, String column, String predicate, int descending, int nullsFirst, int k, int withSource);
 
     Pointer infino_count(Pointer h, String name, String column, String query, String mode);

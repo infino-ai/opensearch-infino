@@ -3611,6 +3611,21 @@ public final class InfinoNative {
         return out.equals("null") ? null : rows(out);
     }
 
+    /**
+     * Every row of table {@code n} that {@code predicate} (a SQL condition
+     * over its columns) keeps, with the named {@code columns} alone, in the
+     * order a statement with that {@code WHERE} and no {@code ORDER BY} reads
+     * them. Read in one engine call with no statement to plan. Null when the
+     * engine leaves them to a statement (more rows than a short read walks,
+     * or a condition only a statement checks), for the caller to plan it.
+     */
+    public static List<Map<String, Object>> rowsWhereColumns(String n, String predicate, List<String> columns) {
+        init();
+        String out = takeOrThrow(lib.infino_rows_where_columns(connFor(n), n, predicate, jsonArray(columns))).trim();
+        log.debug("[infino] rows where, columns: {} {} -> {} chars", n, columns, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
     /** Count of rows matching a full-text query ({@code mode} "and" / "or"), without materializing them. */
     public static long count(String n, String c, String q, String mode) {
         init();

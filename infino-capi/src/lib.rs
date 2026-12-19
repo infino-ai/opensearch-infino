@@ -9928,6 +9928,46 @@ pub unsafe extern "C" fn infino_rows_where(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Every live row of table `name` that `predicate` (a SQL boolean expression
+/// over its columns) keeps, with the table's columns named in `columns` (a
+/// JSON array of column names) alone, as [`infino_rows_where`] reads them:
+/// the table's files in order, each in row order, with no statement planned.
+/// `null` when the engine cannot read them so, and a statement reads them:
+/// more rows than a short walk reads, a predicate that does not parse here or
+/// the engine leaves to a statement, or a table this process does not read
+/// itself (attached, or hosted).
+#[no_mangle]
+pub unsafe extern "C" fn infino_rows_where_columns(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+    columns: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate), Some(columns)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(predicate) },
+            unsafe { cstr(columns) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let columns: Vec<String> = match serde_json::from_str(columns) {
+            Ok(c) => c,
+            Err(e) => return err_json(&format!("columns: {e}")),
+        };
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
+        };
+        let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
+        // Every row: a page past any table's rows, so the walk answers only
+        // once it has read every file the predicate keeps.
+        walked_page(table.rows_where(&expr, usize::MAX, Some(&projection)))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// The first `k` live rows of table `name` that `predicate` (a SQL boolean
 /// expression over its columns) keeps, sorted on the range-indexed `column`
 /// as [`infino_sorted`] sorts every row, rows without a value first instead
