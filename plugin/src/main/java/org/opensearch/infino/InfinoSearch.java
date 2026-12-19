@@ -1606,11 +1606,9 @@ public final class InfinoSearch {
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
         CopyTargets copies = CopyTargets.of(plan.table(), docValueFields, fetchFields, plan.cols());
-        // What the table indexed of each copy_to target docvalue_fields names: read only when one is named.
-        List<String> targetColumns = targetColumns(copies.docValues(), plan.cols());
-        Map<String, Map<String, Object>> indexed = targetColumns.isEmpty()
-            ? Map.of()
-            : InfinoNative.valuesOf(plan.query().table(), pageIds(rows, end), targetColumns);
+        // A deferred page reads its copy_to targets' indexed values only for the
+        // hits the merge keeps (Unfilled.fill), not for every hit of the window.
+        Map<String, Map<String, Object>> indexed = deferred ? Map.of() : indexedValues(plan, copies, pageIds(rows, end));
         // A deferred page reads its mapping for the fill only when the merge chooses one of its hits.
         Fill fill = deferred ? null : Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
         List<Pending> pending = new ArrayList<>();
@@ -1722,7 +1720,7 @@ public final class InfinoSearch {
             float best = bestScore(plan);
             maxScore = Float.isNaN(maxScore) ? best : Float.isNaN(best) ? maxScore : Math.max(maxScore, best);
         }
-        Unfilled unfilled = deferred ? new Unfilled(index, plan, source, docValueFields, fetchFields, copies, indexed, pending) : null;
+        Unfilled unfilled = deferred ? new Unfilled(index, plan, source, docValueFields, fetchFields, copies, pending) : null;
         return new Page(hits, total, exact || plan.vector() != null, maxScore, unsourced, Math.max(hits.size(), chosen[0]), unfilled);
     }
 
@@ -1841,13 +1839,13 @@ public final class InfinoSearch {
         List<FieldAndFormat> docValueFields,
         List<FieldAndFormat> fetchFields,
         CopyTargets copies,
-        Map<String, Map<String, Object>> indexed,
         List<Pending> pending
     ) {
         /**
          * Fill those of this page's hits in {@code chosen}, reading their
-         * sources in one call. False when a chosen hit's document is gone
-         * (deleted since the page was read): its hit has nothing to show.
+         * sources and their copy_to targets' indexed values in one call each.
+         * False when a chosen hit's document is gone (deleted since the page
+         * was read): its hit has nothing to show.
          */
         boolean fill(Set<SearchHit> chosen) {
             List<Pending> kept = pending.stream().filter(p -> chosen.contains(p.hit())).toList();
@@ -1856,12 +1854,15 @@ public final class InfinoSearch {
             }
             // The leading rows the hit statement read with their sources need no lookup.
             List<String> ids = new ArrayList<>();
+            List<String> keptIds = new ArrayList<>();
             for (Pending p : kept) {
+                keptIds.add(p.hit().getId());
                 if (p.row().get(InfinoQueryTranslator.SOURCE) == null) {
                     ids.add(p.hit().getId());
                 }
             }
             Map<String, String> sources = ids.isEmpty() ? Map.of() : InfinoNative.sources(plan.table(), ids);
+            Map<String, Map<String, Object>> indexed = indexedValues(plan, copies, keptIds);
             Fill fill = Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
             for (Pending p : kept) {
                 Object read = p.row().get(InfinoQueryTranslator.SOURCE);
@@ -3371,6 +3372,16 @@ public final class InfinoSearch {
             }
         }
         return out;
+    }
+
+    /**
+     * What the table indexed of each copy_to target {@code copies} names for
+     * {@code docvalue_fields}, for the documents {@code ids}: none when the
+     * request names no target, so a page whose hits are not filled reads nothing.
+     */
+    private static Map<String, Map<String, Object>> indexedValues(Plan plan, CopyTargets copies, List<String> ids) {
+        List<String> targetColumns = targetColumns(copies.docValues(), plan.cols());
+        return targetColumns.isEmpty() ? Map.of() : InfinoNative.valuesOf(plan.query().table(), ids, targetColumns);
     }
 
     /**

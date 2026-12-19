@@ -34,6 +34,8 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
     private InfinoLib real;
     /** The ids each source lookup asked for, one entry per lookup. */
     private final List<List<String>> lookups = new CopyOnWriteArrayList<>();
+    /** The SQL statements the page and its fill run, one entry per statement. */
+    private final List<String> statements = new CopyOnWriteArrayList<>();
 
     @Override
     public void setUp() throws Exception {
@@ -44,7 +46,11 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         String data = "file://" + createTempDir().toAbsolutePath();
         InfinoNative.configure(new InfinoNative.Target(data, null, false, data));
         InfinoNative.dropTable(TABLE);
-        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+        InfinoNative.ensureTable(
+            TABLE,
+            "{\"properties\":{\"kind\":{\"type\":\"keyword\",\"copy_to\":\"target\"},\"n\":{\"type\":\"long\"},"
+                + "\"target\":{\"type\":\"keyword\"}}}"
+        );
         String[] ids = new String[DOCS];
         String[] docs = new String[DOCS];
         for (int i = 0; i < DOCS; i++) {
@@ -53,6 +59,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         }
         assertEquals(DOCS, InfinoNative.indexBatch(TABLE, ids, docs, DOCS).ok());
         lookups.clear();
+        statements.clear();
     }
 
     @Override
@@ -79,6 +86,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         assertNotNull(deferred.unfilled());
         assertEquals(DOCS, deferred.hits().size());
         assertEquals("a deferred page reads no source", List.of(), lookups);
+        assertEquals("a deferred page reads no copy_to target values", List.of(), targetReads());
         for (SearchHit h : deferred.hits()) {
             assertNull(h.getId(), h.getSourceRef());
         }
@@ -86,8 +94,14 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         SearchHit[] kept = { deferred.hits().get(0), deferred.hits().get(1) };
         assertTrue(InfinoSearch.fillChosen(List.of(INDEX), List.of(deferred), new SearchHits(kept, null, Float.NaN)));
         assertEquals(List.of(List.of(kept[0].getId(), kept[1].getId())), lookups);
+        List<String> reads = targetReads();
+        assertEquals("only the kept hits' target values are read", 1, reads.size());
+        for (SearchHit h : kept) {
+            assertTrue(reads.get(0).contains(InfinoQueryTranslator.literal(h.getId())));
+        }
         for (SearchHit h : deferred.hits().subList(2, DOCS)) {
             assertNull(h.getId(), h.getSourceRef());
+            assertFalse(reads.get(0).contains(InfinoQueryTranslator.literal(h.getId())));
         }
 
         InfinoSearch.Page filled = InfinoSearch.page(INDEX, plan, source, true, true, false, 0, false);
@@ -98,6 +112,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
             assertEquals(filled.hits().get(i).getFields().keySet(), kept[i].getFields().keySet());
             assertEquals(filled.hits().get(i).field("kind").getValues(), kept[i].field("kind").getValues());
             assertEquals(filled.hits().get(i).field("n").getValues(), kept[i].field("n").getValues());
+            assertEquals(filled.hits().get(i).field("target").getValues(), kept[i].field("target").getValues());
         }
     }
 
@@ -118,6 +133,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         InfinoSearch.Page deferred = InfinoSearch.page(INDEX, plan, source, true, true, false, 0, true);
         assertTrue(InfinoSearch.fillChosen(List.of(INDEX), List.of(deferred), new SearchHits(new SearchHit[0], null, Float.NaN)));
         assertEquals(List.of(), lookups);
+        assertEquals("a page no hit of which is kept reads no copy_to target values", List.of(), targetReads());
     }
 
     /**
@@ -131,14 +147,17 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
             .sort("n", SortOrder.DESC)
             .fetchSource(true)
             .docValueField("kind")
+            .docValueField("target")
             .fetchField("n");
     }
 
-    /** {@code real}, noting the ids each source lookup asks for. */
+    /** {@code real}, noting the ids each source lookup asks for and each SQL statement. */
     private InfinoLib recording(InfinoLib real) {
         InvocationHandler handler = (Object proxy, Method method, Object[] args) -> {
             if ("infino_get_many".equals(method.getName())) {
                 lookups.add(new ArrayList<>(Arrays.asList((String[]) args[2]).subList(0, (Integer) args[3])));
+            } else if ("infino_sql".equals(method.getName())) {
+                statements.add((String) args[1]);
             }
             try {
                 return method.invoke(real, args);
@@ -147,5 +166,10 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
             }
         };
         return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, handler);
+    }
+
+    /** The statements that read a copy_to target's indexed values, as the bridge ran them. */
+    private List<String> targetReads() {
+        return statements.stream().filter(sql -> sql.contains("\"target\"")).toList();
     }
 }
