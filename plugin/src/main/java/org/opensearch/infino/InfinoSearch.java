@@ -1415,15 +1415,21 @@ public final class InfinoSearch {
 
     /**
      * The page read from a range index with no statement planned, or null
-     * for the hit statement: every row sorted on one range-indexed field
-     * ({@link #indexSorted}). The bridge answers null when the column has no
-     * range index, and the hit statement reads the page then.
+     * for the hit statement: every row, or the rows a predicate keeps, sorted
+     * on one range-indexed field ({@link #indexSorted},
+     * {@link #indexSortedWhere}). The bridge answers null when the column has
+     * no range index or the engine leaves the predicate to a statement, and
+     * the hit statement reads the page then.
      */
     private static List<Map<String, Object>> rangeIndexRows(Plan plan, SearchSourceBuilder source, int fetch) {
         boolean withSource = wantsSource(source);
+        SortSpec first = plan.sorts().isEmpty() ? null : plan.sorts().get(0);
         if (indexSorted(plan)) {
-            SortSpec first = plan.sorts().get(0);
             return InfinoNative.sortedRows(plan.table(), first.name(), first.desc(), fetch, withSource);
+        }
+        if (indexSortedWhere(plan)) {
+            String where = unranked(plan.query(), plan.hitWhere()).where();
+            return InfinoNative.sortedWhereRows(plan.table(), first.name(), where, first.desc(), fetch, withSource);
         }
         return null;
     }
@@ -1968,15 +1974,35 @@ public final class InfinoSearch {
      * Whether the page is every row sorted on one field's own column, ties
      * broken by the row id: the engine's sorted search, which reads it from
      * the column's range index. A predicate (a filter, a post_filter, a
-     * security rule), a text query, a vector, a search_after, a collapse, a
-     * scripted field, a sort on an expression rather than a column, or
-     * missing: _first takes the hit statement.
+     * security rule) takes {@link #indexSortedWhere}; a text query, a vector,
+     * a search_after, a collapse, a scripted field, a sort on an expression
+     * rather than a column, or missing: _first takes the hit statement.
      */
     static boolean indexSorted(Plan plan) {
+        return InfinoQueryTranslator.ALL.equals(plan.hitWhere()) && sortsOnOneColumn(plan);
+    }
+
+    /**
+     * Whether the page is the rows a predicate on the table itself keeps,
+     * sorted as {@link #indexSorted} sorts every row: the engine reads it
+     * from the column's range index too, checking the predicate on the rows
+     * it walks. A predicate joined by id takes the hit statement.
+     */
+    static boolean indexSortedWhere(Plan plan) {
+        return !InfinoQueryTranslator.ALL.equals(plan.hitWhere())
+            && sortsOnOneColumn(plan)
+            && unranked(plan.query(), plan.hitWhere()).scansTable(plan.table());
+    }
+
+    /**
+     * Whether the page is sorted on one field's own column, ties broken by
+     * the row id, with no vector, security rule, search_after, collapse or
+     * scripted field, rows missing the value last.
+     */
+    private static boolean sortsOnOneColumn(Plan plan) {
         List<SortSpec> sorts = plan.sorts();
         if (plan.vector() != null
             || plan.query().principal() != null
-            || !InfinoQueryTranslator.ALL.equals(plan.hitWhere())
             || plan.searchAfter() != null
             || plan.collapse() != null
             || !plan.scriptFields().isEmpty()

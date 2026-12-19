@@ -9913,20 +9913,9 @@ pub unsafe extern "C" fn infino_rows_where(
         else {
             return ptr::null_mut();
         };
-        let statement = || out_string("null".to_string());
-        if conn.is_attached(name) || conn.hosted {
-            return statement();
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = match conn.parse_schema(name, &table) {
-            Ok(s) => s,
-            Err(e) => return err_json(&e.to_string()),
-        };
-        let Some(expr) = predicate_expr(predicate, &schema) else {
-            return statement();
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
         };
         let with = [OSID, SOURCE];
         let projection = if with_source != 0 {
@@ -9934,13 +9923,89 @@ pub unsafe extern "C" fn infino_rows_where(
         } else {
             &with[..1]
         };
-        match table.rows_where(&expr, k.max(0) as usize, Some(projection)) {
-            Ok(Some(b)) => out_string(batches_to_json(&without_column(&b, SCORE))),
-            Ok(None) => statement(),
-            Err(e) => query_err_json(&e),
-        }
+        walked_page(table.rows_where(&expr, k.max(0) as usize, Some(projection)))
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// The first `k` live rows of table `name` that `predicate` (a SQL boolean
+/// expression over its columns) keeps, sorted on the range-indexed `column`
+/// as [`infino_sorted`] sorts every row: what `SELECT osid, _id, column[,
+/// source] FROM name WHERE predicate ORDER BY column, _id LIMIT k` answers,
+/// with `source` when `with_source`. Read from the column's range index with
+/// no statement planned ([`Supertable::sorted_search_where`]). `null` when
+/// the engine cannot read the page so, and the statement reads it: no range
+/// index on `column`, a predicate that does not parse here or the engine
+/// leaves to a statement, or a table this process does not read itself.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sorted_where(
+    h: *mut Bridge,
+    name: *const c_char,
+    column: *const c_char,
+    predicate: *const c_char,
+    descending: c_int,
+    k: c_int,
+    with_source: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(column), Some(predicate)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(column) },
+            unsafe { cstr(predicate) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
+        };
+        let with = [OSID, ROW_ID, column, SOURCE];
+        let projection = if with_source != 0 {
+            &with[..]
+        } else {
+            &with[..3]
+        };
+        walked_page(table.sorted_search_where(
+            column,
+            &expr,
+            descending != 0,
+            k.max(0) as usize,
+            Some(projection),
+        ))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Table `name` with `predicate` parsed over its columns, for a page the
+/// engine reads with no statement. `Err` holds the answer to return
+/// instead: `null`, for the statement, on a table this process does not
+/// read itself (attached, or hosted) or a predicate that does not parse
+/// here, or the error.
+fn walked_table(
+    conn: &Bridge,
+    name: &str,
+    predicate: &str,
+) -> Result<(Supertable, Expr), *mut c_char> {
+    if conn.is_attached(name) || conn.hosted {
+        return Err(out_string("null".to_string()));
+    }
+    let table = conn.table(name).map_err(|e| query_err_json(&e))?;
+    let schema = conn
+        .parse_schema(name, &table)
+        .map_err(|e| err_json(&e.to_string()))?;
+    let expr = predicate_expr(predicate, &schema).ok_or_else(|| out_string("null".to_string()))?;
+    Ok((table, expr))
+}
+
+/// A walked page as rows without the engine's fixed `score`, or `null` when
+/// the engine leaves the page to the statement.
+fn walked_page(page: Result<Option<Vec<RecordBatch>>, InfinoError>) -> *mut c_char {
+    match page {
+        Ok(Some(b)) => out_string(batches_to_json(&without_column(&b, SCORE))),
+        Ok(None) => out_string("null".to_string()),
+        Err(e) => query_err_json(&e),
+    }
 }
 
 /// `batches` without their column `name`, when they have one.
