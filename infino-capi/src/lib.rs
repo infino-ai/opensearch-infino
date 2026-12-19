@@ -13133,6 +13133,26 @@ mod tests {
         close(h);
     }
 
+    /// The schema a table's predicates are parsed against is built once
+    /// and kept while the table's schema is the same; forgetting the table
+    /// drops it, and the next predicate builds it again.
+    #[test]
+    fn a_tables_parse_schema_is_kept_until_the_table_is_forgotten() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"status":200}"#)]);
+        let bridge = unsafe { &*h };
+        let table = bridge.table("logs").unwrap();
+        let first = bridge.parse_schema("logs", &table).unwrap();
+        let again = bridge.parse_schema("logs", &table).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
+        bridge.forget("logs");
+        let table = bridge.table("logs").unwrap();
+        let rebuilt = bridge.parse_schema("logs", &table).unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
+        assert_eq!(first.fields().len(), rebuilt.fields().len());
+        close(h);
+    }
+
     /// Rows another connection writes are not ruled out once the reader's
     /// read window has passed, as its statements see them then.
     #[test]
