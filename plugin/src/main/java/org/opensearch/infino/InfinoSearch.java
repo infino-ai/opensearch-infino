@@ -1290,6 +1290,12 @@ public final class InfinoSearch {
         // text) is neither read nor waited for: its window cuts nothing off.
         Set<Integer> held = heldBands(plan);
         int bands = held == null ? rankedBands(plan.query()) : held.size();
+        List<Map<String, Object>> walked = withSeq || !scansInFileOrder(plan)
+            ? null
+            : InfinoNative.rowsWhere(plan.table(), plan.hitWhere(), fetch, withSource);
+        if (walked != null) {
+            return walked;
+        }
         List<Map<String, Object>> rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, RANK_WINDOW, withSource, held));
         if (windowCutsPage(plan, rows, fetch, bands)) {
             TextClause text = rankedText(plan);
@@ -1300,6 +1306,28 @@ public final class InfinoSearch {
             }
         }
         return rows;
+    }
+
+    /**
+     * Whether {@link #hitStatement} reads {@code plan}'s page as a plain scan
+     * of the table in file order, selecting each hit's id and source alone:
+     * no sort, score or ranking, no collapse, scripted field or
+     * {@code search_after}, and a predicate on the table itself, not joined
+     * by id. The engine then reads the same page with no statement planned
+     * ({@link InfinoNative#rowsWhere}).
+     */
+    static boolean scansInFileOrder(Plan plan) {
+        Translation q = plan.query();
+        return plan.sorts().isEmpty()
+            && !ranksAcross(plan)
+            && !scoredPage(plan)
+            && !plan.ranksByScore()
+            && q.ranked() == null
+            && plan.collapse() == null
+            && plan.scriptFields().isEmpty()
+            && plan.searchAfter() == null
+            && q.table().equals(plan.table())
+            && new Unranked(q.from(), plan.hitWhere()).scansTable(q.table());
     }
 
     /**
