@@ -1429,7 +1429,7 @@ public final class InfinoSearch {
         }
         if (indexSortedWhere(plan)) {
             String where = unranked(plan.query(), plan.hitWhere()).where();
-            return InfinoNative.sortedWhereRows(plan.table(), first.name(), where, first.desc(), fetch, withSource);
+            return InfinoNative.sortedWhereRows(plan.table(), first.name(), where, first.desc(), first.nullsFirst(), fetch, withSource);
         }
         return null;
     }
@@ -1975,29 +1975,32 @@ public final class InfinoSearch {
      * broken by the row id: the engine's sorted search, which reads it from
      * the column's range index. A predicate (a filter, a post_filter, a
      * security rule) takes {@link #indexSortedWhere}; a text query, a vector,
-     * a search_after, a collapse, a scripted field, a sort on an expression
-     * rather than a column, or missing: _first takes the hit statement.
+     * a search_after, a collapse, a scripted field or a sort on an expression
+     * rather than a column takes the hit statement; missing: _first takes
+     * {@link #indexSortedWhere}.
      */
     static boolean indexSorted(Plan plan) {
-        return InfinoQueryTranslator.ALL.equals(plan.hitWhere()) && sortsOnOneColumn(plan);
+        return InfinoQueryTranslator.ALL.equals(plan.hitWhere()) && sortsOnOneColumn(plan) && !plan.sorts().get(0).nullsFirst();
     }
 
     /**
      * Whether the page is the rows a predicate on the table itself keeps,
-     * sorted as {@link #indexSorted} sorts every row: the engine reads it
-     * from the column's range index too, checking the predicate on the rows
-     * it walks. A predicate joined by id takes the hit statement.
+     * or every row with missing: _first, sorted as {@link #indexSorted}
+     * sorts every row: the engine reads it from the column's range index
+     * too, checking the predicate on the rows it walks, and leaves it to the
+     * hit statement when rows missing the value may come first. A predicate
+     * joined by id takes the hit statement.
      */
     static boolean indexSortedWhere(Plan plan) {
-        return !InfinoQueryTranslator.ALL.equals(plan.hitWhere())
-            && sortsOnOneColumn(plan)
+        return sortsOnOneColumn(plan)
+            && !indexSorted(plan)
             && unranked(plan.query(), plan.hitWhere()).scansTable(plan.table());
     }
 
     /**
      * Whether the page is sorted on one field's own column, ties broken by
      * the row id, with no vector, security rule, search_after, collapse or
-     * scripted field, rows missing the value last.
+     * scripted field.
      */
     private static boolean sortsOnOneColumn(Plan plan) {
         List<SortSpec> sorts = plan.sorts();
@@ -2015,9 +2018,7 @@ public final class InfinoSearch {
             && !tie.desc()
             && !first.name().equals(InfinoSql.ROW_ID)
             && !first.name().equals(InfinoQueryTranslator.OSID)
-            && first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()))
-            // The engine puts the rows missing the value last; missing: _first is the statement's (NULLS FIRST).
-            && !first.nullsFirst();
+            && first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()));
     }
 
     /**

@@ -3586,15 +3586,27 @@ public final class InfinoNative {
     /**
      * The first {@code k} rows of table {@code n} that {@code predicate} (a
      * SQL condition over its columns) keeps, sorted on {@code column} as
-     * {@link #sortedRows} sorts every row, each with its id, sort value and,
+     * {@link #sortedRows} sorts every row (rows missing the value first with
+     * {@code nullsFirst}), each with its id, sort value and,
      * when {@code withSource}, its source. Read from the column's range index
      * in one engine call with no statement to plan. Null when the engine
-     * leaves the page to the statement (no range index on the column, or a
-     * condition only a statement checks), for the caller to plan it.
+     * leaves the page to the statement (no range index on the column, a
+     * condition only a statement checks, or rows missing the value first
+     * that the table may hold), for the caller to plan it.
      */
-    public static List<Map<String, Object>> sortedWhereRows(String n, String column, String predicate, boolean desc, int k, boolean withSource) {
+    public static List<Map<String, Object>> sortedWhereRows(
+        String n,
+        String column,
+        String predicate,
+        boolean desc,
+        boolean nullsFirst,
+        int k,
+        boolean withSource
+    ) {
         init();
-        String out = takeOrThrow(lib.infino_sorted_where(connFor(n), n, column, predicate, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
+        String out = takeOrThrow(
+            lib.infino_sorted_where(connFor(n), n, column, predicate, desc ? 1 : 0, nullsFirst ? 1 : 0, k, withSource ? 1 : 0)
+        ).trim();
         log.debug("[infino] sorted where: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
         return out.equals("null") ? null : rows(out);
     }

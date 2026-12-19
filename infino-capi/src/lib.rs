@@ -9930,8 +9930,9 @@ pub unsafe extern "C" fn infino_rows_where(
 
 /// The first `k` live rows of table `name` that `predicate` (a SQL boolean
 /// expression over its columns) keeps, sorted on the range-indexed `column`
-/// as [`infino_sorted`] sorts every row: what `SELECT osid, _id, column[,
-/// source] FROM name WHERE predicate ORDER BY column, _id LIMIT k` answers,
+/// as [`infino_sorted`] sorts every row, rows without a value first instead
+/// when `nulls_first`: what `SELECT osid, _id, column[, source] FROM name
+/// WHERE predicate ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers,
 /// with `source` when `with_source`. Read from the column's range index with
 /// no statement planned ([`Supertable::sorted_search_where`]). `null` when
 /// the engine cannot read the page so, and the statement reads it: no range
@@ -9944,6 +9945,7 @@ pub unsafe extern "C" fn infino_sorted_where(
     column: *const c_char,
     predicate: *const c_char,
     descending: c_int,
+    nulls_first: c_int,
     k: c_int,
     with_source: c_int,
 ) -> *mut c_char {
@@ -9970,6 +9972,7 @@ pub unsafe extern "C" fn infino_sorted_where(
             column,
             &expr,
             descending != 0,
+            nulls_first != 0,
             k.max(0) as usize,
             Some(projection),
         ))
