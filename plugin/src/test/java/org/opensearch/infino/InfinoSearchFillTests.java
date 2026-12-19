@@ -95,6 +95,9 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         for (int i = 0; i < kept.length; i++) {
             assertEquals(filled.hits().get(i).getId(), kept[i].getId());
             assertEquals(filled.hits().get(i).getSourceAsString(), kept[i].getSourceAsString());
+            assertEquals(filled.hits().get(i).getFields().keySet(), kept[i].getFields().keySet());
+            assertEquals(filled.hits().get(i).field("kind").getValues(), kept[i].field("kind").getValues());
+            assertEquals(filled.hits().get(i).field("n").getValues(), kept[i].field("n").getValues());
         }
     }
 
@@ -126,7 +129,9 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         return new SearchSourceBuilder().size(DOCS)
             .query(QueryBuilders.termQuery("kind", "keep"))
             .sort("n", SortOrder.DESC)
-            .fetchSource(true);
+            .fetchSource(true)
+            .docValueField("kind")
+            .fetchField("n");
     }
 
     /** {@code real}, noting the ids each source lookup asks for. */
