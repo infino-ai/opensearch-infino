@@ -6340,7 +6340,7 @@ public class InfinoAggregationProcessor {
         WalkedGroups groups = new WalkedGroups(new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics);
         boolean counted = samples.eachBucket(rows, interval, offset, (row, value) -> {
             Object key = histogramKey(value, dateKey, interval, offset);
-            return key != UNSERVED_KEY && groups.add(key, row);
+            return key != UNSERVED_KEY && groups.add(key, row) && groups.size() <= maxBuckets;
         });
         if (!counted) {
             return null;
@@ -6492,6 +6492,11 @@ public class InfinoAggregationProcessor {
                 group[at + 3] = Math.max(group[at + 3], x);
             }
             return true;
+        }
+
+        /** How many keyed groups have been counted so far. */
+        int size() {
+            return groups.size();
         }
 
         /**
