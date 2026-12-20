@@ -6227,10 +6227,12 @@ public class InfinoAggregationProcessor {
      * Only where the computed groups are the statement's, value for value: a
      * terms level keyed by a column itself (a string, boolean, integer or ip
      * column; no include/exclude, missing value or script), over the plain
-     * table, whose metrics {@link #walkedMetrics} computes. Null, and the
-     * statement reads the groups, for any other level, when {@link #walkedRows}
-     * leaves the rows unread, or when {@link #termsOfRows} cannot answer as
-     * the statement would.
+     * table, whose metrics {@link #walkedMetrics} computes. A field some
+     * document gives several values is walked too ({@link #walkedValues}),
+     * with no metrics. Null, and the statement reads the groups, for any
+     * other level, when {@link #walkedRows} leaves the rows unread, or when
+     * {@link #termsOfRows} or {@link #termsOfValues} cannot answer as the
+     * statement would.
      */
     private List<Map<String, Object>> walkedTerms(Grouped level, String from, String where, boolean present) {
         if (table == null
@@ -6239,7 +6241,6 @@ public class InfinoAggregationProcessor {
             || level.within != null
             || level.minDocCount > 1
             || !from.equals(InfinoQueryTranslator.quoteIdent(table))
-            || !plainColumn(level.source)
             || !level.keyExpr.equals(level.source.expr())
             || !WALKED_TERMS_KEYS.contains(level.keyKind)) {
             return null;
@@ -6248,11 +6249,108 @@ public class InfinoAggregationProcessor {
         if (metrics == null) {
             return null;
         }
+        if (!plainColumn(level.source)) {
+            return metrics.isEmpty() ? walkedValues(level.source, where, present) : null;
+        }
         List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
         if (rows == null) {
             return null;
         }
         return termsOfRows(rows, level.source.column(), !present, metrics);
+    }
+
+    /**
+     * The groups of a terms level with no metrics keyed by a field some
+     * document gives several values, as its grouped statement gives them
+     * ({@link #groupStatement}: each document once in the group of each of
+     * its values, its own or its list's), computed from the rows the query
+     * keeps, read with the field's column and its list column in one engine
+     * call. Only for a field read as it is ({@link #walkedField}) under a
+     * condition that names neither column: the statement checks its condition
+     * on each value's row, where a condition on the field reads the one value,
+     * and here it is checked on the document. Null, for the statement, for
+     * any other field or condition, when {@link #walkedRows} leaves the rows
+     * unread, or when {@link #termsOfValues} cannot answer as the statement
+     * would.
+     */
+    private List<Map<String, Object>> walkedValues(Source source, String where, boolean present) {
+        String list = walkedField(source);
+        if (list == null || where.contains(source.expr()) || where.contains(source.values().list())) {
+            return null;
+        }
+        String column = source.values().listOnly() ? null : source.column();
+        List<String> columns = column == null ? List.of(list) : List.of(column, list);
+        List<Map<String, Object>> rows = walkedRows(columns, where, List.of());
+        if (rows == null) {
+            return null;
+        }
+        return termsOfValues(rows, column, list, !present);
+    }
+
+    /**
+     * The name of the list column {@code source} keeps a document's several
+     * values in, when the source is a table's field read as it is: its own
+     * column and list, no script's values, range, mask or condition standing
+     * in. Null for any other source.
+     */
+    private static String walkedField(Source source) {
+        Values values = source.values();
+        if (values == null
+            || values.samples() != null
+            || values.derived()
+            || values.table() == null
+            || source.column() == null
+            || source.masked()
+            || source.onlyWhere() != null
+            || !source.expr().equals(InfinoQueryTranslator.quoteIdent(source.column()))
+            || !values.list().startsWith("\"")
+            || !values.list().endsWith("\"")) {
+            return null;
+        }
+        return values.list().substring(1, values.list().length() - 1).replace("\"\"", "\"");
+    }
+
+    /**
+     * The groups a terms level's grouped statement over a field some
+     * document gives several values gives over {@code rows} (each one
+     * document's {@code column} and {@code list} values; {@code column} null
+     * for a field kept in its list alone), in no order, as
+     * {@link #termsOfRows} gives a plain column's: each document counted once
+     * in the group of each distinct value it has, its list's when the list is
+     * not null and else its column's, as {@link Values#each} reads them for
+     * the statement to unnest. A document whose list is empty, or which has
+     * neither list nor column of its own, has no value and is in no group. A
+     * null value is the group of rows missing a key, kept with
+     * {@code withMissing} only. Null, for the statement to read them, when a
+     * value is not a string, a boolean or an integer as read, or a list is
+     * not a list.
+     */
+    static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list, boolean withMissing) {
+        WalkedGroups counted = new WalkedGroups(new HashMap<>(), List.of());
+        for (Map<String, Object> row : rows) {
+            Object listed = row.get(list);
+            Collection<?> values;
+            if (listed instanceof Collection<?> each) {
+                values = each;
+            } else if (listed != null) {
+                return null;
+            } else if (column == null) {
+                values = List.of();
+            } else {
+                values = Collections.singletonList(row.get(column));
+            }
+            Set<Object> seen = new HashSet<>();
+            for (Object value : values) {
+                if (value != null && !(value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long)) {
+                    return null;
+                }
+                if (!seen.add(value) || (value == null && !withMissing)) {
+                    continue;
+                }
+                counted.add(value, row);
+            }
+        }
+        return counted.rows(0);
     }
 
     /**
