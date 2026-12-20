@@ -17,8 +17,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A search over several indices reads each index's page without its hits'
@@ -36,6 +40,8 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
     private final List<List<String>> lookups = new CopyOnWriteArrayList<>();
     /** The SQL statements the page and its fill run, one entry per statement. */
     private final List<String> statements = new CopyOnWriteArrayList<>();
+    /** When set, the next source lookup first deletes the first document it asks for, as a delete landing between a page and its fill does. */
+    private final AtomicBoolean deleteBeforeNextLookup = new AtomicBoolean();
 
     @Override
     public void setUp() throws Exception {
@@ -126,6 +132,59 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         assertFalse(InfinoSearch.fillChosen(List.of(INDEX), List.of(deferred), new SearchHits(new SearchHit[] { gone }, null, Float.NaN)));
     }
 
+    /**
+     * A search over several indices whose kept hit's document is deleted
+     * between its page and its fill reads the pages again: the response still
+     * carries a full window, every hit with its source, and not the deleted
+     * document.
+     */
+    public void testASearchWhoseKeptDocumentIsDeletedBeforeItsFillReadsThePagesAgain() {
+        String other = TABLE + "_other";
+        Index otherIndex = new Index(other, "_na_");
+        InfinoNative.dropTable(other);
+        InfinoNative.ensureTable(other, "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+        try {
+            String[] ids = new String[DOCS];
+            String[] docs = new String[DOCS];
+            for (int i = 0; i < DOCS; i++) {
+                ids[i] = "o" + i;
+                docs[i] = "{\"kind\":\"keep\",\"n\":" + (i + DOCS / 2) + "}";
+            }
+            assertEquals(DOCS, InfinoNative.indexBatch(other, ids, docs, DOCS).ok());
+            lookups.clear();
+            deleteBeforeNextLookup.set(true);
+            Map<Index, String> tables = Map.of(INDEX, TABLE, otherIndex, other);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(DOCS)
+                .query(QueryBuilders.termQuery("kind", "keep"))
+                .sort("n", SortOrder.DESC)
+                .fetchSource(true);
+            InfinoSearch.Searched searched = InfinoSearch.search(
+                List.of(INDEX, otherIndex),
+                tables::get,
+                index -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+            assertFalse("the fill found its document gone", deleteBeforeNextLookup.get());
+            String deleted = lookups.get(0).get(0);
+            SearchHit[] hits = searched.response().getHits().getHits();
+            assertEquals("a full window", DOCS, hits.length);
+            Set<String> seen = new HashSet<>();
+            for (SearchHit h : hits) {
+                assertNotNull("hit " + h.getId() + " carries its source", h.getSourceRef());
+                assertNotEquals("the deleted document is not served", deleted, h.getId());
+                assertTrue(seen.add(h.getIndex() + "/" + h.getId()));
+            }
+        } finally {
+            InfinoNative.dropTable(other);
+        }
+    }
+
     /** A page none of whose hits the merge keeps reads no source. */
     public void testAPageWithNoKeptHitReadsNoSource() {
         SearchSourceBuilder source = sortedBySourceId();
@@ -156,6 +215,10 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         InvocationHandler handler = (Object proxy, Method method, Object[] args) -> {
             if ("infino_get_many".equals(method.getName())) {
                 lookups.add(new ArrayList<>(Arrays.asList((String[]) args[2]).subList(0, (Integer) args[3])));
+                if (deleteBeforeNextLookup.compareAndSet(true, false)) {
+                    String table = (String) args[1];
+                    assertEquals(0, InfinoNative.deleteOsids(table, new String[] { ((String[]) args[2])[0] }, 1));
+                }
             } else if ("infino_sql".equals(method.getName())) {
                 statements.add((String) args[1]);
             }
