@@ -9,6 +9,7 @@ import org.opensearch.infino.InfinoAggregationProcessor.WalkedMetric;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -181,5 +182,58 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 List.of(new WalkedMetric(MetricKind.SUM, "m0", "n"))
             )
         );
+    }
+
+    /** One document of a field some documents give several values: its own column {@code t} and its list {@code t[]}. */
+    private static Map<String, Object> doc(Object own, List<?> list) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("t", own);
+        row.put("t[]", list);
+        return row;
+    }
+
+    public void testValuesCountEachDocumentOnceInEachOfItsValuesGroups() {
+        List<Map<String, Object>> rows = List.of(
+            doc("a", null),
+            doc(null, List.of("a", "b", "a")),
+            doc("x", List.of("b")),
+            doc(null, null),
+            doc(null, List.of()),
+            doc(null, Arrays.asList("c", null))
+        );
+        // With the presence check: a document counts once per distinct value, its list's when it has one.
+        Map<String, Map<String, Object>> present = byKey(InfinoAggregationProcessor.termsOfValues(rows, "t", "t[]", false));
+        assertEquals(3, present.size());
+        assertEquals(2, present.get("a").get("doc_count"));
+        assertEquals(2, present.get("b").get("doc_count"));
+        assertEquals(1, present.get("c").get("doc_count"));
+        // Without it: the document with no value at all and the list's null value, keyed null.
+        // An empty list unnests to no row, so its document is in no group.
+        Map<String, Map<String, Object>> all = byKey(InfinoAggregationProcessor.termsOfValues(rows, "t", "t[]", true));
+        assertEquals(4, all.size());
+        assertNull(all.get("null").get("k0"));
+        assertEquals(2, all.get("null").get("doc_count"));
+        // A field kept in its list alone: a document with no list unnests to no row.
+        Map<String, Map<String, Object>> listOnly = byKey(
+            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of("a")), doc("ignored", null)), null, "t[]", true)
+        );
+        assertEquals(1, listOnly.size());
+        assertEquals(1, listOnly.get("a").get("doc_count"));
+        // Integer values group by value, as read.
+        Map<String, Map<String, Object>> numbers = byKey(
+            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1, 2)), doc(1, null)), "t", "t[]", false)
+        );
+        assertEquals(2, numbers.get("1").get("doc_count"));
+        assertEquals(1, numbers.get("2").get("doc_count"));
+    }
+
+    public void testValuesTheStatementMustGroupAreLeftToIt() {
+        // A float value, whose zeros and NaNs a statement may group apart.
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1.5))), "t", "t[]", false));
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(1.5, null)), "t", "t[]", false));
+        // A list column that does not read as a list.
+        Map<String, Object> notAList = doc(null, null);
+        notAList.put("t[]", "a");
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(notAList), "t", "t[]", false));
     }
 }
