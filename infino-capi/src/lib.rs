@@ -1155,8 +1155,8 @@ impl Bridge {
     }
 
     /// Drop everything kept for `name`, a table just dropped: its handle,
-    /// its schema document and columns, the rules its mapping declared, its
-    /// writes' gate and its forget mark. A process that creates and drops
+    /// its schema document, columns and parse schema, the rules its mapping
+    /// declared, its writes' gate and its forget mark. A process that creates and drops
     /// tables all day would otherwise keep a little of each table it ever
     /// held. A table made again under the name starts from its new mapping
     /// alone.
@@ -1170,6 +1170,7 @@ impl Bridge {
         remove(&self.tables, name);
         remove(&self.schemas, name);
         remove(&self.columns, name);
+        remove(&self.parse_schemas, name);
         remove(&self.kept, name);
         remove(&self.stamps, name);
         remove(&self.engine, name);
@@ -13146,10 +13147,32 @@ mod tests {
         let again = bridge.parse_schema("logs", &table).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
         bridge.forget("logs");
+        assert!(
+            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
+            "the forget drops the kept parse schema"
+        );
         let table = bridge.table("logs").unwrap();
         let rebuilt = bridge.parse_schema("logs", &table).unwrap();
         assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
         assert_eq!(first.fields().len(), rebuilt.fields().len());
+        close(h);
+    }
+
+    /// Dropping a table drops its kept parse schema with everything else
+    /// kept for it ([`Bridge::forget_table`]).
+    #[test]
+    fn a_dropped_tables_parse_schema_is_not_kept() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"status":200}"#)]);
+        let bridge = unsafe { &*h };
+        let table = bridge.table("logs").unwrap();
+        bridge.parse_schema("logs", &table).unwrap();
+        assert!(bridge.parse_schemas.read().unwrap().contains_key("logs"));
+        bridge.forget_table("logs");
+        assert!(
+            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
+            "the drop drops the kept parse schema"
+        );
         close(h);
     }
 
