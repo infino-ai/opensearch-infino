@@ -6077,7 +6077,7 @@ public class InfinoAggregationProcessor {
         if (metrics == null) {
             return null;
         }
-        List<Map<String, Object>> rows = walkedRows(level, where, metrics);
+        List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
         if (rows == null) {
             return null;
         }
@@ -6098,17 +6098,16 @@ public class InfinoAggregationProcessor {
      * reads them from the level's grouped statement, computed from the rows
      * the query keeps, read in one engine call with no statement planned
      * ({@link InfinoNative#rowsWhereColumns}), each row counted in every
-     * bucket its range reaches ({@link InfinoRangeField.Samples#perBucket}).
-     * The statement expands each range into a row per bucket and joins the
-     * documents back for the metrics, which over a small table costs tens of
-     * milliseconds of planning and joining for a few rows. Only where
-     * {@link #walkableRanges} allows. A range reaching more buckets than one
-     * request may build is refused here, as {@link InfinoRangeField.Samples#refuseWide}
-     * refuses it: evalChain leaves this histogram's check to it. Null, and the
+     * bucket its range reaches ({@link #rangeHistogramOfRows}). The statement
+     * expands each range into a row per bucket and joins the documents back
+     * for the metrics, which over a small table costs tens of milliseconds of
+     * planning and joining for a few rows. Only where {@link #walkableRanges}
+     * allows. A range reaching more buckets than one request may build is
+     * refused here, as {@link InfinoRangeField.Samples#refuseWide} refuses
+     * it: evalChain leaves this histogram's check to it. Null, and the
      * statement reads the groups after that check, when the engine leaves the
-     * rows to a statement or a range's ends cannot be read as the statement
-     * reads them; null, and the statement reads them, when
-     * {@link #histogramOfRows} cannot answer as the statement would.
+     * rows to a statement or {@link #rangeHistogramOfRows} cannot answer as
+     * the statement would.
      */
     private List<Map<String, Object>> walkedRangeHistogram(Grouped level, String from, String where) {
         InfinoRangeField.Samples samples = walkableRanges(level, from);
@@ -6116,28 +6115,23 @@ public class InfinoAggregationProcessor {
             return null;
         }
         List<WalkedMetric> metrics = walkedMetrics(level);
-        Set<String> columns = new LinkedHashSet<>(List.of(samples.fromColumn(), samples.toColumn()));
-        for (WalkedMetric m : metrics) {
-            columns.add(m.column());
-        }
-        List<Map<String, Object>> rows = InfinoNative.rowsWhereColumns(table, where, new ArrayList<>(columns));
-        // A range field's own name is no column of its table (its ends are), nor any metric's: the bucket's value goes under it.
-        String value = samples.range().field;
-        List<Map<String, Object>> buckets = rows == null ? null : samples.perBucket(rows, level.hist.interval(), level.hist.offset(), value);
-        if (buckets == null) {
+        List<Map<String, Object>> rows = walkedRows(List.of(samples.fromColumn(), samples.toColumn()), where, metrics);
+        List<Map<String, Object>> groups = rows == null
+            ? null
+            : rangeHistogramOfRows(
+                rows,
+                samples,
+                level.hist.interval(),
+                level.hist.offset(),
+                metrics,
+                level.minDocCount,
+                InfinoSearch.maxBuckets()
+            );
+        if (groups == null) {
+            // Rows not read, or a count stopped short, leave some ranges unchecked.
             samples.refuseWide(from, where);
-            return null;
         }
-        return histogramOfRows(
-            buckets,
-            value,
-            samples.range().kind == InfinoRangeField.Kind.DATE,
-            level.hist.interval(),
-            level.hist.offset(),
-            metrics,
-            level.minDocCount,
-            InfinoSearch.maxBuckets()
-        );
+        return groups;
     }
 
     /**
@@ -6194,13 +6188,13 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The key column of {@code level} and the columns of {@code metrics} of
-     * every row of the table {@code where} keeps. Null where reading the rows
+     * The {@code keyColumns} and the columns of {@code metrics} of every row
+     * of the table {@code where} keeps. Null where reading the rows
      * costs more than grouping them in the engine: a table that is hosted,
      * attached or over {@link #MAX_WALKED_ROWS} rows, or a condition with a
      * text match or a subquery.
      */
-    private List<Map<String, Object>> walkedRows(Grouped level, String where, List<WalkedMetric> metrics) {
+    private List<Map<String, Object>> walkedRows(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
         if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
             return null;
         }
@@ -6212,7 +6206,9 @@ public class InfinoAggregationProcessor {
             return null;
         }
         Set<String> columns = new LinkedHashSet<>();
-        columns.add(InfinoQueryTranslator.quoteIdent(level.source.column()));
+        for (String column : keyColumns) {
+            columns.add(InfinoQueryTranslator.quoteIdent(column));
+        }
         for (WalkedMetric m : metrics) {
             columns.add(InfinoQueryTranslator.quoteIdent(m.column()));
         }
@@ -6253,7 +6249,7 @@ public class InfinoAggregationProcessor {
         if (metrics == null) {
             return null;
         }
-        List<Map<String, Object>> rows = walkedRows(level, where, metrics);
+        List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
         if (rows == null) {
             return null;
         }
@@ -6312,17 +6308,66 @@ public class InfinoAggregationProcessor {
             if (!(value instanceof Integer || value instanceof Long)) {
                 return UNSERVED_KEY;
             }
-            long v = ((Number) value).longValue();
-            if (dateKey && v < 0) {
-                return UNSERVED_KEY;
-            }
-            Object key = jsonNumber(Math.floor(((double) v - offset) / interval) * interval + offset);
-            return key == null ? UNSERVED_KEY : key;
+            return histogramKey(((Number) value).longValue(), dateKey, interval, offset);
         };
-        Map<Object, long[]> groups = new TreeMap<>(Comparator.comparingDouble(key -> ((Number) key).doubleValue()));
-        List<Map<String, Object>> out = groupsOfRows(rows, keyOf, false, groups, metrics, minDocCount);
+        List<Map<String, Object>> out = groupsOfRows(rows, keyOf, false, new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics, minDocCount);
         return out == null || out.size() > maxBuckets ? null : out;
     }
+
+    /**
+     * The groups a range histogram's grouped statement gives over
+     * {@code rows} (each a row's two ends under {@code samples}' columns and
+     * the metrics' columns), as {@link #histogramOfRows} gives a plain
+     * histogram's: each row counted once in every bucket its range reaches
+     * ({@link InfinoRangeField.Samples#eachBucket}), keyed by that bucket's
+     * first value read from the range. Each count goes straight into its
+     * group, so a range reaching many buckets costs those groups' figures
+     * and no copy of its row. Null, for the statement to read them, where
+     * {@code eachBucket} leaves the rows to it, or where
+     * {@link #histogramOfRows} would be null. Refuses a range reaching more
+     * buckets than one request may build, as {@code eachBucket} does.
+     */
+    static List<Map<String, Object>> rangeHistogramOfRows(
+        List<Map<String, Object>> rows,
+        InfinoRangeField.Samples samples,
+        double interval,
+        double offset,
+        List<WalkedMetric> metrics,
+        long minDocCount,
+        int maxBuckets
+    ) {
+        boolean dateKey = samples.range().kind == InfinoRangeField.Kind.DATE;
+        WalkedGroups groups = new WalkedGroups(new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics);
+        boolean counted = samples.eachBucket(rows, interval, offset, (row, value) -> {
+            Object key = histogramKey(value, dateKey, interval, offset);
+            return key != UNSERVED_KEY && groups.add(key, row);
+        });
+        if (!counted) {
+            return null;
+        }
+        List<Map<String, Object>> out = groups.rows(minDocCount);
+        return out.size() > maxBuckets ? null : out;
+    }
+
+    /**
+     * The key of the histogram group holding {@code v}, as the statement
+     * computes it ({@link Grouped#histExpr}: the value, as a double, less the
+     * offset, divided by the interval, floored, times the interval, plus the
+     * offset) and its JSON row types it ({@link #jsonNumber}).
+     * {@link #UNSERVED_KEY} for a date key before 1970 (the engine hands a
+     * finer date over in whole milliseconds, toward zero, where the statement
+     * floors it), or a key past a long.
+     */
+    private static Object histogramKey(long v, boolean dateKey, double interval, double offset) {
+        if (dateKey && v < 0) {
+            return UNSERVED_KEY;
+        }
+        Object key = jsonNumber(Math.floor(((double) v - offset) / interval) * interval + offset);
+        return key == null ? UNSERVED_KEY : key;
+    }
+
+    /** The order of a histogram's groups: by key. */
+    private static final Comparator<Object> HISTOGRAM_KEY_ORDER = Comparator.comparingDouble(key -> ((Number) key).doubleValue());
 
     /**
      * The groups a terms level's grouped statement gives over {@code rows}
@@ -6373,19 +6418,49 @@ public class InfinoAggregationProcessor {
         List<WalkedMetric> metrics,
         long minDocCount
     ) {
-        // Per group: its row count, then for each metric its values' count, sum, least and greatest.
-        int width = 1 + WALKED_METRIC_FIGURES * metrics.size();
-        long[] missing = null;
+        WalkedGroups counted = new WalkedGroups(groups, metrics);
         for (Map<String, Object> row : rows) {
             Object key = keyOf.apply(row);
             if (key == UNSERVED_KEY) {
                 return null;
             }
+            if (key == null && !withMissing) {
+                continue;
+            }
+            if (!counted.add(key, row)) {
+                return null;
+            }
+        }
+        return counted.rows(minDocCount);
+    }
+
+    /**
+     * The groups rows are counted into ({@link #groupsOfRows},
+     * {@link #rangeHistogramOfRows}): per group its row count, then for each
+     * metric its values' count, sum, least and greatest, in the order of the
+     * map they are collected into, and the rows missing a key as one more
+     * group.
+     */
+    static final class WalkedGroups {
+        private final Map<Object, long[]> groups;
+        private final List<WalkedMetric> metrics;
+        private final int width;
+        private long[] missing;
+
+        WalkedGroups(Map<Object, long[]> groups, List<WalkedMetric> metrics) {
+            this.groups = groups;
+            this.metrics = metrics;
+            this.width = 1 + WALKED_METRIC_FIGURES * metrics.size();
+        }
+
+        /**
+         * Counts {@code row} in the group keyed {@code key}, null for the
+         * rows missing a key. False when a metric's value is not an integer
+         * as read, or a sum passes a long.
+         */
+        boolean add(Object key, Map<String, Object> row) {
             long[] group;
             if (key == null) {
-                if (!withMissing) {
-                    continue;
-                }
                 if (missing == null) {
                     missing = newFigures(width, metrics.size());
                 }
@@ -6405,28 +6480,37 @@ public class InfinoAggregationProcessor {
                     continue;
                 }
                 if (!(figure instanceof Integer || figure instanceof Long)) {
-                    return null;
+                    return false;
                 }
                 long x = ((Number) figure).longValue();
                 try {
                     group[at + 1] = Math.addExact(group[at + 1], x);
                 } catch (ArithmeticException overflow) {
-                    return null;
+                    return false;
                 }
                 group[at + 2] = Math.min(group[at + 2], x);
                 group[at + 3] = Math.max(group[at + 3], x);
             }
+            return true;
         }
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (Map.Entry<Object, long[]> entry : groups.entrySet()) {
-            if (minDocCount <= 1 || entry.getValue()[0] >= minDocCount) {
-                out.add(groupRow(entry.getKey(), entry.getValue(), metrics));
+
+        /**
+         * The groups as a grouped statement's JSON rows give them
+         * ({@link #groupRow}), the group of rows missing a key last, and the
+         * groups under {@code minDocCount} left out.
+         */
+        List<Map<String, Object>> rows(long minDocCount) {
+            List<Map<String, Object>> out = new ArrayList<>();
+            for (Map.Entry<Object, long[]> entry : groups.entrySet()) {
+                if (minDocCount <= 1 || entry.getValue()[0] >= minDocCount) {
+                    out.add(groupRow(entry.getKey(), entry.getValue(), metrics));
+                }
             }
+            if (missing != null && (minDocCount <= 1 || missing[0] >= minDocCount)) {
+                out.add(groupRow(null, missing, metrics));
+            }
+            return out;
         }
-        if (missing != null && (minDocCount <= 1 || missing[0] >= minDocCount)) {
-            out.add(groupRow(null, missing, metrics));
-        }
-        return out;
     }
 
     /** A group's figures before its first row: no row, and for each metric no value, a sum of zero, and least and greatest past any value. */
