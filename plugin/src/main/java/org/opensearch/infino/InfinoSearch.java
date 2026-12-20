@@ -1295,6 +1295,9 @@ public final class InfinoSearch {
         List<Map<String, Object>> walked = withSeq || !scansInFileOrder(plan)
             ? null
             : InfinoNative.rowsWhere(plan.table(), plan.hitWhere(), fetch, withSource);
+        if (walked == null && !withSeq && !withSource && sortsByIdAlone(plan)) {
+            walked = walkedIdOrderRows(plan, fetch);
+        }
         if (walked != null) {
             return walked;
         }
@@ -1319,9 +1322,65 @@ public final class InfinoSearch {
      * ({@link InfinoNative#rowsWhere}).
      */
     static boolean scansInFileOrder(Plan plan) {
+        return plan.sorts().isEmpty() && readsTableAlone(plan);
+    }
+
+    /**
+     * Whether {@link #hitStatement} reads {@code plan}'s page as
+     * {@link #scansInFileOrder} does but in id order: its one sort is the
+     * id ascending, as a scroll that names no sort pages
+     * ({@link #scrollSource}). The engine then reads the rows' ids with no
+     * statement planned, and {@link #walkedIdOrderRows} sorts them.
+     */
+    static boolean sortsByIdAlone(Plan plan) {
+        List<SortSpec> sorts = plan.sorts();
+        if (sorts.size() != 1) {
+            return false;
+        }
+        SortSpec id = sorts.get(0);
+        return !id.isScore()
+            && !id.desc()
+            && !id.nullsFirst()
+            && id.expr().equals(InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.OSID))
+            && readsTableAlone(plan);
+    }
+
+    /**
+     * The page {@link #sortsByIdAlone} names, each row with its id alone, as
+     * the hit statement reads it: the ids of every row the predicate keeps,
+     * read with no statement planned ({@link InfinoNative#rowsWhereColumns}),
+     * in the order the engine sorts strings (their UTF-8 bytes), rows
+     * without an id last, the first {@code fetch} of them. Null when the
+     * engine leaves the rows to the statement.
+     */
+    static List<Map<String, Object>> walkedIdOrderRows(Plan plan, int fetch) {
+        List<Map<String, Object>> rows = InfinoNative.rowsWhereColumns(plan.table(), plan.hitWhere(), List.of(InfinoQueryTranslator.OSID));
+        return rows == null ? null : idOrderPage(rows, fetch);
+    }
+
+    /**
+     * The first {@code fetch} of {@code rows} in id order as the engine sorts
+     * strings (their UTF-8 bytes), rows without an id last.
+     */
+    static List<Map<String, Object>> idOrderPage(List<Map<String, Object>> rows, int fetch) {
+        Comparator<Map<String, Object>> byId = Comparator.<Map<String, Object>, BytesRef>comparing(
+            r -> r.get(InfinoQueryTranslator.OSID) == null ? null : new BytesRef(r.get(InfinoQueryTranslator.OSID).toString()),
+            Comparator.nullsLast(Comparator.naturalOrder())
+        );
+        List<Map<String, Object>> sorted = new ArrayList<>(rows);
+        sorted.sort(byId);
+        return sorted.size() > fetch ? new ArrayList<>(sorted.subList(0, fetch)) : sorted;
+    }
+
+    /**
+     * Whether {@code plan}'s page reads its table alone, as a plain scan
+     * reads it: no score or ranking, no collapse, scripted field or
+     * {@code search_after}, and a predicate on the table itself, not joined
+     * by id.
+     */
+    private static boolean readsTableAlone(Plan plan) {
         Translation q = plan.query();
-        return plan.sorts().isEmpty()
-            && !ranksAcross(plan)
+        return !ranksAcross(plan)
             && !scoredPage(plan)
             && !plan.ranksByScore()
             && q.ranked() == null
