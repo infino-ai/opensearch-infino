@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A range field is read from its two hidden columns, each range's lowest
@@ -245,6 +246,34 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         }));
         // The refused count is the last: no later bucket or row is counted.
         assertEquals(List.of(0L, 10L), seen);
+    }
+
+    public void testMoreGroupsThanMaxBucketsStopTheWalkBeforeLaterRowsAreRead() {
+        InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 101, 100);
+        List<InfinoAggregationProcessor.WalkedMetric> sum = List.of(
+            new InfinoAggregationProcessor.WalkedMetric(InfinoAggregationProcessor.MetricKind.SUM, "m", "n")
+        );
+        AtomicBoolean laterRowRead = new AtomicBoolean();
+        Map<String, Object> later = new HashMap<>() {
+            @Override
+            public Object get(Object key) {
+                laterRowRead.set(true);
+                return super.get(key);
+            }
+        };
+        // Two disjoint ranges make two groups: the second is one past the limit, so the third row is never read.
+        assertNull(
+            InfinoAggregationProcessor.rangeHistogramOfRows(
+                List.of(ends("r", 0L, 0L, 1), ends("r", 10L, 10L, 1), later),
+                samples,
+                10,
+                0,
+                sum,
+                0,
+                1
+            )
+        );
+        assertFalse(laterRowRead.get());
     }
 
     public void testAWideRangeIsRefusedAndUnreadEndsAreLeftToTheStatement() {
