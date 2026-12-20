@@ -144,5 +144,12 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
         assertNull(terms.get(2).metric());
         assertFalse(terms.get(2).byCount());
         assertTrue(terms.get(2).asc());
+        // a and b tie on the average, so the count decides between them, before the key would.
+        List<Map<String, Object>> groups = List.of(
+            group("a", 2, "m0_s", 3L, "m0_c", 2L),
+            group("b", 4, "m0_s", 6L, "m0_c", 4L),
+            group("c", 1, "m0_s", 1L, "m0_c", 1L)
+        );
+        assertEquals(List.of("c", "b", "a"), picked(level, groups));
     }
 }

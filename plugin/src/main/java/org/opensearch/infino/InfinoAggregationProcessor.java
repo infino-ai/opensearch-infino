@@ -5219,20 +5219,38 @@ public class InfinoAggregationProcessor {
         if (InternalOrder.isKeyDesc(order)) {
             return "{key} DESC";
         }
-        for (Metric m : metrics) {
-            String name = m.builder.getName();
-            String term = sortedBy(order, name, m.orderExpr(), m.sortsNaNLast(null));
+        for (MetricPath p : metricPaths(metrics)) {
+            String term = sortedBy(order, p.path(), p.expr(), p.nullsLast());
             if (term != null) {
                 return term;
             }
-            for (String stat : STATS_VALUES) {
-                term = sortedBy(order, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
-                if (term != null) {
-                    return term;
-                }
-            }
         }
         return null;
+    }
+
+    /**
+     * An aggregation path a terms order can sort {@code metric} by, with the
+     * expression the window statement sorts it on and whether a NULL sorts
+     * last ({@link #sortedBy}).
+     */
+    record MetricPath(Metric metric, String path, String expr, boolean nullsLast) {}
+
+    /**
+     * The paths a terms order can sort {@code metrics} by, in the order
+     * {@link #orderTerm} tries them: each metric's own value, then each of
+     * its stats values. {@link #sortTermsOf} reads an order back over the
+     * same paths, so the two cannot fall out of step.
+     */
+    private static List<MetricPath> metricPaths(List<Metric> metrics) {
+        List<MetricPath> out = new ArrayList<>();
+        for (Metric m : metrics) {
+            String name = m.builder.getName();
+            out.add(new MetricPath(m, name, m.orderExpr(), m.sortsNaNLast(null)));
+            for (String stat : STATS_VALUES) {
+                out.add(new MetricPath(m, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat)));
+            }
+        }
+        return out;
     }
 
     /**
@@ -7666,12 +7684,8 @@ public class InfinoAggregationProcessor {
         known.put("doc_count ASC", new SortTerm(true, null, null, true));
         known.put("{key} ASC", new SortTerm(false, null, null, true));
         known.put("{key} DESC", new SortTerm(false, null, null, false));
-        for (Metric m : level.metrics) {
-            String name = m.builder.getName();
-            sortTermsBy(known, m, name, m.orderExpr(), m.sortsNaNLast(null));
-            for (String stat : STATS_VALUES) {
-                sortTermsBy(known, m, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat));
-            }
+        for (MetricPath p : metricPaths(level.metrics)) {
+            sortTermsBy(known, p);
         }
         List<SortTerm> out = new ArrayList<>();
         String rest = level.orderTemplate;
@@ -7695,12 +7709,12 @@ public class InfinoAggregationProcessor {
         return out;
     }
 
-    /** The sort terms an order by {@code path} of {@code m} writes, ascending and descending, as {@link #orderTerm} writes them. */
-    private static void sortTermsBy(Map<String, SortTerm> known, Metric m, String path, String expr, boolean nullsLast) {
+    /** The sort terms an order by {@code p} writes, ascending and descending, as {@link #orderTerm} writes them. */
+    private static void sortTermsBy(Map<String, SortTerm> known, MetricPath p) {
         for (boolean asc : new boolean[] { true, false }) {
-            String term = sortedBy(BucketOrder.aggregation(path, asc), path, expr, nullsLast);
+            String term = sortedBy(BucketOrder.aggregation(p.path(), asc), p.path(), p.expr(), p.nullsLast());
             if (term != null) {
-                known.putIfAbsent(term, new SortTerm(false, m, path, asc));
+                known.putIfAbsent(term, new SortTerm(false, p.metric(), p.path(), asc));
             }
         }
     }
