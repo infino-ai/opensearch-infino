@@ -18,6 +18,7 @@ import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -181,6 +182,67 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         String relation = samples.relation("\"u\"", "\"r\"", "value_layer_0");
         assertTrue(relation, relation.contains("unnest(CASE WHEN \"r.from[]\" IS NULL THEN make_array(\"r.from\") ELSE \"r.from[]\" END)"));
         assertTrue(h.getName(), samples.reaching(5, 10).startsWith("(CASE \"_infino_shard\" WHEN 0 THEN "));
+    }
+
+    private static Map<String, Object> ends(String field, Object from, Object to, long n) {
+        Map<String, Object> row = new HashMap<>();
+        row.put(field + ".from", from);
+        row.put(field + ".to", to);
+        row.put("n", n);
+        return row;
+    }
+
+    private static List<Object> values(List<Map<String, Object>> copies, String as) {
+        return copies.stream().map(c -> c.get(as)).toList();
+    }
+
+    public void testARowIsCopiedOnceIntoEveryBucketItsRangeReaches() {
+        InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 101, 100);
+        assertTrue(samples.wholeValues());
+        List<Map<String, Object>> rows = List.of(
+            ends("r", 3L, 27L, 1),
+            // One value: one bucket.
+            ends("r", 20L, 20L, 2),
+            // No range, or one below itself: no bucket, as the statement reads neither.
+            ends("r", null, 5L, 3),
+            ends("r", 9L, 4L, 4)
+        );
+        // 3, 13 and 23 each start a bucket; the highest value, 27, is in 23's and counts the row there once.
+        List<Map<String, Object>> copies = samples.perBucket(rows, 10, 0, "r");
+        assertEquals(List.of(3L, 13L, 23L, 20L), values(copies, "r"));
+        assertEquals(List.of(1L, 1L, 1L, 2L), values(copies, "n"));
+        // An offset moves the buckets: 27 is then in a bucket of its own.
+        assertEquals(List.of(3L, 13L, 23L, 27L, 20L), values(samples.perBucket(rows, 10, 5, "r"), "r"));
+        // The copies give the statement's groups: each document counted once per bucket.
+        List<Map<String, Object>> groups = InfinoAggregationProcessor.histogramOfRows(copies, "r", false, 10, 0, List.of(), 0, 100);
+        assertEquals(3, groups.size());
+        assertEquals(List.of(1, 1, 2), groups.stream().map(g -> g.get("doc_count")).toList());
+    }
+
+    public void testAWideRangeIsRefusedAndUnreadEndsAreLeftToTheStatement() {
+        InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 3, 2);
+        InfinoAggregationProcessor.Unsupported e = expectThrows(
+            InfinoAggregationProcessor.Unsupported.class,
+            () -> samples.perBucket(List.of(ends("r", 0L, 100L, 1)), 10, 0, "r")
+        );
+        assertEquals(samples.tooWide().getMessage(), e.getMessage());
+        // As many values as maxSamples allows are read: 0, 10, 20 and 30.
+        assertEquals(4, samples.perBucket(List.of(ends("r", 0L, 30L, 1)), 10, 0, "r").size());
+        // An end read as no whole number, or past a double's exact whole numbers.
+        assertNull(samples.perBucket(List.of(ends("r", 1.5, 3L, 1)), 10, 0, "r"));
+        assertNull(samples.perBucket(List.of(ends("r", (1L << 53) + 1, (1L << 53) + 2, 1)), 10, 0, "r"));
+        // A date before 1970, which the statement's key floors where Java truncates.
+        InfinoRangeField.Samples days = InfinoRangeField.of(TABLE, columns(false), "span").samples("h", 86_400_000, null, null, 101, 100);
+        assertTrue(days.wholeValues());
+        assertNull(days.perBucket(List.of(ends("span", -1L, 5L, 1)), 86_400_000, 0, "span"));
+    }
+
+    public void testOnlyWholeValuesFromOneRangePerDocumentAreComputed() {
+        Map<String, Column> cols = columns(false);
+        assertFalse(InfinoRangeField.of(TABLE, cols, "d").samples("h", 10, null, null, 101, 100).wholeValues());
+        assertFalse(InfinoRangeField.of(TABLE, cols, "r").samples("h", 2.5, null, null, 101, 100).wholeValues());
+        assertFalse(InfinoRangeField.of(TABLE, cols, "r").samples("h", 10, 0.0, null, 101, 100).wholeValues());
+        assertFalse(InfinoRangeField.of(MULTI_TABLE, columns(true), "r").samples("h", 10, null, null, 101, 100).wholeValues());
     }
 
     public void testHardBoundsOnADateColumnAddALooseRangeOnIt() {
