@@ -883,6 +883,11 @@ public final class InfinoNative {
         columnCacheBytes = bytes;
     }
 
+    /** The decoded columns the bridge is sized to keep when it loads ({@link #columnCacheBytes(long)}), in bytes. */
+    static long columnCacheBytes() {
+        return columnCacheBytes;
+    }
+
     /**
      * Size the engine's decoded-column cache to {@code bytes}, on a bridge just loaded. The engine builds it once, at
      * the first call that names a table, so a bridge that has already built it keeps another size than the node's

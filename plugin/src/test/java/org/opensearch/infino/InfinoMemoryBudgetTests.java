@@ -12,7 +12,9 @@ import org.opensearch.monitor.jvm.JvmInfo;
 import org.opensearch.monitor.os.OsProbe;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.lang.reflect.Proxy;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
 
@@ -164,6 +166,42 @@ public class InfinoMemoryBudgetTests extends OpenSearchTestCase {
         );
         assertEquals(RestStatus.TOO_MANY_REQUESTS, rate.retryStatus());
         assertFalse(rate.overBudget());
+    }
+
+    /** {@code infino.column_cache.size} on the node is the size the bridge is given when it loads. */
+    public void testTheColumnCacheSettingReachesTheBridge() {
+        long before = InfinoNative.columnCacheBytes();
+        try {
+            new InfinoPlugin(Settings.builder().put(InfinoPlugin.COLUMN_CACHE_SIZE_KEY, "3mb").build());
+            assertEquals(new ByteSizeValue(3, ByteSizeUnit.MB).getBytes(), InfinoNative.columnCacheBytes());
+        } finally {
+            InfinoNative.columnCacheBytes(before);
+        }
+    }
+
+    /**
+     * Sizing the cache passes the node's size to the bridge; a bridge that
+     * answers 0, having built its cache already, fails the node's start and
+     * names the setting.
+     */
+    public void testABridgeThatBuiltItsCacheAlreadyFailsTheStart() {
+        long bytes = new ByteSizeValue(3, ByteSizeUnit.MB).getBytes();
+        AtomicLong asked = new AtomicLong(-1);
+        InfinoNative.sizeColumnCache(sizingBridge(1, asked), bytes);
+        assertEquals("the bridge is given the node's size", bytes, asked.get());
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> InfinoNative.sizeColumnCache(sizingBridge(0, asked), bytes));
+        assertTrue(e.getMessage(), e.getMessage().contains(InfinoPlugin.COLUMN_CACHE_SIZE_KEY));
+    }
+
+    /** A bridge whose cache sizing answers {@code answer}, noting the size it is asked for in {@code asked}. */
+    private static InfinoLib sizingBridge(int answer, AtomicLong asked) {
+        return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> {
+            if (method.getName().equals("infino_set_decoded_column_cache_bytes")) {
+                asked.set((Long) args[0]);
+                return answer;
+            }
+            throw new UnsupportedOperationException(method.getName());
+        });
     }
 
 }
