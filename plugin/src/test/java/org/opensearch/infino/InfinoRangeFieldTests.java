@@ -18,6 +18,7 @@ import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -192,11 +193,13 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         return row;
     }
 
-    private static List<Object> values(List<Map<String, Object>> copies, String as) {
-        return copies.stream().map(c -> c.get(as)).toList();
+    /** The {@code (value, n)} pairs {@code eachBucket} counts, in order; null when it leaves the rows to the statement. */
+    private static List<List<Object>> counts(InfinoRangeField.Samples samples, List<Map<String, Object>> rows, double interval, double offset) {
+        List<List<Object>> out = new ArrayList<>();
+        return samples.eachBucket(rows, interval, offset, (row, value) -> out.add(List.of(value, row.get("n")))) ? out : null;
     }
 
-    public void testARowIsCopiedOnceIntoEveryBucketItsRangeReaches() {
+    public void testARowCountsOnceInEveryBucketItsRangeReaches() {
         InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 101, 100);
         assertTrue(samples.wholeValues());
         List<Map<String, Object>> rows = List.of(
@@ -208,33 +211,58 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
             ends("r", 9L, 4L, 4)
         );
         // 3, 13 and 23 each start a bucket; the highest value, 27, is in 23's and counts the row there once.
-        List<Map<String, Object>> copies = samples.perBucket(rows, 10, 0, "r");
-        assertEquals(List.of(3L, 13L, 23L, 20L), values(copies, "r"));
-        assertEquals(List.of(1L, 1L, 1L, 2L), values(copies, "n"));
+        assertEquals(
+            List.of(List.of(3L, 1L), List.of(13L, 1L), List.of(23L, 1L), List.of(20L, 2L)),
+            counts(samples, rows, 10, 0)
+        );
         // An offset moves the buckets: 27 is then in a bucket of its own.
-        assertEquals(List.of(3L, 13L, 23L, 27L, 20L), values(samples.perBucket(rows, 10, 5, "r"), "r"));
-        // The copies give the statement's groups: each document counted once per bucket.
-        List<Map<String, Object>> groups = InfinoAggregationProcessor.histogramOfRows(copies, "r", false, 10, 0, List.of(), 0, 100);
-        assertEquals(3, groups.size());
+        assertEquals(
+            List.of(List.of(3L, 1L), List.of(13L, 1L), List.of(23L, 1L), List.of(27L, 1L), List.of(20L, 2L)),
+            counts(samples, rows, 10, 5)
+        );
+        // The statement's groups: each document counted once per bucket, with its metrics.
+        List<InfinoAggregationProcessor.WalkedMetric> sum = List.of(
+            new InfinoAggregationProcessor.WalkedMetric(InfinoAggregationProcessor.MetricKind.SUM, "m", "n")
+        );
+        List<Map<String, Object>> groups = InfinoAggregationProcessor.rangeHistogramOfRows(rows, samples, 10, 0, sum, 0, 100);
+        assertEquals(List.of(0, 10, 20), groups.stream().map(g -> g.get("k0")).toList());
         assertEquals(List.of(1, 1, 2), groups.stream().map(g -> g.get("doc_count")).toList());
+        assertEquals(List.of(1, 1, 3), groups.stream().map(g -> g.get("m_s")).toList());
+        // More groups than max_buckets: left to the statement, which raises stock's error.
+        assertNull(InfinoAggregationProcessor.rangeHistogramOfRows(rows, samples, 10, 0, sum, 0, 2));
+        // A metric value the rows cannot sum as the statement does: left to the statement.
+        Map<String, Object> fractional = ends("r", 3L, 7L, 1);
+        fractional.put("n", 1.5);
+        assertNull(InfinoAggregationProcessor.rangeHistogramOfRows(List.of(fractional), samples, 10, 0, sum, 0, 100));
+    }
+
+    public void testACountRefusedStopsTheWalk() {
+        InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 101, 100);
+        List<Long> seen = new ArrayList<>();
+        assertFalse(samples.eachBucket(List.of(ends("r", 0L, 30L, 1), ends("r", 50L, 50L, 2)), 10, 0, (row, value) -> {
+            seen.add(value);
+            return value < 10;
+        }));
+        // The refused count is the last: no later bucket or row is counted.
+        assertEquals(List.of(0L, 10L), seen);
     }
 
     public void testAWideRangeIsRefusedAndUnreadEndsAreLeftToTheStatement() {
         InfinoRangeField.Samples samples = InfinoRangeField.of(TABLE, columns(false), "r").samples("h", 10, null, null, 3, 2);
         InfinoAggregationProcessor.Unsupported e = expectThrows(
             InfinoAggregationProcessor.Unsupported.class,
-            () -> samples.perBucket(List.of(ends("r", 0L, 100L, 1)), 10, 0, "r")
+            () -> counts(samples, List.of(ends("r", 0L, 100L, 1)), 10, 0)
         );
         assertEquals(samples.tooWide().getMessage(), e.getMessage());
         // As many values as maxSamples allows are read: 0, 10, 20 and 30.
-        assertEquals(4, samples.perBucket(List.of(ends("r", 0L, 30L, 1)), 10, 0, "r").size());
+        assertEquals(4, counts(samples, List.of(ends("r", 0L, 30L, 1)), 10, 0).size());
         // An end read as no whole number, or past a double's exact whole numbers.
-        assertNull(samples.perBucket(List.of(ends("r", 1.5, 3L, 1)), 10, 0, "r"));
-        assertNull(samples.perBucket(List.of(ends("r", (1L << 53) + 1, (1L << 53) + 2, 1)), 10, 0, "r"));
+        assertNull(counts(samples, List.of(ends("r", 1.5, 3L, 1)), 10, 0));
+        assertNull(counts(samples, List.of(ends("r", (1L << 53) + 1, (1L << 53) + 2, 1)), 10, 0));
         // A date before 1970, which the statement's key floors where Java truncates.
         InfinoRangeField.Samples days = InfinoRangeField.of(TABLE, columns(false), "span").samples("h", 86_400_000, null, null, 101, 100);
         assertTrue(days.wholeValues());
-        assertNull(days.perBucket(List.of(ends("span", -1L, 5L, 1)), 86_400_000, 0, "span"));
+        assertNull(counts(days, List.of(ends("span", -1L, 5L, 1)), 86_400_000, 0));
     }
 
     public void testOnlyWholeValuesFromOneRangePerDocumentAreComputed() {

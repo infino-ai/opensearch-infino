@@ -10,7 +10,6 @@ import org.opensearch.infino.InfinoNative.Column;
 import java.math.BigDecimal;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -498,6 +497,17 @@ final class InfinoRangeField {
         return new Samples(this, agg, step, low, high, maxSamples, maxBuckets);
     }
 
+    /** Counts one row in one bucket of a histogram over a range field ({@link Samples#eachBucket}). */
+    @FunctionalInterface
+    interface BucketCounter {
+        /**
+         * Counts {@code row} in the bucket holding {@code value}, the first
+         * value read from the row's range in it; false when it cannot count
+         * the row as the statement does.
+         */
+        boolean count(Map<String, Object> row, long value);
+    }
+
     /** What {@link #samples} reads; see there. */
     record Samples(InfinoRangeField range, String agg, double step, Double low, Double high, long maxSamples, long maxBuckets) {
 
@@ -626,21 +636,24 @@ final class InfinoRangeField {
         }
 
         /**
-         * {@code rows} (each holding a row's two ends under {@link #fromColumn}
-         * and {@link #toColumn}) as the histogram of {@code interval} and
-         * {@code offset} reads them through {@link #relation}: one copy of a
-         * row per bucket its range reaches, holding under {@code as} the first
-         * value read from the range in that bucket, as a Long. A row with no
-         * range, or with its highest value below its lowest, has none. Only
-         * where {@link #wholeValues}. Null, for the statement to read them,
-         * when an end is not a whole number as read, is past the whole numbers
-         * a double holds exactly, or is a date before 1970 (which the
-         * statement's key floors where Java truncates). Refuses the histogram
-         * ({@link #tooWide}) when a range reaches more than
-         * {@code maxSamples} values, as {@link #refuseWide} does.
+         * Counts each of {@code rows} (each holding a row's two ends under
+         * {@link #fromColumn} and {@link #toColumn}) through {@code counter}
+         * in every bucket of the histogram of {@code interval} and
+         * {@code offset} its range reaches, as {@link #relation} reads it:
+         * once per bucket, with the first value read from the range in that
+         * bucket. A row with no range, or with its highest value below its
+         * lowest, counts in none. Each count goes straight to the counter, so
+         * a range reaching many buckets holds no copy of its row per bucket.
+         * Only where {@link #wholeValues}. False, for the statement to read
+         * the rows, as soon as the counter refuses a count, or when an end is
+         * not a whole number as read, is past the whole numbers a double holds
+         * exactly, or is a date before 1970 (which the statement's key floors
+         * where Java truncates): the ranges of the rows after it are then
+         * unchecked. Refuses the histogram ({@link #tooWide}) when a range
+         * reaches more than {@code maxSamples} values, as {@link #refuseWide}
+         * does, before counting any of its buckets.
          */
-        List<Map<String, Object>> perBucket(List<Map<String, Object>> rows, double interval, double offset, String as) {
-            List<Map<String, Object>> out = new ArrayList<>();
+        boolean eachBucket(List<Map<String, Object>> rows, double interval, double offset, BucketCounter counter) {
             for (Map<String, Object> row : rows) {
                 Object first = row.get(fromColumn());
                 Object last = row.get(toColumn());
@@ -648,12 +661,12 @@ final class InfinoRangeField {
                     continue;
                 }
                 if (!(first instanceof Integer || first instanceof Long) || !(last instanceof Integer || last instanceof Long)) {
-                    return null;
+                    return false;
                 }
                 long lo = ((Number) first).longValue();
                 long hi = ((Number) last).longValue();
                 if (!exact(lo) || !exact(hi) || (range.kind == Kind.DATE && lo < 0)) {
-                    return null;
+                    return false;
                 }
                 if (hi < lo) {
                     continue;
@@ -672,12 +685,12 @@ final class InfinoRangeField {
                         continue;
                     }
                     bucket = at;
-                    Map<String, Object> copy = new HashMap<>(row);
-                    copy.put(as, value);
-                    out.add(copy);
+                    if (!counter.count(row, value)) {
+                        return false;
+                    }
                 }
             }
-            return out;
+            return true;
         }
 
         /** Whether {@code v} is a whole number every double arithmetic on it keeps exact. */
