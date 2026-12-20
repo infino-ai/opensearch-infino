@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.infino.InfinoAggregationProcessor.KeyKind;
 import org.opensearch.infino.InfinoAggregationProcessor.MetricKind;
 import org.opensearch.infino.InfinoAggregationProcessor.WalkedMetric;
 import org.opensearch.test.OpenSearchTestCase;
@@ -235,5 +236,71 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         Map<String, Object> notAList = doc(null, null);
         notAList.put("t[]", "a");
         assertNull(InfinoAggregationProcessor.termsOfValues(List.of(notAList), "t", "t[]", false));
+    }
+
+    /** One row of the parent column {@code p} and the child column {@code c}. */
+    private static Map<String, Object> pair(Object p, Object c) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("p", p);
+        row.put("c", c);
+        return row;
+    }
+
+    public void testNestedTermsAreTheWindowsGroupsUnderEachKeptParent() {
+        List<Map<String, Object>> rows = List.of(
+            pair("a", 3L),
+            pair("a", 1L),
+            pair("a", 3L),
+            pair("a", 2L),
+            pair("a", 1L),
+            pair("a", null),
+            pair("b", 7L),
+            pair("x", 9L),
+            pair("c", null)
+        );
+        List<List<Object>> kept = List.of(List.of("b"), List.of("a"), List.of("c"));
+        List<Map<String, Object>> groups = InfinoAggregationProcessor.nestedTermsOfRows(
+            rows,
+            List.of("p", "c"),
+            kept,
+            List.of(),
+            "doc_count DESC, {key} ASC",
+            KeyKind.LONG,
+            2
+        );
+        assertNotNull(groups);
+        // In the kept parents' order; under each, by count and then key, the first two only.
+        // The row under no kept parent and the rows missing the key are in no group; a parent with none has no groups.
+        assertEquals(3, groups.size());
+        Map<String, Object> b = groups.get(0);
+        assertEquals("b", b.get("k0"));
+        assertEquals(7L, b.get("k1"));
+        assertEquals(1L, b.get("rn"));
+        assertEquals(1L, b.get("keyed_total"));
+        Map<String, Object> first = groups.get(1);
+        assertEquals("a", first.get("k0"));
+        assertEquals(1L, first.get("k1"));
+        assertEquals(2, ((Number) first.get("doc_count")).intValue());
+        assertEquals(1L, first.get("rn"));
+        // keyed_total counts every group under the parent, the one past the size too.
+        assertEquals(5L, first.get("keyed_total"));
+        Map<String, Object> second = groups.get(2);
+        assertEquals(3L, second.get("k1"));
+        assertEquals(2L, second.get("rn"));
+    }
+
+    public void testNestedTermsTheStatementMustGroupAreLeftToIt() {
+        // A float key, whose zeros and NaNs a statement may group apart.
+        assertNull(
+            InfinoAggregationProcessor.nestedTermsOfRows(
+                List.of(pair("a", 1.5)),
+                List.of("p", "c"),
+                List.of(List.of("a")),
+                List.of(),
+                "doc_count DESC, {key} ASC",
+                KeyKind.DOUBLE,
+                10
+            )
+        );
     }
 }
