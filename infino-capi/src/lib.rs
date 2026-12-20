@@ -8615,7 +8615,7 @@ fn side_by_side<T: Send, E: Send>(
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
-    let pool = lookup_pool().map_err(|e| panicked(e.clone()))?;
+    let pool = lookup_pool().map_err(panicked)?;
     let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
     let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
         ids.par_chunks(run)
@@ -8638,18 +8638,26 @@ fn side_by_side<T: Send, E: Send>(
 /// call and kept for the process: [`LOOKUP_POOL_THREADS`] of them, named
 /// [`LOOKUP_THREAD_NAME`] and a number. Apart from the global pool, which
 /// converts documents: a lookup may wait on a read from storage, and a
-/// conversion must not queue behind it. The reason the pool could not be
-/// built, when it could not.
-fn lookup_pool() -> Result<&'static ThreadPool, &'static String> {
-    static POOL: OnceLock<Result<ThreadPool, String>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        ThreadPoolBuilder::new()
-            .num_threads(LOOKUP_POOL_THREADS)
-            .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
-            .build()
-            .map_err(|e| format!("the lookup threads could not be started: {e}"))
-    })
-    .as_ref()
+/// conversion must not queue behind it. Only a built pool is kept: when the
+/// threads could not be started, this call fails with the reason and the
+/// next call tries again, as the threads each call started did before.
+fn lookup_pool() -> Result<&'static ThreadPool, String> {
+    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    // One build at a time, so calls racing to the first build make one pool.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(LOOKUP_POOL_THREADS)
+        .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
+        .build()
+        .map_err(|e| format!("the lookup threads could not be started: {e}"))?;
+    Ok(POOL.get_or_init(|| pool))
 }
 
 /// The sequence number and version a row stores ([`SEQ`], [`VER`]), each
