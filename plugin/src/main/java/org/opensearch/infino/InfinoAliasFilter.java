@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * What the filtering aliases a request reached an index through keep of it,
@@ -52,8 +53,28 @@ final class InfinoAliasFilter {
         String table,
         long nowMillis
     ) {
-        Set<String> resolved = resolver.resolveExpressions(state, expressions);
-        String[] aliases = resolver.filteringAliases(state, index.getIndex().getName(), resolved);
+        return of(state, resolver, index, () -> resolver.resolveExpressions(state, expressions), table, nowMillis);
+    }
+
+    /**
+     * {@link #of(ClusterState, IndexNameExpressionResolver, IndexMetadata, String[], String, long)}
+     * with the request's expressions as {@code resolved} gives them, asked only for an index some
+     * alias names: an index no alias names is read whole whatever the request named, as
+     * {@link IndexNameExpressionResolver#filteringAliases} finds. A search over many indices passes
+     * {@link #resolvedOnce}, so its expressions are resolved at most once, not once per index.
+     */
+    static QueryBuilder of(
+        ClusterState state,
+        IndexNameExpressionResolver resolver,
+        IndexMetadata index,
+        Supplier<Set<String>> resolved,
+        String table,
+        long nowMillis
+    ) {
+        if (index.getAliases().isEmpty()) {
+            return null;
+        }
+        String[] aliases = resolver.filteringAliases(state, index.getIndex().getName(), resolved.get());
         if (aliases == null || aliases.length == 0) {
             return null;
         }
@@ -73,6 +94,24 @@ final class InfinoAliasFilter {
             any.should(served(filters[i], aliases[i], columns, table, nowMillis));
         }
         return any;
+    }
+
+    /**
+     * The indices and aliases {@code expressions} name in {@code state}, resolved on the first ask
+     * and kept for the asks after it.
+     */
+    static Supplier<Set<String>> resolvedOnce(ClusterState state, IndexNameExpressionResolver resolver, String[] expressions) {
+        return new Supplier<>() {
+            private Set<String> resolved;
+
+            @Override
+            public Set<String> get() {
+                if (resolved == null) {
+                    resolved = resolver.resolveExpressions(state, expressions);
+                }
+                return resolved;
+            }
+        };
     }
 
     /**
