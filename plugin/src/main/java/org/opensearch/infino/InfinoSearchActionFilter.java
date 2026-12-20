@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -486,7 +487,15 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
         try {
             SearchSourceBuilder source = search.source() == null ? new SearchSourceBuilder() : search.source();
             InfinoTables tables = InfinoPlugin.tables();
-            Function<Index, String> tableOf = index -> tables.ensure(metadata.get(infino.indexOf(index)));
+            // Each index's table, named and declared on the first ask and kept for
+            // the request: the alias filters, the cache key and each index's plan all
+            // ask, and a search over many indices would otherwise look each index up
+            // in the list and declare its table again for every ask.
+            Map<Index, String> tablesOf = new ConcurrentHashMap<>();
+            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(
+                index,
+                i -> tables.ensure(metadata.get(infino.indexOf(i)))
+            );
             // Each index is read under what the security plugin lets this user see
             // of it, and what a filtering alias the request reached it through keeps.
             long now = System.currentTimeMillis();
