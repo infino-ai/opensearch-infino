@@ -5,6 +5,7 @@
 package org.opensearch.infino;
 
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -75,12 +76,25 @@ public class InfinoIdOrderPageTests extends OpenSearchTestCase {
 
     /** Every row, in the engine's id order, with the statement's hits. */
     public void testAWholeRoundReadsTheIdsWithNoStatement() {
-        assertRoundMatchesTheStatement(IDS.size(), IN_ID_ORDER);
+        assertRoundMatchesTheStatement(QueryBuilders.matchAllQuery(), IDS.size(), IN_ID_ORDER);
     }
 
     /** A page shorter than the table keeps the first rows in id order. */
     public void testAShortRoundKeepsTheFirstIds() {
-        assertRoundMatchesTheStatement(SHORT_PAGE, IN_ID_ORDER.subList(0, SHORT_PAGE));
+        assertRoundMatchesTheStatement(QueryBuilders.matchAllQuery(), SHORT_PAGE, IN_ID_ORDER.subList(0, SHORT_PAGE));
+    }
+
+    /**
+     * A round under a term filter reads the ids of the rows the filter keeps
+     * alone, in id order, with the statement's hits: the even values of
+     * {@code n}, held by the documents at the even places of {@link #IDS}.
+     */
+    public void testAFilteredRoundKeepsTheRowsItsFilterKeeps() {
+        assertRoundMatchesTheStatement(
+            QueryBuilders.termsQuery("n", 0L, 2L, 4L, 6L),
+            IDS.size(),
+            List.of("d10", "d2", "é", PRIVATE_USE)
+        );
     }
 
     /** Rows sort by their ids' UTF-8 bytes, not their UTF-16 units, and a row without an id comes last. */
@@ -101,12 +115,12 @@ public class InfinoIdOrderPageTests extends OpenSearchTestCase {
     }
 
     /**
-     * The scroll round of a request with no sort and {@code size} hits reads
+     * The scroll round of a request for {@code query} with no sort and {@code size} hits reads
      * the ids with no statement, and its hits are {@code expected} in order,
      * as the hit statement's are.
      */
-    private void assertRoundMatchesTheStatement(int size, List<String> expected) {
-        SearchSourceBuilder request = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).size(size).fetchSource(true);
+    private void assertRoundMatchesTheStatement(QueryBuilder query, int size, List<String> expected) {
+        SearchSourceBuilder request = new SearchSourceBuilder().query(query).size(size).fetchSource(true);
         SearchSourceBuilder round = InfinoSearch.scrollSource(request);
         InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, round, System.currentTimeMillis());
         assertTrue(InfinoSearch.sortsByIdAlone(plan));
