@@ -6094,6 +6094,82 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * A histogram's groups over a range field, as {@link #boundedByMaxBuckets}
+     * reads them from the level's grouped statement, computed from the rows
+     * the query keeps, read in one engine call with no statement planned
+     * ({@link InfinoNative#rowsWhereColumns}), each row counted in every
+     * bucket its range reaches ({@link InfinoRangeField.Samples#perBucket}).
+     * The statement expands each range into a row per bucket and joins the
+     * documents back for the metrics, which over a small table costs tens of
+     * milliseconds of planning and joining for a few rows. Only where
+     * {@link #walkableRanges} allows. A range reaching more buckets than one
+     * request may build is refused here, as {@link InfinoRangeField.Samples#refuseWide}
+     * refuses it: evalChain leaves this histogram's check to it. Null, and the
+     * statement reads the groups after that check, when the engine leaves the
+     * rows to a statement or a range's ends cannot be read as the statement
+     * reads them; null, and the statement reads them, when
+     * {@link #histogramOfRows} cannot answer as the statement would.
+     */
+    private List<Map<String, Object>> walkedRangeHistogram(Grouped level, String from, String where) {
+        InfinoRangeField.Samples samples = walkableRanges(level, from);
+        if (samples == null) {
+            return null;
+        }
+        List<WalkedMetric> metrics = walkedMetrics(level);
+        Set<String> columns = new LinkedHashSet<>(List.of(samples.fromColumn(), samples.toColumn()));
+        for (WalkedMetric m : metrics) {
+            columns.add(m.column());
+        }
+        List<Map<String, Object>> rows = InfinoNative.rowsWhereColumns(table, where, new ArrayList<>(columns));
+        // A range field's own name is no column of its table (its ends are), nor any metric's: the bucket's value goes under it.
+        String value = samples.range().field;
+        List<Map<String, Object>> buckets = rows == null ? null : samples.perBucket(rows, level.hist.interval(), level.hist.offset(), value);
+        if (buckets == null) {
+            samples.refuseWide(from, where);
+            return null;
+        }
+        return histogramOfRows(
+            buckets,
+            value,
+            samples.range().kind == InfinoRangeField.Kind.DATE,
+            level.hist.interval(),
+            level.hist.offset(),
+            metrics,
+            level.minDocCount,
+            InfinoSearch.maxBuckets()
+        );
+    }
+
+    /**
+     * The values {@code level} reads from a range field, when
+     * {@link #walkedRangeHistogram} computes its groups as its statement
+     * does: a histogram (not a date histogram) over one range per document
+     * of an integer or date range field, with no bounds cutting the ranges,
+     * a whole-number interval ({@link InfinoRangeField.Samples#wholeValues}),
+     * no child level or top hits, over the plain table, whose metrics
+     * {@link #walkedMetrics} computes. Null for any other level.
+     */
+    private InfinoRangeField.Samples walkableRanges(Grouped level, String from) {
+        if (table == null
+            || level.hist == null
+            || level.date != null
+            || level.child != null
+            || !level.hits.isEmpty()
+            || level.within != null
+            || level.source.masked()
+            || level.source.onlyWhere() != null
+            || level.source.values() == null
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))) {
+            return null;
+        }
+        InfinoRangeField.Samples samples = level.source.values().samples();
+        if (samples == null || !samples.wholeValues() || !table.equals(samples.range().table) || walkedMetrics(level) == null) {
+            return null;
+        }
+        return samples;
+    }
+
+    /**
      * The metrics of {@code level} as {@link #groupsOfRows} computes them
      * from rows: value counts of a column that is not a string, or sums,
      * averages, minimums, maximums or stats of an integer column, each read
@@ -6606,7 +6682,9 @@ public class InfinoAggregationProcessor {
         BucketSpec leafChild = cursor;
         for (Grouped level : chain) {
             InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
-            if (samples != null) {
+            // A histogram walkedRangeHistogram reads checks its ranges' widths itself, as it reads them.
+            boolean walked = chain.size() == 1 && leafChild == null && walkableRanges(level, from) != null;
+            if (samples != null && !walked) {
                 samples.refuseWide(from, where);
             }
         }
@@ -6688,6 +6766,9 @@ public class InfinoAggregationProcessor {
                 rows = rangeCountedHistogram(level, from, where);
                 if (rows == null) {
                     rows = walkedHistogram(level, from, where);
+                }
+                if (rows == null) {
+                    rows = walkedRangeHistogram(level, from, where);
                 }
             }
             if (rows == null) {
