@@ -6648,7 +6648,7 @@ public class InfinoAggregationProcessor {
                 // No row of this index matches the query: every term counts zero.
                 rows = List.of();
             } else {
-                boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && sortTermsOf(level) != null;
+                boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && termsOrder(level) != null;
                 if (picks && !readAhead.containsKey(inner)) {
                     // The level's groups computed from the rows, when they can be, for
                     // pickTopTerms to pick from as from its statement's.
