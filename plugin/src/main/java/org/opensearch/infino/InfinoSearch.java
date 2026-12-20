@@ -1184,11 +1184,13 @@ public final class InfinoSearch {
         int sourceFrom,
         int[] chosen
     ) {
-        if (!seqNoAndPrimaryTerm && !resumed) {
+        if (!seqNoAndPrimaryTerm) {
             // Before the presence count readsUnsorted makes: the range index
             // reads rows missing the value last, in row id order, so a column
             // no row has a value in needs no count either. Its rows come with
-            // their sources in the same call.
+            // their sources in the same call, and each with its row id and
+            // sort value, as the hit statement's do: a scroll's next round
+            // resumes from them as from the statement's.
             List<Map<String, Object>> indexed = rangeIndexRows(plan, source, fetch);
             if (indexed != null) {
                 chosen[0] = indexed.size();
