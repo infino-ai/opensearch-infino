@@ -19859,16 +19859,28 @@ mod tests {
             );
         }
         assert_eq!(refresh_views(reader, &["logs"]), 0);
+        let read_two_at = Instant::now();
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
             "a read after the refresh finds the other node's commit"
         );
+        // A batch naming a table that does not exist still moves the rest.
+        index(writer, &[("c", r#"{"level":"error"}"#)]);
         assert_eq!(
             refresh_views(reader, &["no_such_table", "logs"]),
             0,
             "a table that does not exist has nothing to refresh"
         );
+        let moved = sql(reader, count)[0]["n"].clone();
+        // Without the refresh, a read this soon answers from the commit it
+        // last read, as the stale read above does.
+        if read_two_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                moved, 3,
+                "the batch moved the view of the table that exists"
+            );
+        }
 
         close(reader);
         close(writer);
