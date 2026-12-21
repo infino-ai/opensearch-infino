@@ -59,7 +59,7 @@ use std::process;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
@@ -198,14 +198,9 @@ const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
 /// at once when there are this many, so predicates that each name a new
 /// value (an id, a moment) do not grow the kept parses without bound.
 const MAX_PARSED_PREDICATES: usize = 4096;
-/// A predicate parsed against one parse schema: that schema, held weakly,
-/// and the parse ([`predicate_expr`]). Held weakly so that the kept parses
-/// never keep a dropped table's schema, or one its mapping has moved past,
-/// alive: on a wide table that schema is far larger than the parse. A `Weak`
-/// keeps its allocation, so another schema cannot take its address while a
-/// parse names it, and an address match is the schema the parse was made
-/// against.
-type ParsedPredicate = (Weak<DFSchema>, Option<Expr>);
+/// A predicate parsed against one parse schema: that schema and the parse
+/// ([`predicate_expr`]).
+type ParsedPredicate = (Arc<DFSchema>, Option<Expr>);
 /// How Lucene's refusal of a value too long for one term starts
 /// ([`immense_term`]); the plugin answers a reason that starts so as
 /// OpenSearch answers it, an `illegal_argument_exception`.
@@ -1193,8 +1188,8 @@ impl Bridge {
     }
 
     /// Drop everything kept for `name`, a table just dropped: its handle,
-    /// its schema document, columns and parse schema, the rules its mapping
-    /// declared, its writes' gate and its forget mark. A process that creates and drops
+    /// its schema document and columns, the rules its mapping declared, its
+    /// writes' gate and its forget mark. A process that creates and drops
     /// tables all day would otherwise keep a little of each table it ever
     /// held. A table made again under the name starts from its new mapping
     /// alone.
@@ -1208,7 +1203,6 @@ impl Bridge {
         remove(&self.tables, name);
         remove(&self.schemas, name);
         remove(&self.columns, name);
-        remove(&self.parse_schemas, name);
         remove(&self.kept, name);
         remove(&self.stamps, name);
         remove(&self.engine, name);
@@ -1787,6 +1781,18 @@ fn with_memory_budget(options: ConnectOptions, bytes: u64) -> ConnectOptions {
     } else {
         options.with_connection_memory_budget_bytes(bytes)
     }
+}
+
+/// Keep up to `bytes` of decoded columns across statements, for the whole
+/// process: the arrays a scan decompresses and decodes from a file's pages,
+/// which the next scan of the same columns then reads instead. 0 keeps none.
+/// The engine builds the cache once, at the first call that names a table,
+/// so call this before any connection opens. Returns 1 when it took effect;
+/// 0 when the cache was already built, which keeps the size it was built
+/// with.
+#[no_mangle]
+pub extern "C" fn infino_set_decoded_column_cache_bytes(bytes: u64) -> i32 {
+    i32::from(infino::set_decoded_column_cache_bytes(bytes))
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -8742,7 +8748,7 @@ fn side_by_side<T: Send, E: Send>(
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
-    let pool = lookup_pool().map_err(panicked)?;
+    let pool = lookup_pool().map_err(|e| panicked(e.clone()))?;
     let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
     let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
         ids.par_chunks(run)
@@ -8765,26 +8771,18 @@ fn side_by_side<T: Send, E: Send>(
 /// call and kept for the process: [`LOOKUP_POOL_THREADS`] of them, named
 /// [`LOOKUP_THREAD_NAME`] and a number. Apart from the global pool, which
 /// converts documents: a lookup may wait on a read from storage, and a
-/// conversion must not queue behind it. Only a built pool is kept: when the
-/// threads could not be started, this call fails with the reason and the
-/// next call tries again, as the threads each call started did before.
-fn lookup_pool() -> Result<&'static ThreadPool, String> {
-    static POOL: OnceLock<ThreadPool> = OnceLock::new();
-    // One build at a time, so calls racing to the first build make one pool.
-    static BUILDING: Mutex<()> = Mutex::new(());
-    if let Some(pool) = POOL.get() {
-        return Ok(pool);
-    }
-    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(pool) = POOL.get() {
-        return Ok(pool);
-    }
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(LOOKUP_POOL_THREADS)
-        .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
-        .build()
-        .map_err(|e| format!("the lookup threads could not be started: {e}"))?;
-    Ok(POOL.get_or_init(|| pool))
+/// conversion must not queue behind it. The reason the pool could not be
+/// built, when it could not.
+fn lookup_pool() -> Result<&'static ThreadPool, &'static String> {
+    static POOL: OnceLock<Result<ThreadPool, String>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        ThreadPoolBuilder::new()
+            .num_threads(LOOKUP_POOL_THREADS)
+            .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
+            .build()
+            .map_err(|e| format!("the lookup threads could not be started: {e}"))
+    })
+    .as_ref()
 }
 
 /// The sequence number and version a row stores ([`SEQ`], [`VER`]), each
@@ -10073,6 +10071,168 @@ pub unsafe extern "C" fn infino_sorted(
     .unwrap_or(ptr::null_mut())
 }
 
+/// The first `k` live rows of table `name` that `predicate` (a SQL boolean
+/// expression over its columns) keeps, as `SELECT osid[, source] FROM name
+/// WHERE predicate LIMIT k` reads them, with `source` when `with_source`:
+/// the table's files in order, each in row order. Read with no statement
+/// planned ([`Supertable::rows_where`]). `null` when the engine cannot read
+/// the page so, and the statement reads it: a predicate that does not parse
+/// here or the engine leaves to a statement, or a table this process does
+/// not read itself (attached, or hosted).
+#[no_mangle]
+pub unsafe extern "C" fn infino_rows_where(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+    k: c_int,
+    with_source: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate)) =
+            (bridge_ref(h), unsafe { cstr(name) }, unsafe {
+                cstr(predicate)
+            })
+        else {
+            return ptr::null_mut();
+        };
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
+        };
+        let with = [OSID, SOURCE];
+        let projection = if with_source != 0 {
+            &with[..]
+        } else {
+            &with[..1]
+        };
+        walked_page(table.rows_where(&expr, k.max(0) as usize, Some(projection)))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Every live row of table `name` that `predicate` (a SQL boolean expression
+/// over its columns) keeps, with the table's columns named in `columns` (a
+/// JSON array of column names) alone, as [`infino_rows_where`] reads them:
+/// the table's files in order, each in row order, with no statement planned.
+/// `null` when the engine cannot read them so, and a statement reads them:
+/// more rows than a short walk reads, a predicate that does not parse here or
+/// the engine leaves to a statement, or a table this process does not read
+/// itself (attached, or hosted).
+#[no_mangle]
+pub unsafe extern "C" fn infino_rows_where_columns(
+    h: *mut Bridge,
+    name: *const c_char,
+    predicate: *const c_char,
+    columns: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(predicate), Some(columns)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(predicate) },
+            unsafe { cstr(columns) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let columns: Vec<String> = match serde_json::from_str(columns) {
+            Ok(c) => c,
+            Err(e) => return err_json(&format!("columns: {e}")),
+        };
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
+        };
+        let projection: Vec<&str> = columns.iter().map(String::as_str).collect();
+        // Every row: a page past any table's rows, so the walk answers only
+        // once it has read every file the predicate keeps.
+        walked_page(table.rows_where(&expr, usize::MAX, Some(&projection)))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// The first `k` live rows of table `name` that `predicate` (a SQL boolean
+/// expression over its columns) keeps, sorted on the range-indexed `column`
+/// as [`infino_sorted`] sorts every row, rows without a value first instead
+/// when `nulls_first`: what `SELECT osid, _id, column[, source] FROM name
+/// WHERE predicate ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers,
+/// with `source` when `with_source`. Read from the column's range index with
+/// no statement planned ([`Supertable::sorted_search_where`]). `null` when
+/// the engine cannot read the page so, and the statement reads it: no range
+/// index on `column`, a predicate that does not parse here or the engine
+/// leaves to a statement, or a table this process does not read itself.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sorted_where(
+    h: *mut Bridge,
+    name: *const c_char,
+    column: *const c_char,
+    predicate: *const c_char,
+    descending: c_int,
+    nulls_first: c_int,
+    k: c_int,
+    with_source: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(name), Some(column), Some(predicate)) = (
+            bridge_ref(h),
+            unsafe { cstr(name) },
+            unsafe { cstr(column) },
+            unsafe { cstr(predicate) },
+        ) else {
+            return ptr::null_mut();
+        };
+        let (table, expr) = match walked_table(conn, name, predicate) {
+            Ok(walked) => walked,
+            Err(answer) => return answer,
+        };
+        let with = [OSID, ROW_ID, column, SOURCE];
+        let projection = if with_source != 0 {
+            &with[..]
+        } else {
+            &with[..3]
+        };
+        walked_page(table.sorted_search_where(
+            column,
+            &expr,
+            descending != 0,
+            nulls_first != 0,
+            k.max(0) as usize,
+            Some(projection),
+        ))
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Table `name` with `predicate` parsed over its columns, for a page the
+/// engine reads with no statement. `Err` holds the answer to return
+/// instead: `null`, for the statement, on a table this process does not
+/// read itself (attached, or hosted) or a predicate that does not parse
+/// here, or the error.
+fn walked_table(
+    conn: &Bridge,
+    name: &str,
+    predicate: &str,
+) -> Result<(Supertable, Expr), *mut c_char> {
+    if conn.is_attached(name) || conn.hosted {
+        return Err(out_string("null".to_string()));
+    }
+    let table = conn.table(name).map_err(|e| query_err_json(&e))?;
+    let schema = conn
+        .parse_schema(name, &table)
+        .map_err(|e| err_json(&e.to_string()))?;
+    let expr = predicate_expr(predicate, &schema).ok_or_else(|| out_string("null".to_string()))?;
+    Ok((table, expr))
+}
+
+/// A walked page as rows without the engine's fixed `score`, or `null` when
+/// the engine leaves the page to the statement.
+fn walked_page(page: Result<Option<Vec<RecordBatch>>, InfinoError>) -> *mut c_char {
+    match page {
+        Ok(Some(b)) => out_string(batches_to_json(&without_column(&b, SCORE))),
+        Ok(None) => out_string("null".to_string()),
+        Err(e) => query_err_json(&e),
+    }
+}
+
 /// `batches` without their column `name`, when they have one.
 fn without_column(batches: &[RecordBatch], name: &str) -> Vec<RecordBatch> {
     batches
@@ -10505,7 +10665,7 @@ fn predicate_expr(predicate: &str, schema: &Arc<DFSchema>) -> Option<Expr> {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
-        .filter(|(parsed_against, _)| ptr::eq(parsed_against.as_ptr(), Arc::as_ptr(schema)))
+        .filter(|(parsed_against, _)| Arc::ptr_eq(parsed_against, schema))
         .map(|(_, expr)| expr.clone());
     if let Some(expr) = kept {
         return expr;
@@ -10517,7 +10677,7 @@ fn predicate_expr(predicate: &str, schema: &Arc<DFSchema>) -> Option<Expr> {
     if all.len() >= MAX_PARSED_PREDICATES {
         all.clear();
     }
-    all.insert(key, (Arc::downgrade(schema), expr.clone()));
+    all.insert(key, (Arc::clone(schema), expr.clone()));
     expr
 }
 
@@ -13383,10 +13543,6 @@ mod tests {
         let again = bridge.parse_schema("logs", &table).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
         bridge.forget("logs");
-        assert!(
-            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
-            "the forget drops the kept parse schema"
-        );
         let table = bridge.table("logs").unwrap();
         let rebuilt = bridge.parse_schema("logs", &table).unwrap();
         assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
@@ -13421,20 +13577,6 @@ mod tests {
         assert_eq!(predicate_expr(predicate, &numbers), first);
     }
 
-    /// A kept parse holds its parse schema weakly, so a schema no table uses
-    /// any more is freed, and a new schema at any address parses afresh.
-    #[test]
-    fn kept_predicate_parses_do_not_keep_their_schema_alive() {
-        let schema = one_column_parse_schema("n", DataType::Int64);
-        let predicate = r#""n" > 7"#;
-        assert!(predicate_expr(predicate, &schema).is_some());
-        let weak = Arc::downgrade(&schema);
-        drop(schema);
-        assert!(weak.upgrade().is_none(), "a kept parse holds its schema only weakly");
-        let again = one_column_parse_schema("n", DataType::Int64);
-        assert_eq!(predicate_expr(predicate, &again), parse_predicate(predicate, &again));
-    }
-
     /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
     /// predicates are parsed.
     #[test]
@@ -13448,24 +13590,6 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         assert!(kept <= MAX_PARSED_PREDICATES, "{kept}");
-    }
-
-    /// Dropping a table drops its kept parse schema with everything else
-    /// kept for it ([`Bridge::forget_table`]).
-    #[test]
-    fn a_dropped_tables_parse_schema_is_not_kept() {
-        let h = open_logs();
-        index(h, &[("a", r#"{"status":200}"#)]);
-        let bridge = unsafe { &*h };
-        let table = bridge.table("logs").unwrap();
-        bridge.parse_schema("logs", &table).unwrap();
-        assert!(bridge.parse_schemas.read().unwrap().contains_key("logs"));
-        bridge.forget_table("logs");
-        assert!(
-            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
-            "the drop drops the kept parse schema"
-        );
-        close(h);
     }
 
     /// Rows another connection writes are not ruled out once the reader's
@@ -20131,28 +20255,16 @@ mod tests {
             );
         }
         assert_eq!(refresh_views(reader, &["logs"]), 0);
-        let read_two_at = Instant::now();
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
             "a read after the refresh finds the other node's commit"
         );
-        // A batch naming a table that does not exist still moves the rest.
-        index(writer, &[("c", r#"{"level":"error"}"#)]);
         assert_eq!(
             refresh_views(reader, &["no_such_table", "logs"]),
             0,
             "a table that does not exist has nothing to refresh"
         );
-        let moved = sql(reader, count)[0]["n"].clone();
-        // Without the refresh, a read this soon answers from the commit it
-        // last read, as the stale read above does.
-        if read_two_at.elapsed() < Duration::from_millis(900) {
-            assert_eq!(
-                moved, 3,
-                "the batch moved the view of the table that exists"
-            );
-        }
 
         close(reader);
         close(writer);

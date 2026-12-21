@@ -1197,11 +1197,13 @@ public final class InfinoSearch {
         int sourceFrom,
         int[] chosen
     ) {
-        if (!seqNoAndPrimaryTerm && !resumed) {
+        if (!seqNoAndPrimaryTerm) {
             // Before the presence count readsUnsorted makes: the range index
             // reads rows missing the value last, in row id order, so a column
             // no row has a value in needs no count either. Its rows come with
-            // their sources in the same call.
+            // their sources in the same call, and each with its row id and
+            // sort value, as the hit statement's do: a scroll's next round
+            // resumes from them as from the statement's.
             List<Map<String, Object>> indexed = rangeIndexRows(plan, source, fetch);
             if (indexed != null) {
                 chosen[0] = indexed.size();
@@ -1260,10 +1262,11 @@ public final class InfinoSearch {
         int[] inStatement
     ) {
         inStatement[0] = 0;
-        if (readsUnsorted(plan, resumed)) {
-            return InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, wantsSource(source)));
-        }
         boolean withSource = wantsSource(source);
+        if (readsUnsorted(plan, resumed)) {
+            List<Map<String, Object>> walked = seqNoAndPrimaryTerm ? null : walkedUnsortedRows(plan, fetch, withSource);
+            return walked != null ? walked : InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, withSource));
+        }
         List<Map<String, Object>> rows;
         // The leading rows that carry their sources from the hit statement.
         int sourced;
@@ -1302,6 +1305,15 @@ public final class InfinoSearch {
         // text) is neither read nor waited for: its window cuts nothing off.
         Set<Integer> held = heldBands(plan);
         int bands = held == null ? rankedBands(plan.query()) : held.size();
+        List<Map<String, Object>> walked = withSeq || !scansInFileOrder(plan)
+            ? null
+            : InfinoNative.rowsWhere(plan.table(), plan.hitWhere(), fetch, withSource);
+        if (walked == null && !withSeq && !withSource && sortsByIdAlone(plan)) {
+            walked = walkedIdOrderRows(plan, fetch);
+        }
+        if (walked != null) {
+            return walked;
+        }
         List<Map<String, Object>> rows = InfinoNative.sqlRows(hitStatement(plan, fetch, withSeq, Keyset.WHOLE, RANK_WINDOW, withSource, held));
         if (windowCutsPage(plan, rows, fetch, bands)) {
             TextClause text = rankedText(plan);
@@ -1312,6 +1324,84 @@ public final class InfinoSearch {
             }
         }
         return rows;
+    }
+
+    /**
+     * Whether {@link #hitStatement} reads {@code plan}'s page as a plain scan
+     * of the table in file order, selecting each hit's id and source alone:
+     * no sort, score or ranking, no collapse, scripted field or
+     * {@code search_after}, and a predicate on the table itself, not joined
+     * by id. The engine then reads the same page with no statement planned
+     * ({@link InfinoNative#rowsWhere}).
+     */
+    static boolean scansInFileOrder(Plan plan) {
+        return plan.sorts().isEmpty() && readsTableAlone(plan);
+    }
+
+    /**
+     * Whether {@link #hitStatement} reads {@code plan}'s page as
+     * {@link #scansInFileOrder} does but in id order: its one sort is the
+     * id ascending, as a scroll that names no sort pages
+     * ({@link #scrollSource}). The engine then reads the rows' ids with no
+     * statement planned, and {@link #walkedIdOrderRows} sorts them.
+     */
+    static boolean sortsByIdAlone(Plan plan) {
+        List<SortSpec> sorts = plan.sorts();
+        if (sorts.size() != 1) {
+            return false;
+        }
+        SortSpec id = sorts.get(0);
+        return !id.isScore()
+            && !id.desc()
+            && !id.nullsFirst()
+            && id.expr().equals(InfinoQueryTranslator.quoteIdent(InfinoQueryTranslator.OSID))
+            && readsTableAlone(plan);
+    }
+
+    /**
+     * The page {@link #sortsByIdAlone} names, each row with its id alone, as
+     * the hit statement reads it: the ids of every row the predicate keeps,
+     * read with no statement planned ({@link InfinoNative#rowsWhereColumns}),
+     * in the order the engine sorts strings (their UTF-8 bytes), rows
+     * without an id last, the first {@code fetch} of them. Null when the
+     * engine leaves the rows to the statement.
+     */
+    static List<Map<String, Object>> walkedIdOrderRows(Plan plan, int fetch) {
+        List<Map<String, Object>> rows = InfinoNative.rowsWhereColumns(plan.table(), plan.hitWhere(), List.of(InfinoQueryTranslator.OSID));
+        return rows == null ? null : idOrderPage(rows, fetch);
+    }
+
+    /**
+     * The first {@code fetch} of {@code rows} in id order as the engine sorts
+     * strings (their UTF-8 bytes), rows without an id last.
+     */
+    static List<Map<String, Object>> idOrderPage(List<Map<String, Object>> rows, int fetch) {
+        Comparator<Map<String, Object>> byId = Comparator.<Map<String, Object>, BytesRef>comparing(
+            r -> r.get(InfinoQueryTranslator.OSID) == null ? null : new BytesRef(r.get(InfinoQueryTranslator.OSID).toString()),
+            Comparator.nullsLast(Comparator.naturalOrder())
+        );
+        List<Map<String, Object>> sorted = new ArrayList<>(rows);
+        sorted.sort(byId);
+        return sorted.size() > fetch ? new ArrayList<>(sorted.subList(0, fetch)) : sorted;
+    }
+
+    /**
+     * Whether {@code plan}'s page reads its table alone, as a plain scan
+     * reads it: no score or ranking, no collapse, scripted field or
+     * {@code search_after}, and a predicate on the table itself, not joined
+     * by id.
+     */
+    private static boolean readsTableAlone(Plan plan) {
+        Translation q = plan.query();
+        return !ranksAcross(plan)
+            && !scoredPage(plan)
+            && !plan.ranksByScore()
+            && q.ranked() == null
+            && plan.collapse() == null
+            && plan.scriptFields().isEmpty()
+            && plan.searchAfter() == null
+            && q.table().equals(plan.table())
+            && new Unranked(q.from(), plan.hitWhere()).scansTable(q.table());
     }
 
     /**
@@ -1399,15 +1489,21 @@ public final class InfinoSearch {
 
     /**
      * The page read from a range index with no statement planned, or null
-     * for the hit statement: every row sorted on one range-indexed field
-     * ({@link #indexSorted}). The bridge answers null when the column has no
-     * range index, and the hit statement reads the page then.
+     * for the hit statement: every row, or the rows a predicate keeps, sorted
+     * on one range-indexed field ({@link #indexSorted},
+     * {@link #indexSortedWhere}). The bridge answers null when the column has
+     * no range index or the engine leaves the predicate to a statement, and
+     * the hit statement reads the page then.
      */
     private static List<Map<String, Object>> rangeIndexRows(Plan plan, SearchSourceBuilder source, int fetch) {
         boolean withSource = wantsSource(source);
+        SortSpec first = plan.sorts().isEmpty() ? null : plan.sorts().get(0);
         if (indexSorted(plan)) {
-            SortSpec first = plan.sorts().get(0);
             return InfinoNative.sortedRows(plan.table(), first.name(), first.desc(), fetch, withSource);
+        }
+        if (indexSortedWhere(plan)) {
+            String where = unranked(plan.query(), plan.hitWhere()).where();
+            return InfinoNative.sortedWhereRows(plan.table(), first.name(), where, first.desc(), first.nullsFirst(), fetch, withSource);
         }
         return null;
     }
@@ -2115,15 +2211,38 @@ public final class InfinoSearch {
      * Whether the page is every row sorted on one field's own column, ties
      * broken by the row id: the engine's sorted search, which reads it from
      * the column's range index. A predicate (a filter, a post_filter, a
-     * security rule), a text query, a vector, a search_after, a collapse, a
-     * scripted field, a sort on an expression rather than a column, or
-     * missing: _first takes the hit statement.
+     * security rule) takes {@link #indexSortedWhere}; a text query, a vector,
+     * a search_after, a collapse, a scripted field or a sort on an expression
+     * rather than a column takes the hit statement; missing: _first takes
+     * {@link #indexSortedWhere}.
      */
     static boolean indexSorted(Plan plan) {
+        return InfinoQueryTranslator.ALL.equals(plan.hitWhere()) && sortsOnOneColumn(plan) && !plan.sorts().get(0).nullsFirst();
+    }
+
+    /**
+     * Whether the page is the rows a predicate on the table itself keeps,
+     * or every row with missing: _first, sorted as {@link #indexSorted}
+     * sorts every row: the engine reads it from the column's range index
+     * too, checking the predicate on the rows it walks, and leaves it to the
+     * hit statement when rows missing the value may come first. A predicate
+     * joined by id takes the hit statement.
+     */
+    static boolean indexSortedWhere(Plan plan) {
+        return sortsOnOneColumn(plan)
+            && !indexSorted(plan)
+            && unranked(plan.query(), plan.hitWhere()).scansTable(plan.table());
+    }
+
+    /**
+     * Whether the page is sorted on one field's own column, ties broken by
+     * the row id, with no vector, security rule, search_after, collapse or
+     * scripted field.
+     */
+    private static boolean sortsOnOneColumn(Plan plan) {
         List<SortSpec> sorts = plan.sorts();
         if (plan.vector() != null
             || plan.query().principal() != null
-            || !InfinoQueryTranslator.ALL.equals(plan.hitWhere())
             || plan.searchAfter() != null
             || plan.collapse() != null
             || !plan.scriptFields().isEmpty()
@@ -2136,9 +2255,7 @@ public final class InfinoSearch {
             && !tie.desc()
             && !first.name().equals(InfinoSql.ROW_ID)
             && !first.name().equals(InfinoQueryTranslator.OSID)
-            && first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()))
-            // The engine puts the rows missing the value last; missing: _first is the statement's (NULLS FIRST).
-            && !first.nullsFirst();
+            && first.expr().equals(InfinoQueryTranslator.quoteIdent(first.name()));
     }
 
     /**
@@ -2382,6 +2499,22 @@ public final class InfinoSearch {
         Unranked read = unranked(plan.query(), plan.hitWhere());
         String order = read.scansTable(plan.query().table()) ? "" : " ORDER BY " + ROW_ID_ORDER;
         return "SELECT " + hit + " FROM " + read.from() + " WHERE " + read.where() + order + " LIMIT " + fetch;
+    }
+
+    /**
+     * The page {@link #unsortedStatement} reads, read by the engine with no
+     * statement planned ({@link InfinoNative#rowsWhere}), when that statement
+     * is a plain scan of the table: both read the rows the predicate keeps in
+     * file order. Null for any other read (a filter joined by id, read in row
+     * id order), for a page that numbers its hits, and when the engine leaves
+     * the page to the statement.
+     */
+    private static List<Map<String, Object>> walkedUnsortedRows(Plan plan, int fetch, boolean withSource) {
+        Unranked read = unranked(plan.query(), plan.hitWhere());
+        if (!read.scansTable(plan.table())) {
+            return null;
+        }
+        return InfinoNative.rowsWhere(plan.table(), read.where(), fetch, withSource);
     }
 
     /** The relation and predicate a page with no score reads its rows from. */

@@ -22,6 +22,7 @@ import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.DeprecationHandler;
@@ -173,6 +174,13 @@ public final class InfinoNative {
     private static volatile long cacheBudgetBytes;
     /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 for no bound. */
     private static volatile long memoryBudgetBytes;
+    /** The decoded columns the engine keeps across statements (see {@link InfinoPlugin#COLUMN_CACHE_SIZE}), in bytes; 0 for none. */
+    private static volatile long columnCacheBytes;
+    /**
+     * Whether the bridge's decoded-column cache has been sized: once per process, as the library is loaded once into
+     * it and keeps the cache for its life, though a test may load it again ({@link #useLib}).
+     */
+    private static boolean columnCacheSized;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -743,6 +751,10 @@ public final class InfinoNative {
                         named.initCause(e);
                         throw named;
                     }
+                    if (!columnCacheSized) {
+                        sizeColumnCache(loaded, columnCacheBytes);
+                        columnCacheSized = true;
+                    }
                     if (READ_STALENESS_MS > 0) {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
@@ -864,6 +876,28 @@ public final class InfinoNative {
     /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 for no bound. */
     static void memoryBudgetBytes(long bytes) {
         memoryBudgetBytes = bytes;
+    }
+
+    /** Take {@code bytes} as the decoded columns the engine keeps (see {@link InfinoPlugin#COLUMN_CACHE_SIZE}), at boot, before the bridge is loaded; 0 for none. */
+    static void columnCacheBytes(long bytes) {
+        columnCacheBytes = bytes;
+    }
+
+    /**
+     * Size the engine's decoded-column cache to {@code bytes}, on a bridge just loaded. The engine builds it once, at
+     * the first call that names a table, so a bridge that has already built it keeps another size than the node's
+     * setting: that fails the node's start rather than serve with it.
+     */
+    static void sizeColumnCache(InfinoLib loaded, long bytes) {
+        if (loaded.infino_set_decoded_column_cache_bytes(bytes) == 0) {
+            throw new IllegalStateException(
+                "[infino] the engine's decoded-column cache was built before the node sized it to "
+                    + new ByteSizeValue(bytes)
+                    + " (["
+                    + InfinoPlugin.COLUMN_CACHE_SIZE_KEY
+                    + "])"
+            );
+        }
     }
 
     /** Take {@code dir} as the plugin's own directory, at boot, before the bridge is loaded; null for none. */
@@ -3575,6 +3609,66 @@ public final class InfinoNative {
         init();
         String out = takeOrThrow(lib.infino_sorted(connFor(n), n, column, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
         log.debug("[infino] sorted: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
+    /**
+     * The first {@code k} rows of table {@code n} that {@code predicate} (a
+     * SQL condition over its columns) keeps, each with its id and, when
+     * {@code withSource}, its source, in the order a statement with that
+     * {@code WHERE} and no {@code ORDER BY} reads them: the table's files in
+     * order, each in row order. Read in one engine call with no statement to
+     * plan. Null when the engine leaves the page to the statement (a
+     * condition only a statement checks, or more rows than a short read
+     * walks), for the caller to plan it.
+     */
+    public static List<Map<String, Object>> rowsWhere(String n, String predicate, int k, boolean withSource) {
+        init();
+        String out = takeOrThrow(lib.infino_rows_where(connFor(n), n, predicate, k, withSource ? 1 : 0)).trim();
+        log.debug("[infino] rows where: {} k={} -> {} chars", n, k, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
+    /**
+     * The first {@code k} rows of table {@code n} that {@code predicate} (a
+     * SQL condition over its columns) keeps, sorted on {@code column} as
+     * {@link #sortedRows} sorts every row (rows missing the value first with
+     * {@code nullsFirst}), each with its id, sort value and,
+     * when {@code withSource}, its source. Read from the column's range index
+     * in one engine call with no statement to plan. Null when the engine
+     * leaves the page to the statement (no range index on the column, a
+     * condition only a statement checks, or rows missing the value first
+     * that the table may hold), for the caller to plan it.
+     */
+    public static List<Map<String, Object>> sortedWhereRows(
+        String n,
+        String column,
+        String predicate,
+        boolean desc,
+        boolean nullsFirst,
+        int k,
+        boolean withSource
+    ) {
+        init();
+        String out = takeOrThrow(
+            lib.infino_sorted_where(connFor(n), n, column, predicate, desc ? 1 : 0, nullsFirst ? 1 : 0, k, withSource ? 1 : 0)
+        ).trim();
+        log.debug("[infino] sorted where: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
+    /**
+     * Every row of table {@code n} that {@code predicate} (a SQL condition
+     * over its columns) keeps, with the named {@code columns} alone, in the
+     * order a statement with that {@code WHERE} and no {@code ORDER BY} reads
+     * them. Read in one engine call with no statement to plan. Null when the
+     * engine leaves them to a statement (more rows than a short read walks,
+     * or a condition only a statement checks), for the caller to plan it.
+     */
+    public static List<Map<String, Object>> rowsWhereColumns(String n, String predicate, List<String> columns) {
+        init();
+        String out = takeOrThrow(lib.infino_rows_where_columns(connFor(n), n, predicate, jsonArray(columns))).trim();
+        log.debug("[infino] rows where, columns: {} {} -> {} chars", n, columns, out.length());
         return out.equals("null") ? null : rows(out);
     }
 

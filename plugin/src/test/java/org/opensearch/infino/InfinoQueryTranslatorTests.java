@@ -5343,6 +5343,33 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(InfinoSearch.indexSorted(sortedPlan(QueryBuilders.matchAllQuery(), standIn, null, null)));
     }
 
+    public void testRowsAPredicateKeepsSortedOnAColumnAreTheEnginesFilteredSortedSearch() {
+        java.util.List<InfinoSearch.SortSpec> byStatus = java.util.List.of(
+            InfinoSearch.SortSpec.of(columns().get("status"), true),
+            InfinoSearch.SortSpec.rowId()
+        );
+        // A predicate or a post_filter on the table: the engine walks the range index and checks it.
+        assertTrue(InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.termQuery("level", "error"), byStatus, null, null)));
+        assertTrue(InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.matchAllQuery(), byStatus, "\"level\" = 'error'", null)));
+        // Every row sorted with missing: _first: the engine answers when no row lacks the value.
+        java.util.List<InfinoSearch.SortSpec> missingFirst = java.util.List.of(
+            InfinoSearch.SortSpec.of(columns().get("status"), true).withMissing("_first", NOW),
+            InfinoSearch.SortSpec.rowId()
+        );
+        assertTrue(InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.matchAllQuery(), missingFirst, null, null)));
+        // Every row with missing last is the unfiltered sorted search; a page after given sort values
+        // and a sort on an expression take the hit statement.
+        assertFalse(InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.matchAllQuery(), byStatus, null, null)));
+        assertFalse(
+            InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.termQuery("level", "error"), byStatus, null, new Object[] { 404, "7" }))
+        );
+        java.util.List<InfinoSearch.SortSpec> standIn = java.util.List.of(
+            InfinoSearch.SortSpec.of(columns().get("status"), true).withMissing(0, NOW),
+            InfinoSearch.SortSpec.rowId()
+        );
+        assertFalse(InfinoSearch.indexSortedWhere(sortedPlan(QueryBuilders.termQuery("level", "error"), standIn, null, null)));
+    }
+
     /** A plan over {@code query} sorted by {@code sorts}, with {@code postWhere} and continuing after {@code after}. */
     private static InfinoSearch.Plan sortedPlan(
         QueryBuilder query,
