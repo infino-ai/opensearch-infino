@@ -59,7 +59,7 @@ use std::process;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
@@ -194,6 +194,18 @@ const MAX_VALUE_COUNTS_BYTES: usize = 32 << 20;
 /// Multilingual Plane is one unit in at most three bytes, one outside it two
 /// units in four. A string has at least a third as many units as bytes.
 const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
+/// The most predicate parses [`predicate_expr`] keeps. They are dropped all
+/// at once when there are this many, so predicates that each name a new
+/// value (an id, a moment) do not grow the kept parses without bound.
+const MAX_PARSED_PREDICATES: usize = 4096;
+/// A predicate parsed against one parse schema: that schema, held weakly,
+/// and the parse ([`predicate_expr`]). Held weakly so that the kept parses
+/// never keep a dropped table's schema, or one its mapping has moved past,
+/// alive: on a wide table that schema is far larger than the parse. A `Weak`
+/// keeps its allocation, so another schema cannot take its address while a
+/// parse names it, and an address match is the schema the parse was made
+/// against.
+type ParsedPredicate = (Weak<DFSchema>, Option<Expr>);
 /// How Lucene's refusal of a value too long for one term starts
 /// ([`immense_term`]); the plugin answers a reason that starts so as
 /// OpenSearch answers it, an `illegal_argument_exception`.
@@ -10481,11 +10493,48 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
 /// is a comparison with a timestamp, which the table counts from its range
 /// index rather than by reading every row. `None` when it does not parse
 /// as an expression of `schema`'s columns.
-fn predicate_expr(predicate: &str, schema: &DFSchema) -> Option<Expr> {
+///
+/// A parse is kept per parse schema ([`Bridge::parse_schema`], which is the
+/// same `Arc` while the table's schema is the same) and predicate: a search
+/// over many daily indices hands each table the same few predicates, and
+/// parsing one cost more than the prune it is for. A table whose schema
+/// changes gets a new parse schema, so its predicates are parsed anew.
+fn predicate_expr(predicate: &str, schema: &Arc<DFSchema>) -> Option<Expr> {
+    let key = (Arc::as_ptr(schema) as usize, predicate.to_string());
+    let kept = parsed_predicates()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .filter(|(parsed_against, _)| ptr::eq(parsed_against.as_ptr(), Arc::as_ptr(schema)))
+        .map(|(_, expr)| expr.clone());
+    if let Some(expr) = kept {
+        return expr;
+    }
+    let expr = parse_predicate(predicate, schema);
+    let mut all = parsed_predicates()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if all.len() >= MAX_PARSED_PREDICATES {
+        all.clear();
+    }
+    all.insert(key, (Arc::downgrade(schema), expr.clone()));
+    expr
+}
+
+/// [`predicate_expr`]'s parse, with nothing kept.
+fn parse_predicate(predicate: &str, schema: &DFSchema) -> Option<Expr> {
     let expr = predicate_parser().parse_sql_expr(predicate, schema).ok()?;
     expr.rewrite(&mut TypeCoercionRewriter::new(schema))
         .map(|t| t.data)
         .ok()
+}
+
+/// The parses [`predicate_expr`] keeps, by the address of the parse schema
+/// each was parsed against and the predicate. Each holds that schema, so
+/// its address names no other schema while the parse is kept.
+fn parsed_predicates() -> &'static RwLock<HashMap<(usize, String), ParsedPredicate>> {
+    static PARSED: OnceLock<RwLock<HashMap<(usize, String), ParsedPredicate>>> = OnceLock::new();
+    PARSED.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// The context [`infino_count_where`] parses predicates with: one for the
@@ -13343,6 +13392,62 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
         assert_eq!(first.fields().len(), rebuilt.fields().len());
         close(h);
+    }
+
+    /// A parse schema of one column `name` of `data_type`, as
+    /// [`Bridge::parse_schema`] builds one.
+    fn one_column_parse_schema(name: &str, data_type: DataType) -> Arc<DFSchema> {
+        Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(name, data_type, true)])).unwrap())
+    }
+
+    /// A predicate's parse is kept per parse schema: the same schema gives
+    /// the parse again, and another schema its own parse, none where it
+    /// lacks the column and a coercion of its own where the column's type
+    /// differs.
+    #[test]
+    fn predicate_parses_are_kept_per_parse_schema() {
+        let numbers = one_column_parse_schema("n", DataType::Int64);
+        let strings = one_column_parse_schema("n", DataType::Utf8);
+        let elsewhere = one_column_parse_schema("m", DataType::Int64);
+        let predicate = r#""n" > 5"#;
+        let first = predicate_expr(predicate, &numbers);
+        assert!(first.is_some());
+        assert_eq!(predicate_expr(predicate, &numbers), first);
+        assert_eq!(first, parse_predicate(predicate, &numbers));
+        let as_strings = predicate_expr(predicate, &strings);
+        assert_eq!(as_strings, parse_predicate(predicate, &strings));
+        assert_ne!(as_strings, first);
+        assert_eq!(predicate_expr(predicate, &elsewhere), None);
+        assert_eq!(predicate_expr(predicate, &numbers), first);
+    }
+
+    /// A kept parse holds its parse schema weakly, so a schema no table uses
+    /// any more is freed, and a new schema at any address parses afresh.
+    #[test]
+    fn kept_predicate_parses_do_not_keep_their_schema_alive() {
+        let schema = one_column_parse_schema("n", DataType::Int64);
+        let predicate = r#""n" > 7"#;
+        assert!(predicate_expr(predicate, &schema).is_some());
+        let weak = Arc::downgrade(&schema);
+        drop(schema);
+        assert!(weak.upgrade().is_none(), "a kept parse holds its schema only weakly");
+        let again = one_column_parse_schema("n", DataType::Int64);
+        assert_eq!(predicate_expr(predicate, &again), parse_predicate(predicate, &again));
+    }
+
+    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
+    /// predicates are parsed.
+    #[test]
+    fn kept_predicate_parses_stay_bounded() {
+        let numbers = one_column_parse_schema("n", DataType::Int64);
+        for i in 0..=MAX_PARSED_PREDICATES {
+            assert!(predicate_expr(&format!(r#""n" > {i}"#), &numbers).is_some());
+        }
+        let kept = parsed_predicates()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(kept <= MAX_PARSED_PREDICATES, "{kept}");
     }
 
     /// Dropping a table drops its kept parse schema with everything else
