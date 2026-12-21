@@ -3522,16 +3522,25 @@ public final class InfinoSearch {
         List<Map.Entry<String, Column>> aliases = InfinoNative.aliases(cols);
         for (FieldAndFormat f : fields) {
             boolean found = false;
-            for (Map.Entry<String, Object> e : flat.entrySet()) {
-                if (docValues && underNested(e.getKey(), nested)) {
-                    continue;
-                }
-                if (Regex.simpleMatch(f.field, e.getKey())) {
-                    fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+            boolean pattern = Regex.isSimpleMatchPattern(f.field);
+            if (!pattern) {
+                // A plain name matches only the leaf of that path: one lookup, not a match against every leaf.
+                if (flat.containsKey(f.field) && !(docValues && underNested(f.field, nested))) {
+                    fillField(h, f.field, flat.get(f.field), cols.get(f.field), f.format, docValues);
                     found = true;
                 }
+            } else {
+                for (Map.Entry<String, Object> e : flat.entrySet()) {
+                    if (docValues && underNested(e.getKey(), nested)) {
+                        continue;
+                    }
+                    if (Regex.simpleMatch(f.field, e.getKey())) {
+                        fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+                        found = true;
+                    }
+                }
             }
-            if (!found && !Regex.isSimpleMatchPattern(f.field) && !(docValues && underNested(f.field, nested))) {
+            if (!found && !pattern && !(docValues && underNested(f.field, nested))) {
                 List<Object> inObjects = valuesAt(flat, f.field);
                 if (!inObjects.isEmpty()) {
                     fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
