@@ -86,6 +86,7 @@ use infino::{
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 /// The OpenSearch `_id` of a row.
 const OSID: &str = "osid";
@@ -8636,29 +8637,29 @@ fn rows_of(
         .collect())
 }
 
-/// `lookup` of each of `ids`, in their order, on at most
-/// [`GET_MANY_THREADS`] threads at once, each looking up its own run of the
+/// `lookup` of each of `ids`, in their order, in at most
+/// [`GET_MANY_THREADS`] runs at once, each looking up its own run of the
 /// ids one after another: a page of lookups costs about what its slowest
-/// run does. A thread per run rather than per id, so the few thousand ids
-/// ahead of an append start a few threads, not a few thousand. The first
-/// that fails fails the whole call.
+/// run does. A run rather than a task per id, so the few thousand ids
+/// ahead of an append make a few runs, not a few thousand. The runs go to
+/// the threads [`lookup_pool`] keeps: a warm lookup takes less time than
+/// starting a thread for it, and a search over many tables asks for a few
+/// lookups per table. The first that fails fails the whole call, and a
+/// lookup that panics fails it with `panicked`.
 fn side_by_side<T: Send, E: Send>(
     ids: &[&str],
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
+    let pool = lookup_pool().map_err(panicked)?;
     let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
-    let runs: Vec<Result<Vec<T>, E>> = std::thread::scope(|scope| {
-        let lookup = &lookup;
-        let running: Vec<_> = ids
-            .chunks(run)
-            .map(|chunk| scope.spawn(move || chunk.iter().map(|id| lookup(id)).collect()))
-            .collect();
-        running
-            .into_iter()
-            .map(|r| {
-                r.join()
-                    .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
+    let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
+        ids.par_chunks(run)
+            .map(|chunk| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    chunk.iter().map(|id| lookup(id)).collect()
+                }))
+                .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
             })
             .collect()
     });
@@ -8667,6 +8668,32 @@ fn side_by_side<T: Send, E: Send>(
         out.extend(run?);
     }
     Ok(out)
+}
+
+/// The threads [`side_by_side`] runs its lookups on, built at the first
+/// call and kept for the process: [`LOOKUP_POOL_THREADS`] of them, named
+/// [`LOOKUP_THREAD_NAME`] and a number. Apart from the global pool, which
+/// converts documents: a lookup may wait on a read from storage, and a
+/// conversion must not queue behind it. Only a built pool is kept: when the
+/// threads could not be started, this call fails with the reason and the
+/// next call tries again, as the threads each call started did before.
+fn lookup_pool() -> Result<&'static ThreadPool, String> {
+    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    // One build at a time, so calls racing to the first build make one pool.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(LOOKUP_POOL_THREADS)
+        .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
+        .build()
+        .map_err(|e| format!("the lookup threads could not be started: {e}"))?;
+    Ok(POOL.get_or_init(|| pool))
 }
 
 /// The sequence number and version a row stores ([`SEQ`], [`VER`]), each
@@ -9035,6 +9062,12 @@ pub unsafe extern "C" fn infino_get_latest(
 
 /// Most lookups [`infino_get_many`] runs at once.
 const GET_MANY_THREADS: usize = 16;
+/// Threads [`lookup_pool`] keeps, shared by every call: enough for several
+/// calls at once to each run [`GET_MANY_THREADS`] lookups side by side. A
+/// thread waiting on a lookup's read from storage holds only its stack.
+const LOOKUP_POOL_THREADS: usize = 4 * GET_MANY_THREADS;
+/// What [`lookup_pool`]'s threads are named, before their number.
+const LOOKUP_THREAD_NAME: &str = "infino-lookup-";
 
 /// The raw `_source` JSON of several osids, as `{"sources": {..}}`, an
 /// object from each id the table holds to its source; an id it does not hold
@@ -12388,6 +12421,57 @@ mod tests {
             refuses(doc, path);
         }
         close(h);
+    }
+
+    #[test]
+    fn side_by_side_keeps_the_ids_order_and_runs_on_the_lookup_threads() {
+        let ids: Vec<String> = (0..100).map(|i| format!("id{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let looked = side_by_side(
+            &refs,
+            |id| Ok::<_, String>((id.to_owned(), thread::current().name().map(str::to_owned))),
+            |panicked| panicked,
+        )
+        .expect("every lookup succeeds");
+        assert_eq!(
+            looked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        // On the kept threads, not on ones started for the call.
+        assert!(looked.iter().all(|(_, name)| name
+            .as_deref()
+            .is_some_and(|n| n.starts_with(LOOKUP_THREAD_NAME))));
+    }
+
+    #[test]
+    fn side_by_side_fails_on_a_failed_or_panicking_lookup() {
+        let ids = ["a", "b", "c"];
+        let failed = side_by_side(
+            &ids,
+            |id| {
+                if id == "b" {
+                    Err(format!("no {id}"))
+                } else {
+                    Ok(())
+                }
+            },
+            |panicked| panicked,
+        );
+        assert_eq!(failed, Err("no b".to_string()));
+        let panicked = side_by_side(
+            &ids,
+            |id| -> Result<(), String> {
+                assert_ne!(id, "c", "the lookup of c panics");
+                Ok(())
+            },
+            |panicked| panicked,
+        );
+        assert_eq!(panicked, Err("a lookup panicked".to_string()));
+        // The pool outlives a panicking lookup.
+        assert_eq!(
+            side_by_side(&ids, |_| Ok::<_, String>(1), |p| p),
+            Ok(vec![1, 1, 1])
+        );
     }
 
     /// A table that cannot be opened is no verdict on the document: the
