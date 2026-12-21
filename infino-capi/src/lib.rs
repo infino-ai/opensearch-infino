@@ -737,6 +737,31 @@ pub struct Bridge {
     /// The readers holding [`Bridge::latest`]'s connection open
     /// ([`Bridge::hold_latest`]); it is closed when the last lets it go.
     latest_holds: AtomicUsize,
+    /// The tables a read may have opened through [`Bridge::latest`]'s
+    /// connection since it was opened ([`LatestOpened`]); cleared, under
+    /// [`Bridge::latest`]'s lock, whenever that connection is let go.
+    latest_opened: Mutex<LatestOpened>,
+}
+
+/// The tables reads have opened through [`Bridge::latest`]'s connection, so
+/// a drop closes that connection only when it may hold the dropped table's
+/// handle ([`Bridge::forget_latest_of`]). Closing it costs every table read
+/// through it a fresh open on its next latest read: the connection, the
+/// catalog, the table's manifest, a few hundred milliseconds over object
+/// storage. A name is noted before its table is opened, so a drop that does
+/// not find it noted came before the open, which then finds the catalog
+/// without the table. A statement whose tables could not be read off it
+/// marks every table.
+#[derive(Default)]
+struct LatestOpened {
+    names: HashSet<String>,
+    every: bool,
+}
+
+impl LatestOpened {
+    fn may_hold(&self, name: &str) -> bool {
+        self.every || self.names.contains(name)
+    }
 }
 
 /// The marks of [`Bridge::forgets`]: each forget of a table gives it a mark
@@ -1297,7 +1322,7 @@ impl Bridge {
         }
         let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
         if self.latest_holds.load(Ordering::SeqCst) == 0 {
-            *latest = None;
+            self.let_go_latest(&mut latest);
         }
     }
 
@@ -1326,7 +1351,21 @@ impl Bridge {
 
     /// [`Bridge::query_viewed`] on [`Bridge::latest`] ([`Bridge::on_latest`]).
     fn query_latest(&self, sql: &str) -> Result<Vec<RecordBatch>, InfinoError> {
-        self.on_latest(|conn| self.query_viewed_on(conn, sql))
+        let named = tables::tables(sql);
+        self.on_latest(|conn| {
+            // Noted on each try: a retry runs on a connection opened afresh,
+            // which has noted nothing.
+            let mut opened = self
+                .latest_opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &named {
+                Ok(names) => opened.names.extend(names.iter().cloned()),
+                Err(_) => opened.every = true,
+            }
+            drop(opened);
+            self.query_viewed_on(conn, sql)
+        })
     }
 
     /// Close [`Bridge::latest`]'s connection, so the next latest read opens
@@ -1335,7 +1374,46 @@ impl Bridge {
     /// again under its name with "not found" ([`Bridge::forget`] does the same
     /// for `conn`'s handles, which this bridge holds itself).
     fn forget_latest(&self) {
-        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        self.let_go_latest(&mut latest);
+    }
+
+    /// [`Bridge::forget_latest`] when [`Bridge::latest`]'s connection may
+    /// hold a handle to `name`, which has been dropped: a table read through
+    /// it opened, or a statement it ran named. A connection that never opened
+    /// `name` holds nothing of it, and keeps the handles of the tables it did
+    /// open.
+    fn forget_latest_of(&self, name: &str) {
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        let holds = self
+            .latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .may_hold(name);
+        if holds {
+            self.let_go_latest(&mut latest);
+        }
+    }
+
+    /// Close [`Bridge::latest`]'s connection, `latest` being its lock held,
+    /// and forget which tables it opened.
+    fn let_go_latest(&self, latest: &mut Option<Connection>) {
+        *latest = None;
+        *self
+            .latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = LatestOpened::default();
+    }
+
+    /// `name` opened on `latest`, [`Bridge::latest`]'s connection, noted
+    /// first ([`LatestOpened`]).
+    fn open_latest(&self, latest: &Connection, name: &str) -> Result<Supertable, InfinoError> {
+        self.latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .names
+            .insert(name.to_string());
+        latest.open_table(name)
     }
 
     /// Move `conn`'s view of `name` to the table's latest commit, for a
@@ -1601,6 +1679,7 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         latest_from,
         latest: Mutex::new(None),
         latest_holds: AtomicUsize::new(0),
+        latest_opened: Mutex::new(LatestOpened::default()),
     })
 }
 
@@ -8575,7 +8654,7 @@ fn get_row_latest(conn: &Bridge, name: &str, osid: &str) -> Result<Option<Row>, 
         // hosted service the describe each open asks of it.
         return row_in(&conn.table(name)?, &conn.conn, name, osid);
     }
-    conn.on_latest(|latest| row_in(&latest.open_table(name)?, latest, name, osid))
+    conn.on_latest(|latest| row_in(&conn.open_latest(latest, name)?, latest, name, osid))
 }
 
 /// The rows under `osids`, each id to its [`Row`] (an id the table does
@@ -8628,7 +8707,7 @@ fn rows_of(
         // its cached handle serves.
         found(&conn.table(name)?, &conn.conn)?
     } else {
-        conn.on_latest(|latest| found(&latest.open_table(name)?, latest))?
+        conn.on_latest(|latest| found(&conn.open_latest(latest, name)?, latest))?
     };
     Ok(osids
         .iter()
@@ -8776,7 +8855,7 @@ fn stamps_of(
         // its cached handle serves.
         conn.table(name).and_then(|table| found(&table))
     } else {
-        conn.on_latest(|latest| found(&latest.open_table(name)?))
+        conn.on_latest(|latest| found(&conn.open_latest(latest, name)?))
     };
     Ok(osids
         .iter()
@@ -9290,7 +9369,7 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
                 -2
             }
         };
-        conn.forget_latest();
+        conn.forget_latest_of(name);
         dropped
     }))
     .unwrap_or(-99)
@@ -9571,23 +9650,44 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     }
 }
 
-/// Move this node's view of table `name` to its latest commit
-/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
-/// answers searches of the table, so a search after it finds the writes it
-/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
-/// the table's pointer could not be read (the view stays where it was, and
-/// the next read past the staleness bound tries again).
+/// Move this node's view of each of the `count` tables `names` to its latest
+/// commit ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the tables, so a search after it finds the writes it
+/// covered. Each view costs a read of its table's pointer, and the views are
+/// moved side by side ([`side_by_side`]), so a refresh of every index costs
+/// about what its slowest few pointer reads do, not the sum of them all.
+/// Returns how many tables' pointers could not be read (each view stays where
+/// it was, and the next read past the staleness bound tries again; the reason
+/// is noted), or -1 for a bad argument.
 #[no_mangle]
-pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+pub unsafe extern "C" fn infino_refresh_views(
+    h: *mut Bridge,
+    names: *const *const c_char,
+    count: c_int,
+) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+        let Some(bridge) = bridge_ref(h) else {
             return -1;
         };
-        match bridge.refresh_view(name) {
-            Ok(()) => 0,
-            Err(e) => {
-                note!("[capi] refresh view of {name}: {e}");
-                -2
+        let names = unsafe { cstrs(names, count) };
+        let moved = side_by_side(
+            &names,
+            |name| {
+                Ok::<_, String>(match bridge.refresh_view(name) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        note!("[capi] refresh view of {name}: {e}");
+                        false
+                    }
+                })
+            },
+            |panicked| panicked,
+        );
+        match moved {
+            Ok(moved) => moved.iter().filter(|ok| !**ok).count() as c_int,
+            Err(panicked) => {
+                note!("[capi] refresh views: {panicked}");
+                -99
             }
         }
     }))
@@ -19879,8 +19979,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// [`infino_refresh_views`] of `names` on `h`.
+    fn refresh_views(h: *mut Bridge, names: &[&str]) -> c_int {
+        let owned: Vec<CString> = names.iter().map(|n| c(n)).collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|n| n.as_ptr()).collect();
+        unsafe { infino_refresh_views(h, ptrs.as_ptr(), ptrs.len() as c_int) }
+    }
+
     /// A refresh moves a node's own view of a table to another node's latest
-    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// commit: a search through `infino_sql` after `infino_refresh_views`
     /// finds the rows that commit wrote, where before it may answer from the
     /// commit it last read for up to the engine's staleness window. A table
     /// that does not exist has no view to move.
@@ -19918,20 +20025,29 @@ mod tests {
                 "the default read answers from the commit it last read"
             );
         }
-        assert_eq!(
-            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
-            0
-        );
+        assert_eq!(refresh_views(reader, &["logs"]), 0);
+        let read_two_at = Instant::now();
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
             "a read after the refresh finds the other node's commit"
         );
+        // A batch naming a table that does not exist still moves the rest.
+        index(writer, &[("c", r#"{"level":"error"}"#)]);
         assert_eq!(
-            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            refresh_views(reader, &["no_such_table", "logs"]),
             0,
             "a table that does not exist has nothing to refresh"
         );
+        let moved = sql(reader, count)[0]["n"].clone();
+        // Without the refresh, a read this soon answers from the commit it
+        // last read, as the stale read above does.
+        if read_two_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                moved, 3,
+                "the batch moved the view of the table that exists"
+            );
+        }
 
         close(reader);
         close(writer);
@@ -20006,6 +20122,60 @@ mod tests {
             infino_release_latest(node);
         }
         close(other);
+        close(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A drop closes the latest connection only when that connection may
+    /// hold the dropped table's handle: dropping a table no latest read
+    /// opened keeps it open with the handles of the tables it read, so their
+    /// next latest reads open nothing again. A statement whose tables cannot
+    /// be read off it counts as having opened every table.
+    #[test]
+    fn a_drop_closes_the_latest_connection_only_when_it_read_the_table() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-latest-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let uri = c(&format!("file://{}", data.display()));
+        let cache_dir = c(&root.join("cache").display().to_string());
+        let node = unsafe { infino_open_with(uri.as_ptr(), ptr::null(), cache_dir.as_ptr()) };
+        assert!(!node.is_null());
+        unsafe { infino_hold_latest(node) };
+        assert!(ensure(node, MAPPING).contains("\"created\":true"));
+        index(node, &[("a", r#"{"level":"info"}"#)]);
+        let make_other =
+            || take(unsafe { infino_ensure_table(node, c("other").as_ptr(), c(MAPPING).as_ptr()) });
+        assert!(make_other().contains("\"created\":true"));
+        let latest = |q: &str| take(unsafe { infino_sql_latest(node, c(q).as_ptr()) });
+
+        latest("SELECT count(*) AS n FROM logs");
+        assert!(latest_open(node));
+        assert_eq!(unsafe { infino_drop(node, c("other").as_ptr()) }, 0);
+        assert!(
+            latest_open(node),
+            "a table no latest read opened leaves the connection open"
+        );
+        assert_eq!(unsafe { infino_drop(node, c("logs").as_ptr()) }, 0);
+        assert!(!latest_open(node), "a table a latest read opened closes it");
+
+        assert!(ensure(node, MAPPING).contains("\"created\":true"));
+        latest("SELECT count(*) AS n FROM");
+        assert!(latest_open(node));
+        assert!(make_other().contains("\"created\":true"));
+        assert_eq!(unsafe { infino_drop(node, c("other").as_ptr()) }, 0);
+        assert!(
+            !latest_open(node),
+            "a statement whose tables could not be read off it may have opened any"
+        );
+
+        unsafe { infino_release_latest(node) };
         close(node);
         let _ = std::fs::remove_dir_all(&root);
     }
