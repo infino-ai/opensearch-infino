@@ -85,9 +85,11 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -582,11 +584,22 @@ public final class InfinoSearch {
      * source (see {@link #page(Index, Plan, SearchSourceBuilder, boolean, boolean, boolean, int)}).
      * {@code chosen} is how many rows the page's statement chose, counted
      * before any row deleted since dropped out: a page with fewer hits than it
-     * asked for is the last only when it chose fewer.
+     * asked for is the last only when it chose fewer. {@code unfilled} holds
+     * the hits left for the merge to fill (see {@link Unfilled}), {@code null}
+     * when every hit is filled.
      */
-    record Page(List<SearchHit> hits, long total, boolean exact, float maxScore, int unsourced, int chosen) {
+    record Page(List<SearchHit> hits, long total, boolean exact, float maxScore, int unsourced, int chosen, Unfilled unfilled) {
+        Page(List<SearchHit> hits, long total, boolean exact, float maxScore, int unsourced, int chosen) {
+            this(hits, total, exact, maxScore, unsourced, chosen, null);
+        }
+
         Page(List<SearchHit> hits, long total, boolean exact, float maxScore, int unsourced) {
             this(hits, total, exact, maxScore, unsourced, hits.size());
+        }
+
+        /** This page with {@code total} for its total. */
+        Page withTotal(long total) {
+            return new Page(hits, total, exact, maxScore, unsourced, chosen, unfilled);
         }
 
         Page(List<SearchHit> hits, long total, boolean exact, float maxScore) {
@@ -1430,11 +1443,32 @@ public final class InfinoSearch {
      * read by id those hits come without one ({@link Page#unsourced}).
      */
     static Page page(Index index, Plan plan, SearchSourceBuilder source, boolean count, boolean capTotal, boolean resumed, int sourceFrom) {
+        return page(index, plan, source, count, capTotal, resumed, sourceFrom, false);
+    }
+
+    /**
+     * As {@link #page(Index, Plan, SearchSourceBuilder, boolean, boolean, boolean, int)}.
+     * With {@code deferFill}, a page whose sources are read by id reads none:
+     * its hits are left for the merge over several indices to fill, only
+     * those it chooses ({@link Page#unfilled}).
+     */
+    static Page page(
+        Index index,
+        Plan plan,
+        SearchSourceBuilder source,
+        boolean count,
+        boolean capTotal,
+        boolean resumed,
+        int sourceFrom,
+        boolean deferFill
+    ) {
         final int from = Math.max(0, source.from());
         final int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
         final int fetch = from + size;
         // The rows before the caller's window, whose sources are not read.
         final int unsourcedRows = readsSourcesById(plan, source, resumed) ? Math.min(Math.max(0, sourceFrom), from) : 0;
+        // Whether the hits are left for the merge to fill: then no source is read here.
+        final boolean deferred = deferFill && readsSourcesById(plan, source, resumed);
         final Translation q = plan.query();
         List<Map<String, Object>> rows;
         boolean knnDistance = false;
@@ -1524,7 +1558,7 @@ public final class InfinoSearch {
                 CountedRows read = countedRows(
                     firstCount,
                     () -> total(plan, cap),
-                    () -> hitRows(plan, source, fetch, numbered, resumed, unsourcedRows, chosen)
+                    () -> hitRows(plan, source, fetch, numbered, resumed, deferred ? fetch : unsourcedRows, chosen)
                 );
                 rows = read.rows();
                 counted = read.total();
@@ -1555,19 +1589,8 @@ public final class InfinoSearch {
         }
 
         boolean withSource = returnsSource(source);
-        // What the mapping's _source keeps of each document: the table keeps it whole.
         List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
         List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
-        InfinoMappingSource stored = withSource || !fetchFields.isEmpty() ? InfinoMappingSource.of(mapping(index)) : InfinoMappingSource.WHOLE;
-        // A page of no hits fetches nothing, as stock skips its fetch phase: no range format to refuse.
-        InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null || source.size() == 0
-            ? InfinoRangeFetch.Requested.NONE
-            : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
-        InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
-            ? null
-            : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
-        // Stock keeps each nested object in a document of its own, so a top-level hit has no doc value under one.
-        Set<String> nested = InfinoSearchChecks.nestedPaths(mapping(index));
         boolean version = Boolean.TRUE.equals(source.version());
         SearchShardTarget target = target(index);
         List<SearchHit> hits = new ArrayList<>();
@@ -1583,11 +1606,12 @@ public final class InfinoSearch {
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
         CopyTargets copies = CopyTargets.of(plan.table(), docValueFields, fetchFields, plan.cols());
-        // What the table indexed of each copy_to target docvalue_fields names: read only when one is named.
-        List<String> targetColumns = targetColumns(copies.docValues(), plan.cols());
-        Map<String, Map<String, Object>> indexed = targetColumns.isEmpty()
-            ? Map.of()
-            : InfinoNative.valuesOf(plan.query().table(), pageIds(rows, end), targetColumns);
+        // A deferred page reads its copy_to targets' indexed values only for the
+        // hits the merge keeps (Unfilled.fill), not for every hit of the window.
+        Map<String, Map<String, Object>> indexed = deferred ? Map.of() : indexedValues(plan, copies, pageIds(rows, end));
+        // A deferred page reads its mapping for the fill only when the merge chooses one of its hits.
+        Fill fill = deferred ? null : Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
+        List<Pending> pending = new ArrayList<>();
         int unsourced = 0;
         for (int i = 0; i < end; i++) {
             Map<String, Object> row = rows.get(i);
@@ -1654,35 +1678,10 @@ public final class InfinoSearch {
                 h.setPrimaryTerm(InfinoDocumentVersion.PRIMARY_TERM);
             }
             if (i >= unsourcedRows && (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty())) {
-                String src = String.valueOf(row.get(InfinoQueryTranslator.SOURCE));
-                // The source as the user may see it: hidden fields gone, masked values hashed.
-                src = plan.access().read(id.toString(), src);
-                if (src != null && !src.isEmpty()) {
-                    // A disabled source is refused on the hits a response carries,
-                    // not here: the page holds every row up to the window's end.
-                    if (withSource) {
-                        BytesReference shown = stored.shown(src, source.fetchSource());
-                        if (shown != null) {
-                            h.sourceRef(shown);
-                        }
-                    }
-                    fillRequested(
-                        h,
-                        src,
-                        stored,
-                        ranges,
-                        docValueFields,
-                        fetchFields,
-                        plan.cols(),
-                        ignoredFields,
-                        copies,
-                        indexed.getOrDefault(id.toString(), Map.of()),
-                        plan.access(),
-                        nested
-                    );
-                    if (tokenCounts != null) {
-                        tokenCounts.add(h, id.toString(), src);
-                    }
+                if (deferred) {
+                    pending.add(new Pending(h, row, ignoredFields));
+                } else {
+                    fill.hit(h, id.toString(), String.valueOf(row.get(InfinoQueryTranslator.SOURCE)), ignoredFields);
                 }
             }
             if (!plan.sorts().isEmpty()) {
@@ -1709,8 +1708,8 @@ public final class InfinoSearch {
             }
             hits.add(h);
         }
-        if (tokenCounts != null) {
-            tokenCounts.fill();
+        if (fill != null) {
+            fill.done();
         }
         if (sortsByScoreAscending(source) && !source.trackScores()) {
             // Stock keeps a max_score only for a sort that leads with the score, best first.
@@ -1721,7 +1720,184 @@ public final class InfinoSearch {
             float best = bestScore(plan);
             maxScore = Float.isNaN(maxScore) ? best : Float.isNaN(best) ? maxScore : Math.max(maxScore, best);
         }
-        return new Page(hits, total, exact || plan.vector() != null, maxScore, unsourced, Math.max(hits.size(), chosen[0]));
+        Unfilled unfilled = deferred ? new Unfilled(index, plan, source, docValueFields, fetchFields, copies, pending) : null;
+        return new Page(hits, total, exact || plan.vector() != null, maxScore, unsourced, Math.max(hits.size(), chosen[0]), unfilled);
+    }
+
+    /**
+     * What filling a hit from its document's source takes, for one index's
+     * page: what the mapping's {@code _source} keeps of each document (the
+     * table keeps it whole), and the fields the request names and how they
+     * read.
+     */
+    private record Fill(
+        Plan plan,
+        SearchSourceBuilder source,
+        boolean withSource,
+        InfinoMappingSource stored,
+        InfinoRangeFetch.Requested ranges,
+        List<FieldAndFormat> docValueFields,
+        List<FieldAndFormat> fetchFields,
+        CopyTargets copies,
+        Map<String, Map<String, Object>> indexed,
+        Set<String> nested,
+        InfinoTokenCounts tokenCounts
+    ) {
+        static Fill of(
+            Index index,
+            Plan plan,
+            SearchSourceBuilder source,
+            List<FieldAndFormat> docValueFields,
+            List<FieldAndFormat> fetchFields,
+            CopyTargets copies,
+            Map<String, Map<String, Object>> indexed
+        ) {
+            boolean withSource = returnsSource(source);
+            InfinoMappingSource stored = withSource || !fetchFields.isEmpty()
+                ? InfinoMappingSource.of(mapping(index))
+                : InfinoMappingSource.WHOLE;
+            // A page of no hits fetches nothing, as stock skips its fetch phase: no range format to refuse.
+            InfinoRangeFetch.Requested ranges = fetchFields.isEmpty() || index == null || source.size() == 0
+                ? InfinoRangeFetch.Requested.NONE
+                : InfinoRangeFetch.of(mapping(index)).requested(fetchFields);
+            InfinoTokenCounts tokenCounts = index == null || docValueFields.isEmpty() && fetchFields.isEmpty()
+                ? null
+                : InfinoTokenCounts.of(index, mapping(index), docValueFields, fetchFields);
+            // Stock keeps each nested object in a document of its own, so a top-level hit has no doc value under one.
+            Set<String> nested = InfinoSearchChecks.nestedPaths(mapping(index));
+            return new Fill(
+                plan,
+                source,
+                withSource,
+                stored,
+                ranges,
+                docValueFields,
+                fetchFields,
+                copies,
+                indexed,
+                nested,
+                tokenCounts
+            );
+        }
+
+        /** Give {@code h}, the hit of document {@code id}, what the request asks of {@code src}, its source. */
+        void hit(SearchHit h, String id, String src, List<String> ignoredFields) {
+            // The source as the user may see it: hidden fields gone, masked values hashed.
+            src = plan.access().read(id, src);
+            if (src == null || src.isEmpty()) {
+                return;
+            }
+            // A disabled source is refused on the hits a response carries,
+            // not here: the page holds every row up to the window's end.
+            if (withSource) {
+                BytesReference shown = stored.shown(src, source.fetchSource());
+                if (shown != null) {
+                    h.sourceRef(shown);
+                }
+            }
+            fillRequested(
+                h,
+                src,
+                stored,
+                ranges,
+                docValueFields,
+                fetchFields,
+                plan.cols(),
+                ignoredFields,
+                copies,
+                indexed.getOrDefault(id, Map.of()),
+                plan.access(),
+                nested
+            );
+            if (tokenCounts != null) {
+                tokenCounts.add(h, id, src);
+            }
+        }
+
+        /** Give the hits filled the values their requested fields count from their sources. */
+        void done() {
+            if (tokenCounts != null) {
+                tokenCounts.fill();
+            }
+        }
+    }
+
+    /** A hit its page left unfilled: its row, and the fields its document ignored. */
+    record Pending(SearchHit hit, Map<String, Object> row, List<String> ignoredFields) {}
+
+    /**
+     * The hits of one index's page over several indices, left without what
+     * their sources give them. Each index reads a page as long as the
+     * response's window, and the merge keeps a window of them all: only the
+     * hits it keeps read their sources and fill their fields, as stock fetches
+     * only the hits its shards' merge keeps ({@link InfinoSearch#fillChosen}).
+     */
+    record Unfilled(
+        Index index,
+        Plan plan,
+        SearchSourceBuilder source,
+        List<FieldAndFormat> docValueFields,
+        List<FieldAndFormat> fetchFields,
+        CopyTargets copies,
+        List<Pending> pending
+    ) {
+        /**
+         * Fill those of this page's hits in {@code chosen}, reading their
+         * sources and their copy_to targets' indexed values in one call each.
+         * False when a chosen hit's document is gone (deleted since the page
+         * was read): its hit has nothing to show.
+         */
+        boolean fill(Set<SearchHit> chosen) {
+            List<Pending> kept = pending.stream().filter(p -> chosen.contains(p.hit())).toList();
+            if (kept.isEmpty()) {
+                return true;
+            }
+            // The leading rows the hit statement read with their sources need no lookup.
+            List<String> ids = new ArrayList<>();
+            List<String> keptIds = new ArrayList<>();
+            for (Pending p : kept) {
+                keptIds.add(p.hit().getId());
+                if (p.row().get(InfinoQueryTranslator.SOURCE) == null) {
+                    ids.add(p.hit().getId());
+                }
+            }
+            Map<String, String> sources = ids.isEmpty() ? Map.of() : InfinoNative.sources(plan.table(), ids);
+            Map<String, Map<String, Object>> indexed = indexedValues(plan, copies, keptIds);
+            Fill fill = Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
+            for (Pending p : kept) {
+                Object read = p.row().get(InfinoQueryTranslator.SOURCE);
+                String src = read != null ? String.valueOf(read) : sources.get(p.hit().getId());
+                if (src == null) {
+                    return false;
+                }
+                fill.hit(p.hit(), p.hit().getId(), src, p.ignoredFields());
+            }
+            fill.done();
+            return true;
+        }
+    }
+
+    /**
+     * Fill the hits of {@code hits} that their pages left unfilled
+     * ({@link Unfilled}): each index holding one reads their sources, all at
+     * once. {@code pages} are {@code indices}' in order. False when a chosen
+     * hit's document is gone.
+     */
+    static boolean fillChosen(List<Index> indices, List<Page> pages, SearchHits hits) {
+        Set<SearchHit> chosen = Collections.newSetFromMap(new IdentityHashMap<>());
+        chosen.addAll(Arrays.asList(hits.getHits()));
+        Map<Index, Unfilled> holding = new LinkedHashMap<>();
+        for (int i = 0; i < pages.size(); i++) {
+            Page page = pages.get(i);
+            if (page.unfilled() != null && page.hits().stream().anyMatch(chosen::contains)) {
+                holding.put(indices.get(i), page.unfilled());
+            }
+        }
+        if (holding.isEmpty()) {
+            return true;
+        }
+        return eachIndex(new ArrayList<>(holding.keySet()), index -> holding.get(index).fill(chosen)).stream()
+            .allMatch(Boolean::booleanValue);
     }
 
     /**
@@ -3199,6 +3375,16 @@ public final class InfinoSearch {
     }
 
     /**
+     * What the table indexed of each copy_to target {@code copies} names for
+     * {@code docvalue_fields}, for the documents {@code ids}: none when the
+     * request names no target, so a page whose hits are not filled reads nothing.
+     */
+    private static Map<String, Map<String, Object>> indexedValues(Plan plan, CopyTargets copies, List<String> ids) {
+        List<String> targetColumns = targetColumns(copies.docValues(), plan.cols());
+        return targetColumns.isEmpty() ? Map.of() : InfinoNative.valuesOf(plan.query().table(), ids, targetColumns);
+    }
+
+    /**
      * The doc values of {@code target} in a row whose target columns hold
      * {@code indexed}: its list column's values when the document gave it
      * several, else its own column's, as the table indexed them (each read by
@@ -4038,6 +4224,27 @@ public final class InfinoSearch {
         ScriptService scripts,
         long startNanos
     ) {
+        return search(named, tableOf, accessOf, source, after, total, scrollId, allowPartial, scripts, startNanos, true);
+    }
+
+    /**
+     * As the search above. With {@code deferFill}, a search over several
+     * indices reads each index's page without sources and fills only the hits
+     * the merge keeps ({@link #fillChosen}).
+     */
+    private static Searched search(
+        List<Index> named,
+        Function<Index, String> tableOf,
+        Function<Index, InfinoAccess> accessOf,
+        SearchSourceBuilder source,
+        Map<Index, Object[]> after,
+        TotalHits total,
+        String scrollId,
+        boolean allowPartial,
+        ScriptService scripts,
+        long startNanos,
+        boolean deferFill
+    ) {
         checkResultWindow(named, source, after != null);
         // An index whose shards cannot build the aggregations (one reads a text
         // field without fielddata) fails, as each of its shards fails in stock;
@@ -4127,7 +4334,16 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
-            Page page = page(index, plan, perIndex, !countWithAggs, scrollId == null && !sharedTotal, after != null, sourceFrom);
+            Page page = page(
+                index,
+                plan,
+                perIndex,
+                !countWithAggs,
+                scrollId == null && !sharedTotal,
+                after != null,
+                sourceFrom,
+                deferFill && indices.size() > 1
+            );
             InfinoAggregationProcessor.Counted counted = null;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
@@ -4141,19 +4357,19 @@ public final class InfinoSearch {
                 boolean empty = skipsEmpty && plan.vector() == null && known != null && known == 0;
                 if (empty) {
                     if (countWithAggs) {
-                        page = new Page(page.hits(), 0, page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                        page = page.withTotal(0);
                     }
                 } else {
                     counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
                     if (countWithAggs) {
-                        page = new Page(page.hits(), counted.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                        page = page.withTotal(counted.total());
                     }
                 }
             }
             // The index's table holds every shard's rows.
             Terminated terminated = terminated(plan, perIndex, page.total(), shards(index));
             if (terminated != null) {
-                page = new Page(page.hits(), terminated.total(), page.exact(), page.maxScore(), page.unsourced(), page.chosen());
+                page = page.withTotal(terminated.total());
             }
             return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
         });
@@ -4188,6 +4404,12 @@ public final class InfinoSearch {
         }
         SearchHits hits = merge(pages, source, sorts, total);
         refuse(indices, hits, source);
+        if (!fillChosen(indices, pages, hits)) {
+            // A kept hit's document was deleted after its page was read: read
+            // the pages again, each filling its own hits as it reads them, which
+            // reads a page that lost a row again (sourcedRows).
+            return search(named, tableOf, accessOf, source, after, total, scrollId, allowPartial, scripts, startNanos, false);
+        }
         Map<Index, Object[]> cursor = null;
         if (after != null) {
             // Where each index stopped: the sort values of its last hit on this

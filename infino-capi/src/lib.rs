@@ -11650,7 +11650,7 @@ mod tests {
         let landing = *unsafe { Box::from_raw(prepared(old, &[("auto", r#"{"level":"new"}"#)])) };
         let mut alone = *unsafe { Box::from_raw(prepared(old, &[("x", r#"{"level":"late"}"#)])) };
         alone.batch = None; // as one that could not be typed as Arrow
-        // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
+                            // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
         let taken = std::cell::Cell::new(false);
         let old_rows = |ids: &[String]| {
             if !taken.replace(true) {
