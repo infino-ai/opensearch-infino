@@ -1,0 +1,101 @@
+# A resize (shrink, split, clone) copies the source's Lucene files, and an
+# Infino-backed index keeps its documents in its table, not in those files:
+# the new index would come up empty. So it is refused, in either mode, and a
+# Lucene index is still resized as stock resizes it.
+---
+"A resize of an Infino-backed index is refused, in either mode":
+  - do:
+      indices.create:
+        index: rs_proxy
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      indices.create:
+        index: rs_shard
+        body:
+          settings: { index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "rs_proxy", "_id": "1"}}'
+          - '{"n": 1}'
+          - '{"index": {"_index": "rs_shard", "_id": "1"}}'
+          - '{"n": 1}'
+  - match: { errors: false }
+  - do:
+      indices.put_settings:
+        index: rs_proxy,rs_shard
+        body: { index.blocks.write: true }
+
+  - do:
+      catch: bad_request
+      indices.clone:
+        index: rs_proxy
+        target: rs_proxy_clone
+  - match: { error.reason: "/.*which\\s+a\\s+clone\\s+does\\s+not\\s+copy.*/" }
+  - do:
+      catch: bad_request
+      indices.split:
+        index: rs_shard
+        target: rs_shard_split
+        body: { settings: { index.number_of_shards: 2 } }
+  - match: { error.reason: "/.*which\\s+a\\s+split\\s+does\\s+not\\s+copy.*/" }
+  - do:
+      catch: bad_request
+      indices.shrink:
+        index: rs_proxy
+        target: rs_proxy_shrink
+  - match: { error.reason: "/.*which\\s+a\\s+shrink\\s+does\\s+not\\s+copy.*/" }
+
+  - do:
+      indices.exists:
+        index: rs_proxy_clone
+  - is_false: ''
+  - do:
+      count:
+        index: rs_proxy
+  - match: { count: 1 }
+
+---
+"A Lucene index is still resized, but not into an Infino-backed one":
+  - do:
+      indices.create:
+        index: rs_lucene
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "rs_lucene", "_id": "1"}}'
+          - '{"n": 1}'
+          - '{"index": {"_index": "rs_lucene", "_id": "2"}}'
+          - '{"n": 2}'
+  - match: { errors: false }
+  - do:
+      indices.put_settings:
+        index: rs_lucene
+        body: { index.blocks.write: true }
+
+  - do:
+      catch: bad_request
+      indices.clone:
+        index: rs_lucene
+        target: rs_lucene_to_infino
+        body: { settings: { index.infino.enabled: true } }
+  - match: { error.reason: "/.*does\\s+not\\s+make\\s+an\\s+Infino-backed\\s+index.*/" }
+
+  - do:
+      indices.clone:
+        index: rs_lucene
+        target: rs_lucene_clone
+        wait_for_active_shards: 1
+  - match: { acknowledged: true }
+  - do:
+      indices.refresh:
+        index: rs_lucene_clone
+  - do:
+      count:
+        index: rs_lucene_clone
+  - match: { count: 2 }
