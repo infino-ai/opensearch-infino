@@ -13234,8 +13234,8 @@ mod tests {
         assert_eq!(predicate_expr(predicate, &numbers), first);
     }
 
-    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
-    /// predicates are parsed.
+    /// A kept parse holds its parse schema weakly, so a schema no table uses
+    /// any more is freed, and a new schema at any address parses afresh.
     #[test]
     fn kept_predicate_parses_do_not_keep_their_schema_alive() {
         let schema = one_column_parse_schema("n", DataType::Int64);
@@ -13248,6 +13248,8 @@ mod tests {
         assert_eq!(predicate_expr(predicate, &again), parse_predicate(predicate, &again));
     }
 
+    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
+    /// predicates are parsed.
     #[test]
     fn kept_predicate_parses_stay_bounded() {
         let numbers = one_column_parse_schema("n", DataType::Int64);
