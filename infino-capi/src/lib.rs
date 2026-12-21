@@ -3519,7 +3519,7 @@ fn declare_table(
     }
     let holds_score = opened
         .as_ref()
-        .is_ok_and(|(table, _)| table.schema().field_with_name(SCORE).is_ok());
+        .is_ok_and(|(table, _)| table.schema().column_with_name(SCORE).is_some());
     for f in &mut mapped {
         let in_listed = listed.get(&f.path).copied().filter(|_| f.fts);
         if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
@@ -3630,7 +3630,7 @@ fn declare_table(
             };
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
-                let present = schema.field_with_name(&f.path).is_ok();
+                let present = schema.column_with_name(&f.path).is_some();
                 let indexed = table_schema.fields().iter().any(|c| {
                     c.name == f.path
                         && (is_text_index(&c.name, &c.index)
@@ -3717,7 +3717,7 @@ fn declare_table(
                 // through the view.
                 if let Some(own) = [OSID, SOURCE, SEQ]
                     .into_iter()
-                    .find(|c| schema.field_with_name(c).is_ok())
+                    .find(|c| schema.column_with_name(c).is_some())
                 {
                     return Err(format!(
                         "table {name} holds a column [{own}], which an attached index gives from the table's other columns; a table the plugin wrote is named without attaching to it"
@@ -3727,7 +3727,7 @@ fn declare_table(
                 // beside the table's columns: a column of the table's own
                 // by that name would be taken for it, and left out of the
                 // document.
-                if schema.field_with_name(attached::SCORE).is_ok() {
+                if schema.column_with_name(attached::SCORE).is_some() {
                     return Err(format!(
                         "table {name} holds a column [{}], the name a search gives a row's score under; an attached index cannot tell the two apart",
                         attached::SCORE
@@ -3739,7 +3739,7 @@ fn declare_table(
                 // field named like a reserved one would have.
                 let missing: Vec<&str> = mapped
                     .iter()
-                    .filter(|f| !f.range_end && schema.field_with_name(&f.path).is_err())
+                    .filter(|f| !f.range_end && schema.column_with_name(&f.path).is_none())
                     .map(|f| f.path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(&f.path))
                     .collect();
                 if !missing.is_empty() {
@@ -3779,7 +3779,7 @@ fn declare_table(
             let mut refused: Vec<&str> = Vec::new();
             for f in mapped
                 .iter()
-                .filter(|f| f.range_end && schema.field_with_name(&f.path).is_err())
+                .filter(|f| f.range_end && schema.column_with_name(&f.path).is_none())
             {
                 let field = range_field::field_of(&f.path);
                 if checked.contains(&field) {
@@ -3792,7 +3792,7 @@ fn declare_table(
             }
             let mut patches: Vec<FieldPatch> = mapped
                 .iter()
-                .filter(|f| schema.field_with_name(&f.path).is_err())
+                .filter(|f| schema.column_with_name(&f.path).is_none())
                 .filter(|f| !(f.range_end && refused.contains(&range_field::field_of(&f.path))))
                 .map(|f| {
                     let patch = FieldPatch::named(f.path.clone())
@@ -3814,7 +3814,7 @@ fn declare_table(
                 .collect();
             // A table made before the plugin kept sequence numbers gains the
             // column; its rows read as written at 0.
-            if schema.field_with_name(SEQ).is_err() {
+            if schema.column_with_name(SEQ).is_none() {
                 patches.push(
                     FieldPatch::named(SEQ.to_string())
                         .with_type(DataType::Int64)
@@ -3823,7 +3823,7 @@ fn declare_table(
             }
             // Likewise a table made before the plugin kept versions; its rows
             // read as version 1.
-            if schema.field_with_name(VER).is_err() {
+            if schema.column_with_name(VER).is_none() {
                 patches.push(
                     FieldPatch::named(VER.to_string())
                         .with_type(DataType::Int64)
@@ -4566,7 +4566,7 @@ fn unify_new_paths(rows: &mut [Map<String, Value>], schema: &Schema) {
     let mut seen: HashMap<String, Seen> = HashMap::new();
     for row in rows.iter() {
         for (k, v) in row {
-            if schema.field_with_name(k).is_ok() {
+            if schema.column_with_name(k).is_some() {
                 continue;
             }
             seen.entry(k.clone()).or_default().note(v);
@@ -5398,7 +5398,7 @@ fn ensure_list_columns(
             let Some(path) = key.strip_suffix(LIST_SUFFIX) else {
                 continue;
             };
-            if schema.field_with_name(key).is_ok() || wanted.contains(key) {
+            if schema.column_with_name(key).is_some() || wanted.contains(key) {
                 continue;
             }
             let Some(dt) = schema
@@ -5430,7 +5430,7 @@ fn ensure_list_columns(
     bridge.forget(name);
     if let Err(e) = applied {
         let now = bridge.table(name)?.schema();
-        if wanted.iter().any(|w| now.field_with_name(w).is_err()) {
+        if wanted.iter().any(|w| now.column_with_name(w).is_none()) {
             return Err(e);
         }
     }
@@ -6871,7 +6871,7 @@ fn held(table: &Supertable) -> Vec<&'static str> {
     let schema = table.schema();
     std::iter::once(SOURCE)
         .chain(WRITTEN)
-        .filter(|c| schema.field_with_name(c).is_ok())
+        .filter(|c| schema.column_with_name(c).is_some())
         .collect()
 }
 
@@ -8727,7 +8727,7 @@ fn stamps_of(
         return stamps_by_statement(conn, name, osids, latest);
     }
     let found = |table: &Supertable| {
-        let columns: &[&str] = if table.schema().field_with_name(VER).is_ok() {
+        let columns: &[&str] = if table.schema().column_with_name(VER).is_some() {
             &[SEQ, VER]
         } else {
             &[SEQ]
@@ -8772,7 +8772,7 @@ fn stamps_by_statement(
     // A table made before the plugin kept versions has no version column.
     let versions = conn
         .table(name)
-        .is_ok_and(|table| table.schema().field_with_name(VER).is_ok());
+        .is_ok_and(|table| table.schema().column_with_name(VER).is_some());
     let columns: &[&str] = if versions {
         &[OSID, SEQ, VER]
     } else {
@@ -8844,10 +8844,13 @@ fn row_in(
 /// sequence number, where the table has taken a routed write the routing,
 /// and where the table keeps versions the version.
 fn row_columns(table: &Supertable) -> &'static [&'static str] {
+    // `column_with_name`, not `field_with_name`: the latter's miss formats
+    // every column's name into its error, which a wide table without
+    // routing or versions paid on every get.
     let schema = table.schema();
     match (
-        schema.field_with_name(ROUTING).is_ok(),
-        schema.field_with_name(VER).is_ok(),
+        schema.column_with_name(ROUTING).is_some(),
+        schema.column_with_name(VER).is_some(),
     ) {
         (true, true) => &[SOURCE, SEQ, ROUTING, VER],
         (true, false) => &[SOURCE, SEQ, ROUTING],
