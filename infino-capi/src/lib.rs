@@ -1789,6 +1789,18 @@ fn with_memory_budget(options: ConnectOptions, bytes: u64) -> ConnectOptions {
     }
 }
 
+/// Keep up to `bytes` of decoded columns across statements, for the whole
+/// process: the arrays a scan decompresses and decodes from a file's pages,
+/// which the next scan of the same columns then reads instead. 0 keeps none.
+/// The engine builds the cache once, at the first call that names a table,
+/// so call this before any connection opens. Returns 1 when it took effect;
+/// 0 when the cache was already built, which keeps the size it was built
+/// with.
+#[no_mangle]
+pub extern "C" fn infino_set_decoded_column_cache_bytes(bytes: u64) -> i32 {
+    i32::from(infino::set_decoded_column_cache_bytes(bytes))
+}
+
 /// The scheme of a catalog held in this process's memory.
 const MEMORY_SCHEME: &str = "memory://";
 
