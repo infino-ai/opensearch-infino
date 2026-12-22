@@ -16,6 +16,7 @@ import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.MetadataIndexTemplateService;
@@ -96,7 +97,12 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
         Settings settings = requestedSettings(request);
         if (request instanceof ResizeRequest resize) {
             ClusterService clusters = InfinoServices.clusterService();
-            String refused = resizeRefusal(resize, settings, clusters == null ? null : clusters.state().metadata());
+            String refused = resizeRefusal(
+                resize,
+                settings,
+                clusters == null ? null : clusters.state().metadata(),
+                InfinoServices.indexNameExpressionResolver()
+            );
             if (refused != null) {
                 listener.onFailure(new IllegalArgumentException(refused));
                 return;
@@ -311,16 +317,19 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
      * {@code metadata} holds it, is Infino-backed, or the target's settings
      * {@code requested} name a database ({@link InfinoPlugin#INFINO_DATABASE})
      * or make the target Infino-backed ({@link InfinoPlugin#INFINO_ENABLED}).
+     * The source is looked up under the name {@code names} resolves it to
+     * ({@link #sourceOf}), as the resize itself resolves it.
      */
-    static String resizeRefusal(ResizeRequest resize, Settings requested, Metadata metadata) {
+    static String resizeRefusal(ResizeRequest resize, Settings requested, Metadata metadata, IndexNameExpressionResolver names) {
         String key = InfinoPlugin.INFINO_DATABASE.getKey();
-        IndexMetadata source = metadata == null || resize.getSourceIndex() == null ? null : metadata.index(resize.getSourceIndex());
+        String name = sourceOf(resize, names);
+        IndexMetadata source = metadata == null || name == null ? null : metadata.index(name);
         if (source != null && !InfinoPlugin.INFINO_DATABASE.get(source.getSettings()).isEmpty()) {
-            return "[infino] index [" + resize.getSourceIndex() + "] keeps its table in a database ([" + key + "]), and is not resized";
+            return "[infino] index [" + name + "] keeps its table in a database ([" + key + "]), and is not resized";
         }
         if (source != null && InfinoSnapshotActionFilter.infinoBacked(source.getSettings())) {
             return "[infino] index ["
-                + resize.getSourceIndex()
+                + name
                 + "] keeps its documents in its table, which a "
                 + resizeName(resize)
                 + " does not copy, so the new index would be empty; create the new index and reindex into it instead";
@@ -334,6 +343,24 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
                 + "]): create the new index and reindex into it instead";
         }
         return null;
+    }
+
+    /**
+     * The index {@code resize} names as its source, its date math resolved as
+     * the resize resolves it, so {@code <logs-{now/d}>} is judged as the index
+     * it reaches. The name as given when there is no resolver or its date math
+     * does not parse, which the resize itself then refuses.
+     */
+    static String sourceOf(ResizeRequest resize, IndexNameExpressionResolver names) {
+        String given = resize.getSourceIndex();
+        if (given == null || names == null) {
+            return given;
+        }
+        try {
+            return names.resolveDateMathExpression(given);
+        } catch (RuntimeException notParsed) {
+            return given;
+        }
     }
 
     /** What the request asks for, as its API names it: shrink, split or clone. */

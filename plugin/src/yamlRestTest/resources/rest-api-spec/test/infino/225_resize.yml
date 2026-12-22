@@ -58,6 +58,29 @@
   - match: { count: 1 }
 
 ---
+"A resize of an Infino-backed index named by date math is refused":
+  - do:
+      indices.create:
+        index: "<rs_dm-{now/d}>"
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      indices.put_settings:
+        index: "<rs_dm-{now/d}>"
+        body: { index.blocks.write: true }
+
+  - do:
+      catch: bad_request
+      indices.clone:
+        index: "<rs_dm-{now/d}>"
+        target: rs_dm_clone
+  - match: { error.reason: "/.*which\\s+a\\s+clone\\s+does\\s+not\\s+copy.*/" }
+  - do:
+      indices.exists:
+        index: rs_dm_clone
+  - is_false: ''
+
+---
 "A Lucene index is still resized, but not into an Infino-backed one":
   - do:
       indices.create:
