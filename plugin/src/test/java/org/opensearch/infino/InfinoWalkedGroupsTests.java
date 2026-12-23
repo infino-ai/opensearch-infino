@@ -205,7 +205,7 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
     private static final String TABLE = "walked_groups";
 
     private static final String MAPPING = "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"ip\":{\"type\":\"ip\"},"
-        + "\"flag\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},\"message\":{\"type\":\"text\"}}}";
+        + "\"flag\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},\"message\":{\"type\":\"text\"},\"body\":{\"type\":\"keyword\"},\"codes\":{\"type\":\"long\"}}}";
 
     private static final QueryBuilder KEPT = QueryBuilders.rangeQuery("n").gte(4);
 
@@ -294,12 +294,12 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             String[] docs = new String[size];
             for (int i = 0; i < size; i++) {
                 ids[i] = Integer.toString(i);
-                docs[i] = "{\"tag\":\"" + "x".repeat(32_000) + i % 100 + "\",\"flag\":true,\"n\":5}";
+                docs[i] = "{\"body\":\"" + "x".repeat(32_000) + i % 100 + "\",\"flag\":true,\"n\":5}";
             }
             assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
             for (boolean first : new boolean[] { true, false }) {
                 assertEquals(first, walks(() -> {
-                    Terms answer = evaluate(AggregationBuilders.terms("a").field("tag").size(10), KEPT).get("a");
+                    Terms answer = evaluate(AggregationBuilders.terms("a").field("body").size(10), KEPT).get("a");
                     assertEquals(2, answer.getBuckets().get(0).getDocCount());
                     assertEquals(size - 2L * answer.getBuckets().size(), answer.getSumOfOtherDocCounts());
                 }));
