@@ -6250,7 +6250,7 @@ public class InfinoAggregationProcessor {
             return null;
         }
         if (!plainColumn(level.source)) {
-            return metrics.isEmpty() ? walkedValues(level.source, where, present) : null;
+            return present && metrics.isEmpty() ? walkedValues(level.source, where) : null;
         }
         List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
         if (rows == null) {
@@ -6273,7 +6273,7 @@ public class InfinoAggregationProcessor {
      * unread, or when {@link #termsOfValues} cannot answer as the statement
      * would.
      */
-    private List<Map<String, Object>> walkedValues(Source source, String where, boolean present) {
+    private List<Map<String, Object>> walkedValues(Source source, String where) {
         String list = walkedField(source);
         if (list == null || where.contains(source.expr()) || where.contains(source.values().list())) {
             return null;
@@ -6284,7 +6284,7 @@ public class InfinoAggregationProcessor {
         if (rows == null) {
             return null;
         }
-        return termsOfValues(rows, column, list, !present);
+        return termsOfValues(rows, column, list);
     }
 
     /**
@@ -6319,13 +6319,11 @@ public class InfinoAggregationProcessor {
      * in the group of each distinct value it has, its list's when the list is
      * not null and else its column's, as {@link Values#each} reads them for
      * the statement to unnest. A document whose list is empty, or which has
-     * neither list nor column of its own, has no value and is in no group. A
-     * null value is the group of rows missing a key, kept with
-     * {@code withMissing} only. Null, for the statement to read them, when a
-     * value is not a string, a boolean or an integer as read, or a list is
-     * not a list.
+     * neither list nor column of its own, has no value and is in no group. Null,
+     * for the statement to read them, when a value is not a string, a boolean
+     * or an integer as read, or a list is not a list.
      */
-    static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list, boolean withMissing) {
+    static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list) {
         WalkedGroups counted = new WalkedGroups(new HashMap<>(), List.of());
         for (Map<String, Object> row : rows) {
             Object listed = row.get(list);
@@ -6344,7 +6342,7 @@ public class InfinoAggregationProcessor {
                 if (value != null && !(value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long)) {
                     return null;
                 }
-                if (!seen.add(value) || (value == null && !withMissing)) {
+                if (value == null || !seen.add(value)) {
                     continue;
                 }
                 counted.add(value, row);
