@@ -286,6 +286,29 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** Rows too long to hand over are read up to the bound once, then grouped by the statement with no read of them. */
+    public void testAFewRowsOfLongStringsAreLeftToTheStatement() {
+        withTable(() -> {
+            int size = 200;
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"tag\":\"" + "x".repeat(32_000) + i % 100 + "\",\"flag\":true,\"n\":5}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean first : new boolean[] { true, false }) {
+                assertEquals(first, walks(() -> {
+                    Terms answer = evaluate(AggregationBuilders.terms("a").field("tag").size(10), KEPT).get("a");
+                    assertEquals(2, answer.getBuckets().get(0).getDocCount());
+                    assertEquals(size - 2L * answer.getBuckets().size(), answer.getSumOfOtherDocCounts());
+                }));
+            }
+            // The table's other columns are still read from rows.
+            assertTrue(walks(() -> evaluate(AggregationBuilders.terms("a").field("flag"), KEPT)));
+        });
+    }
+
     private static void withTable(Runnable body) {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, MAPPING);
