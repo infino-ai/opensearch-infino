@@ -97,6 +97,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -3927,12 +3929,13 @@ public final class InfinoSearch {
     /**
      * What one index of a search answers: its plan, its page of hits, its
      * aggregations with the rows they counted (null without aggregations),
+     * those rows when an aggregation over every index may read them again,
      * and whether it stopped early at terminate_after.
      */
-    record IndexAnswer(Plan plan, Page page, InfinoAggregationProcessor.Counted counted, boolean early) {}
+    record IndexAnswer(Plan plan, Page page, InfinoAggregationProcessor.Counted counted, InfinoAggregationProcessor.KeptRows kept, boolean early) {}
 
     /**
-     * {@code read} applied to each of {@code indices}, all at once: the first
+     * {@code read} applied to each of {@code indices} (or one value for each), all at once: the first
      * on the calling thread and the others on the node's
      * {@link InfinoPlugin#SEARCH_POOL}, under the request's thread context.
      * A search over the many indices a time-rotated layout names (one per
@@ -3945,11 +3948,11 @@ public final class InfinoSearch {
      * rejection, which answers 429. In turn on the calling thread with one
      * index, or with no thread pool bound (a unit test).
      */
-    static <T> List<T> eachIndex(List<Index> indices, Function<Index, T> read) {
+    static <K, T> List<T> eachIndex(List<K> indices, Function<K, T> read) {
         ThreadPool pools = InfinoServices.threadPool();
         if (indices.size() <= 1 || pools == null) {
             List<T> out = new ArrayList<>(indices.size());
-            for (Index index : indices) {
+            for (K index : indices) {
                 out.add(read.apply(index));
             }
             return out;
@@ -3958,7 +3961,7 @@ public final class InfinoSearch {
         Throwable first = null;
         T own = null;
         try {
-            for (Index index : indices.subList(1, indices.size())) {
+            for (K index : indices.subList(1, indices.size())) {
                 started.add(CompletableFuture.supplyAsync(() -> read.apply(index), pools.executor(InfinoPlugin.SEARCH_POOL)));
             }
             own = read.apply(indices.get(0));
@@ -4298,6 +4301,8 @@ public final class InfinoSearch {
         long readTotal = 0;
         // The rows each of readPlans matches, in its order.
         List<Long> readRows = new ArrayList<>();
+        // Those rows themselves, in the same order; null for an index whose rows were not read.
+        List<InfinoAggregationProcessor.KeptRows> readKept = new ArrayList<>();
         List<SortSpec> sorts = List.of();
         boolean terminatedEarly = false;
         // Each index is read on its own (its plan, page and aggregations), all
@@ -4317,6 +4322,8 @@ public final class InfinoSearch {
         // whether the index is empty, so an unscored non-empty index pays no
         // count before its hits. A size-0 request has no page to give the
         // total and counts each index below.
+        AtomicInteger keptCount = new AtomicInteger();
+        AtomicLong keptChars = new AtomicLong();
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -4345,9 +4352,20 @@ public final class InfinoSearch {
                 deferFill && indices.size() > 1
             );
             InfinoAggregationProcessor.Counted counted = null;
+            InfinoAggregationProcessor.KeptRows kept = null;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
                 Long known = sharedTotal && !countWithAggs ? page.total() : null;
+                // Most indices of a narrow search hold none of its rows, which their statistics often tell.
+                if (known == null && indices.size() > 1 && plan.vector() == null) {
+                    known = InfinoAggregationProcessor.countWithNoStatement(plan);
+                }
+                if (known == null && skipsEmpty && plan.vector() == null) {
+                    kept = InfinoAggregationProcessor.countedByReading(builders, plan);
+                }
+                if (known == null && kept != null) {
+                    known = (long) kept.rows().size();
+                }
                 if (known == null && skipsEmpty && plan.vector() == null) {
                     // The aggregations take the same rows as their total: count them once here,
                     // not a capped check and then again when evaluate needs the total (a text
@@ -4360,18 +4378,27 @@ public final class InfinoSearch {
                         page = page.withTotal(0);
                     }
                 } else {
-                    counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
+                    InfinoAggregationProcessor processor = new InfinoAggregationProcessor(index);
+                    counted = processor.evaluate(perIndexBuilders, plan, known, kept, builders);
+                    kept = processor.kept();
                     if (countWithAggs) {
                         page = page.withTotal(counted.total());
                     }
                 }
+            }
+            // Only an aggregation over every index reads them again, once all indices are read.
+            if (kept != null
+                && (overAll.isEmpty()
+                    || keptCount.addAndGet(kept.rows().size()) > InfinoAggregationProcessor.MAX_KEPT_ROWS
+                    || keptChars.addAndGet(kept.chars()) > InfinoAggregationProcessor.MAX_KEPT_CHARS)) {
+                kept = null;
             }
             // The index's table holds every shard's rows.
             Terminated terminated = terminated(plan, perIndex, page.total(), shards(index));
             if (terminated != null) {
                 page = page.withTotal(terminated.total());
             }
-            return new IndexAnswer(plan, page, counted, terminated != null && terminated.early());
+            return new IndexAnswer(plan, page, counted, kept, terminated != null && terminated.early());
         });
         if (!builders.isEmpty() && answers.stream().allMatch(a -> a.counted() == null)) {
             // No index holds a row the query keeps: the first index the search
@@ -4382,7 +4409,7 @@ public final class InfinoSearch {
             InfinoAggregationProcessor.Counted none = new InfinoAggregationProcessor(indices.get(first))
                 .evaluate(perIndexBuilders, firstAnswer.plan(), 0L);
             answers = new ArrayList<>(answers);
-            answers.set(first, new IndexAnswer(firstAnswer.plan(), firstAnswer.page(), none, firstAnswer.early()));
+            answers.set(first, new IndexAnswer(firstAnswer.plan(), firstAnswer.page(), none, firstAnswer.kept(), firstAnswer.early()));
         }
         for (int i = 0; i < indices.size(); i++) {
             Index index = indices.get(i);
@@ -4391,6 +4418,7 @@ public final class InfinoSearch {
                 readPlans.add(answer.plan());
                 // An index whose aggregations were not answered matches no row.
                 readRows.add(answer.counted() == null ? 0L : answer.counted().total());
+                readKept.add(answer.kept());
             }
             sorts = answer.plan().sorts();
             if (answer.counted() != null) {
@@ -4429,7 +4457,18 @@ public final class InfinoSearch {
             hits = withoutIds(hits);
         }
         if (!overAll.isEmpty()) {
-            aggs.set(0, withOverAll(aggs.get(0), overAll, builders, read, readPlans, accessOf, readTotal, readRows));
+            aggs.set(0, withOverAll(
+                aggs.get(0),
+                overAll,
+                builders,
+                read,
+                readPlans,
+                accessOf,
+                readTotal,
+                readRows,
+                // Past either bound some were dropped, and none is read again.
+                keptCount.get() > InfinoAggregationProcessor.MAX_KEPT_ROWS || keptChars.get() > InfinoAggregationProcessor.MAX_KEPT_CHARS ? null : readKept
+            ));
         }
         InternalAggregations reduced = null;
         if (!aggs.isEmpty()) {
@@ -4468,7 +4507,7 @@ public final class InfinoSearch {
      * order {@code builders} names them. No other index holds a part of those
      * answers, so the reduce takes each as it is. {@code total} is the rows
      * they match, as each index counted its own ({@code rows}, in the order of
-     * {@code plans}). Refused as over shard-mode
+     * {@code plans}), and {@code kept} those rows, null for an index whose rows were not kept. Refused as over shard-mode
      * shards: with a top_hits under it, over an index read under a field or
      * masking rule, or with a significant_terms over an index read under a
      * document rule (see {@link InfinoExactAggregation#refuseRestrictedOverSeveral}).
@@ -4482,7 +4521,8 @@ public final class InfinoSearch {
         List<Plan> plans,
         Function<Index, InfinoAccess> accessOf,
         long total,
-        List<Long> rows
+        List<Long> rows,
+        List<InfinoAggregationProcessor.KeptRows> kept
     ) {
         List<String> names = new ArrayList<>(indices.size());
         for (Index index : indices) {
@@ -4494,7 +4534,7 @@ public final class InfinoSearch {
                 InfinoExactAggregation.refuseRestrictedOverSeveral(b, index.getName(), accessOf.apply(index));
             }
         }
-        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows).aggregations();
+        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows, kept).aggregations();
         List<InternalAggregation> ordered = new ArrayList<>(builders.size());
         for (AggregationBuilder b : builders) {
             InternalAggregation a = overAll.contains(b) ? answered.get(b.getName()) : first.get(b.getName());
