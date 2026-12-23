@@ -423,9 +423,10 @@ public class InfinoAggregationProcessor {
 
     /**
      * For a statement of {@link #readAhead} whose groups were read with the
-     * foreground ({@link #fusedTopTerms}) or picked by the engine
-     * ({@link #topValueCounts}), the count of every group with a key: those
-     * groups are the level's best only, picked however many.
+     * foreground ({@link #fusedTopTerms}), picked by the engine
+     * ({@link #topValueCounts}) or computed here ({@link #walkedTerms}), the
+     * rows of every group with a key: the level picks from those groups
+     * however many there are.
      */
     private final Map<String, Long> fusedKeyedTotals = new HashMap<>();
 
@@ -6678,6 +6679,7 @@ public class InfinoAggregationProcessor {
                     List<Map<String, Object>> walked = walkedTerms(level, from, where, true);
                     if (walked != null) {
                         readAhead.put(inner, walked);
+                        fusedKeyedTotals.put(inner, rowsOf(walked));
                     }
                 }
                 rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
@@ -7653,7 +7655,7 @@ public class InfinoAggregationProcessor {
      * minimum count leaves groups out of the sum, when the level reads a field
      * some document gives several values (that document counts once in each of
      * its values' groups, so the groups add up to more than the rows), or when
-     * the level has more groups than are picked here.
+     * the engine reads more groups than are picked here.
      */
     private Long totalFromTopTerms(Spec spec, Translation q) {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
@@ -7676,6 +7678,7 @@ public class InfinoAggregationProcessor {
             }
         }
         List<Map<String, Object>> groups;
+        boolean walked = false;
         if (readsValueCounts(level, q)) {
             Long topTotal = topValueCounts(level, q, picked);
             if (topTotal != null) {
@@ -7684,12 +7687,13 @@ public class InfinoAggregationProcessor {
             groups = valueCounts(level, q);
         } else {
             groups = walkedTerms(level, q.from(), q.where(), false);
-            if (groups == null) {
+            walked = groups != null;
+            if (!walked) {
                 groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
             }
         }
         // One group more than are picked here may be the missing key's.
-        if (groups == null || groups.size() > MAX_GROUPS_PICKED_HERE + 1) {
+        if (groups == null || (!walked && groups.size() > MAX_GROUPS_PICKED_HERE + 1)) {
             readAhead.put(picked, null);
             return null;
         }
@@ -7701,12 +7705,20 @@ public class InfinoAggregationProcessor {
                 keyed.add(group);
             }
         }
-        if (keyed.size() > MAX_GROUPS_PICKED_HERE) {
+        if (!walked && keyed.size() > MAX_GROUPS_PICKED_HERE) {
             readAhead.put(picked, null);
             return total;
         }
         readAhead.put(picked, keyed);
+        if (walked) {
+            fusedKeyedTotals.put(picked, rowsOf(keyed));
+        }
         return total;
+    }
+
+    /** The rows counted in {@code groups}. */
+    private static long rowsOf(List<Map<String, Object>> groups) {
+        return groups.stream().mapToLong(group -> asLong(group.get("doc_count"))).sum();
     }
 
     /**
@@ -7976,9 +7988,9 @@ public class InfinoAggregationProcessor {
      * do. Null, for the window statement to answer, when the order reads a
      * metric (a missing metric value sorts where the engine puts it) or the
      * level has more groups than are worth picking here. With a
-     * {@code fusedKeyedTotal}, the groups read ahead are the level's best
-     * only, read with its foreground ({@link #fusedTopTerms}), however many,
-     * and that is the count of every group.
+     * {@code fusedKeyedTotal} ({@link #fusedKeyedTotals}), the groups read
+     * ahead are picked from however many, and that is the rows of every
+     * group.
      */
     static List<Map<String, Object>> pickTopTerms(
         Grouped level,

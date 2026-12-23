@@ -17,6 +17,7 @@ import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Sum;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
@@ -229,6 +230,34 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** More groups than are picked from an engine's answer are still picked from rows already read, with no second statement. */
+    public void testEveryGroupComputedFromRowsIsPickedFromHoweverMany() {
+        withTable(() -> {
+            int size = 1_500;
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"tag\":\"t" + i % 1_400 + "\",\"n\":5}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean summed : new boolean[] { false, true }) {
+                AggregationBuilder level = AggregationBuilders.terms("a").field("tag").size(100);
+                if (summed) {
+                    level.subAggregation(AggregationBuilders.sum("s").field("n"));
+                }
+                List<String> sql = statementsOf(() -> {
+                    Terms answer = evaluate(level, KEPT).get("a");
+                    // A shard answers size * 1.5 + 10 groups, the 100 tags of two rows first.
+                    assertEquals(160, answer.getBuckets().size());
+                    assertEquals(100, answer.getBuckets().stream().takeWhile(bucket -> bucket.getDocCount() == 2).count());
+                    assertEquals(size - 260, answer.getSumOfOtherDocCounts());
+                });
+                assertFalse(sql.toString(), sql.stream().anyMatch(s -> s.contains("GROUP BY")));
+            }
+        });
+    }
+
     private static void withTable(Runnable body) {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, MAPPING);
@@ -288,6 +317,11 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
 
     /** Whether {@code body} reads a level's rows. */
     private static boolean walks(Runnable body) {
+        String limit = " LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1) + " ";
+        return statementsOf(body).stream().anyMatch(sql -> sql.contains(limit));
+    }
+
+    private static List<String> statementsOf(Runnable body) {
         InfinoSqlStatements statements = new InfinoSqlStatements();
         Logger logger = LogManager.getLogger(InfinoNative.class);
         Level was = logger.getLevel();
@@ -299,8 +333,7 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             Loggers.removeAppender(logger, statements);
             Loggers.setLevel(logger, was);
         }
-        String limit = " LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1) + " ";
-        return statements.sql.stream().anyMatch(sql -> sql.contains(limit));
+        return List.copyOf(statements.sql);
     }
 
     private static InternalAggregations evaluate(AggregationBuilder agg, QueryBuilder query) {
