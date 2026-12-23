@@ -147,6 +147,7 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.HdrHistogram.DoubleHistogram;
 
@@ -223,6 +224,9 @@ public class InfinoAggregationProcessor {
 
     /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
     static final int MAX_WALKED_ROWS = 4096;
+
+    /** The most bytes of JSON those rows may take, a KiB a row. */
+    static final int MAX_WALKED_BYTES = MAX_WALKED_ROWS << 10;
 
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
@@ -451,6 +455,7 @@ public class InfinoAggregationProcessor {
      * The engine counts every value before the bridge sees there are too
      * many, so a read of such a column is left to the statements until the
      * entry expires, rather than paying that count again on every request.
+     * And sets of columns, by table, too long to read whole ({@link #page}).
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -6190,8 +6195,9 @@ public class InfinoAggregationProcessor {
      * The {@code keyColumns} and the columns of {@code metrics} of every row
      * of the table {@code where} keeps. Null where reading the rows
      * costs more than grouping them in the engine: a table that is hosted,
-     * attached or over {@link #MAX_WALKED_ROWS} rows, or a condition with a
-     * text match or a subquery.
+     * attached or over {@link #MAX_WALKED_ROWS} rows, columns too long to
+     * read whole ({@link #page}), or a condition with a text match or a
+     * subquery.
      */
     private List<Map<String, Object>> walkedRows(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
         if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
@@ -6204,18 +6210,41 @@ public class InfinoAggregationProcessor {
         if (!walkable) {
             return null;
         }
-        Set<String> columns = new LinkedHashSet<>();
-        for (String column : keyColumns) {
-            columns.add(InfinoQueryTranslator.quoteIdent(column));
+        Set<String> columns = new LinkedHashSet<>(keyColumns);
+        metrics.forEach(m -> columns.add(m.column()));
+        return page(columns, where);
+    }
+
+    /**
+     * {@code columns} of every row of the table {@code where} keeps. Null past
+     * {@link #MAX_WALKED_ROWS} rows or {@link #MAX_WALKED_BYTES} of them, which
+     * long strings and long lists reach; {@link #WIDE_COLUMNS} then remembers
+     * the columns, so the next search does not read them to find out again.
+     */
+    private List<Map<String, Object>> page(Set<String> columns, String where) {
+        if (wide(table, columns)) {
+            return null;
         }
-        for (WalkedMetric m : metrics) {
-            columns.add(InfinoQueryTranslator.quoteIdent(m.column()));
-        }
-        List<Map<String, Object>> rows = sqlRows(
-            "SELECT " + String.join(", ", columns) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1)
+        List<Map<String, Object>> rows = InfinoNative.sqlRowsWithin(
+            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
+            MAX_WALKED_BYTES
         );
+        if (rows == null) {
+            WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
+            return null;
+        }
         // Rows added since the count can take the table past the bound, and this page then misses some.
         return rows.size() > MAX_WALKED_ROWS ? null : rows;
+    }
+
+    /** Whether a page of {@code columns} was lately too long to read ({@link #page}). */
+    static boolean wide(String table, Collection<String> columns) {
+        return WIDE_COLUMNS.get(pageKey(table, columns)) != null;
+    }
+
+    /** What {@link #WIDE_COLUMNS} remembers a page of {@code columns} by. */
+    private static String pageKey(String table, Collection<String> columns) {
+        return table + "\u0000page\u0000" + String.join("\u0000", new TreeSet<>(columns));
     }
 
     /**
@@ -6432,7 +6461,7 @@ public class InfinoAggregationProcessor {
         int maxBuckets
     ) {
         boolean dateKey = samples.range().kind == InfinoRangeField.Kind.DATE;
-        WalkedGroups groups = new WalkedGroups(new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics);
+        WalkedGroups groups = new WalkedGroups(new HashMap<>(), metrics);
         boolean counted = samples.eachBucket(rows, interval, offset, (row, value) -> {
             Object key = histogramKey(value, dateKey, interval, offset);
             return key != UNSERVED_KEY && groups.add(key, row) && groups.size() <= maxBuckets;
@@ -6441,6 +6470,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         List<Map<String, Object>> out = groups.rows(minDocCount);
+        // Sorted once here: a sorted map would compare keys at every bucket of every row.
+        out.sort(Comparator.comparing(group -> group.get("k0"), HISTOGRAM_KEY_ORDER));
         return out.size() > maxBuckets ? null : out;
     }
 
@@ -6935,16 +6966,17 @@ public class InfinoAggregationProcessor {
                 rows = List.of();
             } else {
                 boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && termsOrder(level) != null;
+                List<Map<String, Object>> walked = null;
                 if (picks && !readAhead.containsKey(inner)) {
                     // The level's groups computed from the rows, when they can be, for
                     // pickTopTerms to pick from as from its statement's.
-                    List<Map<String, Object>> walked = walkedTerms(level, from, where, true);
-                    if (walked != null) {
-                        readAhead.put(inner, walked);
-                        fusedKeyedTotals.put(inner, rowsOf(walked));
-                    }
+                    walked = walkedTerms(level, from, where, true);
                 }
-                rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                if (walked != null) {
+                    rows = pickTopTerms(level, inner, Map.of(inner, walked), rowsOf(walked));
+                } else {
+                    rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                }
             }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);
