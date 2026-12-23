@@ -350,6 +350,30 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         assertEquals(answers[1].<Terms>get("a"), walked);
     }
 
+    /** Terms levels under others are grouped from the rows as by the statement: counts, order, metrics and what the size leaves out. */
+    public void testNestedTermsAreGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            index(
+                200,
+                i -> (tag(i) == null ? "" : "\"tag\":\"" + tag(i) + "\",")
+                    + (i % 11 == 0 ? "" : "\"ip\":\"10.0.0." + i % 5 + "\",")
+                    + "\"flag\":" + (i % 2 == 0) + ",\"n\":" + i % 40
+            );
+            for (int size : new int[] { 1, 2, 10 }) {
+                isTheStatementsAnswer(
+                    AggregationBuilders.terms("a").field("tag").subAggregation(
+                        AggregationBuilders.terms("b").field("ip").size(size).subAggregation(AggregationBuilders.sum("s").field("n"))
+                    )
+                );
+                isTheStatementsAnswer(
+                    AggregationBuilders.terms("a").field("flag").subAggregation(
+                        AggregationBuilders.terms("b").field("ip").subAggregation(AggregationBuilders.terms("c").field("tag").size(size))
+                    )
+                );
+            }
+        });
+    }
+
     private static void withTable(Runnable body) {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, MAPPING);
