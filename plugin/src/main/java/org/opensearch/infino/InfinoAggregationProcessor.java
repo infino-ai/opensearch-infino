@@ -6336,7 +6336,7 @@ public class InfinoAggregationProcessor {
         int maxBuckets
     ) {
         boolean dateKey = samples.range().kind == InfinoRangeField.Kind.DATE;
-        WalkedGroups groups = new WalkedGroups(new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics);
+        WalkedGroups groups = new WalkedGroups(new HashMap<>(), metrics);
         boolean counted = samples.eachBucket(rows, interval, offset, (row, value) -> {
             Object key = histogramKey(value, dateKey, interval, offset);
             return key != UNSERVED_KEY && groups.add(key, row) && groups.size() <= maxBuckets;
@@ -6345,6 +6345,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         List<Map<String, Object>> out = groups.rows(minDocCount);
+        // Sorted once here: a sorted map would compare keys at every bucket of every row.
+        out.sort(Comparator.comparing(group -> group.get("k0"), HISTOGRAM_KEY_ORDER));
         return out.size() > maxBuckets ? null : out;
     }
 
