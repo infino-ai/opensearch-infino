@@ -217,6 +217,11 @@ On local or bucket storage, upgrading to this version is one way for any index t
 - **No downgrade.** A plugin build whose engine predates that release cannot open these tables. Rolling back leaves them unreadable, not only slower.
 - **No mixed-version cluster while such indices are written.** During a rolling upgrade, a primary on an upgraded node can declare a column that a node still on the old build cannot read. Upgrade every node, or stop writes to Infino-backed indices until every node runs the new build.
 
+**The first write moves a table to a newer format.** From this version, every write to a table on local or bucket storage saves its metadata in a format that engines before 1.1.0 ([infino-ai/infino#1709](https://github.com/infino-ai/infino/pull/1709)) refuse to open. Plugin 1.0.0 runs engine 1.0.0. The background compaction writes too, so a table can move with no client writing to it. Tables written by earlier versions are still read.
+
+- **No downgrade.** Once a table has moved, plugin 1.0.0 and earlier cannot open it.
+- **Upgrade every node together.** In a rolling upgrade, a node still on the earlier version cannot load a table an upgraded node has written. Unlike the fence tokens below, nothing holds this off until every node is upgraded.
+
 **Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over, the table's manifest list moves to major 6, which engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) cannot read.
 
 - **When it happens.** Not while a node of an earlier version is in the cluster: until then writes carry no token, and a replaced writer is not cut off, as before. Once every node runs this version, each table's writer takes it over within seconds, even if nobody writes to the index. In shard mode the same holds for each shard's own table. From then on, a node takes a table over as soon as it becomes its writer, which includes starting up. A node tells the others its version with the node attribute `infino_fence`. A node without the plugin has no such attribute and holds this off too; each node logs a warning that names the nodes it waits for.
