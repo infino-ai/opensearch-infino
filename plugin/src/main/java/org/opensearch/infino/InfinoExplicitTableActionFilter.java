@@ -16,6 +16,7 @@ import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.MetadataIndexTemplateService;
@@ -35,6 +36,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -59,10 +61,14 @@ import java.util.Map;
  * ({@link InfinoPlugin#INFINO_TABLE_CLAIMED}) is the cluster's to say: a
  * request or template that sets it is refused, from any caller.
  *
- * <p>An index whose table is in a database apart from the node's
- * ({@code index.infino.database}) is not resized, nor is any index resized
- * into one: a resize copies the source's settings to the target without the
- * checks a create runs on a database ({@link InfinoPlugin#checkDatabase}).
+ * <p>An Infino-backed index is not resized (shrink, split or clone), in
+ * either mode: a resize copies the source's Lucene files to the target, and
+ * an Infino-backed index keeps its documents in its table, not in those
+ * files, so the target would come up with an empty table of its own while
+ * the resize answered that it succeeded. Nor is any index resized into a
+ * database apart from the node's ({@code index.infino.database}), or into
+ * an Infino-backed index: a resize copies the source's settings to the
+ * target without the checks a create runs ({@link InfinoPlugin#checkDatabase}).
  */
 public class InfinoExplicitTableActionFilter implements ActionFilter {
 
@@ -91,7 +97,12 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
         Settings settings = requestedSettings(request);
         if (request instanceof ResizeRequest resize) {
             ClusterService clusters = InfinoServices.clusterService();
-            String refused = resizeRefusal(resize, settings, clusters == null ? null : clusters.state().metadata());
+            String refused = resizeRefusal(
+                resize,
+                settings,
+                clusters == null ? null : clusters.state().metadata(),
+                InfinoServices.indexNameExpressionResolver()
+            );
             if (refused != null) {
                 listener.onFailure(new IllegalArgumentException(refused));
                 return;
@@ -302,20 +313,59 @@ public class InfinoExplicitTableActionFilter implements ActionFilter {
     }
 
     /**
-     * Why {@code resize} is refused, or null when it is not: its source's
-     * table, as {@code metadata} holds the source, or the target's settings
-     * {@code requested}, name a database ({@link InfinoPlugin#INFINO_DATABASE}).
+     * Why {@code resize} is refused, or null when it is not: its source, as
+     * {@code metadata} holds it, is Infino-backed, or the target's settings
+     * {@code requested} name a database ({@link InfinoPlugin#INFINO_DATABASE})
+     * or make the target Infino-backed ({@link InfinoPlugin#INFINO_ENABLED}).
+     * The source is looked up under the name {@code names} resolves it to
+     * ({@link #sourceOf}), as the resize itself resolves it.
      */
-    static String resizeRefusal(ResizeRequest resize, Settings requested, Metadata metadata) {
+    static String resizeRefusal(ResizeRequest resize, Settings requested, Metadata metadata, IndexNameExpressionResolver names) {
         String key = InfinoPlugin.INFINO_DATABASE.getKey();
-        IndexMetadata source = metadata == null || resize.getSourceIndex() == null ? null : metadata.index(resize.getSourceIndex());
+        String name = sourceOf(resize, names);
+        IndexMetadata source = metadata == null || name == null ? null : metadata.index(name);
         if (source != null && !InfinoPlugin.INFINO_DATABASE.get(source.getSettings()).isEmpty()) {
-            return "[infino] index [" + resize.getSourceIndex() + "] keeps its table in a database ([" + key + "]), and is not resized";
+            return "[infino] index [" + name + "] keeps its table in a database ([" + key + "]), and is not resized";
+        }
+        if (source != null && InfinoSnapshotActionFilter.infinoBacked(source.getSettings())) {
+            return "[infino] index ["
+                + name
+                + "] keeps its documents in its table, which a "
+                + resizeName(resize)
+                + " does not copy, so the new index would be empty; create the new index and reindex into it instead";
         }
         if (requested != null && requested.keySet().contains(key)) {
             return "[infino] a resize does not set [" + key + "]: an index in a database is created as a new index";
         }
+        if (requested != null && requested.getAsBoolean(InfinoPlugin.INFINO_ENABLED.getKey(), false)) {
+            return "[infino] a resize does not make an Infino-backed index (["
+                + InfinoPlugin.INFINO_ENABLED.getKey()
+                + "]): create the new index and reindex into it instead";
+        }
         return null;
+    }
+
+    /**
+     * The index {@code resize} names as its source, its date math resolved as
+     * the resize resolves it, so {@code <logs-{now/d}>} is judged as the index
+     * it reaches. The name as given when there is no resolver or its date math
+     * does not parse, which the resize itself then refuses.
+     */
+    static String sourceOf(ResizeRequest resize, IndexNameExpressionResolver names) {
+        String given = resize.getSourceIndex();
+        if (given == null || names == null) {
+            return given;
+        }
+        try {
+            return names.resolveDateMathExpression(given);
+        } catch (RuntimeException notParsed) {
+            return given;
+        }
+    }
+
+    /** What the request asks for, as its API names it: shrink, split or clone. */
+    private static String resizeName(ResizeRequest resize) {
+        return resize.getResizeType() == null ? "resize" : resize.getResizeType().name().toLowerCase(Locale.ROOT);
     }
 
     /** Whether the request stores a template, whose settings reach an index only when one is created from it. */

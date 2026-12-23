@@ -32,13 +32,17 @@ crate-type = ["cdylib", "rlib"]
 # the `pattern` analyzer, Lucene's default pattern analyzer; 0.13.3 has the
 # allocator return freed memory to the system before a compaction sizes its
 # merges; 1.0.0 has a refused query stop decoding, and gives freed memory back
-# before it refuses one for the process's memory. Since 0.11.26
+# before it refuses one for the process's memory; 1.1.0 lets a row have a null
+# vector; 1.3.2 counts a filter by planning over only the columns it reads;
+# 1.3.3 reads a `SELECT ... WHERE ... LIMIT` page of one table without planning
+# a statement. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read. From 0.13.11 the bridge sends fence tokens (infino-ai/infino#1590):
 # a table's first takeover moves its manifest list to major 6, which engines
-# before 0.13.11 refuse to open, so every node must run this build (see
-# "Upgrading and downgrading" in the README).
-infino = { version = "=1.0.0", features = ["remote", "graph-index", "metering"] }
+# before 0.13.11 refuse to open, and from 1.1.0 every commit writes manifest
+# parts at format 4.0, which engines before 1.1.0 refuse, so every node must run
+# this build (see "Upgrading and downgrading" in the README).
+infino = { version = "=1.3.3", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "54"
