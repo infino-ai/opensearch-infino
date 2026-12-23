@@ -6096,8 +6096,7 @@ public class InfinoAggregationProcessor {
     /**
      * A histogram's groups over a range field, as {@link #boundedByMaxBuckets}
      * reads them from the level's grouped statement, computed from the rows
-     * the query keeps, read in one engine call with no statement planned
-     * ({@link InfinoNative#rowsWhereColumns}), each row counted in every
+     * the query keeps ({@link #walkedRows}), each row counted in every
      * bucket its range reaches ({@link #rangeHistogramOfRows}). The statement
      * expands each range into a row per bucket and joins the documents back
      * for the metrics, which over a small table costs tens of milliseconds of
@@ -6105,8 +6104,8 @@ public class InfinoAggregationProcessor {
      * allows. A range reaching more buckets than one request may build is
      * refused here, as {@link InfinoRangeField.Samples#refuseWide} refuses
      * it: evalChain leaves this histogram's check to it. Null, and the
-     * statement reads the groups after that check, when the engine leaves the
-     * rows to a statement or {@link #rangeHistogramOfRows} cannot answer as
+     * statement reads the groups after that check, when {@link #walkedRows}
+     * leaves the rows unread or {@link #rangeHistogramOfRows} cannot answer as
      * the statement would.
      */
     private List<Map<String, Object>> walkedRangeHistogram(Grouped level, String from, String where) {
