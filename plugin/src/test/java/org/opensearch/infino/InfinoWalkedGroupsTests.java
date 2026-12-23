@@ -312,6 +312,43 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** A field with several values in some documents is grouped from the rows as by the statement, unless the condition names it. */
+    public void testAFieldOfSeveralValuesIsGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            String[] tags = { "", "\"tag\":\"a\",", "\"tag\":[\"a\",\"b\",\"a\"],", "\"tag\":[],", "\"tag\":[null,\"c\"]," };
+            String[] ips = { "\"ip\":\"10.0.0.1\",", "\"ip\":[\"10.0.0.1\",\"10.0.0.2\"],", "" };
+            index(60, i -> tags[i % 5] + ips[i % 3] + "\"n\":" + (i % 4 == 0 ? "[" + i % 40 + ",7]" : i % 40));
+            for (String field : List.of("tag", "ip")) {
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field));
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field).size(1));
+            }
+            assertTrue(walks(() -> evaluate(AggregationBuilders.terms("a").field("n"), QueryBuilders.existsQuery("ip"))));
+            assertFalse(walks(() -> evaluate(AggregationBuilders.terms("a").field("tag"), QueryBuilders.termQuery("tag", "a"))));
+        });
+    }
+
+    /** Adds {@code size} documents of the fields {@code fieldsOf} gives each, all matching "word". */
+    private static void index(int size, IntFunction<String> fieldsOf) {
+        String[] ids = new String[size];
+        String[] docs = new String[size];
+        for (int i = 0; i < size; i++) {
+            ids[i] = Integer.toString(i);
+            docs[i] = "{" + fieldsOf.apply(i) + ",\"message\":\"word\"}";
+        }
+        assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+    }
+
+    /** Checks {@code agg} read from rows against the same documents read by the statement, which a text match leaves it to. */
+    private static void isTheStatementsAnswer(AggregationBuilder agg) {
+        QueryBuilder all = QueryBuilders.matchQuery("message", "word");
+        InternalAggregations[] answers = new InternalAggregations[2];
+        assertTrue(agg.toString(), walks(() -> answers[0] = evaluate(agg, QueryBuilders.matchAllQuery())));
+        assertFalse(agg.toString(), walks(() -> answers[1] = evaluate(agg, all)));
+        Terms walked = answers[0].get("a");
+        assertFalse(walked.getBuckets().isEmpty());
+        assertEquals(answers[1].<Terms>get("a"), walked);
+    }
+
     private static void withTable(Runnable body) {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, MAPPING);
