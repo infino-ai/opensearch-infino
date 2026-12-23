@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,27 +44,33 @@ public class InfinoViewRefreshTests extends OpenSearchTestCase {
     /**
      * A node moves its view of the tables it has used, and drops what its
      * request cache kept for them; a table it has never used is left alone,
-     * as its first read opens it at the latest commit anyway.
+     * as its first read opens it at the latest commit anyway. Tables on one
+     * connection are moved in one call to the bridge.
      */
     public void testANodeMovesItsViewOfTheTablesItHasUsedAlone() throws Exception {
         List<String> moved = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger calls = new AtomicInteger();
         InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
             case "infino_open_with" -> new Memory(1);
-            case "infino_refresh_view" -> {
-                moved.add((String) args[1]);
+            case "infino_refresh_views" -> {
+                calls.incrementAndGet();
+                moved.addAll(List.of((String[]) args[1]));
                 yield 0;
             }
             default -> null; // the budgets and the frees
         }));
         try {
             String used = "os_view_used_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
+            String alsoUsed = "os_view_also_used_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
             String unused = "os_view_unused_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
             InfinoPlugin.tables().noteUsed(used);
+            InfinoPlugin.tables().noteUsed(alsoUsed);
             long before = InfinoRequestCache.generation(used);
             CountDownLatch done = new CountDownLatch(1);
-            InfinoViewRefresh.on(List.of(), List.of(used, unused), true, done::countDown);
+            InfinoViewRefresh.on(List.of(), List.of(used, unused, alsoUsed), true, done::countDown);
             assertTrue("the refresh goes on once this node has moved its views", done.await(WAIT_SECONDS, TimeUnit.SECONDS));
-            assertEquals(List.of(used), moved);
+            assertEquals(Set.of(used, alsoUsed), Set.copyOf(moved));
+            assertEquals("the tables share a connection, so one call moves them all", 1, calls.get());
             assertNotEquals("the responses kept for the table are not served again", before, InfinoRequestCache.generation(used));
         } finally {
             InfinoNative.useLib(null);
