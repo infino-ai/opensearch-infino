@@ -118,6 +118,7 @@ import org.opensearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -141,7 +142,9 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -339,6 +342,9 @@ public class InfinoAggregationProcessor {
     private static final String FIGURES = "figures_";
     private static final String FIGURE_DOC = "figure_doc";
     private static final String FIGURE_VALUE = "figure_value";
+    /** How {@link #withHits} names each condition's matching documents (by position) and the columns of their key. */
+    private static final String HITS = "hits_";
+    private static final String HIT_DOC = "hit_doc";
     /** The column of {@link #readValues} holding one value a document gives, and the rows of those values. */
     private static final String VALUE = "value";
     private static final String DOCUMENT_VALUES = "document_values";
@@ -992,11 +998,14 @@ public class InfinoAggregationProcessor {
         List<Source> figured = new ArrayList<>();
         multiMetricSources(specs, figured);
         String relation = figured.isEmpty() ? from : perDocument(from, figured);
+        // The rows a joined filter's condition is tested on.
+        String filtered = isUnion(from) ? from : InfinoQueryTranslator.quoteIdent(plan.table());
         this.globalRelation = null;
         for (Spec spec : specs) {
             if (spec instanceof Explicit e && e.kind == ExplicitKind.GLOBAL) {
                 String all = allRows();
-                this.globalRelation = figured.isEmpty() ? all : perDocument(all, figured);
+                List<Spec> globals = specs.stream().filter(s -> s instanceof Explicit g && g.kind == ExplicitKind.GLOBAL).toList();
+                this.globalRelation = withHits(figured.isEmpty() ? all : perDocument(all, figured), filtered, joinedFilters(globals));
                 break;
             }
         }
@@ -1029,13 +1038,14 @@ public class InfinoAggregationProcessor {
                 byName.put(spec.name(), th.build(topHitRows(th, relation, where), total, index));
                 continue;
             }
-            byName.put(spec.name(), evalBucket((BucketSpec) spec, relation, where, total));
+            byName.put(spec.name(), evalBucket((BucketSpec) spec, withHits(relation, filtered, joinedFilters(List.of(spec))), where, total));
         }
         if (!rootMetrics.isEmpty()) {
             boolean counting = total == null;
             String select = (counting ? "COUNT(*) AS " + TOTAL_ALIAS + ", " : "") + metricColumns(rootMetrics);
-            Map<String, Object> row = oneRow("SELECT " + select + " FROM " + relation + " WHERE " + where);
-            readHistograms(rootMetrics, List.of(row), List.of(), relation, where, List.of());
+            String read = withHits(relation, filtered, joinedFilters(rootMetrics));
+            Map<String, Object> row = oneRow("SELECT " + select + " FROM " + read + " WHERE " + where);
+            readHistograms(rootMetrics, List.of(row), List.of(), read, where, List.of());
             if (counting) {
                 total = asLong(row.get(TOTAL_ALIAS));
             }
@@ -1358,18 +1368,58 @@ public class InfinoAggregationProcessor {
 
     /** The sources the metrics of {@code specs} read, at any depth, that some document gives several values, onto {@code out}. */
     private static void multiMetricSources(Collection<? extends Spec> specs, List<Source> out) {
+        eachMetric(specs, m -> m.multiSources(out));
+    }
+
+    /** The conditions of the filters among the metrics of {@code specs}, at any depth, that {@link #withHits} joins in. */
+    private static Set<String> joinedFilters(Collection<? extends Spec> specs) {
+        Set<String> out = new LinkedHashSet<>();
+        eachMetric(specs, m -> m.joinedFilters(out));
+        return out;
+    }
+
+    /** Calls {@code to} with each metric of {@code specs}, at any depth. */
+    private static void eachMetric(Collection<? extends Spec> specs, Consumer<Metric> to) {
         for (Spec s : specs) {
             if (s instanceof Metric m) {
-                m.multiSources(out);
+                to.accept(m);
             } else if (s instanceof BucketSpec b) {
-                multiMetricSources(b.metrics, out);
+                eachMetric(b.metrics, to);
                 if (b.child instanceof Siblings siblings) {
-                    multiMetricSources(siblings.children, out);
+                    eachMetric(siblings.children, to);
                 } else if (b.child != null) {
-                    multiMetricSources(List.of(b.child), out);
+                    eachMetric(List.of(b.child), to);
                 }
             }
         }
+    }
+
+    /**
+     * {@code from} with a column for each of {@code filters}, named by {@link #hitColumn}, that says
+     * whether the condition keeps the document. The matching ids are read from {@code source} once,
+     * however many buckets count them. The engine cannot plan a subquery inside an aggregate's expression.
+     */
+    private static String withHits(String from, String source, Set<String> filters) {
+        if (filters.isEmpty()) {
+            return from;
+        }
+        List<String> key = documentKey(from);
+        List<String> docs = documentNames(key, HIT_DOC);
+        StringBuilder select = new StringBuilder("SELECT " + METRIC_DOCS + ".*");
+        StringBuilder joins = new StringBuilder();
+        int i = 0;
+        for (String filter : filters) {
+            String alias = HITS + i++;
+            select.append(", ").append(alias).append('.').append(docs.get(0)).append(" IS NOT NULL AS ").append(hitColumn(filter));
+            joins.append(" LEFT JOIN (SELECT " + String.join(", ", documentColumns(key, HIT_DOC)) + " FROM " + source + " WHERE " + filter + ") " + alias)
+                .append(" ON " + sameDocument(alias, docs, METRIC_DOCS, key));
+        }
+        return "(" + select + " FROM " + aliased(from, METRIC_DOCS) + joins + ")" + (isUnion(from) ? UNION_AS : "");
+    }
+
+    /** The name of the column {@link #withHits} adds for {@code filter}: the same condition always gets the same name. */
+    private static String hitColumn(String filter) {
+        return "filter_hit_" + UUID.nameUUIDFromBytes(filter.getBytes(StandardCharsets.UTF_8)).toString().replace('-', '_');
     }
 
     /**
@@ -2404,10 +2454,12 @@ public class InfinoAggregationProcessor {
         final int digits;
         /** For a filter: where it holds, and the metrics under it. */
         final String predicate;
+        /** For a filter: its own condition when {@link #withHits} joins it in, else null. */
+        final String joined;
         final List<Metric> inner;
 
         private Metric(AggregationBuilder b, Source source, String alias, MetricKind kind, double[] percents, boolean keyed, double compression) {
-            this(b, source, alias, kind, percents, keyed, compression, TDIGEST, null, List.of());
+            this(b, source, alias, kind, percents, keyed, compression, TDIGEST, null, null, List.of());
         }
 
         private Metric(
@@ -2420,6 +2472,7 @@ public class InfinoAggregationProcessor {
             double compression,
             int digits,
             String predicate,
+            String joined,
             List<Metric> inner
         ) {
             super(b);
@@ -2431,6 +2484,7 @@ public class InfinoAggregationProcessor {
             this.compression = compression;
             this.digits = digits;
             this.predicate = predicate;
+            this.joined = joined;
             this.inner = inner;
         }
 
@@ -2461,7 +2515,9 @@ public class InfinoAggregationProcessor {
             String where,
             long now
         ) {
-            String p = filterPredicate(f, predicates);
+            String condition = filterPredicate(f, predicates);
+            boolean joined = InfinoQueryTranslator.joinsById(condition);
+            String p = joined ? hitColumn(condition) : condition;
             String holds = where == null ? "(" + p + ")" : "(" + where + " AND (" + p + "))";
             List<Metric> inner = new ArrayList<>();
             int i = 0;
@@ -2473,7 +2529,7 @@ public class InfinoAggregationProcessor {
                         : of(sub, cols, table, subAlias, holds, now)
                 );
             }
-            return new Metric(f, null, alias, MetricKind.FILTER, null, false, 0, TDIGEST, holds, inner);
+            return new Metric(f, null, alias, MetricKind.FILTER, null, false, 0, TDIGEST, holds, joined ? condition : null, inner);
         }
 
         /**
@@ -2573,7 +2629,7 @@ public class InfinoAggregationProcessor {
                 if (values == null || values.length == 0) {
                     throw new Unsupported("aggregation [" + b.getName() + "] names no values");
                 }
-                return new Metric(b, c, alias, MetricKind.PERCENTILE_RANKS, values, pr.keyed(), compressionOf(config), digitsOf(config), null, List.of());
+                return new Metric(b, c, alias, MetricKind.PERCENTILE_RANKS, values, pr.keyed(), compressionOf(config), digitsOf(config), null, null, List.of());
             }
             PercentilesAggregationBuilder p = (PercentilesAggregationBuilder) b;
             PercentilesConfig config = p.percentilesConfig();
@@ -2581,7 +2637,7 @@ public class InfinoAggregationProcessor {
             if (percents == null || percents.length == 0) {
                 throw new Unsupported("aggregation [" + b.getName() + "] names no percents");
             }
-            return new Metric(b, c, alias, MetricKind.PERCENTILES, percents, p.keyed(), compressionOf(config), digitsOf(config), null, List.of());
+            return new Metric(b, c, alias, MetricKind.PERCENTILES, percents, p.keyed(), compressionOf(config), digitsOf(config), null, null, List.of());
         }
 
         /** A t-digest's compression, as the request names it or OpenSearch's default. */
@@ -2739,6 +2795,16 @@ public class InfinoAggregationProcessor {
         private String figure(String what) {
             String figure = source.values().figure(what);
             return source.onlyWhere() == null ? figure : "CASE WHEN " + source.onlyWhere() + " THEN " + figure + " END";
+        }
+
+        /** The conditions of this filter and any under it that {@link #withHits} joins in, onto {@code out}. */
+        void joinedFilters(Set<String> out) {
+            if (joined != null) {
+                out.add(joined);
+            }
+            for (Metric m : inner) {
+                m.joinedFilters(out);
+            }
         }
 
         /** The sources this metric (or any under it) reads that some document gives several values, onto {@code out}. */
@@ -8206,6 +8272,7 @@ public class InfinoAggregationProcessor {
             && level.minDocCount <= 1
             && !level.source.multi()
             && !readsFigures(level)
+            && joinedFilters(List.of(level)).isEmpty()
             && termsOrder(level) != null;
     }
 

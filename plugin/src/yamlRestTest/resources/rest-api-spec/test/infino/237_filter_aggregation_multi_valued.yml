@@ -1,0 +1,184 @@
+# A filter aggregation keeps the documents any of whose values a pattern or a
+# range matches, whatever is counted under it, as a Lucene twin does.
+#
+# prefix b keeps documents 0, 1 and 4, two of them for a value past their
+# first. Under g, x holds documents 0, 2 and 4, and y holds 1 and 3.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: fms_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, g: { type: keyword }, n: { type: integer } } }
+  - do:
+      indices.create:
+        index: fms_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, g: { type: keyword }, n: { type: integer } } }
+  - do:
+      indices.create:
+        index: fms_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, g: { type: keyword }, n: { type: integer } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: fms_luc, _id: "0" }
+          - { k: b, g: x, n: 0 }
+          - index: { _index: fms_luc, _id: "1" }
+          - { k: [a, bc], g: y, n: 1 }
+          - index: { _index: fms_luc, _id: "2" }
+          - { k: c, g: x, n: 2 }
+          - index: { _index: fms_luc, _id: "3" }
+          - { g: y, n: 3 }
+          - index: { _index: fms_luc, _id: "4" }
+          - { k: [a, b2, b], g: x, n: 4 }
+          - index: { _index: fms_px, _id: "0" }
+          - { k: b, g: x, n: 0 }
+          - index: { _index: fms_px, _id: "1" }
+          - { k: [a, bc], g: y, n: 1 }
+          - index: { _index: fms_px, _id: "2" }
+          - { k: c, g: x, n: 2 }
+          - index: { _index: fms_px, _id: "3" }
+          - { g: y, n: 3 }
+          - index: { _index: fms_px, _id: "4" }
+          - { k: [a, b2, b], g: x, n: 4 }
+          - index: { _index: fms_def, _id: "0" }
+          - { k: b, g: x, n: 0 }
+          - index: { _index: fms_def, _id: "1" }
+          - { k: [a, bc], g: y, n: 1 }
+          - index: { _index: fms_def, _id: "2" }
+          - { k: c, g: x, n: 2 }
+          - index: { _index: fms_def, _id: "3" }
+          - { g: y, n: 3 }
+          - index: { _index: fms_def, _id: "4" }
+          - { k: [a, b2, b], g: x, n: 4 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: fms_luc,fms_px,fms_def
+        ignore_unavailable: true
+
+---
+"A filter by a pattern or a range counts the documents holding such a value":
+  - do:
+      search:
+        index: fms_luc
+        body: { size: 0, aggs: { p: { filter: { prefix: { k: b } } }, w: { filter: { wildcard: { k: "*2" } } }, r: { filter: { range: { k: { gte: b } } } }, e: { filter: { regexp: { k: "b." } } }, not: { filter: { bool: { must_not: [ { prefix: { k: b } } ] } } } } }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.p.doc_count: 3 }
+  - match: { aggregations.w.doc_count: 1 }
+  - match: { aggregations.r.doc_count: 4 }
+  - match: { aggregations.e.doc_count: 2 }
+  - match: { aggregations.not.doc_count: 2 }
+  - do:
+      search:
+        index: fms_px
+        body: { size: 0, aggs: { p: { filter: { prefix: { k: b } } }, w: { filter: { wildcard: { k: "*2" } } }, r: { filter: { range: { k: { gte: b } } } }, e: { filter: { regexp: { k: "b." } } }, not: { filter: { bool: { must_not: [ { prefix: { k: b } } ] } } } } }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.p.doc_count: 3 }
+  - match: { aggregations.w.doc_count: 1 }
+  - match: { aggregations.r.doc_count: 4 }
+  - match: { aggregations.e.doc_count: 2 }
+  - match: { aggregations.not.doc_count: 2 }
+  - do:
+      search:
+        index: fms_def
+        body: { size: 0, aggs: { p: { filter: { prefix: { k: b } } }, w: { filter: { wildcard: { k: "*2" } } }, r: { filter: { range: { k: { gte: b } } } }, e: { filter: { regexp: { k: "b." } } }, not: { filter: { bool: { must_not: [ { prefix: { k: b } } ] } } } } }
+  - match: { hits.total.value: 5 }
+  - match: { aggregations.p.doc_count: 3 }
+  - match: { aggregations.w.doc_count: 1 }
+  - match: { aggregations.r.doc_count: 4 }
+  - match: { aggregations.e.doc_count: 2 }
+  - match: { aggregations.not.doc_count: 2 }
+
+---
+"Metrics and buckets under such a filter read its documents":
+  - do:
+      search:
+        index: fms_luc
+        body: { size: 0, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } }, c: { cardinality: { field: g } } } }, b: { filter: { prefix: { k: b } }, aggs: { g: { terms: { field: g } } } } } }
+  - match: { aggregations.f.doc_count: 3 }
+  - match: { aggregations.f.s.value: 5.0 }
+  - match: { aggregations.f.c.value: 2 }
+  - match: { aggregations.b.doc_count: 3 }
+  - match: { aggregations.b.g.buckets.0.key: x }
+  - match: { aggregations.b.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.b.g.buckets.1.key: "y" }
+  - match: { aggregations.b.g.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: fms_px
+        body: { size: 0, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } }, c: { cardinality: { field: g } } } }, b: { filter: { prefix: { k: b } }, aggs: { g: { terms: { field: g } } } } } }
+  - match: { aggregations.f.doc_count: 3 }
+  - match: { aggregations.f.s.value: 5.0 }
+  - match: { aggregations.f.c.value: 2 }
+  - match: { aggregations.b.doc_count: 3 }
+  - match: { aggregations.b.g.buckets.0.key: x }
+  - match: { aggregations.b.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.b.g.buckets.1.key: "y" }
+  - match: { aggregations.b.g.buckets.1.doc_count: 1 }
+  - do:
+      search:
+        index: fms_def
+        body: { size: 0, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } }, c: { cardinality: { field: g } } } }, b: { filter: { prefix: { k: b } }, aggs: { g: { terms: { field: g } } } } } }
+  - match: { aggregations.f.doc_count: 3 }
+  - match: { aggregations.f.s.value: 5.0 }
+  - match: { aggregations.f.c.value: 2 }
+  - match: { aggregations.b.doc_count: 3 }
+  - match: { aggregations.b.g.buckets.0.key: x }
+  - match: { aggregations.b.g.buckets.0.doc_count: 2 }
+  - match: { aggregations.b.g.buckets.1.key: "y" }
+  - match: { aggregations.b.g.buckets.1.doc_count: 1 }
+
+---
+"Such a filter under a terms, a range or another filter reads that bucket alone":
+  - do:
+      search:
+        index: fms_luc
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } } } } } }, r: { range: { field: n, ranges: [ { to: 2 }, { from: 2 } ] }, aggs: { f: { filter: { prefix: { k: b } } } } }, o: { filter: { term: { g: x } }, aggs: { f: { filter: { prefix: { k: b } } } } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.f.s.value: 4.0 }
+  - match: { aggregations.t.buckets.1.key: "y" }
+  - match: { aggregations.t.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.f.s.value: 1.0 }
+  - match: { aggregations.r.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.r.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.o.doc_count: 3 }
+  - match: { aggregations.o.f.doc_count: 2 }
+  - do:
+      search:
+        index: fms_px
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } } } } } }, r: { range: { field: n, ranges: [ { to: 2 }, { from: 2 } ] }, aggs: { f: { filter: { prefix: { k: b } } } } }, o: { filter: { term: { g: x } }, aggs: { f: { filter: { prefix: { k: b } } } } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.f.s.value: 4.0 }
+  - match: { aggregations.t.buckets.1.key: "y" }
+  - match: { aggregations.t.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.f.s.value: 1.0 }
+  - match: { aggregations.r.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.r.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.o.doc_count: 3 }
+  - match: { aggregations.o.f.doc_count: 2 }
+  - do:
+      search:
+        index: fms_def
+        body: { size: 0, aggs: { t: { terms: { field: g }, aggs: { f: { filter: { prefix: { k: b } }, aggs: { s: { sum: { field: n } } } } } }, r: { range: { field: n, ranges: [ { to: 2 }, { from: 2 } ] }, aggs: { f: { filter: { prefix: { k: b } } } } }, o: { filter: { term: { g: x } }, aggs: { f: { filter: { prefix: { k: b } } } } } } }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.t.buckets.0.f.s.value: 4.0 }
+  - match: { aggregations.t.buckets.1.key: "y" }
+  - match: { aggregations.t.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.t.buckets.1.f.s.value: 1.0 }
+  - match: { aggregations.r.buckets.0.f.doc_count: 2 }
+  - match: { aggregations.r.buckets.1.f.doc_count: 1 }
+  - match: { aggregations.o.doc_count: 3 }
+  - match: { aggregations.o.f.doc_count: 2 }
