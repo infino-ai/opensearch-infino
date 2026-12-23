@@ -220,6 +220,10 @@ public class InfinoAggregationProcessor {
      * each bucket reads its own.
      */
     private static final int MAX_BATCHED_FOREGROUND_ROWS = 100_000;
+
+    /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
+    static final int MAX_WALKED_ROWS = 4096;
+
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
     private static final long NANOS_MAX_MILLIS = Long.MAX_VALUE / 1_000_000L;
@@ -516,6 +520,9 @@ public class InfinoAggregationProcessor {
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
     private String table;
+
+    /** Whether {@link #walkedRows} may read {@link #table}'s rows; null until a level asks. */
+    private Boolean walkable;
 
     /** A processor whose top hits name {@code index}; null for planning only. */
     InfinoAggregationProcessor(Index index) {
@@ -965,6 +972,7 @@ public class InfinoAggregationProcessor {
         this.plan = plan;
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
+        this.walkable = null;
         // Only the plan's own relation is one table; a union holds only the query's rows.
         this.ownTable = own == null ? null : plan.table();
         this.globalWhere = null;
@@ -6041,17 +6049,15 @@ public class InfinoAggregationProcessor {
 
     /**
      * A histogram's groups, as {@link #boundedByMaxBuckets} reads them from the
-     * level's grouped statement, computed from the rows the query keeps, read
-     * in one engine call with no statement planned
-     * ({@link InfinoNative#rowsWhereColumns}). Each statement costs the engine
-     * its planning whatever rows it reads, which over a small table is most of
-     * its time. Only where the computed groups are the statement's, value for
-     * value: a histogram (not a date histogram) of a field that is the
-     * column itself, an integer or a date, with no hard bounds, child level,
+     * level's grouped statement, computed from the rows the query keeps
+     * ({@link #walkedRows}): over a small table, planning the grouped
+     * statement is most of its time. Only where the computed groups are the
+     * statement's, value for value: a histogram (not a date histogram) of a
+     * field that is the column itself, an integer or a date, with no hard bounds, child level,
      * top hits or missing value, over the plain table, whose metrics are
      * value counts of a column, or sums, averages, minimums, maximums or stats
      * of an integer column. Null, and the statement reads the groups, for any
-     * other histogram, when the engine leaves the rows to a statement, or when
+     * other histogram, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #histogramOfRows} cannot answer as the statement would.
      */
     private List<Map<String, Object>> walkedHistogram(Grouped level, String from, String where) {
@@ -6088,18 +6094,21 @@ public class InfinoAggregationProcessor {
 
     /**
      * The metrics of {@code level} as {@link #groupsOfRows} computes them
-     * from rows: value counts of a column, or sums, averages, minimums,
-     * maximums or stats of an integer column, each read as the column is.
+     * from rows: value counts of a column that is not a string, or sums,
+     * averages, minimums, maximums or stats of an integer column, each read
+     * as the column is.
      * Null when the level has any other.
      */
     private static List<WalkedMetric> walkedMetrics(Grouped level) {
         List<WalkedMetric> metrics = new ArrayList<>();
         for (Metric m : level.metrics) {
-            boolean integral = switch (m.kind) {
+            boolean served = switch (m.kind) {
                 case SUM, AVG, MIN, MAX, STATS -> m.source.type() == SqlType.INT;
+                // A string would be read whole only to be counted.
+                case VALUE_COUNT -> m.source.type() != SqlType.STRING;
                 default -> false;
             };
-            if (m.hdr() || !plainColumn(m.source) || !(m.kind == MetricKind.VALUE_COUNT || integral)) {
+            if (m.hdr() || !plainColumn(m.source) || !served) {
                 return null;
             }
             metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
@@ -6109,32 +6118,46 @@ public class InfinoAggregationProcessor {
 
     /**
      * The key column of {@code level} and the columns of {@code metrics} of
-     * every row of the table {@code where} keeps, in one engine call with no
-     * statement planned ({@link InfinoNative#rowsWhereColumns}). Null when the
-     * engine leaves them to a statement.
+     * every row of the table {@code where} keeps. Null where reading the rows
+     * costs more than grouping them in the engine: a table that is hosted,
+     * attached or over {@link #MAX_WALKED_ROWS} rows, or a condition with a
+     * text match or a subquery.
      */
     private List<Map<String, Object>> walkedRows(Grouped level, String where, List<WalkedMetric> metrics) {
-        Set<String> columns = new LinkedHashSet<>();
-        columns.add(level.source.column());
-        for (WalkedMetric m : metrics) {
-            columns.add(m.column());
+        if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
+            return null;
         }
-        return InfinoNative.rowsWhereColumns(table, where, new ArrayList<>(columns));
+        if (walkable == null) {
+            Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
+            walkable = tableRows != null && tableRows <= MAX_WALKED_ROWS;
+        }
+        if (!walkable) {
+            return null;
+        }
+        Set<String> columns = new LinkedHashSet<>();
+        columns.add(InfinoQueryTranslator.quoteIdent(level.source.column()));
+        for (WalkedMetric m : metrics) {
+            columns.add(InfinoQueryTranslator.quoteIdent(m.column()));
+        }
+        List<Map<String, Object>> rows = sqlRows(
+            "SELECT " + String.join(", ", columns) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1)
+        );
+        // Rows added since the count can take the table past the bound, and this page then misses some.
+        return rows.size() > MAX_WALKED_ROWS ? null : rows;
     }
 
     /**
      * A terms level's groups, as its grouped statement over the plain table
      * gives them ({@link #levelInner}, with {@code present} its presence check
      * and without it the rows missing a key as one group keyed null),
-     * computed from the rows the query keeps, read in one engine call with no
-     * statement planned: each statement costs the engine its planning
-     * whatever rows it reads, which over a small table is most of its time.
+     * computed from the rows the query keeps ({@link #walkedRows}): over a
+     * small table, planning the grouped statement is most of its time.
      * Only where the computed groups are the statement's, value for value: a
      * terms level keyed by a column itself (a string, boolean, integer or ip
      * column; no include/exclude, missing value or script), over the plain
      * table, whose metrics {@link #walkedMetrics} computes. Null, and the
-     * statement reads the groups, for any other level, when the engine leaves
-     * the rows to a statement, or when {@link #termsOfRows} cannot answer as
+     * statement reads the groups, for any other level, when {@link #walkedRows}
+     * leaves the rows unread, or when {@link #termsOfRows} cannot answer as
      * the statement would.
      */
     private List<Map<String, Object>> walkedTerms(Grouped level, String from, String where, boolean present) {
