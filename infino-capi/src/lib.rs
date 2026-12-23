@@ -9623,6 +9623,29 @@ pub unsafe extern "C" fn infino_sql(h: *mut Bridge, sql: *const c_char) -> *mut 
     .unwrap_or(ptr::null_mut())
 }
 
+/// The rows of `sql` as [`infino_sql`] gives them, or `null` when their JSON
+/// passes `max_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_within(
+    h: *mut Bridge,
+    sql: *const c_char,
+    max_bytes: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(sql)) = (bridge_ref(h), unsafe { cstr(sql) }) else {
+            return ptr::null_mut();
+        };
+        match conn.query_viewed(sql) {
+            Ok(b) => out_string(
+                batches_to_json_within(&b, max_bytes.max(0) as usize)
+                    .unwrap_or_else(|| "null".to_string()),
+            ),
+            Err(e) => engine_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Run `sql` as [`infino_sql`] does, reading each table's latest commit
 /// ([`Bridge::latest`]): for a read whose answer decides what a write does.
 /// Both answer an error as [`engine_error_value`] does, so a read the
@@ -20607,6 +20630,18 @@ mod tests {
         let latest = bridge_ref(h).unwrap().latest();
         assert!(latest.is_ok(), "{:?}", latest.err());
         unsafe { infino_close(h) };
+    }
+
+    #[test]
+    fn sql_within_a_bound_gives_the_rows_or_null() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"level":"a"}"#)]);
+        let q = c("SELECT level FROM logs");
+        let within = |max: usize| take(unsafe { infino_sql_within(h, q.as_ptr(), max as c_int) });
+        let whole = take(unsafe { infino_sql(h, q.as_ptr()) });
+        assert_eq!(within(whole.len()), whole);
+        assert_eq!(within(1), "null");
+        close(h);
     }
 
     /// A result's JSON is built up to the bound and no further, and within

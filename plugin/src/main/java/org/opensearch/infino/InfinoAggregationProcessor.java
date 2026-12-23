@@ -225,14 +225,14 @@ public class InfinoAggregationProcessor {
     /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
     static final int MAX_WALKED_ROWS = 4096;
 
+    /** The most bytes of JSON those rows may take, a KiB a row. */
+    static final int MAX_WALKED_BYTES = MAX_WALKED_ROWS << 10;
+
     /** The most rows one search keeps of all its tables together, beside those being read, to compute groups over several of them from. */
     static final int MAX_KEPT_ROWS = 16 * MAX_WALKED_ROWS;
 
-    /** The most characters a column's strings may have a row, on average, for rows to be read with it ({@link #walkedRows}). */
-    static final int MAX_WALKED_CHARS = 512;
-
-    /** The most characters the strings of the rows one search keeps may have together. */
-    static final long MAX_KEPT_CHARS = (long) MAX_WALKED_CHARS * MAX_KEPT_ROWS;
+    /** The most bytes the values of the rows one search keeps may take together ({@link KeptRows#bytes}). */
+    static final long MAX_KEPT_BYTES = 8L * MAX_WALKED_BYTES;
 
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
@@ -461,8 +461,7 @@ public class InfinoAggregationProcessor {
      * The engine counts every value before the bridge sees there are too
      * many, so a read of such a column is left to the statements until the
      * entry expires, rather than paying that count again on every request.
-     * And columns, by table and column, whose strings came back longer than
-     * {@link #MAX_WALKED_CHARS} a row when read whole ({@link #walkedRows}).
+     * And sets of columns, by table, too long to read whole ({@link #page}).
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -6282,24 +6281,18 @@ public class InfinoAggregationProcessor {
                 || names.stream().allMatch(n -> read.contains(n) || !n.equals(InfinoQueryTranslator.OSID) && table.stream().noneMatch(c -> c.name().equals(n)));
         }
 
-        /** The characters of the rows' strings, which their number does not bound. */
-        long chars() {
-            return charsOf(rows, read);
-        }
-    }
-
-    /** The characters of the strings {@code rows} hold under {@code columns}. */
-    private static long charsOf(List<Map<String, Object>> rows, Collection<String> columns) {
-        long chars = 0;
-        for (Map<String, Object> row : rows) {
-            for (String column : columns) {
-                Object value = row.get(column);
-                for (Object one : value instanceof Collection<?> several ? several : Collections.singletonList(value)) {
-                    chars += one instanceof String text ? text.length() : 0;
+        /** About how many bytes the rows' values take, which their number does not bound: a string's characters, eight for any other value. */
+        long bytes() {
+            long bytes = 0;
+            for (Map<String, Object> row : rows) {
+                for (Object value : row.values()) {
+                    for (Object one : value instanceof Collection<?> several ? several : Collections.singletonList(value)) {
+                        bytes += one instanceof String text ? text.length() : Long.BYTES;
+                    }
                 }
             }
+            return bytes;
         }
-        return chars;
     }
 
     /**
@@ -6356,7 +6349,7 @@ public class InfinoAggregationProcessor {
             return false;
         }
         long total = 0;
-        AtomicLong chars = new AtomicLong();
+        AtomicLong bytes = new AtomicLong();
         List<Integer> unread = new ArrayList<>();
         List<InfinoAggregationProcessor> readers = new ArrayList<>();
         List<KeptRows> all = new ArrayList<>(shardKeptRows);
@@ -6371,37 +6364,33 @@ public class InfinoAggregationProcessor {
             if (rows == 0) {
                 all.set(i, NO_ROWS);
             } else if (all.get(i) != null && all.get(i).hold(read)) {
-                chars.addAndGet(all.get(i).chars());
+                bytes.addAndGet(all.get(i).bytes());
             } else {
                 Plan p = shardPlans.get(i);
-                if (!readsTable(p) || read.stream().anyMatch(column -> wide(p.table(), column))) {
+                InfinoAggregationProcessor reader = rowReader(searched, p);
+                if (!readsTable(p) || read.stream().anyMatch(column -> wide(p.table(), List.of(column))) || wide(p.table(), reader.keptColumns(Set.of()))) {
                     return false;
                 }
                 unread.add(i);
-                readers.add(rowReader(searched, p));
+                readers.add(reader);
             }
         }
         if (InfinoSearch.eachIndex(readers, reader -> reader.mayWalk(reader.plan.query().where())).contains(false)) {
             return false;
         }
         List<KeptRows> now = InfinoSearch.eachIndex(readers, reader -> {
-            KeptRows rows = chars.get() > MAX_KEPT_CHARS ? null : reader.readKept();
-            chars.addAndGet(rows == null ? 0 : rows.chars());
+            KeptRows rows = bytes.get() > MAX_KEPT_BYTES ? null : reader.readKept();
+            bytes.addAndGet(rows == null ? 0 : rows.bytes());
             return rows;
         });
         for (int i = 0; i < now.size(); i++) {
             all.set(unread.get(i), now.get(i));
         }
-        if (chars.get() > MAX_KEPT_CHARS || !all.stream().allMatch(k -> k != null && k.hold(read))) {
+        if (bytes.get() > MAX_KEPT_BYTES || !all.stream().allMatch(k -> k != null && k.hold(read))) {
             return false;
         }
         shardKeptRows = all;
         return true;
-    }
-
-    /** Whether {@code column}'s strings were lately too long to read rows with ({@link #WIDE_COLUMNS}). */
-    private static boolean wide(String table, String column) {
-        return WIDE_COLUMNS.get(table + "\u0000" + column) != null;
     }
 
     /** Whether {@code plan}'s query is a condition on its plain table's columns, with no text clause. */
@@ -6415,7 +6404,7 @@ public class InfinoAggregationProcessor {
         Set<String> columns = new LinkedHashSet<>();
         for (AggregationBuilder b : builders) {
             Set<String> read = new LinkedHashSet<>();
-            if (rowComputed(b, plan.cols(), read) && read.stream().noneMatch(column -> wide(plan.table(), column))) {
+            if (rowComputed(b, plan.cols(), read) && read.stream().noneMatch(column -> wide(plan.table(), List.of(column)))) {
                 columns.addAll(read);
             }
         }
@@ -6490,9 +6479,9 @@ public class InfinoAggregationProcessor {
      * The {@code keyColumns} and the columns of {@code metrics} of every row
      * of the table {@code where} keeps. Null where reading the rows
      * costs more than grouping them in the engine: a table that is hosted,
-     * attached or over {@link #MAX_WALKED_ROWS} rows, a column of long
-     * strings ({@link #WIDE_COLUMNS}), or a condition with a
-     * text match or a subquery.
+     * attached or over {@link #MAX_WALKED_ROWS} rows, columns too long to
+     * read whole ({@link #page}), or a condition with a text match or a
+     * subquery.
      */
     private List<Map<String, Object>> walkedRows(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
         if (keptRowsHold(keyColumns, where, metrics)) {
@@ -6503,33 +6492,62 @@ public class InfinoAggregationProcessor {
         }
         Set<String> columns = new LinkedHashSet<>(keyColumns);
         metrics.forEach(m -> columns.add(m.column()));
-        if (columns.stream().anyMatch(column -> wide(table, column))) {
-            return null;
-        }
         // The query's own rows are kept, with every column the search's other aggregations may compute from.
-        boolean keeps = readsTable(plan) && where.equals(plan.query().where());
-        if (keeps) {
-            columns.addAll(columnsRowComputed(searched, plan));
-        }
-        if (columns.isEmpty()) {
-            columns.add(InfinoQueryTranslator.OSID);
-        }
-        List<Map<String, Object>> rows = sqlRows(
-            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1)
-        );
-        // Rows added since the count can take the table past the bound, and this page then misses some.
-        if (rows.size() > MAX_WALKED_ROWS) {
-            return null;
-        }
-        for (String column : columns) {
-            if (charsOf(rows, List.of(column)) > (long) MAX_WALKED_CHARS * Math.max(rows.size(), MAX_WALKED_ROWS / 4)) {
-                WIDE_COLUMNS.put(table + "\u0000" + column, Boolean.TRUE);
+        if (readsTable(plan) && where.equals(plan.query().where())) {
+            Set<String> kept = keptColumns(columns);
+            List<Map<String, Object>> rows = page(kept, where);
+            if (rows != null) {
+                keptRows = rows.isEmpty() ? NO_ROWS : new KeptRows(kept, plan.cols().values(), rows);
+                return rows;
+            }
+            // Too long together, the level's own columns may still not be.
+            if (columns.isEmpty() || columns.equals(kept)) {
+                return null;
             }
         }
-        if (keeps) {
-            keptRows = rows.isEmpty() ? NO_ROWS : new KeptRows(columns, plan.cols().values(), rows);
+        return page(columns, where);
+    }
+
+    /** The columns read with {@code columns} for the search's other aggregations too: the id's where none reads one. */
+    private Set<String> keptColumns(Set<String> columns) {
+        Set<String> kept = new LinkedHashSet<>(columns);
+        kept.addAll(columnsRowComputed(searched, plan));
+        if (kept.isEmpty()) {
+            kept.add(InfinoQueryTranslator.OSID);
         }
-        return rows;
+        return kept;
+    }
+
+    /** Whether a page of {@code columns} was lately too long to read ({@link #page}). */
+    static boolean wide(String table, Collection<String> columns) {
+        return WIDE_COLUMNS.get(pageKey(table, columns)) != null;
+    }
+
+    /** What {@link #WIDE_COLUMNS} remembers a page of {@code columns} by. */
+    private static String pageKey(String table, Collection<String> columns) {
+        return table + "\u0000page\u0000" + String.join("\u0000", new TreeSet<>(columns));
+    }
+
+    /**
+     * {@code columns} of every row of the table {@code where} keeps. Null past
+     * {@link #MAX_WALKED_ROWS} rows or {@link #MAX_WALKED_BYTES} of them, which
+     * long strings and long lists reach; {@link #WIDE_COLUMNS} then remembers
+     * the columns, so the next search does not read them to find out again.
+     */
+    private List<Map<String, Object>> page(Set<String> columns, String where) {
+        if (wide(table, columns)) {
+            return null;
+        }
+        List<Map<String, Object>> rows = InfinoNative.sqlRowsWithin(
+            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
+            MAX_WALKED_BYTES
+        );
+        if (rows == null) {
+            WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
+            return null;
+        }
+        // Rows added since the count can take the table past the bound, and this page then misses some.
+        return rows.size() > MAX_WALKED_ROWS ? null : rows;
     }
 
     /**
@@ -6564,7 +6582,7 @@ public class InfinoAggregationProcessor {
             return null;
         }
         if (!plainColumn(level.source)) {
-            return metrics.isEmpty() ? walkedValues(level.source, where, present) : null;
+            return present && metrics.isEmpty() ? walkedValues(level.source, where) : null;
         }
         List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
         if (rows == null) {
@@ -6587,7 +6605,7 @@ public class InfinoAggregationProcessor {
      * unread, or when {@link #termsOfValues} cannot answer as the statement
      * would.
      */
-    private List<Map<String, Object>> walkedValues(Source source, String where, boolean present) {
+    private List<Map<String, Object>> walkedValues(Source source, String where) {
         String list = walkedField(source);
         if (list == null || where.contains(source.expr()) || where.contains(source.values().list())) {
             return null;
@@ -6598,7 +6616,7 @@ public class InfinoAggregationProcessor {
         if (rows == null) {
             return null;
         }
-        return termsOfValues(rows, column, list, !present);
+        return termsOfValues(rows, column, list);
     }
 
     /**
@@ -6633,13 +6651,11 @@ public class InfinoAggregationProcessor {
      * in the group of each distinct value it has, its list's when the list is
      * not null and else its column's, as {@link Values#each} reads them for
      * the statement to unnest. A document whose list is empty, or which has
-     * neither list nor column of its own, has no value and is in no group. A
-     * null value is the group of rows missing a key, kept with
-     * {@code withMissing} only. Null, for the statement to read them, when a
-     * value is not a string, a boolean or an integer as read, or a list is
-     * not a list.
+     * neither list nor column of its own, has no value and is in no group. Null,
+     * for the statement to read them, when a value is not a string, a boolean
+     * or an integer as read, or a list is not a list.
      */
-    static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list, boolean withMissing) {
+    static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list) {
         WalkedGroups counted = new WalkedGroups(new HashMap<>(), List.of());
         for (Map<String, Object> row : rows) {
             Object listed = row.get(list);
@@ -6658,7 +6674,7 @@ public class InfinoAggregationProcessor {
                 if (value != null && !(value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long)) {
                     return null;
                 }
-                if (!seen.add(value) || (value == null && !withMissing)) {
+                if (value == null || !seen.add(value)) {
                     continue;
                 }
                 counted.add(value, row);
@@ -6773,7 +6789,12 @@ public class InfinoAggregationProcessor {
         }
         List<KeptRows> tables;
         if (shardKeptRows != null && from.equals(shardsFrom) && where.equals(InfinoQueryTranslator.ALL)) {
-            tables = shardKeptRows;
+            tables = new ArrayList<>(shardKeptRows);
+            for (int i = 0; i < tables.size(); i++) {
+                if (tables.get(i) == null && shardRows != null && shardRows.get(i) == 0) {
+                    tables.set(i, NO_ROWS);
+                }
+            }
         } else if (table != null && from.equals(InfinoQueryTranslator.quoteIdent(table)) && keptRowsHold(List.of(), where, walked)) {
             tables = List.of(keptRows);
         } else {
@@ -7059,7 +7080,7 @@ public class InfinoAggregationProcessor {
         int maxBuckets
     ) {
         boolean dateKey = samples.range().kind == InfinoRangeField.Kind.DATE;
-        WalkedGroups groups = new WalkedGroups(new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics);
+        WalkedGroups groups = new WalkedGroups(new HashMap<>(), metrics);
         boolean counted = samples.eachBucket(rows, interval, offset, (row, value) -> {
             Object key = histogramKey(value, dateKey, interval, offset);
             return key != UNSERVED_KEY && groups.add(key, row) && groups.size() <= maxBuckets;
@@ -7068,6 +7089,8 @@ public class InfinoAggregationProcessor {
             return null;
         }
         List<Map<String, Object>> out = groups.rows(minDocCount);
+        // Sorted once here: a sorted map would compare keys at every bucket of every row.
+        out.sort(Comparator.comparing(group -> group.get("k0"), HISTOGRAM_KEY_ORDER));
         return out.size() > maxBuckets ? null : out;
     }
 
@@ -7592,16 +7615,17 @@ public class InfinoAggregationProcessor {
                 rows = List.of();
             } else {
                 boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && termsOrder(level) != null;
+                List<Map<String, Object>> walked = null;
                 if (picks && !readAhead.containsKey(inner)) {
                     // The level's groups computed from the rows, when they can be, for
                     // pickTopTerms to pick from as from its statement's.
-                    List<Map<String, Object>> walked = walkedTerms(level, from, where, true);
-                    if (walked != null) {
-                        readAhead.put(inner, walked);
-                        fusedKeyedTotals.put(inner, rowsOf(walked));
-                    }
+                    walked = walkedTerms(level, from, where, true);
                 }
-                rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                if (walked != null) {
+                    rows = pickTopTerms(level, inner, Map.of(inner, walked), rowsOf(walked));
+                } else {
+                    rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                }
             }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);

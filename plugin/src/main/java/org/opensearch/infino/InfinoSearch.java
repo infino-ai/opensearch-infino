@@ -4323,7 +4323,7 @@ public final class InfinoSearch {
         // count before its hits. A size-0 request has no page to give the
         // total and counts each index below.
         AtomicInteger keptCount = new AtomicInteger();
-        AtomicLong keptChars = new AtomicLong();
+        AtomicLong keptBytes = new AtomicLong();
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -4390,7 +4390,7 @@ public final class InfinoSearch {
             if (kept != null
                 && (overAll.isEmpty()
                     || keptCount.addAndGet(kept.rows().size()) > InfinoAggregationProcessor.MAX_KEPT_ROWS
-                    || keptChars.addAndGet(kept.chars()) > InfinoAggregationProcessor.MAX_KEPT_CHARS)) {
+                    || keptBytes.addAndGet(kept.bytes()) > InfinoAggregationProcessor.MAX_KEPT_BYTES)) {
                 kept = null;
             }
             // The index's table holds every shard's rows.
@@ -4467,7 +4467,7 @@ public final class InfinoSearch {
                 readTotal,
                 readRows,
                 // Past either bound some were dropped, and none is read again.
-                keptCount.get() > InfinoAggregationProcessor.MAX_KEPT_ROWS || keptChars.get() > InfinoAggregationProcessor.MAX_KEPT_CHARS ? null : readKept
+                keptCount.get() > InfinoAggregationProcessor.MAX_KEPT_ROWS || keptBytes.get() > InfinoAggregationProcessor.MAX_KEPT_BYTES ? null : readKept
             ));
         }
         InternalAggregations reduced = null;

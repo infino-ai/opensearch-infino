@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * A histogram's or terms level's groups computed from the rows the query keeps
@@ -377,6 +378,51 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                     )
                 );
             }
+        });
+    }
+
+    /** Long lists of numbers are bounded as long strings are, whatever the number of rows. */
+    public void testAFewRowsOfLongListsAreLeftToTheStatement() {
+        withTable(() -> {
+            int size = 100;
+            String numbers = IntStream.range(1_000_000, 1_006_000).mapToObj(Integer::toString).collect(Collectors.joining(","));
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"n\":[" + numbers + "]}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean first : new boolean[] { true, false }) {
+                assertEquals(first, walks(() -> {
+                    Terms answer = evaluate(AggregationBuilders.terms("a").field("n").size(5), QueryBuilders.matchAllQuery()).get("a");
+                    assertEquals(1_000_000L, answer.getBuckets().get(0).getKeyAsNumber());
+                    assertEquals(size, answer.getBuckets().get(0).getDocCount());
+                }));
+            }
+        });
+    }
+
+    /** Rows too long to hand over are read up to the bound once, then grouped by the statement with no read of them. */
+    public void testAFewRowsOfLongStringsAreLeftToTheStatement() {
+        withTable(() -> {
+            int size = 200;
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"tag\":\"" + "x".repeat(32_000) + i % 100 + "\",\"flag\":true,\"n\":5}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean first : new boolean[] { true, false }) {
+                assertEquals(first, walks(() -> {
+                    Terms answer = evaluate(AggregationBuilders.terms("a").field("tag").size(10), KEPT).get("a");
+                    assertEquals(2, answer.getBuckets().get(0).getDocCount());
+                    assertEquals(size - 2L * answer.getBuckets().size(), answer.getSumOfOtherDocCounts());
+                }));
+            }
+            // The table's other columns are still read from rows.
+            assertTrue(walks(() -> evaluate(AggregationBuilders.terms("a").field("flag"), KEPT)));
         });
     }
 

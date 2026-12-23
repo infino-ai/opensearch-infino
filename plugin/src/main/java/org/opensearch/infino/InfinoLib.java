@@ -205,6 +205,9 @@ public interface InfinoLib extends Library {
 
     Pointer infino_sql(Pointer h, String sql);
 
+    /** {@link #infino_sql}, or the text {@code null} when the rows' JSON passes {@code maxBytes}. */
+    Pointer infino_sql_within(Pointer h, String sql, int maxBytes);
+
     /** {@link #infino_sql} reading each table's latest commit: for a read whose answer decides what a write does. */
     Pointer infino_sql_latest(Pointer h, String sql);
 

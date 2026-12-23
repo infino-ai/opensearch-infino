@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -335,6 +336,32 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(0, ((InternalCardinality) over(AggregationBuilders.cardinality("c").field("user"), true, WITHOUT, WITHOUT).get("c")).getValue());
     }
 
+    /** An index whose statistics rule the query out adds no statement to a cardinality over the rows of the others. */
+    public void testACardinalityIsComputedFromTheRowsReadWhereAnotherIndexMatchesNone() {
+        Index a = new Index("over_several_none_a", "_na_");
+        Index b = new Index("over_several_none_b", "_na_");
+        try {
+            for (Index index : List.of(a, b)) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"n\":{\"type\":\"long\"}}}");
+                int from = index == a ? 0 : 1_000;
+                index(index.getName(), IntStream.range(from, from + USERS).mapToObj(n -> "{\"n\":" + n + "}").toList());
+            }
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .query(QueryBuilders.rangeQuery("n").gte(2).lte(100))
+                .aggregation(AggregationBuilders.cardinality("c").field("n"));
+            InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+            List<String> sql = statementsOf(
+                () -> searched[0] = InfinoSearch.search(List.of(a, b), Index::getName, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+            );
+            assertEquals(USERS - 2, searched[0].response().getAggregations().<InternalCardinality>get("c").getValue());
+            assertEquals(sql.toString(), 1, sql.size());
+        } finally {
+            InfinoNative.dropTable(a.getName());
+            InfinoNative.dropTable(b.getName());
+        }
+    }
+
     /** Over several indices, rows are read first only for aggregations computed from them: any other runs the statements it did. */
     public void testNoRowsAreReadForAggregationsTheyCannotAnswer() {
         Index a = new Index("over_several_a", "_na_");
@@ -416,8 +443,8 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 InfinoNative.dropTable(t);
                 InfinoNative.ensureTable(t, "{\"properties\":{\"body\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
                 List<String> rows = new ArrayList<>();
-                for (int i = 0; i < ROWS; i++) {
-                    rows.add("{\"n\":" + i % USERS + ",\"body\":\"" + (t + i).repeat(400) + "\"}");
+                for (int i = 0; i < 2 * ROWS; i++) {
+                    rows.add("{\"n\":" + i % USERS + ",\"body\":\"" + (t + i).repeat(1_400) + "\"}");
                 }
                 index(t, rows);
             }
@@ -433,7 +460,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 Terms n = searched[0].response().getAggregations().get("n");
                 assertEquals(USERS, n.getBuckets().size());
                 for (Terms.Bucket bucket : n.getBuckets()) {
-                    assertEquals(2L * ROWS / USERS, bucket.getAggregations().<InternalCardinality>get("c").getValue());
+                    assertEquals(4L * ROWS / USERS, bucket.getAggregations().<InternalCardinality>get("c").getValue());
                 }
             }
         } finally {
