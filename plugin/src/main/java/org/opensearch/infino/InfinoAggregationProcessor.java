@@ -6109,7 +6109,7 @@ public class InfinoAggregationProcessor {
                 case VALUE_COUNT -> m.source.type() != SqlType.STRING;
                 default -> false;
             };
-            if (m.hdr() || !plainColumn(m.source) || !served) {
+            if (!served || m.hdr() || !plainColumn(m.source)) {
                 return null;
             }
             metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));

@@ -8,15 +8,19 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoAggregationProcessor.MetricKind;
 import org.opensearch.infino.InfinoAggregationProcessor.WalkedMetric;
+import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.filter.Filter;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Sum;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -218,6 +222,30 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             index(bound, bound + 1);
             groupsAreExact(bound + 1, false);
         });
+    }
+
+    /** A filter under a level reads no column of its own, so the statement answers the level. */
+    public void testALevelWithAFilterUnderItIsLeftToTheStatement() {
+        NamedWriteableRegistry registry = InfinoServices.namedWriteableRegistry();
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        try {
+            withTable(() -> {
+                index(0, 40);
+                for (AggregationBuilder level : List.of(
+                    AggregationBuilders.terms("a").field("flag"),
+                    AggregationBuilders.histogram("a").field("n").interval(100)
+                )) {
+                    level.subAggregation(AggregationBuilders.filter("high", QueryBuilders.rangeQuery("n").gte(20)));
+                    assertFalse(walks(() -> {
+                        MultiBucketsAggregation answer = evaluate(level, KEPT).get("a");
+                        long high = answer.getBuckets().stream().mapToLong(b -> ((Filter) b.getAggregations().get("high")).getDocCount()).sum();
+                        assertEquals(20, high);
+                    }));
+                }
+            });
+        } finally {
+            InfinoServices.namedWriteableRegistry(registry);
+        }
     }
 
     /** A text match, which the engine cannot read as a plain page, and a count of strings are grouped by the statement. */
