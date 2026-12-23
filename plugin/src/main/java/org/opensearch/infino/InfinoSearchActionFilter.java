@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -213,6 +214,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             // table cannot answer is refused naming the alias. Each shard reads
             // through the filter the cluster resolves for it.
             Map<String, QueryBuilder> filters = new HashMap<>();
+            Supplier<Set<String>> resolved = InfinoAliasFilter.resolvedOnce(state, names, search.indices());
             try {
                 for (String name : concrete) {
                     IndexMetadata md = state.metadata().index(name);
@@ -220,7 +222,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                         continue; // no alias, so none that filters
                     }
                     String table = InfinoPlugin.tables().ensure(md, ALIAS_CHECK_SHARD);
-                    filters.put(name, InfinoAliasFilter.of(state, names, md, search.indices(), table, now));
+                    filters.put(name, InfinoAliasFilter.of(state, names, md, resolved, table, now));
                 }
             } catch (Exception e) {
                 listener.onFailure(e);
@@ -486,17 +488,26 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
         try {
             SearchSourceBuilder source = search.source() == null ? new SearchSourceBuilder() : search.source();
             InfinoTables tables = InfinoPlugin.tables();
-            Function<Index, String> tableOf = index -> tables.ensure(metadata.get(infino.indexOf(index)));
+            // Each index's table, named and declared on the first ask and kept for
+            // the request: the alias filters, the cache key and each index's plan all
+            // ask, and a search over many indices would otherwise look each index up
+            // in the list and declare its table again for every ask.
+            Map<Index, String> tablesOf = new ConcurrentHashMap<>();
+            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(
+                index,
+                i -> tables.ensure(metadata.get(infino.indexOf(i)))
+            );
             // Each index is read under what the security plugin lets this user see
             // of it, and what a filtering alias the request reached it through keeps.
             long now = System.currentTimeMillis();
             Map<Index, InfinoAccess> access = new HashMap<>();
             List<InfinoAccess> rules = new ArrayList<>();
             List<QueryBuilder> filters = new ArrayList<>();
+            Supplier<Set<String>> resolved = InfinoAliasFilter.resolvedOnce(state, names, search.indices());
             for (int i = 0; i < infino.size(); i++) {
                 Index index = infino.get(i);
                 InfinoAccess own = InfinoAccess.searching(index.getName());
-                QueryBuilder filter = InfinoAliasFilter.of(state, names, metadata.get(i), search.indices(), tableOf.apply(index), now);
+                QueryBuilder filter = InfinoAliasFilter.of(state, names, metadata.get(i), resolved, tableOf.apply(index), now);
                 rules.add(own);
                 filters.add(filter);
                 access.put(index, own.filteredBy(filter));
