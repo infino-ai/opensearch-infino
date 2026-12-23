@@ -9,11 +9,17 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.opensearch.Version;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.network.InetAddresses;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.infino.InfinoAggregationProcessor.Unsupported;
 import org.opensearch.infino.InfinoIncludeExclude.KeyFilter;
 import org.opensearch.infino.InfinoIncludeExclude.KeyType;
+import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.AggregationExecutionException;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.net.InetAddress;
@@ -219,6 +225,54 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         expectThrows(Unsupported.class, () -> InfinoIncludeExclude.anchored("#"));
         expectThrows(Unsupported.class, () -> InfinoIncludeExclude.anchored("<1-10>"));
         expectThrows(Unsupported.class, () -> InfinoIncludeExclude.anchored("(".repeat(150) + "a" + ")".repeat(150)));
+    }
+
+    public void testAPatternTooLargeWrittenOutIsRefusedBeforeItsAutomatonIsBuilt() {
+        // A billion characters: building the automaton would exhaust the heap.
+        String large = "((a{1000}){1000}){1000}";
+        for (String[] pair : new String[][] { { large, null }, { null, large }, { "a.*", large }, { "a&" + large, null }, { ".*|" + large, null } }) {
+            Unsupported e = expectThrows(Unsupported.class, () -> InfinoIncludeExclude.stockAutomaton(pair[0], pair[1]));
+            assertTrue(e.getMessage(), e.getMessage().contains("once its repetitions are written out"));
+        }
+        expectThrows(Unsupported.class, () -> InfinoIncludeExclude.stockAutomaton("(a{100}){101,}", null));
+        assertNotNull(InfinoIncludeExclude.stockAutomaton("[^abcd]{4000}", null));
+        assertNotNull(InfinoIncludeExclude.stockAutomaton("a{6000}+", "((a{6000})?)+"));
+        // Lucene copies even an empty part, and copies of a part that can be empty cost the square of their number.
+        for (String empty : new String[] { "(){1000000000}", "(\"\"){0,1000000000}", "(a{0}){1000000000}", "(a?){9999}", "((a?){100}){100}", "((a*){1500}b){2}" }) {
+            expectThrows(Unsupported.class, () -> InfinoIncludeExclude.stockAutomaton(empty, null));
+        }
+        assertNotNull(InfinoIncludeExclude.stockAutomaton("((a*){10}){200}", "(a?b){3000}"));
+        // A pattern Lucene cannot parse fails with Lucene's error, even beside a large one.
+        String lucene = expectThrows(IllegalArgumentException.class, () -> new RegExp("(a")).getMessage();
+        assertEquals(lucene, expectThrows(IllegalArgumentException.class, () -> InfinoIncludeExclude.stockAutomaton(large, "(a")).getMessage());
+        // An emoji is two chars in Java but one character here.
+        assertNotNull(InfinoIncludeExclude.stockAutomaton("(\uD83D\uDE00{100}){99}", null));
+        assertNotNull(InfinoIncludeExclude.stockAutomaton("(\"\uD83D\uDE00\"{100}){99}", null));
+        assertTrue(InfinoIncludeExclude.stockAutomaton("(a{100}){99}", "(\\W{100}){99}").getNumStates() > 9900);
+    }
+
+    public void testASearchIsRefusedBeforeStockBuildsItsLargePattern() throws Exception {
+        IndexMetadata index = IndexMetadata.builder("i")
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("{\"properties\":{\"tag\":{\"type\":\"keyword\"}}}")
+            .build();
+        String large = "((a{1000}){1000}){1000}";
+        String tooLong = "b".repeat(1001);
+        for (String[] pair : new String[][] { { large, null }, { null, large }, { large, tooLong } }) {
+            Unsupported e = expectThrows(Unsupported.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("once its repetitions are written out"));
+        }
+        // Past index.max_regex_length, the refusal is stock's own.
+        for (String[] pair : new String[][] { { tooLong, null }, { null, tooLong }, { tooLong, large } }) {
+            Exception e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("The length of regex [1001]"));
+        }
+    }
+
+    private static SearchSourceBuilder termsOverTag(String include, String exclude) {
+        return new SearchSourceBuilder().aggregation(AggregationBuilders.terms("t").field("tag").includeExclude(new IncludeExclude(include, exclude)));
     }
 
     public void testRepetitionsAreBoundedByWhatTheyStandForWrittenOut() {

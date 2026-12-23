@@ -173,7 +173,15 @@ final class InfinoSearchChecks {
                 && terms.includeExclude() != null
                 && terms.includeExclude().isRegexBased()
                 && readsStrings(terms, properties)) {
-                terms.includeExclude().convertToStringFilter(DocValueFormat.RAW, IndexSettings.MAX_REGEX_LENGTH_SETTING.get(settings));
+                int maxLength = IndexSettings.MAX_REGEX_LENGTH_SETTING.get(settings);
+                Map<String, Object> body = InfinoAggregationProcessor.bodyOf(terms, TermsAggregationBuilder.NAME);
+                String include = (String) body.get("include");
+                String exclude = (String) body.get("exclude");
+                // Stock builds the include before it checks the exclude's length, so a too long exclude does not skip the include's check.
+                if (include == null || include.length() <= maxLength) {
+                    InfinoIncludeExclude.checkPatterns(include, exclude == null || exclude.length() <= maxLength ? exclude : null);
+                }
+                terms.includeExclude().convertToStringFilter(DocValueFormat.RAW, maxLength);
             }
             checkIncludeExclude(agg.getSubAggregations(), settings, properties);
         }
