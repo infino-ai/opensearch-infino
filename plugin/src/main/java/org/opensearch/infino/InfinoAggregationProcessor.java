@@ -6360,14 +6360,14 @@ public class InfinoAggregationProcessor {
      * level's order, each with its rank ({@code rn}) and the parent's
      * {@code keyed_total}, the rows of all its groups. Computed from the rows
      * {@code where} keeps (the query and the parents' buckets), read with
-     * every level's column in one engine call, with no statement planned.
+     * every level's column ({@link #walkedRows}).
      * Only where every level down to this one is a terms level keyed by a
      * column itself ({@link #plainColumn}, one of {@link #WALKED_TERMS_KEYS}),
      * over the plain table, and this level has no include/exclude, minimum
      * count above 1 or condition of its own, orders by count and key only
      * ({@link #termsOrder}), and has metrics {@link #walkedMetrics} computes.
-     * Null, for the window statement, for any other level, when the engine
-     * leaves the rows to a statement, or when {@link #nestedTermsOfRows}
+     * Null, for the window statement, for any other level, when
+     * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
      * cannot answer as the statement would.
      */
     private List<Map<String, Object>> walkedNestedTerms(List<Grouped> chain, int i, String from, String where, List<List<Object>> kept) {
