@@ -221,7 +221,7 @@ final class InfinoQueryTranslator {
      * clause other than the ranked one over its token index, or a field's
      * values over its list column.
      */
-    private static final String ID_SUBQUERY = " IN (SELECT ";
+    static final String ID_SUBQUERY = " IN (SELECT ";
     /** How a text clause that is not the FROM source reads the token index: a subquery over its ids. */
     private static final String TEXT_SUBQUERY = OSID + ID_SUBQUERY + OSID + " FROM token_match(";
     /**

@@ -4,9 +4,27 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoAggregationProcessor.KeyKind;
 import org.opensearch.infino.InfinoAggregationProcessor.MetricKind;
 import org.opensearch.infino.InfinoAggregationProcessor.WalkedMetric;
+import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.filter.Filter;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
@@ -15,6 +33,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 /**
@@ -183,6 +202,260 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 List.of(new WalkedMetric(MetricKind.SUM, "m0", "n"))
             )
         );
+    }
+
+    private static final String TABLE = "walked_groups";
+
+    private static final String MAPPING = "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"ip\":{\"type\":\"ip\"},"
+        + "\"flag\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},\"message\":{\"type\":\"text\"},"
+        + "\"span\":{\"type\":\"integer_range\"}}}";
+
+    private static final QueryBuilder KEPT = QueryBuilders.rangeQuery("n").gte(4);
+
+    /**
+     * A table of {@link InfinoAggregationProcessor#MAX_WALKED_ROWS} rows is
+     * grouped from its rows, one row more is grouped by the statement, and
+     * both give every bucket its exact count and sum.
+     */
+    public void testATableIsGroupedFromItsRowsUpToTheBoundAndByTheStatementPastIt() {
+        withTable(() -> {
+            int bound = InfinoAggregationProcessor.MAX_WALKED_ROWS;
+            index(0, bound);
+            groupsAreExact(bound, true);
+            index(bound, bound + 1);
+            groupsAreExact(bound + 1, false);
+        });
+    }
+
+    /** A filter under a level reads no column of its own, so the statement answers the level. */
+    public void testALevelWithAFilterUnderItIsLeftToTheStatement() {
+        NamedWriteableRegistry registry = InfinoServices.namedWriteableRegistry();
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        try {
+            withTable(() -> {
+                index(0, 40);
+                for (AggregationBuilder level : List.of(
+                    AggregationBuilders.terms("a").field("flag"),
+                    AggregationBuilders.histogram("a").field("n").interval(100)
+                )) {
+                    level.subAggregation(AggregationBuilders.filter("high", QueryBuilders.rangeQuery("n").gte(20)));
+                    assertFalse(walks(() -> {
+                        MultiBucketsAggregation answer = evaluate(level, KEPT).get("a");
+                        long high = answer.getBuckets().stream().mapToLong(b -> ((Filter) b.getAggregations().get("high")).getDocCount()).sum();
+                        assertEquals(20, high);
+                    }));
+                }
+            });
+        } finally {
+            InfinoServices.namedWriteableRegistry(registry);
+        }
+    }
+
+    /** A text match, which the engine cannot read as a plain page, and a count of strings are grouped by the statement. */
+    public void testATextMatchOrACountOfStringsIsLeftToTheStatement() {
+        withTable(() -> {
+            index(0, 10);
+            assertFalse(walks(() -> evaluate(AggregationBuilders.terms("a").field("tag"), QueryBuilders.matchQuery("message", "word"))));
+            AggregationBuilder counted = AggregationBuilders.terms("a").field("ip").subAggregation(AggregationBuilders.count("c").field("tag"));
+            assertFalse(walks(() -> evaluate(counted, KEPT)));
+        });
+    }
+
+    /** More groups than are picked from an engine's answer are still picked from rows already read, with no second statement. */
+    public void testEveryGroupComputedFromRowsIsPickedFromHoweverMany() {
+        withTable(() -> {
+            int size = 1_500;
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"tag\":\"t" + i % 1_400 + "\",\"n\":5}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean summed : new boolean[] { false, true }) {
+                AggregationBuilder level = AggregationBuilders.terms("a").field("tag").size(100);
+                if (summed) {
+                    level.subAggregation(AggregationBuilders.sum("s").field("n"));
+                }
+                List<String> sql = statementsOf(() -> {
+                    Terms answer = evaluate(level, KEPT).get("a");
+                    // A shard answers size * 1.5 + 10 groups, the 100 tags of two rows first.
+                    assertEquals(160, answer.getBuckets().size());
+                    assertEquals(100, answer.getBuckets().stream().takeWhile(bucket -> bucket.getDocCount() == 2).count());
+                    assertEquals(size - 260, answer.getSumOfOtherDocCounts());
+                });
+                assertFalse(sql.toString(), sql.stream().anyMatch(s -> s.contains("GROUP BY")));
+            }
+        });
+    }
+
+    /**
+     * A range histogram is counted from the rows; where they are not read, a
+     * range reaching more buckets than a request may build is still refused.
+     */
+    public void testARangeHistogramIsCountedFromTheRowsAndRefusedTooWideWithoutThem() {
+        withTable(() -> {
+            String[] ids = { "1", "2" };
+            String[] docs = {
+                "{\"span\":{\"gte\":1,\"lte\":2},\"n\":5,\"message\":\"narrow\"}",
+                "{\"span\":{\"gte\":2,\"lte\":200000},\"n\":5,\"message\":\"wide\"}" };
+            assertEquals(2, InfinoNative.indexBatch(TABLE, ids, docs, 2).ok());
+            AggregationBuilder coarse = AggregationBuilders.histogram("a").field("span").interval(100_000);
+            assertTrue(walks(() -> {
+                MultiBucketsAggregation answer = evaluate(coarse, KEPT).get("a");
+                assertEquals(List.of(2L, 1L, 1L), answer.getBuckets().stream().map(MultiBucketsAggregation.Bucket::getDocCount).collect(Collectors.toList()));
+            }));
+            AggregationBuilder fine = AggregationBuilders.histogram("a").field("span").interval(1);
+            assertFalse(walks(() -> {
+                RuntimeException refused = expectThrows(RuntimeException.class, () -> evaluate(fine, QueryBuilders.matchQuery("message", "wide")));
+                assertTrue(refused.toString(), refused.toString().contains("buckets"));
+            }));
+        });
+    }
+
+    /** A field with several values in some documents is grouped from the rows as by the statement, unless the condition names it. */
+    public void testAFieldOfSeveralValuesIsGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            String[] tags = { "", "\"tag\":\"a\",", "\"tag\":[\"a\",\"b\",\"a\"],", "\"tag\":[],", "\"tag\":[null,\"c\"]," };
+            String[] ips = { "\"ip\":\"10.0.0.1\",", "\"ip\":[\"10.0.0.1\",\"10.0.0.2\"],", "" };
+            index(60, i -> tags[i % 5] + ips[i % 3] + "\"n\":" + (i % 4 == 0 ? "[" + i % 40 + ",7]" : i % 40));
+            for (String field : List.of("tag", "ip")) {
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field));
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field).size(1));
+            }
+            assertTrue(walks(() -> evaluate(AggregationBuilders.terms("a").field("n"), QueryBuilders.existsQuery("ip"))));
+            assertFalse(walks(() -> evaluate(AggregationBuilders.terms("a").field("tag"), QueryBuilders.termQuery("tag", "a"))));
+        });
+    }
+
+    /** Adds {@code size} documents of the fields {@code fieldsOf} gives each, all matching "word". */
+    private static void index(int size, IntFunction<String> fieldsOf) {
+        String[] ids = new String[size];
+        String[] docs = new String[size];
+        for (int i = 0; i < size; i++) {
+            ids[i] = Integer.toString(i);
+            docs[i] = "{" + fieldsOf.apply(i) + ",\"message\":\"word\"}";
+        }
+        assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+    }
+
+    /** Checks {@code agg} read from rows against the same documents read by the statement, which a text match leaves it to. */
+    private static void isTheStatementsAnswer(AggregationBuilder agg) {
+        QueryBuilder all = QueryBuilders.matchQuery("message", "word");
+        InternalAggregations[] answers = new InternalAggregations[2];
+        assertTrue(agg.toString(), walks(() -> answers[0] = evaluate(agg, QueryBuilders.matchAllQuery())));
+        assertFalse(agg.toString(), walks(() -> answers[1] = evaluate(agg, all)));
+        Terms walked = answers[0].get("a");
+        assertFalse(walked.getBuckets().isEmpty());
+        assertEquals(answers[1].<Terms>get("a"), walked);
+    }
+
+    /** Terms levels under others are grouped from the rows as by the statement: counts, order, metrics and what the size leaves out. */
+    public void testNestedTermsAreGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            index(
+                200,
+                i -> (tag(i) == null ? "" : "\"tag\":\"" + tag(i) + "\",")
+                    + (i % 11 == 0 ? "" : "\"ip\":\"10.0.0." + i % 5 + "\",")
+                    + "\"flag\":" + (i % 2 == 0) + ",\"n\":" + i % 40
+            );
+            for (int size : new int[] { 1, 2, 10 }) {
+                isTheStatementsAnswer(
+                    AggregationBuilders.terms("a").field("tag").subAggregation(
+                        AggregationBuilders.terms("b").field("ip").size(size).subAggregation(AggregationBuilders.sum("s").field("n"))
+                    )
+                );
+                isTheStatementsAnswer(
+                    AggregationBuilders.terms("a").field("flag").subAggregation(
+                        AggregationBuilders.terms("b").field("ip").subAggregation(AggregationBuilders.terms("c").field("tag").size(size))
+                    )
+                );
+            }
+        });
+    }
+
+    private static void withTable(Runnable body) {
+        InfinoNative.dropTable(TABLE);
+        InfinoNative.ensureTable(TABLE, MAPPING);
+        try {
+            body.run();
+        } finally {
+            InfinoNative.dropTable(TABLE);
+        }
+    }
+
+    private static String tag(int i) {
+        return i % 7 == 0 ? null : "t" + i % 3;
+    }
+
+    /** Adds rows {@code from} to {@code to}, each seventh with no tag. */
+    private static void index(int from, int to) {
+        String[] ids = new String[to - from];
+        String[] docs = new String[to - from];
+        for (int i = from; i < to; i++) {
+            ids[i - from] = Integer.toString(i);
+            docs[i - from] = "{"
+                + (tag(i) == null ? "" : "\"tag\":\"" + tag(i) + "\",")
+                + "\"ip\":\"10.0.0." + i % 5 + "\",\"flag\":" + (i % 2 == 0) + ",\"n\":" + i % 40 + ",\"message\":\"word\"}";
+        }
+        assertEquals(ids.length, InfinoNative.indexBatch(TABLE, ids, docs, ids.length).ok());
+    }
+
+    /** Checks terms levels and a histogram over the kept rows of {@code size}, each read from rows only when {@code walked}. */
+    private static void groupsAreExact(int size, boolean walked) {
+        Map<String, IntFunction<String>> keys = Map.of(
+            "tag", InfinoWalkedGroupsTests::tag,
+            "ip", i -> "10.0.0." + i % 5,
+            "flag", i -> Boolean.toString(i % 2 == 0)
+        );
+        keys.forEach((field, keyOf) -> isExact(size, walked, AggregationBuilders.terms("a").field(field), keyOf));
+        isExact(size, walked, AggregationBuilders.histogram("a").field("n").interval(10), i -> Double.toString(i % 40 / 10 * 10));
+    }
+
+    private static void isExact(int size, boolean walked, AggregationBuilder level, IntFunction<String> keyOf) {
+        Map<String, List<Long>> expected = new HashMap<>();
+        for (int i = 0; i < size; i++) {
+            if (i % 40 >= 4 && keyOf.apply(i) != null) {
+                expected.merge(keyOf.apply(i), List.of(1L, (long) (i % 40)), (a, b) -> List.of(a.get(0) + b.get(0), a.get(1) + b.get(1)));
+            }
+        }
+        Map<String, List<Long>> actual = new HashMap<>();
+        level.subAggregation(AggregationBuilders.sum("s").field("n"));
+        assertEquals(level.toString(), walked, walks(() -> {
+            MultiBucketsAggregation answer = evaluate(level, KEPT).get("a");
+            for (MultiBucketsAggregation.Bucket bucket : answer.getBuckets()) {
+                long sum = (long) ((Sum) bucket.getAggregations().get("s")).getValue();
+                actual.put(bucket.getKeyAsString(), List.of(bucket.getDocCount(), sum));
+            }
+        }));
+        assertEquals(expected, actual);
+    }
+
+    /** Whether {@code body} reads a level's rows. */
+    private static boolean walks(Runnable body) {
+        String limit = " LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1) + " ";
+        return statementsOf(body).stream().anyMatch(sql -> sql.contains(limit));
+    }
+
+    private static List<String> statementsOf(Runnable body) {
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        try {
+            body.run();
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, was);
+        }
+        return List.copyOf(statements.sql);
+    }
+
+    private static InternalAggregations evaluate(AggregationBuilder agg, QueryBuilder query) {
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(agg);
+        InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
+        return new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null).aggregations();
     }
 
     /** One document of a field some documents give several values: its own column {@code t} and its list {@code t[]}. */

@@ -220,6 +220,10 @@ public class InfinoAggregationProcessor {
      * each bucket reads its own.
      */
     private static final int MAX_BATCHED_FOREGROUND_ROWS = 100_000;
+
+    /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
+    static final int MAX_WALKED_ROWS = 4096;
+
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
     private static final long NANOS_MAX_MILLIS = Long.MAX_VALUE / 1_000_000L;
@@ -419,9 +423,10 @@ public class InfinoAggregationProcessor {
 
     /**
      * For a statement of {@link #readAhead} whose groups were read with the
-     * foreground ({@link #fusedTopTerms}) or picked by the engine
-     * ({@link #topValueCounts}), the count of every group with a key: those
-     * groups are the level's best only, picked however many.
+     * foreground ({@link #fusedTopTerms}), picked by the engine
+     * ({@link #topValueCounts}) or computed here ({@link #walkedTerms}), the
+     * rows of every group with a key: the level picks from those groups
+     * however many there are.
      */
     private final Map<String, Long> fusedKeyedTotals = new HashMap<>();
 
@@ -516,6 +521,9 @@ public class InfinoAggregationProcessor {
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
     private String table;
+
+    /** Whether {@link #walkedRows} may read {@link #table}'s rows; null until a level asks. */
+    private Boolean walkable;
 
     /** A processor whose top hits name {@code index}; null for planning only. */
     InfinoAggregationProcessor(Index index) {
@@ -965,6 +973,7 @@ public class InfinoAggregationProcessor {
         this.plan = plan;
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
+        this.walkable = null;
         // Only the plan's own relation is one table; a union holds only the query's rows.
         this.ownTable = own == null ? null : plan.table();
         this.globalWhere = null;
@@ -6041,17 +6050,15 @@ public class InfinoAggregationProcessor {
 
     /**
      * A histogram's groups, as {@link #boundedByMaxBuckets} reads them from the
-     * level's grouped statement, computed from the rows the query keeps, read
-     * in one engine call with no statement planned
-     * ({@link InfinoNative#rowsWhereColumns}). Each statement costs the engine
-     * its planning whatever rows it reads, which over a small table is most of
-     * its time. Only where the computed groups are the statement's, value for
-     * value: a histogram (not a date histogram) of a field that is the
-     * column itself, an integer or a date, with no hard bounds, child level,
+     * level's grouped statement, computed from the rows the query keeps
+     * ({@link #walkedRows}): over a small table, planning the grouped
+     * statement is most of its time. Only where the computed groups are the
+     * statement's, value for value: a histogram (not a date histogram) of a
+     * field that is the column itself, an integer or a date, with no hard bounds, child level,
      * top hits or missing value, over the plain table, whose metrics are
      * value counts of a column, or sums, averages, minimums, maximums or stats
      * of an integer column. Null, and the statement reads the groups, for any
-     * other histogram, when the engine leaves the rows to a statement, or when
+     * other histogram, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #histogramOfRows} cannot answer as the statement would.
      */
     private List<Map<String, Object>> walkedHistogram(Grouped level, String from, String where) {
@@ -6089,8 +6096,7 @@ public class InfinoAggregationProcessor {
     /**
      * A histogram's groups over a range field, as {@link #boundedByMaxBuckets}
      * reads them from the level's grouped statement, computed from the rows
-     * the query keeps, read in one engine call with no statement planned
-     * ({@link InfinoNative#rowsWhereColumns}), each row counted in every
+     * the query keeps ({@link #walkedRows}), each row counted in every
      * bucket its range reaches ({@link #rangeHistogramOfRows}). The statement
      * expands each range into a row per bucket and joins the documents back
      * for the metrics, which over a small table costs tens of milliseconds of
@@ -6098,8 +6104,8 @@ public class InfinoAggregationProcessor {
      * allows. A range reaching more buckets than one request may build is
      * refused here, as {@link InfinoRangeField.Samples#refuseWide} refuses
      * it: evalChain leaves this histogram's check to it. Null, and the
-     * statement reads the groups after that check, when the engine leaves the
-     * rows to a statement or {@link #rangeHistogramOfRows} cannot answer as
+     * statement reads the groups after that check, when {@link #walkedRows}
+     * leaves the rows unread or {@link #rangeHistogramOfRows} cannot answer as
      * the statement would.
      */
     private List<Map<String, Object>> walkedRangeHistogram(Grouped level, String from, String where) {
@@ -6158,18 +6164,21 @@ public class InfinoAggregationProcessor {
 
     /**
      * The metrics of {@code level} as {@link #groupsOfRows} computes them
-     * from rows: value counts of a column, or sums, averages, minimums,
-     * maximums or stats of an integer column, each read as the column is.
+     * from rows: value counts of a column that is not a string, or sums,
+     * averages, minimums, maximums or stats of an integer column, each read
+     * as the column is.
      * Null when the level has any other.
      */
     private static List<WalkedMetric> walkedMetrics(Grouped level) {
         List<WalkedMetric> metrics = new ArrayList<>();
         for (Metric m : level.metrics) {
-            boolean integral = switch (m.kind) {
+            boolean served = switch (m.kind) {
                 case SUM, AVG, MIN, MAX, STATS -> m.source.type() == SqlType.INT;
+                // A string would be read whole only to be counted.
+                case VALUE_COUNT -> m.source.type() != SqlType.STRING;
                 default -> false;
             };
-            if (m.hdr() || !plainColumn(m.source) || !(m.kind == MetricKind.VALUE_COUNT || integral)) {
+            if (!served || m.hdr() || !plainColumn(m.source)) {
                 return null;
             }
             metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
@@ -6179,32 +6188,49 @@ public class InfinoAggregationProcessor {
 
     /**
      * The {@code keyColumns} and the columns of {@code metrics} of every row
-     * of the table {@code where} keeps, in one engine call with no statement
-     * planned ({@link InfinoNative#rowsWhereColumns}). Null when the engine
-     * leaves them to a statement.
+     * of the table {@code where} keeps. Null where reading the rows
+     * costs more than grouping them in the engine: a table that is hosted,
+     * attached or over {@link #MAX_WALKED_ROWS} rows, or a condition with a
+     * text match or a subquery.
      */
     private List<Map<String, Object>> walkedRows(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
-        Set<String> columns = new LinkedHashSet<>(keyColumns);
-        for (WalkedMetric m : metrics) {
-            columns.add(m.column());
+        if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
+            return null;
         }
-        return InfinoNative.rowsWhereColumns(table, where, new ArrayList<>(columns));
+        if (walkable == null) {
+            Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
+            walkable = tableRows != null && tableRows <= MAX_WALKED_ROWS;
+        }
+        if (!walkable) {
+            return null;
+        }
+        Set<String> columns = new LinkedHashSet<>();
+        for (String column : keyColumns) {
+            columns.add(InfinoQueryTranslator.quoteIdent(column));
+        }
+        for (WalkedMetric m : metrics) {
+            columns.add(InfinoQueryTranslator.quoteIdent(m.column()));
+        }
+        List<Map<String, Object>> rows = sqlRows(
+            "SELECT " + String.join(", ", columns) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1)
+        );
+        // Rows added since the count can take the table past the bound, and this page then misses some.
+        return rows.size() > MAX_WALKED_ROWS ? null : rows;
     }
 
     /**
      * A terms level's groups, as its grouped statement over the plain table
      * gives them ({@link #levelInner}, with {@code present} its presence check
      * and without it the rows missing a key as one group keyed null),
-     * computed from the rows the query keeps, read in one engine call with no
-     * statement planned: each statement costs the engine its planning
-     * whatever rows it reads, which over a small table is most of its time.
+     * computed from the rows the query keeps ({@link #walkedRows}): over a
+     * small table, planning the grouped statement is most of its time.
      * Only where the computed groups are the statement's, value for value: a
      * terms level keyed by a column itself (a string, boolean, integer or ip
      * column; no include/exclude, missing value or script), over the plain
      * table, whose metrics {@link #walkedMetrics} computes. A field some
      * document gives several values is walked too ({@link #walkedValues}),
      * with no metrics. Null, and the statement reads the groups, for any
-     * other level, when the engine leaves the rows to a statement, or when
+     * other level, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #termsOfRows} or {@link #termsOfValues} cannot answer as the
      * statement would.
      */
@@ -6243,8 +6269,8 @@ public class InfinoAggregationProcessor {
      * condition that names neither column: the statement checks its condition
      * on each value's row, where a condition on the field reads the one value,
      * and here it is checked on the document. Null, for the statement, for
-     * any other field or condition, when the engine leaves the rows to a
-     * statement, or when {@link #termsOfValues} cannot answer as the statement
+     * any other field or condition, when {@link #walkedRows} leaves the rows
+     * unread, or when {@link #termsOfValues} cannot answer as the statement
      * would.
      */
     private List<Map<String, Object>> walkedValues(Source source, String where, boolean present) {
@@ -6334,14 +6360,14 @@ public class InfinoAggregationProcessor {
      * level's order, each with its rank ({@code rn}) and the parent's
      * {@code keyed_total}, the rows of all its groups. Computed from the rows
      * {@code where} keeps (the query and the parents' buckets), read with
-     * every level's column in one engine call, with no statement planned.
+     * every level's column ({@link #walkedRows}).
      * Only where every level down to this one is a terms level keyed by a
      * column itself ({@link #plainColumn}, one of {@link #WALKED_TERMS_KEYS}),
      * over the plain table, and this level has no include/exclude, minimum
      * count above 1 or condition of its own, orders by count and key only
      * ({@link #termsOrder}), and has metrics {@link #walkedMetrics} computes.
-     * Null, for the window statement, for any other level, when the engine
-     * leaves the rows to a statement, or when {@link #nestedTermsOfRows}
+     * Null, for the window statement, for any other level, when
+     * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
      * cannot answer as the statement would.
      */
     private List<Map<String, Object>> walkedNestedTerms(List<Grouped> chain, int i, String from, String where, List<List<Object>> kept) {
@@ -7033,6 +7059,7 @@ public class InfinoAggregationProcessor {
                     List<Map<String, Object>> walked = walkedTerms(level, from, where, true);
                     if (walked != null) {
                         readAhead.put(inner, walked);
+                        fusedKeyedTotals.put(inner, rowsOf(walked));
                     }
                 }
                 rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
@@ -8014,7 +8041,7 @@ public class InfinoAggregationProcessor {
      * minimum count leaves groups out of the sum, when the level reads a field
      * some document gives several values (that document counts once in each of
      * its values' groups, so the groups add up to more than the rows), or when
-     * the level has more groups than are picked here.
+     * the engine reads more groups than are picked here.
      */
     private Long totalFromTopTerms(Spec spec, Translation q) {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
@@ -8037,6 +8064,7 @@ public class InfinoAggregationProcessor {
             }
         }
         List<Map<String, Object>> groups;
+        boolean walked = false;
         if (readsValueCounts(level, q)) {
             Long topTotal = topValueCounts(level, q, picked);
             if (topTotal != null) {
@@ -8045,12 +8073,13 @@ public class InfinoAggregationProcessor {
             groups = valueCounts(level, q);
         } else {
             groups = walkedTerms(level, q.from(), q.where(), false);
-            if (groups == null) {
+            walked = groups != null;
+            if (!walked) {
                 groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
             }
         }
         // One group more than are picked here may be the missing key's.
-        if (groups == null || groups.size() > MAX_GROUPS_PICKED_HERE + 1) {
+        if (groups == null || (!walked && groups.size() > MAX_GROUPS_PICKED_HERE + 1)) {
             readAhead.put(picked, null);
             return null;
         }
@@ -8062,12 +8091,20 @@ public class InfinoAggregationProcessor {
                 keyed.add(group);
             }
         }
-        if (keyed.size() > MAX_GROUPS_PICKED_HERE) {
+        if (!walked && keyed.size() > MAX_GROUPS_PICKED_HERE) {
             readAhead.put(picked, null);
             return total;
         }
         readAhead.put(picked, keyed);
+        if (walked) {
+            fusedKeyedTotals.put(picked, rowsOf(keyed));
+        }
         return total;
+    }
+
+    /** The rows counted in {@code groups}. */
+    private static long rowsOf(List<Map<String, Object>> groups) {
+        return groups.stream().mapToLong(group -> asLong(group.get("doc_count"))).sum();
     }
 
     /**
@@ -8337,9 +8374,9 @@ public class InfinoAggregationProcessor {
      * do. Null, for the window statement to answer, when the order reads a
      * metric (a missing metric value sorts where the engine puts it) or the
      * level has more groups than are worth picking here. With a
-     * {@code fusedKeyedTotal}, the groups read ahead are the level's best
-     * only, read with its foreground ({@link #fusedTopTerms}), however many,
-     * and that is the count of every group.
+     * {@code fusedKeyedTotal} ({@link #fusedKeyedTotals}), the groups read
+     * ahead are picked from however many, and that is the rows of every
+     * group.
      */
     static List<Map<String, Object>> pickTopTerms(
         Grouped level,
