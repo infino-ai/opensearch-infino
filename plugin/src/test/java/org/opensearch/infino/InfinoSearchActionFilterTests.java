@@ -39,6 +39,7 @@ import org.opensearch.core.common.io.stream.NotSerializableExceptionWrapper;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.query.QueryPhaseExecutionException;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.search.internal.InternalSearchResponse;
@@ -361,5 +362,15 @@ public class InfinoSearchActionFilterTests extends OpenSearchTestCase {
             new ShardSearchFailure[] { new ShardSearchFailure(new IllegalArgumentException("[infino] aggregation [a] is not served")) }
         );
         assertSame(failed, InfinoSearchActionFilter.retryAfter(failed));
+    }
+
+    public void testTooManyBucketsIsTheCauseOfTheSearchsFailure() {
+        MultiBucketConsumerService.TooManyBucketsException tooMany = new MultiBucketConsumerService.TooManyBucketsException("over the limit", 10);
+        SearchPhaseExecutionException failed = (SearchPhaseExecutionException) InfinoSearchActionFilter.asSearchFailure(tooMany);
+        assertSame(tooMany, failed.getCause());
+        assertEquals("fetch", failed.getPhaseName());
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, failed.status());
+        IllegalArgumentException other = new IllegalArgumentException("[infino] aggregation [a] is not served");
+        assertSame(other, InfinoSearchActionFilter.asSearchFailure(other));
     }
 }

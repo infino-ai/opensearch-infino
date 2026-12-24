@@ -10,6 +10,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchPhaseName;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -33,6 +34,7 @@ import org.opensearch.index.query.Rewriteable;
 import org.opensearch.indices.IndicesService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.search.SearchService;
+import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
@@ -544,8 +546,15 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             listener.onResponse(cast);
         } catch (Exception e) {
             log.debug("[infino] search over {} failed: {}", infino, e.getMessage());
-            listener.onFailure(e);
+            listener.onFailure(asSearchFailure(e));
         }
+    }
+
+    /** Too many buckets as the cause of the search's failure, as stock reports it; any other {@code e} unchanged. */
+    static Exception asSearchFailure(Exception e) {
+        return e instanceof MultiBucketConsumerService.TooManyBucketsException
+            ? new SearchPhaseExecutionException(SearchPhaseName.FETCH.getName(), "", e, ShardSearchFailure.EMPTY_ARRAY)
+            : e;
     }
 
     /**
