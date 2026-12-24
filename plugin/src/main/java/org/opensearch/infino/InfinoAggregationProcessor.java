@@ -1396,8 +1396,8 @@ public class InfinoAggregationProcessor {
 
     /**
      * {@code from} with a column for each of {@code filters}, named by {@link #hitColumn}, that says
-     * whether the condition keeps the document. The matching ids are read from {@code source} once,
-     * however many buckets count them. The engine cannot plan a subquery inside an aggregate's expression.
+     * whether the condition keeps the document. The matching ids are read from {@code source} once
+     * per statement, however many buckets it counts. The engine cannot plan a subquery inside an aggregate's expression.
      */
     private static String withHits(String from, String source, Set<String> filters) {
         if (filters.isEmpty()) {
