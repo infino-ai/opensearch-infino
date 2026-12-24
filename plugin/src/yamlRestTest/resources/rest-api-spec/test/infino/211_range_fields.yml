@@ -95,7 +95,7 @@ setup:
 teardown:
   - do:
       indices.delete:
-        index: rgf_luc,rgf_prx,rgf_def
+        index: rgf_luc,rgf_prx,rgf_def,rgo_luc,rgo_prx,rgo_def
         ignore_unavailable: true
 
 ---
@@ -1241,3 +1241,161 @@ teardown:
   - match: { aggregations.h.buckets.0.doc_count: 1 }
   - match: { aggregations.h.buckets.1.key_as_string: "2016-01-02T00:00:00.000Z" }
   - match: { aggregations.h.buckets.1.doc_count: 2 }
+
+---
+"A histogram over one range per document counts it in every bucket its range reaches, with its metrics":
+  # One range per document: the groups are computed from the rows the query
+  # keeps, each counted once in every bucket its range reaches, as stock
+  # counts it; a range reaching more buckets than a request may build is
+  # still refused.
+  - do:
+      indices.create:
+        index: rgo_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              r: { type: long_range }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: rgo_luc
+        body:
+          - index: { _id: d0 }
+          - { "r": { "gte": 1000000, "lte": 1600000 }, "n": 7 }
+          - index: { _id: d1 }
+          - { "r": { "gt": 1300000, "lt": 1400000 }, "n": 11 }
+          - index: { _id: d2 }
+          - { "r": { "gte": 1250000, "lte": 1250000 }, "n": -4 }
+          - index: { _id: d3 }
+          - { "n": 100 }
+  - do:
+      indices.create:
+        index: rgo_prx
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              r: { type: long_range }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: rgo_prx
+        body:
+          - index: { _id: d0 }
+          - { "r": { "gte": 1000000, "lte": 1600000 }, "n": 7 }
+          - index: { _id: d1 }
+          - { "r": { "gt": 1300000, "lt": 1400000 }, "n": 11 }
+          - index: { _id: d2 }
+          - { "r": { "gte": 1250000, "lte": 1250000 }, "n": -4 }
+          - index: { _id: d3 }
+          - { "n": 100 }
+  - do:
+      indices.create:
+        index: rgo_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings:
+            properties:
+              r: { type: long_range }
+              n: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        index: rgo_def
+        body:
+          - index: { _id: d0 }
+          - { "r": { "gte": 1000000, "lte": 1600000 }, "n": 7 }
+          - index: { _id: d1 }
+          - { "r": { "gt": 1300000, "lt": 1400000 }, "n": 11 }
+          - index: { _id: d2 }
+          - { "r": { "gte": 1250000, "lte": 1250000 }, "n": -4 }
+          - index: { _id: d3 }
+          - { "n": 100 }
+  - do:
+      search: { index: rgo_luc, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, min_doc_count: 1 }, aggs: { s: { sum: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 1000000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 7.0 }
+  - match: { aggregations.h.buckets.1.key: 1200000 }
+  - match: { aggregations.h.buckets.1.doc_count: 3 }
+  - match: { aggregations.h.buckets.1.s.value: 14.0 }
+  - match: { aggregations.h.buckets.2.key: 1400000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 1600000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.s.value: 7.0 }
+  - do:
+      search: { index: rgo_luc, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, offset: 50000, min_doc_count: 1 } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 850000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1050000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1250000 }
+  - match: { aggregations.h.buckets.2.doc_count: 3 }
+  - match: { aggregations.h.buckets.3.key: 1450000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - do:
+      search: { index: rgo_prx, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, min_doc_count: 1 }, aggs: { s: { sum: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 1000000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 7.0 }
+  - match: { aggregations.h.buckets.1.key: 1200000 }
+  - match: { aggregations.h.buckets.1.doc_count: 3 }
+  - match: { aggregations.h.buckets.1.s.value: 14.0 }
+  - match: { aggregations.h.buckets.2.key: 1400000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 1600000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.s.value: 7.0 }
+  - do:
+      search: { index: rgo_prx, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, offset: 50000, min_doc_count: 1 } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 850000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1050000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1250000 }
+  - match: { aggregations.h.buckets.2.doc_count: 3 }
+  - match: { aggregations.h.buckets.3.key: 1450000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - do:
+      search: { index: rgo_def, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, min_doc_count: 1 }, aggs: { s: { sum: { field: n } } } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 1000000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.0.s.value: 7.0 }
+  - match: { aggregations.h.buckets.1.key: 1200000 }
+  - match: { aggregations.h.buckets.1.doc_count: 3 }
+  - match: { aggregations.h.buckets.1.s.value: 14.0 }
+  - match: { aggregations.h.buckets.2.key: 1400000 }
+  - match: { aggregations.h.buckets.2.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.key: 1600000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - match: { aggregations.h.buckets.3.s.value: 7.0 }
+  - do:
+      search: { index: rgo_def, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000, offset: 50000, min_doc_count: 1 } } } } }
+  - length: { aggregations.h.buckets: 4 }
+  - match: { aggregations.h.buckets.0.key: 850000 }
+  - match: { aggregations.h.buckets.0.doc_count: 1 }
+  - match: { aggregations.h.buckets.1.key: 1050000 }
+  - match: { aggregations.h.buckets.1.doc_count: 1 }
+  - match: { aggregations.h.buckets.2.key: 1250000 }
+  - match: { aggregations.h.buckets.2.doc_count: 3 }
+  - match: { aggregations.h.buckets.3.key: 1450000 }
+  - match: { aggregations.h.buckets.3.doc_count: 1 }
+  - do:
+      index: { index: rgo_prx, id: wide, refresh: true, body: { "r": { "gte": 0, "lte": 20000000000 } } }
+  - do:
+      catch: /over the range field \[r\] would create too many buckets/
+      search: { index: rgo_prx, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000 } } } } }
+  - do:
+      index: { index: rgo_def, id: wide, refresh: true, body: { "r": { "gte": 0, "lte": 20000000000 } } }
+  - do:
+      catch: /over the range field \[r\] would create too many buckets/
+      search: { index: rgo_def, body: { size: 0, aggs: { h: { histogram: { field: r, interval: 200000 } } } } }

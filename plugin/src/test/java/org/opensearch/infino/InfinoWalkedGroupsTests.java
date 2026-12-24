@@ -205,7 +205,8 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
     private static final String TABLE = "walked_groups";
 
     private static final String MAPPING = "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"ip\":{\"type\":\"ip\"},"
-        + "\"flag\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},\"message\":{\"type\":\"text\"},\"body\":{\"type\":\"keyword\"},\"codes\":{\"type\":\"long\"}}}";
+        + "\"flag\":{\"type\":\"boolean\"},\"n\":{\"type\":\"integer\"},\"message\":{\"type\":\"text\"},\"body\":{\"type\":\"keyword\"},\"codes\":{\"type\":\"long\"},"
+        + "\"span\":{\"type\":\"integer_range\"}}}";
 
     private static final QueryBuilder KEPT = QueryBuilders.rangeQuery("n").gte(4);
 
@@ -283,6 +284,30 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 });
                 assertFalse(sql.toString(), sql.stream().anyMatch(s -> s.contains("GROUP BY")));
             }
+        });
+    }
+
+    /**
+     * A range histogram is counted from the rows; where they are not read, a
+     * range reaching more buckets than a request may build is still refused.
+     */
+    public void testARangeHistogramIsCountedFromTheRowsAndRefusedTooWideWithoutThem() {
+        withTable(() -> {
+            String[] ids = { "1", "2" };
+            String[] docs = {
+                "{\"span\":{\"gte\":1,\"lte\":2},\"n\":5,\"message\":\"narrow\"}",
+                "{\"span\":{\"gte\":2,\"lte\":200000},\"n\":5,\"message\":\"wide\"}" };
+            assertEquals(2, InfinoNative.indexBatch(TABLE, ids, docs, 2).ok());
+            AggregationBuilder coarse = AggregationBuilders.histogram("a").field("span").interval(100_000);
+            assertTrue(walks(() -> {
+                MultiBucketsAggregation answer = evaluate(coarse, KEPT).get("a");
+                assertEquals(List.of(2L, 1L, 1L), answer.getBuckets().stream().map(MultiBucketsAggregation.Bucket::getDocCount).collect(Collectors.toList()));
+            }));
+            AggregationBuilder fine = AggregationBuilders.histogram("a").field("span").interval(1);
+            assertFalse(walks(() -> {
+                RuntimeException refused = expectThrows(RuntimeException.class, () -> evaluate(fine, QueryBuilders.matchQuery("message", "wide")));
+                assertTrue(refused.toString(), refused.toString().contains("buckets"));
+            }));
         });
     }
 
