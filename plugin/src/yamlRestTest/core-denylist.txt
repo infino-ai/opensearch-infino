@@ -146,6 +146,7 @@ search.aggregation/320_missing/*  # [gap] not served: aggregation missing
 search.aggregation/330_auto_date_histogram/*  # [gap] not served: aggregation auto_date_histogram
 search.aggregation/340_geo_distance/*  # [gap] not served: aggregation geo_distance
 search.aggregation/350_variable_width_histogram/*  # [gap] not served: aggregation variable_width_histogram
+search.aggregation/360_date_histogram/date_histogram with one-sided extended bounds  # [gap] not served: extended_bounds given as dates (https://github.com/infino-ai/opensearch-infino/issues/348)
 search.aggregation/370_multi_terms/*  # [gap] not served: aggregation multi_terms
 search.aggregation/40_range/IP range  # [gap] not served: aggregation ip_range
 search.aggregation/40_range/IP Range Key Generation  # [gap] not served: aggregation ip_range
