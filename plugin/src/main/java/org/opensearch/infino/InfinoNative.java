@@ -439,6 +439,13 @@ public final class InfinoNative {
         }
     }
 
+    /** The engine's types for a column: read from its {@code table}, and from a {@code search} over it. */
+    public record ReadAs(String table, String search) {
+        static ReadAs of(Object json) {
+            return json instanceof Map<?, ?> types ? new ReadAs((String) types.get("table"), (String) types.get("search")) : null;
+        }
+    }
+
     /**
      * One column of a table, as the bridge describes it. {@code mask} is the
      * security plugin's field masking for the request, when the field is
@@ -454,7 +461,8 @@ public final class InfinoNative {
      * index on the column, which a numeric or date field mapped with
      * {@code "index": false} has none of. {@code fieldType} is its field's
      * mapping type when the column's own type does not carry it
-     * ({@link FieldType}; null for any other field).
+     * ({@link FieldType}; null for any other field). {@code readAs} is the
+     * types a statement reads it as; null for a column the table does not hold.
      */
     public record Column(
         String name,
@@ -467,7 +475,8 @@ public final class InfinoNative {
         boolean similarity,
         boolean otherSimilarity,
         boolean ranged,
-        FieldType fieldType
+        FieldType fieldType,
+        ReadAs readAs
     ) {
         public Column(
             String name,
@@ -480,7 +489,7 @@ public final class InfinoNative {
             boolean similarity,
             boolean otherSimilarity
         ) {
-            this(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, false, null);
+            this(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, false, null, null);
         }
 
         public Column(
@@ -511,32 +520,37 @@ public final class InfinoNative {
 
         /** This column as the request sees it, its values masked by {@code mask}. */
         Column masked(UnaryOperator<String> mask) {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType, readAs);
         }
 
         /** This column with the date format its mapping declares. */
         Column dated(String dateFormat) {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType, readAs);
         }
 
         /** This column with its field's mapping type ({@link FieldType}). */
         Column typed(FieldType fieldType) {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType, readAs);
         }
 
         /** This column as a keyword field with {@code use_similarity} maps it. */
         Column scoredBySimilarity() {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, true, otherSimilarity, ranged, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, true, otherSimilarity, ranged, fieldType, readAs);
         }
 
         /** This column as a field scored by a similarity other than the default BM25. */
         Column scoredByOtherSimilarity() {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, true, ranged, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, true, ranged, fieldType, readAs);
         }
 
         /** This column with a range index the table keeps on it. */
         Column rangeIndexed() {
-            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, true, fieldType);
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, true, fieldType, readAs);
+        }
+
+        /** This column with the types a statement reads it as. */
+        Column readAs(ReadAs readAs) {
+            return new Column(name, type, fts, vector, mask, dateFormat, elem, similarity, otherSimilarity, ranged, fieldType, readAs);
         }
 
         /**
@@ -559,12 +573,12 @@ public final class InfinoNative {
          * mapping's, not its field's: neither here.
          */
         Column exact() {
-            return fts || similarity || otherSimilarity ? new Column(name, type, false, vector, mask, dateFormat, elem, false, false, ranged, fieldType) : this;
+            return fts || similarity || otherSimilarity ? new Column(name, type, false, vector, mask, dateFormat, elem, false, false, ranged, fieldType, readAs) : this;
         }
 
         /** A list column as one of its values: the column typed as its element, for a literal or a comparison. */
         Column element() {
-            return isList() ? new Column(name, elem, false, false, mask, dateFormat, null, similarity, otherSimilarity, ranged, fieldType) : this;
+            return isList() ? new Column(name, elem, false, false, mask, dateFormat, null, similarity, otherSimilarity, ranged, fieldType, readAs) : this;
         }
 
         public boolean isList() {
@@ -2412,7 +2426,7 @@ public final class InfinoNative {
                 null,
                 null,
                 (String) c.get("elem")
-            );
+            ).readAs(ReadAs.of(c.get("read_as")));
             String key = InfinoQueryTranslator.keyOf(column);
             // A list column of a mapped field reads its dates as the field's do.
             String format = mapping == null ? null : mapping.dateFormats().get(InfinoQueryTranslator.fieldOf(column));

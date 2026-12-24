@@ -9,8 +9,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.script.Script;
@@ -23,6 +25,7 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
@@ -34,8 +37,10 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -266,6 +271,228 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
         InternalCardinality c = searched.response().getAggregations().get("c");
         assertEquals(USERS, c.getValue());
+    }
+
+    /**
+     * Indices that store a field differently, or lack it, answer as indices
+     * with one mapping and the same documents do.
+     */
+    public void testAFieldStoredInDifferentWaysReadsAsOne() {
+        String none = "";
+        String[][] fields = {
+            { "keyword", "\"f\":{\"type\":\"keyword\"},", "\"f\":{\"type\":\"keyword\",\"index\":false}," },
+            { "text", "\"f\":{\"type\":\"text\",\"fields\":{\"keyword\":{\"type\":\"keyword\"}}},", none },
+            { "ip", "\"f\":{\"type\":\"ip\"},", none },
+            { "long", "\"f\":{\"type\":\"long\"},", none },
+            { "double", "\"f\":{\"type\":\"double\"},", none },
+            { "boolean", "\"f\":{\"type\":\"boolean\"},", none },
+            { "date", "\"f\":{\"type\":\"date\"},", none } };
+        int indices = 3;
+        for (String[] field : fields) {
+            boolean string = field[0].equals("keyword") || field[0].equals("text");
+            int first = randomIntBetween(0, indices - 1);
+            List<Index> mixed = new ArrayList<>();
+            List<Index> alike = new ArrayList<>();
+            try {
+                for (int i = 0; i < indices; i++) {
+                    String stored = i == first ? field[1] : i == (first + 1) % indices ? field[2] : randomFrom(field[1], field[2], none);
+                    List<String> rows = new ArrayList<>();
+                    for (int r = randomIntBetween(4, 12); r > 0; r--) {
+                        int v = randomIntBetween(0, 3);
+                        String value = switch (field[0]) {
+                            case "ip" -> "\"10.0.0." + v + "\"";
+                            case "boolean" -> String.valueOf(v % 2 == 0);
+                            case "long", "double", "date" -> String.valueOf(v);
+                            default -> "\"v" + v + "\"";
+                        };
+                        boolean holds = !stored.equals(none) && randomIntBetween(0, 5) > 0;
+                        rows.add("{\"at\":" + i + ",\"n\":" + randomIntBetween(0, 9) + ",\"k\":\"k" + randomIntBetween(0, 2) + "\"" + (holds ? ",\"f\":" + value : "") + "}");
+                    }
+                    for (List<Index> side : List.of(mixed, alike)) {
+                        Index index = new Index("over_several_stored_" + (side == mixed ? "mixed_" : "alike_") + i, "_na_");
+                        side.add(index);
+                        InfinoNative.dropTable(index.getName());
+                        InfinoNative.ensureTable(
+                            index.getName(),
+                            "{\"properties\":{" + (side == mixed ? stored : field[1]) + "\"at\":{\"type\":\"long\"},\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"keyword\"}}}"
+                        );
+                        index(index.getName(), rows);
+                    }
+                }
+                for (int round = 0; round < 4; round++) {
+                    TermsAggregationBuilder terms = AggregationBuilders.terms("f").size(5).shardSize(randomIntBetween(5, 6)).shardMinDocCount(randomIntBetween(0, 3)).minDocCount(randomIntBetween(1, 3));
+                    if (randomBoolean()) {
+                        terms.size(1).shardSize(randomIntBetween(1, 2));
+                    }
+                    terms.field(field[0].equals("text") ? "f.keyword" : "f");
+                    if (string && randomBoolean()) {
+                        terms.missing("zz");
+                    } else if (string && randomBoolean()) {
+                        terms.script(new Script("_value + 'a'"));
+                    }
+                    if (randomBoolean()) {
+                        terms.order(BucketOrder.key(randomBoolean()));
+                    }
+                    terms.subAggregation(AggregationBuilders.cardinality("c").field(randomFrom("n", "k")));
+                    AggregationBuilder agg = switch (randomIntBetween(0, 2)) {
+                        case 0 -> AggregationBuilders.terms("k").field("k").size(1).shardSize(1).subAggregation(terms);
+                        case 1 -> terms.subAggregation(
+                            AggregationBuilders.terms("k").field("k").size(1).shardSize(1).subAggregation(AggregationBuilders.cardinality("n").field("n"))
+                        );
+                        default -> terms;
+                    };
+                    SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+                    if (randomIntBetween(0, 3) > 0) {
+                        source.query(QueryBuilders.termsQuery("at", randomSubsetOf(randomIntBetween(1, indices), 0, 1, 2)));
+                    }
+                    assertEquals(field[0] + " " + source, aggregationsOf(alike, source), aggregationsOf(mixed, source));
+                }
+            } finally {
+                for (List<Index> side : List.of(mixed, alike)) {
+                    for (Index index : side) {
+                        InfinoNative.dropTable(index.getName());
+                    }
+                }
+            }
+        }
+    }
+
+    /** A keyword field indexed in one index only, under a query that keeps rows of that index alone. */
+    public void testAFieldWithNoTermIndexInOneIndexIsCutPerShard() {
+        String mapping = "{\"properties\":{\"f\":{\"type\":\"keyword\"%s},\"n\":{\"type\":\"long\"}}}";
+        assertEquals(
+            "{\"aggregations\":{\"t\":{\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":1,\"buckets\":[{\"key\":\"a\",\"doc_count\":2,\"c\":{\"value\":2}}]}}}",
+            overTwo(
+                String.format(Locale.ROOT, mapping, ""),
+                List.of("{\"f\":\"a\",\"n\":1}", "{\"f\":\"a\",\"n\":2}", "{\"f\":\"b\",\"n\":3}"),
+                String.format(Locale.ROOT, mapping, ",\"index\":false"),
+                List.of("{\"f\":\"a\",\"n\":9}"),
+                new SearchSourceBuilder().size(0)
+                    .query(QueryBuilders.rangeQuery("n").lt(5))
+                    .aggregation(AggregationBuilders.terms("t").field("f").size(1).shardSize(1).subAggregation(AggregationBuilders.cardinality("c").field("n")))
+            )
+        );
+    }
+
+    /** A union casts a column its branches read as different types of one kind, and no other. */
+    public void testAUnionCastsOnlyWhatItsBranchesReadAsDifferentTypes() {
+        String millis = "Timestamp(ms, \"UTC\")";
+        Map<String, Column> a = Map.of(
+            "at", readAs("at", "ts", "Timestamp(µs)", "Timestamp(µs)"),
+            "day", readAs("day", "ts", millis, millis),
+            "n", readAs("n", "i64", "Int64", "Int64"),
+            "small", readAs("small", "i64", "Int32", "Int32"),
+            "code", readAs("code", "i64", "Int64", "Int64"),
+            "indexed", readAs("indexed", "str", "LargeUtf8", "LargeUtf8"),
+            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8")
+        );
+        Map<String, Column> b = Map.of(
+            "at", readAs("at", "ts", millis, millis),
+            "small", readAs("small", "i64", "Int64", "Int64"),
+            "code", readAs("code", "str", "LargeUtf8", "LargeUtf8"),
+            "indexed", readAs("indexed", "str", "LargeUtf8", "LargeUtf8"),
+            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8")
+        );
+        // b lacks day and n, whose missing values are of the type a reads.
+        assertEquals(Set.of("at", "small"), InfinoAggregationProcessor.castsToOneType(a, List.of(a, b), Set.of(), List.of(false, false)).keySet());
+        assertEquals(Set.of("at", "small", "plain"), InfinoAggregationProcessor.castsToOneType(a, List.of(a, b), Set.of(), List.of(true, false)).keySet());
+    }
+
+    private static Column readAs(String name, String type, String table, String search) {
+        return new Column(name, type, false, false).readAs(new InfinoNative.ReadAs(table, search));
+    }
+
+    /** A date finer than a millisecond is cut down to one, before 1970 too. */
+    public void testAUnionsDateCastRoundsDown() {
+        Column at = readAs("at", "ts", "Timestamp(µs)", "Timestamp(µs)");
+        UnaryOperator<String> cast = InfinoAggregationProcessor.castsToOneType(Map.of("at", at), List.of(Map.of("at", at), Map.of()), Set.of(), List.of(false, false))
+            .get("at");
+        for (String[] date : new String[][] {
+            { "arrow_cast('1969-12-31T23:59:59.999500', 'Timestamp(µs)')", "-1" },
+            { "arrow_cast('1970-01-01T00:00:00.001500', 'Timestamp(ns)')", "1" },
+            { "arrow_cast('1969-12-31', 'Date32')", "-86400000" } }) {
+            List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT arrow_cast(" + cast.apply("d") + ", 'Int64') AS ms FROM (VALUES (" + date[0] + "), (NULL)) AS t(d) WHERE d IS NOT NULL");
+            assertEquals(date[0], date[1], String.valueOf(rows.get(0).get("ms")));
+        }
+    }
+
+    /** A filter above the union splits a text column by its own analyzer though only one index is read through a search. */
+    public void testATextFilterKeepsItsAnalyzerWhenOneIndexIsSearched() {
+        String mapping = "{\"_split_by_non_alpha_analyzer\":[\"body\"],\"properties\":{\"msg\":{\"type\":\"%s\"},\"body\":{\"type\":\"text\"},\"n\":{\"type\":\"long\"}}}";
+        assertEquals(
+            "{\"aggregations\":{\"f\":{\"doc_count\":2,\"c\":{\"value\":2}}}}",
+            overTwo(
+                String.format(Locale.ROOT, mapping, "text"),
+                List.of("{\"msg\":\"disk full\",\"body\":\"send_email\",\"n\":1}", "{\"msg\":\"disk\",\"body\":\"other\",\"n\":2}"),
+                String.format(Locale.ROOT, mapping, "keyword"),
+                List.of("{\"msg\":\"disk\",\"body\":\"send_email\",\"n\":3}"),
+                new SearchSourceBuilder().size(0)
+                    .query(QueryBuilders.matchQuery("msg", "disk"))
+                    .aggregation(AggregationBuilders.filter("f", QueryBuilders.matchQuery("body", "email")).subAggregation(AggregationBuilders.cardinality("c").field("n")))
+            )
+        );
+    }
+
+    /** A field has one type when one index is read through a search and the other from its table. */
+    public void testAFieldReadThroughASearchAndATableReadsAsOne() {
+        String rest = "\"host\":{\"type\":\"ip\"},\"n\":{\"type\":\"long\"}}}";
+        assertEquals(
+            "{\"aggregations\":{\"t\":{\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":3,\"buckets\":[{\"key\":\"10.0.0.1\",\"doc_count\":3,\"c\":{\"value\":3}}]}}}",
+            overTwo(
+                "{\"properties\":{\"msg\":{\"type\":\"text\"}," + rest,
+                List.of(
+                    "{\"msg\":\"disk full\",\"host\":\"10.0.0.1\",\"n\":1}",
+                    "{\"msg\":\"disk\",\"host\":\"10.0.0.1\",\"n\":2}",
+                    "{\"msg\":\"disk\",\"host\":\"10.0.0.2\",\"n\":3}",
+                    "{\"msg\":\"disk\",\"host\":\"10.0.0.3\",\"n\":4}",
+                    "{\"msg\":\"disk\",\"host\":\"10.0.0.4\",\"n\":5}"
+                ),
+                "{\"properties\":{\"msg\":{\"type\":\"keyword\"}," + rest,
+                List.of("{\"msg\":\"disk\",\"host\":\"10.0.0.1\",\"n\":6}"),
+                new SearchSourceBuilder().size(0)
+                    .query(QueryBuilders.matchQuery("msg", "disk"))
+                    .aggregation(AggregationBuilders.terms("t").field("host").size(1).shardSize(1).subAggregation(AggregationBuilders.cardinality("c").field("n")))
+            )
+        );
+    }
+
+    /** A filter on a field mapped long in one index and keyword in the other matches both. */
+    public void testAFilterReadsAFieldOfDifferentKindsPerIndex() {
+        assertEquals(
+            "{\"aggregations\":{\"f\":{\"doc_count\":2,\"c\":{\"value\":2}}}}",
+            overTwo(
+                "{\"properties\":{\"code\":{\"type\":\"long\"},\"n\":{\"type\":\"long\"}}}",
+                List.of("{\"code\":5,\"n\":1}", "{\"code\":6,\"n\":2}"),
+                "{\"properties\":{\"code\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}",
+                List.of("{\"code\":\"abc\",\"n\":3}", "{\"code\":\"5\",\"n\":4}"),
+                new SearchSourceBuilder().size(0)
+                    .aggregation(AggregationBuilders.filter("f", QueryBuilders.termQuery("code", "5")).subAggregation(AggregationBuilders.cardinality("c").field("n")))
+            )
+        );
+    }
+
+    /** {@link #aggregationsOf} over two indices of these mappings and rows. */
+    private static String overTwo(String mappingA, List<String> rowsA, String mappingB, List<String> rowsB, SearchSourceBuilder source) {
+        Index a = new Index("over_several_two_a", "_na_");
+        Index b = new Index("over_several_two_b", "_na_");
+        try {
+            InfinoNative.dropTable(a.getName());
+            InfinoNative.dropTable(b.getName());
+            InfinoNative.ensureTable(a.getName(), mappingA);
+            InfinoNative.ensureTable(b.getName(), mappingB);
+            index(a.getName(), rowsA);
+            index(b.getName(), rowsB);
+            return aggregationsOf(List.of(a, b), source);
+        } finally {
+            InfinoNative.dropTable(a.getName());
+            InfinoNative.dropTable(b.getName());
+        }
+    }
+
+    /** The aggregations of {@code source} over {@code indices}, as the response prints them. */
+    private static String aggregationsOf(List<Index> indices, SearchSourceBuilder source) {
+        InfinoSearch.Searched searched = InfinoSearch.search(indices, Index::getName, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+        return Strings.toString(MediaTypeRegistry.JSON, searched.response().getAggregations());
     }
 
     /**
