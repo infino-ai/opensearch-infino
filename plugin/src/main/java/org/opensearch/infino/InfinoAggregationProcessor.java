@@ -6381,6 +6381,122 @@ public class InfinoAggregationProcessor {
     }
 
     /**
+     * The groups of terms level {@code i} of {@code chain}, below the top,
+     * under each of the parents' buckets {@code kept}, as its window
+     * statement gives them: per parent, its first {@code size} groups in the
+     * level's order, each with its rank ({@code rn}) and the parent's
+     * {@code keyed_total}, the rows of all its groups. Computed from the rows
+     * {@code where} keeps (the query and the parents' buckets), read with
+     * every level's column ({@link #walkedRows}).
+     * Only where every level down to this one is a terms level keyed by a
+     * column itself ({@link #plainColumn}, one of {@link #WALKED_TERMS_KEYS}),
+     * over the plain table, and this level has no include/exclude, minimum
+     * count above 1 or condition of its own, orders by count and key only
+     * ({@link #termsOrder}), and has metrics {@link #walkedMetrics} computes.
+     * Null, for the window statement, for any other level, when
+     * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
+     * cannot answer as the statement would.
+     */
+    private List<Map<String, Object>> walkedNestedTerms(List<Grouped> chain, int i, String from, String where, List<List<Object>> kept) {
+        Grouped level = chain.get(i);
+        if (table == null
+            || kept == null
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
+            || level.filtering != null
+            || level.within != null
+            || level.minDocCount > 1
+            || termsOrder(level) == null) {
+            return null;
+        }
+        List<String> columns = new ArrayList<>(i + 1);
+        for (int j = 0; j <= i; j++) {
+            Grouped g = chain.get(j);
+            if (!g.terms || !plainColumn(g.source) || !g.keyExpr.equals(g.source.expr()) || !WALKED_TERMS_KEYS.contains(g.keyKind)) {
+                return null;
+            }
+            columns.add(g.source.column());
+        }
+        List<WalkedMetric> metrics = walkedMetrics(level);
+        if (metrics == null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = walkedRows(columns, where, metrics);
+        if (rows == null) {
+            return null;
+        }
+        return nestedTermsOfRows(rows, columns, kept, metrics, level.orderTemplate, level.keyKind, level.size);
+    }
+
+    /**
+     * What the window statement of a terms level below the top gives over
+     * {@code rows} (each one row's {@code columns}, the parents' first and
+     * the level's last, and its metrics' columns): for each parent bucket of
+     * {@code kept}, in that order, the groups {@link #termsOfRows} gives over
+     * the rows under it, the rows missing the level's key in none, sorted by
+     * {@code orderTemplate} over keys of {@code keyKind} as the statement's
+     * ORDER BY sorts them, the first {@code size} kept, each with every
+     * level's key ({@code k0} to {@code kN}), its rank {@code rn} from 1, and
+     * {@code keyed_total}, the rows of every group under the parent. A parent
+     * with no such rows has no groups. A row under no kept parent is left
+     * out. Null when {@link #termsOfRows} cannot answer as the statement
+     * would.
+     */
+    static List<Map<String, Object>> nestedTermsOfRows(
+        List<Map<String, Object>> rows,
+        List<String> columns,
+        List<List<Object>> kept,
+        List<WalkedMetric> metrics,
+        String orderTemplate,
+        KeyKind keyKind,
+        int size
+    ) {
+        int depth = columns.size() - 1;
+        Map<List<String>, List<Map<String, Object>>> under = new LinkedHashMap<>();
+        Map<List<String>, List<Object>> parents = new HashMap<>();
+        for (List<Object> tuple : kept) {
+            List<String> key = tupleKey(tuple);
+            under.put(key, new ArrayList<>());
+            parents.put(key, tuple);
+        }
+        List<Object> prefix = new ArrayList<>(depth);
+        for (Map<String, Object> row : rows) {
+            prefix.clear();
+            for (int j = 0; j < depth; j++) {
+                prefix.add(row.get(columns.get(j)));
+            }
+            List<Map<String, Object>> bucket = under.get(tupleKey(prefix));
+            if (bucket != null) {
+                bucket.add(row);
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map.Entry<List<String>, List<Map<String, Object>>> entry : under.entrySet()) {
+            List<Map<String, Object>> groups = termsOfRows(entry.getValue(), columns.get(depth), false, metrics);
+            if (groups == null) {
+                return null;
+            }
+            long keyedTotal = 0;
+            for (Map<String, Object> group : groups) {
+                keyedTotal += asLong(group.get("doc_count"));
+            }
+            sortTerms(orderTemplate, keyKind, groups);
+            List<Object> parent = parents.get(entry.getKey());
+            for (int r = 0; r < Math.min(size, groups.size()); r++) {
+                Map<String, Object> row = new HashMap<>(groups.get(r));
+                Object key = row.remove("k0");
+                for (int j = 0; j < depth; j++) {
+                    row.put("k" + j, parent.get(j));
+                }
+                row.put("k" + depth, key);
+                row.put("rn", (long) (r + 1));
+                row.put("keyed_total", keyedTotal);
+                out.add(row);
+            }
+        }
+        return out;
+    }
+
+    /**
      * The terms keys {@link #walkedTerms} groups as a statement does: a
      * value read as the column holds it. Not a float, whose zeros and NaNs a
      * statement may group apart from how they read here, nor a date, whose
@@ -6986,6 +7102,9 @@ public class InfinoAggregationProcessor {
                 if (rows == null) {
                     rows = walkedRangeHistogram(level, from, where);
                 }
+            }
+            if (rows == null && i > 0 && level.terms && cut.isEmpty() && dropped.isEmpty()) {
+                rows = walkedNestedTerms(chain, i, from, where + restriction, kept);
             }
             if (rows == null) {
                 if (level.terms) {
@@ -8364,9 +8483,14 @@ public class InfinoAggregationProcessor {
      * is encoded once per group rather than twice per comparison.
      */
     private static void sortTerms(Grouped level, List<Map<String, Object>> groups) {
+        sortTerms(level.orderTemplate, level.keyKind, groups);
+    }
+
+    /** {@link #sortTerms} by {@code orderTemplate} over keys ({@code k0}) of {@code keyKind}. */
+    private static void sortTerms(String orderTemplate, KeyKind keyKind, List<Map<String, Object>> groups) {
         record Keyed(Map<String, Object> group, long count, Comparable<Object> key) {}
         Comparator<Keyed> order = null;
-        for (String term : level.orderTemplate.split(", ")) {
+        for (String term : orderTemplate.split(", ")) {
             String[] parts = term.split(" ");
             Comparator<Keyed> c = parts[0].equals("doc_count")
                 ? Comparator.comparingLong(Keyed::count)
@@ -8378,7 +8502,7 @@ public class InfinoAggregationProcessor {
         }
         List<Keyed> keyed = new ArrayList<>(groups.size());
         for (Map<String, Object> group : groups) {
-            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(level.keyKind, group.get("k0"))));
+            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(keyKind, group.get("k0"))));
         }
         keyed.sort(order);
         for (int i = 0; i < keyed.size(); i++) {
