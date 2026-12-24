@@ -97,8 +97,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -4248,6 +4248,26 @@ public final class InfinoSearch {
         long startNanos,
         boolean deferFill
     ) {
+        try (InfinoRowMemory memory = new InfinoRowMemory()) {
+            return search(named, tableOf, accessOf, source, after, total, scrollId, allowPartial, scripts, startNanos, deferFill, memory);
+        }
+    }
+
+    /** As the search above, charging the rows its aggregations read to {@code memory}. */
+    private static Searched search(
+        List<Index> named,
+        Function<Index, String> tableOf,
+        Function<Index, InfinoAccess> accessOf,
+        SearchSourceBuilder source,
+        Map<Index, Object[]> after,
+        TotalHits total,
+        String scrollId,
+        boolean allowPartial,
+        ScriptService scripts,
+        long startNanos,
+        boolean deferFill,
+        InfinoRowMemory memory
+    ) {
         checkResultWindow(named, source, after != null);
         // An index whose shards cannot build the aggregations (one reads a text
         // field without fielddata) fails, as each of its shards fails in stock;
@@ -4323,7 +4343,7 @@ public final class InfinoSearch {
         // count before its hits. A size-0 request has no page to give the
         // total and counts each index below.
         AtomicInteger keptCount = new AtomicInteger();
-        AtomicLong keptBytes = new AtomicLong();
+        AtomicBoolean droppedRows = new AtomicBoolean();
         List<IndexAnswer> answers = eachIndex(indices, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
@@ -4353,6 +4373,11 @@ public final class InfinoSearch {
             );
             InfinoAggregationProcessor.Counted counted = null;
             InfinoAggregationProcessor.KeptRows kept = null;
+            // Only an aggregation over every index reads the rows again, once all indices are read.
+            boolean keeps = !droppedRows.get()
+                && InfinoAggregationProcessor.anyRowComputed(overAll, plan, true)
+                && !InfinoAggregationProcessor.keptTooMuch(builders, plan);
+            Collection<AggregationBuilder> reading = keeps ? builders : perIndexBuilders;
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
                 Long known = sharedTotal && !countWithAggs ? page.total() : null;
@@ -4361,7 +4386,7 @@ public final class InfinoSearch {
                     known = InfinoAggregationProcessor.countWithNoStatement(plan);
                 }
                 if (known == null && skipsEmpty && plan.vector() == null) {
-                    kept = InfinoAggregationProcessor.countedByReading(builders, plan);
+                    kept = InfinoAggregationProcessor.countedByReading(reading, perIndexBuilders, keeps, plan, memory);
                 }
                 if (known == null && kept != null) {
                     known = (long) kept.rows().size();
@@ -4379,19 +4404,22 @@ public final class InfinoSearch {
                     }
                 } else {
                     InfinoAggregationProcessor processor = new InfinoAggregationProcessor(index);
-                    counted = processor.evaluate(perIndexBuilders, plan, known, kept, builders);
+                    counted = processor.evaluate(perIndexBuilders, plan, known, kept, reading, memory);
                     kept = processor.kept();
                     if (countWithAggs) {
                         page = page.withTotal(counted.total());
                     }
                 }
             }
-            // Only an aggregation over every index reads them again, once all indices are read.
-            if (kept != null
-                && (overAll.isEmpty()
-                    || keptCount.addAndGet(kept.rows().size()) > InfinoAggregationProcessor.MAX_KEPT_ROWS
-                    || keptBytes.addAndGet(kept.bytes()) > InfinoAggregationProcessor.MAX_KEPT_BYTES)) {
-                kept = null;
+            if (kept != null) {
+                boolean fits = keeps && keptCount.addAndGet(kept.rows().size()) <= InfinoAggregationProcessor.MAX_KEPT_ROWS && memory.keep(kept.bytes());
+                if (!fits) {
+                    memory.charge(-kept.bytes());
+                    kept = null;
+                    if (keeps) {
+                        droppedRows.set(true);
+                    }
+                }
             }
             // The index's table holds every shard's rows.
             Terminated terminated = terminated(plan, perIndex, page.total(), shards(index));
@@ -4410,6 +4438,12 @@ public final class InfinoSearch {
                 .evaluate(perIndexBuilders, firstAnswer.plan(), 0L);
             answers = new ArrayList<>(answers);
             answers.set(first, new IndexAnswer(firstAnswer.plan(), firstAnswer.page(), none, firstAnswer.kept(), firstAnswer.early()));
+        }
+        if (droppedRows.get()) {
+            // An aggregation over every index needs the rows of all of them, so the rest are no use.
+            memory.release(answers.stream().map(IndexAnswer::kept).toList());
+            answers.forEach(answer -> InfinoAggregationProcessor.rememberKeptTooMuch(builders, answer.plan()));
+            answers = answers.stream().map(a -> new IndexAnswer(a.plan(), a.page(), a.counted(), null, a.early())).toList();
         }
         for (int i = 0; i < indices.size(); i++) {
             Index index = indices.get(i);
@@ -4430,6 +4464,8 @@ public final class InfinoSearch {
             terminatedEarly |= answer.early();
             pages.add(answer.page());
         }
+        // Leaves readKept as the only reference to the rows, so they can be freed as soon as they are dropped.
+        answers = List.of();
         SearchHits hits = merge(pages, source, sorts, total);
         refuse(indices, hits, source);
         if (!fillChosen(indices, pages, hits)) {
@@ -4467,7 +4503,8 @@ public final class InfinoSearch {
                 readTotal,
                 readRows,
                 // Past either bound some were dropped, and none is read again.
-                keptCount.get() > InfinoAggregationProcessor.MAX_KEPT_ROWS || keptBytes.get() > InfinoAggregationProcessor.MAX_KEPT_BYTES ? null : readKept
+                droppedRows.get() ? null : readKept,
+                memory
             ));
         }
         InternalAggregations reduced = null;
@@ -4522,7 +4559,8 @@ public final class InfinoSearch {
         Function<Index, InfinoAccess> accessOf,
         long total,
         List<Long> rows,
-        List<InfinoAggregationProcessor.KeptRows> kept
+        List<InfinoAggregationProcessor.KeptRows> kept,
+        InfinoRowMemory memory
     ) {
         List<String> names = new ArrayList<>(indices.size());
         for (Index index : indices) {
@@ -4534,7 +4572,7 @@ public final class InfinoSearch {
                 InfinoExactAggregation.refuseRestrictedOverSeveral(b, index.getName(), accessOf.apply(index));
             }
         }
-        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows, kept).aggregations();
+        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows, kept, memory).aggregations();
         List<InternalAggregation> ordered = new ArrayList<>(builders.size());
         for (AggregationBuilder b : builders) {
             InternalAggregation a = overAll.contains(b) ? answered.get(b.getName()) : first.get(b.getName());

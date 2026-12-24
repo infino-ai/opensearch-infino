@@ -7,13 +7,20 @@ package org.opensearch.infino;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.search.aggregations.InternalAggregation;
+import org.opensearch.index.query.ExistsQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
@@ -24,9 +31,11 @@ import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
@@ -35,6 +44,8 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCount;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,7 +53,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
+
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -210,7 +225,8 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             indices,
             null,
             kept ? plans.stream().map(p -> InfinoSearch.count(p.table(), p.query())).toList() : null,
-            kept ? Arrays.asList(new InfinoAggregationProcessor.KeptRows[tables.length]) : null
+            kept ? Arrays.asList(new InfinoAggregationProcessor.KeptRows[tables.length]) : null,
+            new InfinoRowMemory()
         ).aggregations();
     }
 
@@ -336,11 +352,277 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(0, ((InternalCardinality) over(AggregationBuilders.cardinality("c").field("user"), true, WITHOUT, WITHOUT).get("c")).getValue());
     }
 
-    /** A kept row counts for itself and for each value, a list's one by one, and a string for its characters too. */
+    /** Over several filtered indices, reading rows first scans no more tables than never reading them. */
+    public void testReadingRowsFirstOverSeveralReadsNoMoreTables() {
+        List<Index> indices = List.of(new Index("over_several_a", "_na_"), new Index("over_several_b", "_na_"));
+        for (AggregationBuilder agg : List.of(
+            AggregationBuilders.sum("a").field("latency"),
+            AggregationBuilders.cardinality("a").field("user"),
+            AggregationBuilders.terms("a").field("user").subAggregation(AggregationBuilders.cardinality("c").field("latency")),
+            AggregationBuilders.percentiles("a").field("latency"),
+            AggregationBuilders.terms("a").field("user").minDocCount(2),
+            AggregationBuilders.histogram("a").field("latency").interval(10).hardBounds(new DoubleBounds(0.0, 50.0)),
+            AggregationBuilders.sum("a").field("latency").missing(1)
+        )) {
+            for (QueryBuilder query : List.of(
+                QueryBuilders.termQuery("user", "u1"),
+                QueryBuilders.boolQuery().filter(QueryBuilders.termsQuery("user", "u1", "u2")).mustNot(QueryBuilders.termQuery("latency", 1))
+            )) {
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(agg);
+                assertReadsAddNothing(() -> searchWith(indices, source), agg + " " + query);
+            }
+        }
+        // Each index's rows are read in the place of its count, and answer both.
+        List<String> read = statementsOf(
+            () -> searchWith(
+                indices,
+                new SearchSourceBuilder().size(0)
+                    .query(QueryBuilders.boolQuery().filter(QueryBuilders.termsQuery("user", "u1", "u2")).mustNot(QueryBuilders.termQuery("latency", 1)))
+                    .aggregation(AggregationBuilders.sum("a").field("latency"))
+            )
+        );
+        assertEquals(read.toString(), indices.size(), read.size());
+        assertTrue(read.toString(), read.stream().allMatch(InfinoAggregationOverSeveralTests::readsRows));
+    }
+
+    /** The rows of an index one row over the bound are never read, even when it is searched beside a small one. */
+    public void testAnIndexPastTheRowBoundReadsNone() {
+        int bound = InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        Map<String, Integer> sizes = Map.of("over_several_at_bound", bound, "over_several_past_bound", bound + 1);
+        Index small = new Index(WITH, "_na_");
+        try {
+            for (Map.Entry<String, Integer> table : sizes.entrySet()) {
+                InfinoNative.dropTable(table.getKey());
+                InfinoNative.ensureTable(table.getKey(), "{\"properties\":{\"user\":{\"type\":\"keyword\"},\"latency\":{\"type\":\"long\"}}}");
+                index(table.getKey(), IntStream.range(0, table.getValue()).mapToObj(i -> "{\"user\":\"u" + i % USERS + "\",\"latency\":" + i + "}").toList());
+            }
+            List<AggregationBuilder> aggs = List.of(
+                AggregationBuilders.cardinality("c").field("latency"),
+                AggregationBuilders.terms("t").field("user").subAggregation(AggregationBuilders.cardinality("c").field("latency")),
+                AggregationBuilders.terms("s").field("user").subAggregation(AggregationBuilders.sum("s").field("latency"))
+            );
+            for (String table : sizes.keySet()) {
+                Index large = new Index(table, "_na_");
+                for (List<Index> indices : List.of(List.of(large), List.of(small, large), List.of(large, small))) {
+                    for (QueryBuilder query : List.of(QueryBuilders.matchAllQuery(), QueryBuilders.rangeQuery("latency").gte(1).lt(ROWS))) {
+                        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query);
+                        aggs.forEach(source::aggregation);
+                        List<String> statements = assertReadsAddNothing(() -> searchTables(indices, source), indices + " " + query);
+                        boolean read = statements.stream().anyMatch(sql -> readsRows(sql) && sql.contains('"' + table + '"'));
+                        assertEquals(statements.toString(), sizes.get(table) <= bound, read);
+                    }
+                }
+            }
+        } finally {
+            sizes.keySet().forEach(InfinoNative::dropTable);
+        }
+    }
+
+    /** Rows are charged to the request breaker while a search holds them, and given back when it ends, even if it fails. */
+    public void testRowsAreChargedToTheRequestBreaker() {
+        List<Index> indices = List.of(new Index("over_several_a", "_na_"), new Index("over_several_b", "_na_"));
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.terms("t").field("user").subAggregation(AggregationBuilders.cardinality("c").field("latency")));
+        long rowsOfOne = ROWS * (InfinoRowMemory.ROW_BYTES + 2L * InfinoRowMemory.VALUE_BYTES);
+        CountingBreaker roomy = new CountingBreaker(Long.MAX_VALUE);
+        withBreaker(roomy, () -> searchWith(indices, source));
+        // The second index is read with the first's rows held.
+        assertThat(roomy.most, greaterThan(InfinoAggregationProcessor.MAX_WALKED_BYTES + rowsOfOne));
+        assertEquals(0, roomy.getUsed());
+
+        // Room for one index but not two: the statements answer, and nothing stays charged.
+        CountingBreaker tight = new CountingBreaker(InfinoAggregationProcessor.MAX_WALKED_BYTES + rowsOfOne);
+        String expected = answerOf(searchWith(indices, source));
+        InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+        withBreaker(tight, () -> searched[0] = searchWith(indices, source));
+        assertEquals(expected, answerOf(searched[0]));
+        assertThat(tight.getTrippedCount(), greaterThan(0L));
+        assertEquals(0, tight.getUsed());
+
+        // A search that fails once rows are read.
+        CountingBreaker failed = new CountingBreaker(Long.MAX_VALUE);
+        SearchSourceBuilder failing = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.terms("a").field("user"))
+            .aggregation(AggregationBuilders.global("g").subAggregation(AggregationBuilders.cardinality("c").field("user")));
+        withBreaker(failed, () -> expectThrows(IllegalArgumentException.class, () -> searchWith(indices, failing)));
+        assertThat(failed.most, greaterThan(0L));
+        assertEquals(0, failed.getUsed());
+    }
+
+    /** When the rows of several indices pass what a search may keep, the next search does not read them again. */
+    public void testRowsPastWhatASearchKeepsAreNotReadAgain() {
+        int rows = InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        List<Index> indices = IntStream.range(0, 10).mapToObj(i -> new Index("over_several_kept_" + i, "_na_")).toList();
+        String filler = "x".repeat(800);
+        AggregationBuilder agg = AggregationBuilders.terms("n").field("n").subAggregation(AggregationBuilders.cardinality("c").field("body"));
+        try {
+            for (Index index : indices) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"body\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+                index(index.getName(), IntStream.range(0, rows).mapToObj(i -> "{\"n\":" + i % USERS + ",\"body\":\"" + i + filler + "\"}").toList());
+            }
+            // The first query is counted without a statement, so rows are read for the aggregation; under the second they replace the count.
+            QueryBuilder counted = QueryBuilders.boolQuery().filter(QueryBuilders.existsQuery("body")).mustNot(QueryBuilders.termQuery("n", USERS));
+            for (QueryBuilder query : List.of(QueryBuilders.matchAllQuery(), counted)) {
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(agg);
+                CountingBreaker breaker = new CountingBreaker(Long.MAX_VALUE);
+                withBreaker(breaker, () -> {
+                    for (int search = 0; search < 2; search++) {
+                        InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+                        List<String> statements = statementsOf(() -> searched[0] = searchTables(indices, source));
+                        if (search > 0) {
+                            assertTrue(statements.toString(), statements.stream().noneMatch(InfinoAggregationOverSeveralTests::readsRows));
+                        }
+                        Terms n = searched[0].response().getAggregations().get("n");
+                        assertEquals(USERS, n.getBuckets().size());
+                        assertEquals(rows * (long) indices.size(), n.getBuckets().stream().mapToLong(Terms.Bucket::getDocCount).sum());
+                    }
+                });
+                assertThat(breaker.most, greaterThan(0L));
+                assertEquals(0, breaker.getUsed());
+            }
+            // Once remembered, an aggregation computed per index reads only its own columns, without the long ones.
+            SearchSourceBuilder beside = new SearchSourceBuilder().size(0).query(counted).aggregation(agg).aggregation(AggregationBuilders.terms("own").field("n"));
+            statementsOf(() -> searchTables(indices, beside));
+            List<String> again = statementsOf(() -> searchTables(indices, beside));
+            assertTrue(again.toString(), again.stream().anyMatch(InfinoAggregationOverSeveralTests::readsRows));
+            assertTrue(again.toString(), again.stream().noneMatch(sql -> readsRows(sql) && sql.substring(0, sql.indexOf(" FROM ")).contains("body")));
+            // A narrower query keeps fewer rows, so they are read.
+            SearchSourceBuilder narrow = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("n", 1)).aggregation(agg);
+            assertTrue(statementsOf(() -> searchTables(indices, narrow)).stream().anyMatch(InfinoAggregationOverSeveralTests::readsRows));
+        } finally {
+            indices.forEach(index -> InfinoNative.dropTable(index.getName()));
+        }
+    }
+
+    /** Indices read in parallel pass what a search may keep by about one read at most. */
+    public void testRowsReadAtOnceStayWithinWhatASearchKeeps() {
+        int rows = InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        List<Index> indices = IntStream.range(0, 12).mapToObj(i -> new Index("over_several_at_once_" + i, "_na_")).toList();
+        String filler = "x".repeat(800);
+        ThreadPool pool = new TestThreadPool(
+            getTestName(),
+            InfinoPlugin.searchPool(Settings.builder().put("thread_pool." + InfinoPlugin.SEARCH_POOL + ".size", 4).build())
+        );
+        InfinoServices.bind(null, pool);
+        try {
+            for (Index index : indices) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"body\":{\"type\":\"keyword\"}}}");
+                index(index.getName(), IntStream.range(0, rows).mapToObj(i -> "{\"body\":\"" + i + filler + "\"}").toList());
+            }
+            CountingBreaker breaker = new CountingBreaker(Long.MAX_VALUE);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .aggregation(AggregationBuilders.terms("b").field("body").subAggregation(AggregationBuilders.cardinality("c").field("body")));
+            withBreaker(breaker, () -> searchTables(indices, source));
+            assertThat(breaker.most, greaterThan(InfinoRowMemory.MAX_KEPT_BYTES / 2));
+            assertThat(breaker.most, lessThan(InfinoRowMemory.MAX_KEPT_BYTES + 3L * InfinoAggregationProcessor.MAX_WALKED_BYTES / 2));
+            assertEquals(0, breaker.getUsed());
+        } finally {
+            InfinoServices.bind(null, null);
+            terminate(pool);
+            indices.forEach(index -> InfinoNative.dropTable(index.getName()));
+        }
+    }
+
+    /** When a large index sends the answer to a statement, the rows kept of the small ones are given back before it runs. */
+    public void testRowsOfSmallIndicesAreNotHeldWhileAStatementAnswers() {
+        String large = "over_several_large";
+        List<Index> indices = List.of(new Index(WITH, "_na_"), new Index(large, "_na_"));
+        try {
+            InfinoNative.dropTable(large);
+            InfinoNative.ensureTable(large, "{\"properties\":{\"user\":{\"type\":\"keyword\"},\"latency\":{\"type\":\"long\"}}}");
+            index(
+                large,
+                IntStream.rangeClosed(0, InfinoAggregationProcessor.MAX_WALKED_ROWS).mapToObj(i -> "{\"user\":\"u" + i % USERS + "\",\"latency\":" + i + "}").toList()
+            );
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .query(QueryBuilders.boolQuery().filter(QueryBuilders.existsQuery("user")).mustNot(QueryBuilders.termQuery("latency", 1)))
+                .aggregation(AggregationBuilders.cardinality("c").field("user"));
+            CountingBreaker breaker = new CountingBreaker(Long.MAX_VALUE);
+            long[] held = { -1 };
+            AbstractAppender atUnion = new AbstractAppender("at_union", null, null, true, Property.EMPTY_ARRAY) {
+                @Override
+                public void append(LogEvent event) {
+                    if (event.getMessage().getFormattedMessage().contains("UNION ALL")) {
+                        held[0] = breaker.getUsed();
+                    }
+                }
+            };
+            atUnion.start();
+            Logger logger = LogManager.getLogger(InfinoNative.class);
+            Loggers.addAppender(logger, atUnion);
+            try {
+                withBreaker(breaker, () -> assertTrue(statementsOf(() -> searchTables(indices, source)).stream().anyMatch(InfinoAggregationOverSeveralTests::readsRows)));
+            } finally {
+                Loggers.removeAppender(logger, atUnion);
+                atUnion.stop();
+            }
+            assertEquals(0, held[0]);
+        } finally {
+            InfinoNative.dropTable(large);
+        }
+    }
+
+    /** Rows are kept for an aggregation over every index only when one is computed from them. */
+    public void testRowsAreKeptOnlyForWhatIsComputedFromThem() {
+        InfinoSearch.Plan plan = InfinoSearch.plan(MULTI_A, new SearchSourceBuilder().size(0), System.currentTimeMillis());
+        AggregationBuilder distinct = AggregationBuilders.cardinality("c").field("uid");
+        for (AggregationBuilder kept : List.of(
+            distinct,
+            AggregationBuilders.terms("a").field("uid").subAggregation(distinct),
+            AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").subAggregation(distinct))
+        )) {
+            assertTrue(kept.toString(), InfinoAggregationProcessor.anyRowComputed(List.of(kept), plan, true));
+        }
+        for (AggregationBuilder left : List.of(
+            AggregationBuilders.percentiles("a").field("uid"),
+            AggregationBuilders.terms("a").field("uid").minDocCount(2).subAggregation(distinct),
+            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(distinct),
+            AggregationBuilders.terms("a").field("tags").subAggregation(distinct),
+            AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2).subAggregation(distinct)),
+            AggregationBuilders.terms("a").field("uid").minDocCount(0).subAggregation(distinct),
+            AggregationBuilders.terms("a")
+                .field("uid")
+                .subAggregation(AggregationBuilders.terms("b").field("uid").subAggregation(distinct))
+                .subAggregation(AggregationBuilders.terms("d").field("uid").subAggregation(distinct)),
+            // The same where the table does not have the field.
+            AggregationBuilders.percentiles("a").field("ghost"),
+            AggregationBuilders.terms("a").field("ghost").minDocCount(2).subAggregation(distinct)
+        )) {
+            assertFalse(left.toString(), InfinoAggregationProcessor.anyRowComputed(List.of(left), plan, true));
+        }
+        // One statement answers both, whether or not the rows answer one.
+        assertFalse(InfinoAggregationProcessor.anyRowComputed(List.of(distinct, AggregationBuilders.percentiles("p").field("n")), plan, true));
+        // The top level is computed from the rows even though the one under it is not.
+        AggregationBuilder half = AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2));
+        assertTrue(InfinoAggregationProcessor.anyRowComputed(List.of(half), plan, false));
+        // The level below is computed from the rows even though a statement orders the top one.
+        AggregationBuilder under = AggregationBuilders.terms("a")
+            .field("uid")
+            .order(BucketOrder.aggregation("c", false))
+            .subAggregation(distinct)
+            .subAggregation(AggregationBuilders.terms("b").field("uid"));
+        assertTrue(InfinoAggregationProcessor.anyRowComputed(List.of(under), plan, false));
+        assertFalse(InfinoAggregationProcessor.anyRowComputed(List.of(under), plan, true));
+        // A filter on the field itself applies to each value, which reading whole documents does not reproduce.
+        InfinoSearch.Plan tagged = InfinoSearch.plan(
+            MULTI_A,
+            new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("tags", "red")),
+            System.currentTimeMillis()
+        );
+        AggregationBuilder tags = AggregationBuilders.terms("a").field("tags");
+        assertTrue(InfinoAggregationProcessor.anyRowComputed(List.of(tags), plan, false));
+        assertFalse(InfinoAggregationProcessor.anyRowComputed(List.of(tags), tagged, false));
+    }
+
+    /** A kept row counts for its map and for each value, a list's one by one, and a string for its characters as Java stores them. */
     public void testKeptRowsAreCountedByTheHeapTheyTake() {
-        List<Map<String, Object>> rows = List.of(Map.of("n", 1L, "tag", "abc"), Map.of("n", List.of(1L, 2L)));
-        long bytes = new InfinoAggregationProcessor.KeptRows(Set.of("n", "tag"), List.of(), rows).bytes();
-        assertEquals(6L * InfinoAggregationProcessor.KEPT_VALUE_BYTES + "abc".length(), bytes);
+        long number = InfinoRowMemory.VALUE_BYTES;
+        long string = number + InfinoRowMemory.STRING_BYTES;
+        assertEquals(InfinoRowMemory.ROW_BYTES + number + string + 3, InfinoRowMemory.bytesOf(List.of(Map.of("n", 1L, "tag", "ab\u00e9"))));
+        assertEquals(InfinoRowMemory.ROW_BYTES + 3 * number, InfinoRowMemory.bytesOf(List.of(Map.of("n", List.of(1L, 2L)))));
+        assertEquals(InfinoRowMemory.ROW_BYTES + string + 6, InfinoRowMemory.bytesOf(List.of(Map.of("tag", "ab\u65e5"))));
     }
 
     /** An index whose statistics rule the query out adds no statement to a cardinality over the rows of the others. */
@@ -387,8 +669,12 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 .subAggregation(AggregationBuilders.terms("d").field("uid"))
         );
         for (AggregationBuilder agg : unanswered) {
-            // With no query the count takes no statement, so a read could only be for the aggregation.
-            for (QueryBuilder query : new QueryBuilder[] { null, QueryBuilders.matchAllQuery() }) {
+            // The first two are counted without a statement, so a read could only be for the aggregation. Under the last,
+            // rows without the field may still be read in place of the count, since another index may map it.
+            for (QueryBuilder query : new QueryBuilder[] { null, QueryBuilders.matchAllQuery(), QueryBuilders.existsQuery("uid") }) {
+                if (query instanceof ExistsQueryBuilder && agg instanceof TermsAggregationBuilder t && t.field().equals("ghost")) {
+                    continue;
+                }
                 SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(agg);
                 List<String> statements = statementsOf(
                     () -> InfinoSearch.search(List.of(a, b), tables::get, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
@@ -479,6 +765,86 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
 
     private static InfinoSearch.Searched searchWith(List<Index> indices, SearchSourceBuilder source) {
         return InfinoSearch.search(indices, i -> WITH, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+    }
+
+    /** A search of {@code indices}, each its own table. */
+    private static InfinoSearch.Searched searchTables(List<Index> indices, SearchSourceBuilder source) {
+        return InfinoSearch.search(indices, Index::getName, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+    }
+
+    /** Whether {@code sql} reads an index's rows to compute aggregations from. */
+    private static boolean readsRows(String sql) {
+        return sql.contains("LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1));
+    }
+
+    private static String answerOf(InfinoSearch.Searched searched) {
+        return searched.response().getHits().getTotalHits() + Strings.toString(MediaTypeRegistry.JSON, searched.response().getAggregations());
+    }
+
+    /** How many tables {@code statements} read, one for each branch of a union. */
+    private static int tablesRead(List<String> statements) {
+        return statements.stream().mapToInt(sql -> sql.split("FROM \"", -1).length - 1).sum();
+    }
+
+    /** Checks that {@code search} scans no more tables than it does with row reading off, with the same answer; returns its statements. */
+    private static List<String> assertReadsAddNothing(Supplier<InfinoSearch.Searched> search, String what) {
+        InfinoSearch.Searched[] answers = new InfinoSearch.Searched[2];
+        List<String> statements = statementsOf(() -> answers[0] = search.get());
+        List<List<String>> unread = new ArrayList<>();
+        withBreaker(new CountingBreaker(0), () -> unread.add(statementsOf(() -> answers[1] = search.get())));
+        assertTrue(what + " " + unread, unread.get(0).stream().noneMatch(InfinoAggregationOverSeveralTests::readsRows));
+        assertTrue(what + " " + statements + " against " + unread, tablesRead(statements) <= tablesRead(unread.get(0)));
+        assertEquals(what, answerOf(answers[1]), answerOf(answers[0]));
+        return statements;
+    }
+
+    private static void withBreaker(CircuitBreaker breaker, Runnable body) {
+        CircuitBreaker was = InfinoServices.requestBreaker();
+        InfinoServices.requestBreaker(breaker);
+        try {
+            body.run();
+        } finally {
+            InfinoServices.requestBreaker(was);
+        }
+    }
+
+    /** A breaker of {@code limit} bytes that remembers the most it held. */
+    private static final class CountingBreaker extends NoopCircuitBreaker {
+        private final long limit;
+        private long used;
+        private long tripped;
+        private long most;
+
+        CountingBreaker(long limit) {
+            super(CircuitBreaker.REQUEST);
+            this.limit = limit;
+        }
+
+        @Override
+        public synchronized double addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (used + bytes > limit) {
+                tripped++;
+                throw new CircuitBreakingException(label, bytes, limit, Durability.TRANSIENT);
+            }
+            return addWithoutBreaking(bytes);
+        }
+
+        @Override
+        public synchronized long addWithoutBreaking(long bytes) {
+            used += bytes;
+            most = Math.max(most, used);
+            return used;
+        }
+
+        @Override
+        public synchronized long getUsed() {
+            return used;
+        }
+
+        @Override
+        public synchronized long getTrippedCount() {
+            return tripped;
+        }
     }
 
     private static List<String> statementsOf(Runnable body) {
