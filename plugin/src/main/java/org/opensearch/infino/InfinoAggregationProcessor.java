@@ -139,6 +139,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -146,6 +147,7 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.HdrHistogram.DoubleHistogram;
 
@@ -219,6 +221,13 @@ public class InfinoAggregationProcessor {
      * each bucket reads its own.
      */
     private static final int MAX_BATCHED_FOREGROUND_ROWS = 100_000;
+
+    /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
+    static final int MAX_WALKED_ROWS = 4096;
+
+    /** The most bytes of JSON those rows may take, a KiB a row. */
+    static final int MAX_WALKED_BYTES = MAX_WALKED_ROWS << 10;
+
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
     private static final long NANOS_MAX_MILLIS = Long.MAX_VALUE / 1_000_000L;
@@ -418,9 +427,10 @@ public class InfinoAggregationProcessor {
 
     /**
      * For a statement of {@link #readAhead} whose groups were read with the
-     * foreground ({@link #fusedTopTerms}) or picked by the engine
-     * ({@link #topValueCounts}), the count of every group with a key: those
-     * groups are the level's best only, picked however many.
+     * foreground ({@link #fusedTopTerms}), picked by the engine
+     * ({@link #topValueCounts}) or computed here ({@link #walkedTerms}), the
+     * rows of every group with a key: the level picks from those groups
+     * however many there are.
      */
     private final Map<String, Long> fusedKeyedTotals = new HashMap<>();
 
@@ -445,6 +455,7 @@ public class InfinoAggregationProcessor {
      * The engine counts every value before the bridge sees there are too
      * many, so a read of such a column is left to the statements until the
      * entry expires, rather than paying that count again on every request.
+     * And sets of columns, by table, too long to read whole ({@link #page}).
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -515,6 +526,9 @@ public class InfinoAggregationProcessor {
 
     /** The table {@link #evaluate} reads, whose plain relation {@link #explicitCounts} counts directly. */
     private String table;
+
+    /** Whether {@link #walkedRows} may read {@link #table}'s rows; null until a level asks. */
+    private Boolean walkable;
 
     /** A processor whose top hits name {@code index}; null for planning only. */
     InfinoAggregationProcessor(Index index) {
@@ -964,6 +978,7 @@ public class InfinoAggregationProcessor {
         this.plan = plan;
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
+        this.walkable = null;
         // Only the plan's own relation is one table; a union holds only the query's rows.
         this.ownTable = own == null ? null : plan.table();
         this.globalWhere = null;
@@ -6035,6 +6050,415 @@ public class InfinoAggregationProcessor {
         return rows;
     }
 
+    /** A metric {@link #walkedHistogram} computes: its kind, the alias its columns are named by, and the column it reads. */
+    record WalkedMetric(MetricKind kind, String alias, String column) {}
+
+    /**
+     * A histogram's groups, as {@link #boundedByMaxBuckets} reads them from the
+     * level's grouped statement, computed from the rows the query keeps
+     * ({@link #walkedRows}): over a small table, planning the grouped
+     * statement is most of its time. Only where the computed groups are the
+     * statement's, value for value: a histogram (not a date histogram) of a
+     * field that is the column itself, an integer or a date, with no hard bounds, child level,
+     * top hits or missing value, over the plain table, whose metrics are
+     * value counts of a column, or sums, averages, minimums, maximums or stats
+     * of an integer column. Null, and the statement reads the groups, for any
+     * other histogram, when {@link #walkedRows} leaves the rows unread, or when
+     * {@link #histogramOfRows} cannot answer as the statement would.
+     */
+    private List<Map<String, Object>> walkedHistogram(Grouped level, String from, String where) {
+        if (table == null
+            || level.hist == null
+            || level.date != null
+            || level.child != null
+            || !level.hits.isEmpty()
+            || level.within != null
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
+            || !plainColumn(level.source)
+            || !(level.source.isTimestamp() || level.source.type() == SqlType.INT)) {
+            return null;
+        }
+        List<WalkedMetric> metrics = walkedMetrics(level);
+        if (metrics == null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = walkedRows(level, where, metrics);
+        if (rows == null) {
+            return null;
+        }
+        return histogramOfRows(
+            rows,
+            level.source.column(),
+            level.source.isTimestamp(),
+            level.hist.interval(),
+            level.hist.offset(),
+            metrics,
+            level.minDocCount,
+            InfinoSearch.maxBuckets()
+        );
+    }
+
+    /**
+     * The metrics of {@code level} as {@link #groupsOfRows} computes them
+     * from rows: value counts of a column that is not a string, or sums,
+     * averages, minimums, maximums or stats of an integer column, each read
+     * as the column is.
+     * Null when the level has any other.
+     */
+    private static List<WalkedMetric> walkedMetrics(Grouped level) {
+        List<WalkedMetric> metrics = new ArrayList<>();
+        for (Metric m : level.metrics) {
+            boolean served = switch (m.kind) {
+                case SUM, AVG, MIN, MAX, STATS -> m.source.type() == SqlType.INT;
+                // A string would be read whole only to be counted.
+                case VALUE_COUNT -> m.source.type() != SqlType.STRING;
+                default -> false;
+            };
+            if (!served || m.hdr() || !plainColumn(m.source)) {
+                return null;
+            }
+            metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
+        }
+        return metrics;
+    }
+
+    /**
+     * The key column of {@code level} and the columns of {@code metrics} of
+     * every row of the table {@code where} keeps. Null where reading the rows
+     * costs more than grouping them in the engine: a table that is hosted,
+     * attached or over {@link #MAX_WALKED_ROWS} rows, columns too long to
+     * read whole ({@link #page}), or a condition with a text match or a
+     * subquery.
+     */
+    private List<Map<String, Object>> walkedRows(Grouped level, String where, List<WalkedMetric> metrics) {
+        if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
+            return null;
+        }
+        if (walkable == null) {
+            Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
+            walkable = tableRows != null && tableRows <= MAX_WALKED_ROWS;
+        }
+        if (!walkable) {
+            return null;
+        }
+        Set<String> columns = new LinkedHashSet<>();
+        columns.add(level.source.column());
+        metrics.forEach(m -> columns.add(m.column()));
+        return page(columns, where);
+    }
+
+    /**
+     * {@code columns} of every row of the table {@code where} keeps. Null past
+     * {@link #MAX_WALKED_ROWS} rows or {@link #MAX_WALKED_BYTES} of them, which
+     * long strings and long lists reach; {@link #WIDE_COLUMNS} then remembers
+     * the columns, so the next search does not read them to find out again.
+     */
+    private List<Map<String, Object>> page(Set<String> columns, String where) {
+        if (wide(table, columns)) {
+            return null;
+        }
+        List<Map<String, Object>> rows = InfinoNative.sqlRowsWithin(
+            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
+            MAX_WALKED_BYTES
+        );
+        if (rows == null) {
+            WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
+            return null;
+        }
+        // Rows added since the count can take the table past the bound, and this page then misses some.
+        return rows.size() > MAX_WALKED_ROWS ? null : rows;
+    }
+
+    /** Whether a page of {@code columns} was lately too long to read ({@link #page}). */
+    static boolean wide(String table, Collection<String> columns) {
+        return WIDE_COLUMNS.get(pageKey(table, columns)) != null;
+    }
+
+    /** What {@link #WIDE_COLUMNS} remembers a page of {@code columns} by. */
+    private static String pageKey(String table, Collection<String> columns) {
+        return table + "\u0000page\u0000" + String.join("\u0000", new TreeSet<>(columns));
+    }
+
+    /**
+     * A terms level's groups, as its grouped statement over the plain table
+     * gives them ({@link #levelInner}, with {@code present} its presence check
+     * and without it the rows missing a key as one group keyed null),
+     * computed from the rows the query keeps ({@link #walkedRows}): over a
+     * small table, planning the grouped statement is most of its time.
+     * Only where the computed groups are the statement's, value for value: a
+     * terms level keyed by a column itself (a string, boolean, integer or ip
+     * column; no include/exclude, missing value or script), over the plain
+     * table, whose metrics {@link #walkedMetrics} computes. Null, and the
+     * statement reads the groups, for any other level, when {@link #walkedRows}
+     * leaves the rows unread, or when {@link #termsOfRows} cannot answer as
+     * the statement would.
+     */
+    private List<Map<String, Object>> walkedTerms(Grouped level, String from, String where, boolean present) {
+        if (table == null
+            || !level.terms
+            || level.filtering != null
+            || level.within != null
+            || level.minDocCount > 1
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
+            || !plainColumn(level.source)
+            || !level.keyExpr.equals(level.source.expr())
+            || !WALKED_TERMS_KEYS.contains(level.keyKind)) {
+            return null;
+        }
+        List<WalkedMetric> metrics = walkedMetrics(level);
+        if (metrics == null) {
+            return null;
+        }
+        List<Map<String, Object>> rows = walkedRows(level, where, metrics);
+        if (rows == null) {
+            return null;
+        }
+        return termsOfRows(rows, level.source.column(), !present, metrics);
+    }
+
+    /**
+     * The terms keys {@link #walkedTerms} groups as a statement does: a
+     * value read as the column holds it. Not a float, whose zeros and NaNs a
+     * statement may group apart from how they read here, nor a date, whose
+     * finer values a statement groups apart and the engine hands over in
+     * whole milliseconds.
+     */
+    private static final Set<KeyKind> WALKED_TERMS_KEYS = Set.of(KeyKind.STR, KeyKind.BOOL, KeyKind.LONG, KeyKind.IP);
+
+    /** Whether {@code source} reads its column as it is: one value per document, no missing value or condition standing in. */
+    private static boolean plainColumn(Source source) {
+        return source.column() != null
+            && !source.multi()
+            && !source.masked()
+            && source.onlyWhere() == null
+            && source.expr().equals(InfinoQueryTranslator.quoteIdent(source.column()));
+    }
+
+    /**
+     * The groups the histogram level's grouped statement gives over
+     * {@code rows} (each the {@code keyColumn} value and the metrics' columns
+     * of one row the query keeps), in key order, as
+     * {@link #boundedByMaxBuckets} returns them: each row's key as the
+     * statement computes it ({@link Grouped#histExpr}: its value, as a double,
+     * less the offset, divided by the interval, floored, times the interval,
+     * plus the offset), the rows missing a key in no group, the groups under
+     * {@code minDocCount} left out, and each value typed as the statement's
+     * JSON row types it (an integral number as an Integer or a Long). Null,
+     * for the statement to read them, when a value is not an integer as read,
+     * when a date key is before 1970 (the engine hands a finer date over in
+     * whole milliseconds, toward zero, where the statement floors it), when a
+     * sum passes a long, or when there are more than {@code maxBuckets}
+     * groups, for the statement to raise stock's error.
+     */
+    static List<Map<String, Object>> histogramOfRows(
+        List<Map<String, Object>> rows,
+        String keyColumn,
+        boolean dateKey,
+        double interval,
+        double offset,
+        List<WalkedMetric> metrics,
+        long minDocCount,
+        int maxBuckets
+    ) {
+        Function<Map<String, Object>, Object> keyOf = row -> {
+            Object value = row.get(keyColumn);
+            if (value == null) {
+                return null;
+            }
+            if (!(value instanceof Integer || value instanceof Long)) {
+                return UNSERVED_KEY;
+            }
+            long v = ((Number) value).longValue();
+            if (dateKey && v < 0) {
+                return UNSERVED_KEY;
+            }
+            Object key = jsonNumber(Math.floor(((double) v - offset) / interval) * interval + offset);
+            return key == null ? UNSERVED_KEY : key;
+        };
+        Map<Object, long[]> groups = new TreeMap<>(Comparator.comparingDouble(key -> ((Number) key).doubleValue()));
+        List<Map<String, Object>> out = groupsOfRows(rows, keyOf, false, groups, metrics, minDocCount);
+        return out == null || out.size() > maxBuckets ? null : out;
+    }
+
+    /**
+     * The groups a terms level's grouped statement gives over {@code rows}
+     * (each the {@code keyColumn} value and the metrics' columns of one row
+     * the query keeps), in no order: each value of the key column its own
+     * group, keyed by the value as the statement's JSON row gives it, and
+     * with {@code withMissing} the rows missing a key as one more group keyed
+     * null, as a GROUP BY with no presence check gives them. Null, for the
+     * statement to read them, when a key is not a string, a boolean or an
+     * integer as read (a float, whose zeros and NaNs a statement may group
+     * apart from how they read here), or a sum passes a long.
+     */
+    static List<Map<String, Object>> termsOfRows(
+        List<Map<String, Object>> rows,
+        String keyColumn,
+        boolean withMissing,
+        List<WalkedMetric> metrics
+    ) {
+        Function<Map<String, Object>, Object> keyOf = row -> {
+            Object value = row.get(keyColumn);
+            if (value == null || value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long) {
+                return value;
+            }
+            return UNSERVED_KEY;
+        };
+        return groupsOfRows(rows, keyOf, withMissing, new HashMap<>(), metrics, 0);
+    }
+
+    /** What a key function of {@link #groupsOfRows} returns for a row whose key it cannot give as the statement does. */
+    private static final Object UNSERVED_KEY = new Object();
+
+    /**
+     * The groups of {@code rows} by {@code keyOf} (null for a row missing its
+     * key, {@link #UNSERVED_KEY} for one the statement must group), in the
+     * order of {@code groups} (the map they are collected into), as a grouped
+     * statement's JSON rows give them: {@code k0}, {@code doc_count} and each
+     * metric's columns, a sum, least or greatest of no value null. The rows
+     * missing a key are one more group keyed null with {@code withMissing},
+     * in no group otherwise; groups under {@code minDocCount} are left out.
+     * Null when a key is unserved, a metric's value is not an integer as read,
+     * or a sum passes a long.
+     */
+    private static List<Map<String, Object>> groupsOfRows(
+        List<Map<String, Object>> rows,
+        Function<Map<String, Object>, Object> keyOf,
+        boolean withMissing,
+        Map<Object, long[]> groups,
+        List<WalkedMetric> metrics,
+        long minDocCount
+    ) {
+        // Per group: its row count, then for each metric its values' count, sum, least and greatest.
+        int width = 1 + WALKED_METRIC_FIGURES * metrics.size();
+        long[] missing = null;
+        for (Map<String, Object> row : rows) {
+            Object key = keyOf.apply(row);
+            if (key == UNSERVED_KEY) {
+                return null;
+            }
+            long[] group;
+            if (key == null) {
+                if (!withMissing) {
+                    continue;
+                }
+                if (missing == null) {
+                    missing = newFigures(width, metrics.size());
+                }
+                group = missing;
+            } else {
+                group = groups.computeIfAbsent(key, k -> newFigures(width, metrics.size()));
+            }
+            group[0]++;
+            for (int m = 0; m < metrics.size(); m++) {
+                Object figure = row.get(metrics.get(m).column());
+                if (figure == null) {
+                    continue;
+                }
+                int at = 1 + WALKED_METRIC_FIGURES * m;
+                group[at]++;
+                if (metrics.get(m).kind() == MetricKind.VALUE_COUNT) {
+                    continue;
+                }
+                if (!(figure instanceof Integer || figure instanceof Long)) {
+                    return null;
+                }
+                long x = ((Number) figure).longValue();
+                try {
+                    group[at + 1] = Math.addExact(group[at + 1], x);
+                } catch (ArithmeticException overflow) {
+                    return null;
+                }
+                group[at + 2] = Math.min(group[at + 2], x);
+                group[at + 3] = Math.max(group[at + 3], x);
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map.Entry<Object, long[]> entry : groups.entrySet()) {
+            if (minDocCount <= 1 || entry.getValue()[0] >= minDocCount) {
+                out.add(groupRow(entry.getKey(), entry.getValue(), metrics));
+            }
+        }
+        if (missing != null && (minDocCount <= 1 || missing[0] >= minDocCount)) {
+            out.add(groupRow(null, missing, metrics));
+        }
+        return out;
+    }
+
+    /** A group's figures before its first row: no row, and for each metric no value, a sum of zero, and least and greatest past any value. */
+    private static long[] newFigures(int width, int metrics) {
+        long[] fresh = new long[width];
+        for (int m = 0; m < metrics; m++) {
+            fresh[3 + WALKED_METRIC_FIGURES * m] = Long.MAX_VALUE;
+            fresh[4 + WALKED_METRIC_FIGURES * m] = Long.MIN_VALUE;
+        }
+        return fresh;
+    }
+
+    /** One group of {@link #groupsOfRows} as the grouped statement's JSON row gives it. */
+    private static Map<String, Object> groupRow(Object key, long[] group, List<WalkedMetric> metrics) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("k0", key);
+        row.put("doc_count", jsonInteger(group[0]));
+        for (int m = 0; m < metrics.size(); m++) {
+            WalkedMetric metric = metrics.get(m);
+            int at = 1 + WALKED_METRIC_FIGURES * m;
+            long values = group[at];
+            Object sum = values == 0 ? null : jsonInteger(group[at + 1]);
+            Object least = values == 0 ? null : jsonInteger(group[at + 2]);
+            Object greatest = values == 0 ? null : jsonInteger(group[at + 3]);
+            String alias = metric.alias();
+            switch (metric.kind()) {
+                case VALUE_COUNT -> row.put(alias + "_c", jsonInteger(values));
+                case SUM -> row.put(alias + "_s", sum);
+                case AVG -> {
+                    row.put(alias + "_s", sum);
+                    row.put(alias + "_c", jsonInteger(values));
+                }
+                case MIN -> row.put(alias + "_v", least);
+                case MAX -> row.put(alias + "_v", greatest);
+                case STATS -> {
+                    row.put(alias + "_s", sum);
+                    row.put(alias + "_c", jsonInteger(values));
+                    row.put(alias + "_mn", least);
+                    row.put(alias + "_mx", greatest);
+                }
+                default -> throw new IllegalStateException("a " + metric.kind() + " metric is not computed from rows");
+            }
+        }
+        return row;
+    }
+
+    /** The figures {@link #groupsOfRows} keeps for each metric of a group: its values' count, sum, least and greatest. */
+    private static final int WALKED_METRIC_FIGURES = 4;
+
+    /**
+     * {@code value} as the JSON row of a statement types it: the engine
+     * writes an integral double with no fraction, which is read back as an
+     * Integer, or a Long past one; any other as a Double. Null for an integral
+     * value past a long.
+     */
+    static Object jsonNumber(double value) {
+        if (value != Math.rint(value) || Double.isInfinite(value)) {
+            return value;
+        }
+        if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
+            return (int) value;
+        }
+        if (value >= Long.MIN_VALUE && value < LONG_PAST_MAX) {
+            return (long) value;
+        }
+        return null;
+    }
+
+    /** 2^63, the first double past every long. */
+    private static final double LONG_PAST_MAX = 0x1p63;
+
+    /** {@code value} as the JSON row of a statement types an integer: an Integer where one holds it, else a Long. */
+    static Object jsonInteger(long value) {
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? (Object) (int) value : (Object) value;
+    }
+
     /**
      * Whether {@code buckets} buckets over {@code [from, until)} of the date
      * column hold {@link #MIN_ROWS_PER_COUNTED_BUCKET} rows each on average,
@@ -6280,10 +6704,24 @@ public class InfinoAggregationProcessor {
                 // No row of this index matches the query: every term counts zero.
                 rows = List.of();
             } else {
-                rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && termsOrder(level) != null;
+                List<Map<String, Object>> walked = null;
+                if (picks && !readAhead.containsKey(inner)) {
+                    // The level's groups computed from the rows, when they can be, for
+                    // pickTopTerms to pick from as from its statement's.
+                    walked = walkedTerms(level, from, where, true);
+                }
+                if (walked != null) {
+                    rows = pickTopTerms(level, inner, Map.of(inner, walked), rowsOf(walked));
+                } else {
+                    rows = i == 0 && level.terms ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner)) : null;
+                }
             }
             if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
                 rows = rangeCountedHistogram(level, from, where);
+                if (rows == null) {
+                    rows = walkedHistogram(level, from, where);
+                }
             }
             if (rows == null) {
                 if (level.terms) {
@@ -7250,7 +7688,7 @@ public class InfinoAggregationProcessor {
      * minimum count leaves groups out of the sum, when the level reads a field
      * some document gives several values (that document counts once in each of
      * its values' groups, so the groups add up to more than the rows), or when
-     * the level has more groups than are picked here.
+     * the engine reads more groups than are picked here.
      */
     private Long totalFromTopTerms(Spec spec, Translation q) {
         if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
@@ -7273,6 +7711,7 @@ public class InfinoAggregationProcessor {
             }
         }
         List<Map<String, Object>> groups;
+        boolean walked = false;
         if (readsValueCounts(level, q)) {
             Long topTotal = topValueCounts(level, q, picked);
             if (topTotal != null) {
@@ -7280,10 +7719,14 @@ public class InfinoAggregationProcessor {
             }
             groups = valueCounts(level, q);
         } else {
-            groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
+            groups = walkedTerms(level, q.from(), q.where(), false);
+            walked = groups != null;
+            if (!walked) {
+                groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
+            }
         }
         // One group more than are picked here may be the missing key's.
-        if (groups == null || groups.size() > MAX_GROUPS_PICKED_HERE + 1) {
+        if (groups == null || (!walked && groups.size() > MAX_GROUPS_PICKED_HERE + 1)) {
             readAhead.put(picked, null);
             return null;
         }
@@ -7295,12 +7738,20 @@ public class InfinoAggregationProcessor {
                 keyed.add(group);
             }
         }
-        if (keyed.size() > MAX_GROUPS_PICKED_HERE) {
+        if (!walked && keyed.size() > MAX_GROUPS_PICKED_HERE) {
             readAhead.put(picked, null);
             return total;
         }
         readAhead.put(picked, keyed);
+        if (walked) {
+            fusedKeyedTotals.put(picked, rowsOf(keyed));
+        }
         return total;
+    }
+
+    /** The rows counted in {@code groups}. */
+    private static long rowsOf(List<Map<String, Object>> groups) {
+        return groups.stream().mapToLong(group -> asLong(group.get("doc_count"))).sum();
     }
 
     /**
@@ -7570,9 +8021,9 @@ public class InfinoAggregationProcessor {
      * do. Null, for the window statement to answer, when the order reads a
      * metric (a missing metric value sorts where the engine puts it) or the
      * level has more groups than are worth picking here. With a
-     * {@code fusedKeyedTotal}, the groups read ahead are the level's best
-     * only, read with its foreground ({@link #fusedTopTerms}), however many,
-     * and that is the count of every group.
+     * {@code fusedKeyedTotal} ({@link #fusedKeyedTotals}), the groups read
+     * ahead are picked from however many, and that is the rows of every
+     * group.
      */
     static List<Map<String, Object>> pickTopTerms(
         Grouped level,

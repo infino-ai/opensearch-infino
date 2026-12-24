@@ -1,0 +1,121 @@
+# A small terms level with min_doc_count 2 and a histogram with hard_bounds,
+# levels small enough for their groups to be counted from the rows: only the
+# terms held by two documents or more, and only the buckets inside the
+# bounds. On a stock index, in proxy mode and in default mode, the same
+# answer.
+
+---
+setup:
+  - do:
+      indices.create:
+        index: wlk_luc
+        body:
+          settings: { index.infino.enabled: false, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long } } }
+  - do:
+      indices.create:
+        index: wlk_px
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long } } }
+  - do:
+      indices.create:
+        index: wlk_def
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: default, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: wlk_luc, _id: "0" }
+          - { k: a, v: 1 }
+          - index: { _index: wlk_luc, _id: "1" }
+          - { k: a, v: 2 }
+          - index: { _index: wlk_luc, _id: "2" }
+          - { k: b, v: 3 }
+          - index: { _index: wlk_luc, _id: "3" }
+          - { k: c, v: 11 }
+          - index: { _index: wlk_luc, _id: "4" }
+          - { k: c, v: 12 }
+          - index: { _index: wlk_luc, _id: "5" }
+          - { k: c, v: 25 }
+          - index: { _index: wlk_px, _id: "0" }
+          - { k: a, v: 1 }
+          - index: { _index: wlk_px, _id: "1" }
+          - { k: a, v: 2 }
+          - index: { _index: wlk_px, _id: "2" }
+          - { k: b, v: 3 }
+          - index: { _index: wlk_px, _id: "3" }
+          - { k: c, v: 11 }
+          - index: { _index: wlk_px, _id: "4" }
+          - { k: c, v: 12 }
+          - index: { _index: wlk_px, _id: "5" }
+          - { k: c, v: 25 }
+          - index: { _index: wlk_def, _id: "0" }
+          - { k: a, v: 1 }
+          - index: { _index: wlk_def, _id: "1" }
+          - { k: a, v: 2 }
+          - index: { _index: wlk_def, _id: "2" }
+          - { k: b, v: 3 }
+          - index: { _index: wlk_def, _id: "3" }
+          - { k: c, v: 11 }
+          - index: { _index: wlk_def, _id: "4" }
+          - { k: c, v: 12 }
+          - index: { _index: wlk_def, _id: "5" }
+          - { k: c, v: 25 }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: wlk_luc,wlk_px,wlk_def
+        ignore_unavailable: true
+
+---
+"Terms with min_doc_count 2 keep only the terms two documents hold, as stock does":
+  - do:
+      search:
+        index: wlk_luc
+        body: { size: 0, aggs: { t: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: c, doc_count: 3 } }
+  - match: { aggregations.t.buckets.1: { key: a, doc_count: 2 } }
+  - do:
+      search:
+        index: wlk_px
+        body: { size: 0, aggs: { t: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: c, doc_count: 3 } }
+  - match: { aggregations.t.buckets.1: { key: a, doc_count: 2 } }
+  - do:
+      search:
+        index: wlk_def
+        body: { size: 0, aggs: { t: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0: { key: c, doc_count: 3 } }
+  - match: { aggregations.t.buckets.1: { key: a, doc_count: 2 } }
+
+---
+"A histogram with hard_bounds keeps only the buckets inside them, as stock does":
+  - do:
+      search:
+        index: wlk_luc
+        body: { size: 0, aggs: { h: { histogram: { field: v, interval: 10, hard_bounds: { min: 0, max: 15 } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0: { key: 0.0, doc_count: 3 } }
+  - match: { aggregations.h.buckets.1: { key: 10.0, doc_count: 2 } }
+  - do:
+      search:
+        index: wlk_px
+        body: { size: 0, aggs: { h: { histogram: { field: v, interval: 10, hard_bounds: { min: 0, max: 15 } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0: { key: 0.0, doc_count: 3 } }
+  - match: { aggregations.h.buckets.1: { key: 10.0, doc_count: 2 } }
+  - do:
+      search:
+        index: wlk_def
+        body: { size: 0, aggs: { h: { histogram: { field: v, interval: 10, hard_bounds: { min: 0, max: 15 } } } } }
+  - length: { aggregations.h.buckets: 2 }
+  - match: { aggregations.h.buckets.0: { key: 0.0, doc_count: 3 } }
+  - match: { aggregations.h.buckets.1: { key: 10.0, doc_count: 2 } }

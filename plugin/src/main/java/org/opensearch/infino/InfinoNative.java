@@ -3570,6 +3570,14 @@ public final class InfinoNative {
         return rows(sql(q));
     }
 
+    /** The rows of {@code q}, or null when their JSON passes {@code maxBytes}, which is then never handed over. */
+    static List<Map<String, Object>> sqlRowsWithin(String q, int maxBytes) {
+        init();
+        String out = takeOrThrow(lib.infino_sql_within(connForSql(q), q, maxBytes));
+        log.debug("[infino] sql: {} -> {} chars", q, out.length());
+        return out.equals("null") ? null : rows(out);
+    }
+
     /**
      * The rows of {@code q} as of each table's latest commit, for a read whose
      * answer decides what a write does: whether an id is already a row, so a
