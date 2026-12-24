@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.Set;
 
 /**
@@ -266,6 +267,58 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
         InternalCardinality c = searched.response().getAggregations().get("c");
         assertEquals(USERS, c.getValue());
+    }
+
+    /** Longs that round to one double are different parents: each bucket has only its own rows' buckets under it, at every depth. */
+    public void testNestedLevelsKeepLongsPastDoublePrecisionApart() {
+        Index index = new Index("over_several_long_keys", "_na_");
+        long near = randomFrom(1L << 53, -(1L << 53) - 4, 1L << 62, Long.MAX_VALUE - 3, Long.MIN_VALUE);
+        try {
+            InfinoNative.dropTable(index.getName());
+            InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"v\":{\"type\":\"long\"},\"w\":{\"type\":\"long\"},\"k\":{\"type\":\"keyword\"}}}");
+            List<String> rows = new ArrayList<>();
+            Map<String, Long> expected = new TreeMap<>();
+            for (int i = 0; i < 60; i++) {
+                long v = near + randomIntBetween(0, 3);
+                long w = near + randomIntBetween(0, 3);
+                String k = "k" + randomIntBetween(0, 2);
+                rows.add("{\"v\":" + v + ",\"w\":" + w + ",\"k\":\"" + k + "\"}");
+                expected.merge(v + "/" + w + "/" + k, 1L, Long::sum);
+            }
+            index(index.getName(), rows);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .aggregation(
+                    AggregationBuilders.terms("v")
+                        .field("v")
+                        .subAggregation(AggregationBuilders.terms("w").field("w").subAggregation(AggregationBuilders.terms("k").field("k")))
+                );
+            InfinoSearch.Searched searched = InfinoSearch.search(
+                List.of(index),
+                Index::getName,
+                i -> InfinoAccess.NONE,
+                source,
+                null,
+                null,
+                null,
+                true,
+                null,
+                System.nanoTime()
+            );
+            Map<String, Long> counted = new TreeMap<>();
+            Terms parents = searched.response().getAggregations().get("v");
+            for (Terms.Bucket v : parents.getBuckets()) {
+                Terms children = v.getAggregations().get("w");
+                for (Terms.Bucket w : children.getBuckets()) {
+                    Terms leaves = w.getAggregations().get("k");
+                    for (Terms.Bucket k : leaves.getBuckets()) {
+                        counted.merge(v.getKeyAsString() + "/" + w.getKeyAsString() + "/" + k.getKeyAsString(), k.getDocCount(), Long::sum);
+                    }
+                }
+            }
+            assertEquals(expected, counted);
+        } finally {
+            InfinoNative.dropTable(index.getName());
+        }
     }
 
     /**

@@ -8795,7 +8795,8 @@ public class InfinoAggregationProcessor {
             return a == b;
         }
         if (a instanceof Number x && b instanceof Number y) {
-            return x.doubleValue() == y.doubleValue();
+            // Integral keys as themselves: longs past 2^53 can round to one double.
+            return Significant.isIntegral(x) && Significant.isIntegral(y) ? x.longValue() == y.longValue() : x.doubleValue() == y.doubleValue();
         }
         return a.toString().equals(b.toString());
     }
