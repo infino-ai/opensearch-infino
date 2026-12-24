@@ -345,9 +345,9 @@ public class InfinoAggregationProcessor {
 
     private final Index index;
     /**
-     * Whether these aggregations are one shard's of a search over several,
-     * which the coordinating node reduces: a terms level then returns its
-     * shard size of groups, as a stock shard does, not its final size.
+     * Whether these aggregations are one part of a search over several (a
+     * shard's, or an index's), which are then reduced: a level then drops no
+     * group for the request's minimum count, which applies to the groups' sums.
      */
     private final boolean shardOfMany;
     /** The request being evaluated; set by {@link #evaluate}. */
@@ -535,7 +535,7 @@ public class InfinoAggregationProcessor {
         this(index, false);
     }
 
-    /** A processor for one shard of a search over {@code shardOfMany} several shards, or over the whole index. */
+    /** A processor for one shard or index of a search over several, when {@code shardOfMany}, or for a whole search. */
     InfinoAggregationProcessor(Index index, boolean shardOfMany) {
         this.index = index;
         this.shardOfMany = shardOfMany;
@@ -1850,6 +1850,20 @@ public class InfinoAggregationProcessor {
         return true;
     }
 
+    /** Whether {@code builders}, or an aggregation under them, ask for more than one document in a histogram's or a terms level's bucket. */
+    static boolean asksMinimumCount(Collection<AggregationBuilder> builders) {
+        for (AggregationBuilder b : builders) {
+            long least = b instanceof TermsAggregationBuilder t ? t.minDocCount()
+                : b instanceof DateHistogramAggregationBuilder dh ? dh.minDocCount()
+                : b instanceof HistogramAggregationBuilder h ? h.minDocCount()
+                : 0;
+            if (least > 1 || asksMinimumCount(b.getSubAggregations())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Plans every requested aggregation; throws {@link Unsupported} naming the first that cannot be served. */
     static void check(Collection<AggregationBuilder> builders, Plan plan) {
         int position = 0;
@@ -1958,10 +1972,10 @@ public class InfinoAggregationProcessor {
                 return Grouped.terms(t, cols, table, leaves, child, shardOfMany, now);
             }
             if (b instanceof DateHistogramAggregationBuilder dh) {
-                return Grouped.dateHistogram(dh, cols, table, tables, leaves, child, now);
+                return Grouped.dateHistogram(dh, cols, table, tables, leaves, child, shardOfMany, now);
             }
             if (b instanceof HistogramAggregationBuilder h) {
-                return Grouped.histogram(h, cols, table, tables, leaves, child, now);
+                return Grouped.histogram(h, cols, table, tables, leaves, child, shardOfMany, now);
             }
             if (b instanceof FilterAggregationBuilder f) {
                 return Explicit.filter(f, predicates, leaves, child);
@@ -3204,6 +3218,7 @@ public class InfinoAggregationProcessor {
         final KeyKind keyKind;
         final boolean terms;
         final int size;
+        /** The count a group read here needs: for one part of a search over several, only what a shard asks ({@link #shardOfMany}). */
         final long minDocCount;
         final String orderTemplate;
         final DateKey date;
@@ -3369,6 +3384,7 @@ public class InfinoAggregationProcessor {
             List<String> tables,
             Leaves leaves,
             BucketSpec child,
+            boolean shardOfMany,
             long now
         ) {
             ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
@@ -3448,7 +3464,7 @@ public class InfinoAggregationProcessor {
                 throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
             DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
-            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, dh.minDocCount(), "{key} ASC", date, null, null, within);
+            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, shardOfMany ? 0 : dh.minDocCount(), "{key} ASC", date, null, null, within);
         }
 
         static Grouped histogram(
@@ -3458,6 +3474,7 @@ public class InfinoAggregationProcessor {
             List<String> tables,
             Leaves leaves,
             BucketSpec child,
+            boolean shardOfMany,
             long now
         ) {
             // The builder keeps hard bounds without a getter: read back once from its own JSON form.
@@ -3489,7 +3506,7 @@ public class InfinoAggregationProcessor {
             // between the keys, then sorts every bucket by the requested order.
             String order = "{key} ASC";
             HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), histFormat(h, c, cols, table), h.minBound(), h.maxBound());
-            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, h.minDocCount(), order, null, hist, null, within);
+            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, shardOfMany ? 0 : h.minDocCount(), order, null, hist, null, within);
         }
 
         /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
@@ -4429,13 +4446,14 @@ public class InfinoAggregationProcessor {
                 }
                 buckets.add(new InternalDateHistogram.Bucket(asLong(key), asLong(row.get("doc_count")), date.keyed(), date.format(), subsOf.apply(row)));
             }
-            InternalAggregations empty = minDocCount == 0 ? emptySubs() : null;
+            DateHistogramAggregationBuilder dh = (DateHistogramAggregationBuilder) builder;
+            InternalAggregations empty = dh.minDocCount() == 0 ? emptySubs() : null;
             return InfinoAggregationWire.dateHistogram(
                 builder.getName(),
                 metadataOf(builder),
-                ((DateHistogramAggregationBuilder) builder).order(),
+                dh.order(),
                 buckets,
-                minDocCount,
+                dh.minDocCount(),
                 date.offset(),
                 // The reduce adds the offset to each empty bucket itself, as stock's aggregator expects.
                 date.rounding().withoutOffset(),
@@ -4455,11 +4473,11 @@ public class InfinoAggregationProcessor {
                 }
                 buckets.add(new InternalHistogram.Bucket(asDouble(key, 0.0), asLong(row.get("doc_count")), hist.keyed(), hist.format(), subsOf.apply(row)));
             }
-            InternalHistogram.EmptyBucketInfo empty = minDocCount == 0
+            HistogramAggregationBuilder h = (HistogramAggregationBuilder) builder;
+            InternalHistogram.EmptyBucketInfo empty = h.minDocCount() == 0
                 ? new InternalHistogram.EmptyBucketInfo(hist.interval(), hist.offset(), hist.min(), hist.max(), emptySubs())
                 : null;
-            HistogramAggregationBuilder h = (HistogramAggregationBuilder) builder;
-            return new InternalHistogram(h.getName(), buckets, h.order(), minDocCount, empty, hist.format(), hist.keyed(), metadataOf(h));
+            return new InternalHistogram(h.getName(), buckets, h.order(), h.minDocCount(), empty, hist.format(), hist.keyed(), metadataOf(h));
         }
     }
 

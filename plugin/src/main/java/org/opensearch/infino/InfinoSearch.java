@@ -4360,7 +4360,7 @@ public final class InfinoSearch {
                         page = page.withTotal(0);
                     }
                 } else {
-                    counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
+                    counted = new InfinoAggregationProcessor(index, indices.size() > 1).evaluate(perIndexBuilders, plan, known);
                     if (countWithAggs) {
                         page = page.withTotal(counted.total());
                     }

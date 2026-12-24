@@ -9,8 +9,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.script.Script;
@@ -23,6 +25,7 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
@@ -266,6 +269,81 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
         InternalCardinality c = searched.response().getAggregations().get("c");
         assertEquals(USERS, c.getValue());
+    }
+
+    /**
+     * A minimum document count applies to a bucket's documents in every index
+     * together: a search over several indices answers as one over an index
+     * holding all their rows, whichever levels ask for a minimum.
+     */
+    public void testAMinimumCountAppliesToTheDocumentsOfEveryIndex() {
+        List<Index> parts = List.of(new Index("over_several_min_a", "_na_"), new Index("over_several_min_b", "_na_"), new Index("over_several_min_c", "_na_"));
+        Index whole = new Index("over_several_min_all", "_na_");
+        List<Index> created = new ArrayList<>(parts);
+        created.add(whole);
+        try {
+            List<String> all = new ArrayList<>();
+            for (Index index : created) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(
+                    index.getName(),
+                    "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"v\":{\"type\":\"long\"},\"tags\":{\"type\":\"keyword\"},\"at\":{\"type\":\"date\"}}}"
+                );
+            }
+            for (Index part : parts) {
+                List<String> rows = new ArrayList<>();
+                for (int i = randomIntBetween(1, 12); i > 0; i--) {
+                    rows.add(
+                        "{\"k\":\"k" + randomIntBetween(0, 6) + "\",\"v\":" + randomIntBetween(0, 60) + ",\"tags\":[\"t" + randomIntBetween(0, 4) + "\",\"t"
+                            + randomIntBetween(0, 4) + "\"],\"at\":" + randomIntBetween(0, 6) * 86_400_000L + "}"
+                    );
+                }
+                index(part.getName(), rows);
+                all.addAll(rows);
+            }
+            index(whole.getName(), all);
+            for (int round = 0; round < 60; round++) {
+                AggregationBuilder agg = minimumCounted("outer");
+                if (randomBoolean()) {
+                    agg.subAggregation(minimumCounted("inner"));
+                }
+                if (randomBoolean()) {
+                    agg.subAggregation(AggregationBuilders.sum("s").field("v"));
+                }
+                // Zero-count terms are refused beside a cardinality over several indices.
+                boolean zeroCounts = agg instanceof TermsAggregationBuilder t && t.minDocCount() == 0;
+                if (!zeroCounts && randomIntBetween(0, 3) == 0) {
+                    agg.subAggregation(AggregationBuilders.cardinality("c").field("k"));
+                }
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+                if (randomBoolean()) {
+                    source.query(QueryBuilders.rangeQuery("v").gte(randomIntBetween(0, 30)));
+                }
+                assertEquals(source.toString(), aggregationsOf(List.of(whole), source), aggregationsOf(parts, source));
+            }
+        } finally {
+            for (Index index : created) {
+                InfinoNative.dropTable(index.getName());
+            }
+        }
+    }
+
+    /** A terms level, histogram or date histogram named {@code name}, with a random minimum document count. */
+    private static AggregationBuilder minimumCounted(String name) {
+        int least = randomIntBetween(0, 4);
+        return switch (randomIntBetween(0, 3)) {
+            case 0 -> AggregationBuilders.terms(name).field("k").size(100).minDocCount(least);
+            // A term a document holds one of several of has no zero-count bucket to compare.
+            case 1 -> AggregationBuilders.terms(name).field("tags").size(100).minDocCount(Math.max(1, least));
+            case 2 -> AggregationBuilders.histogram(name).field("v").interval(10).minDocCount(least);
+            default -> AggregationBuilders.dateHistogram(name).field("at").fixedInterval(DateHistogramInterval.DAY).minDocCount(least);
+        };
+    }
+
+    /** The aggregations of {@code source} over {@code indices}, as the response prints them. */
+    private static String aggregationsOf(List<Index> indices, SearchSourceBuilder source) {
+        InfinoSearch.Searched searched = InfinoSearch.search(indices, Index::getName, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+        return Strings.toString(MediaTypeRegistry.JSON, searched.response().getAggregations());
     }
 
     /**

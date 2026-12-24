@@ -79,7 +79,7 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
     }
 
     private static Grouped histogram(HistogramAggregationBuilder h) {
-        return Grouped.histogram(h, columns(), "t", List.of("t"), Leaves.NONE, null, 0L);
+        return Grouped.histogram(h, columns(), "t", List.of("t"), Leaves.NONE, null, false, 0L);
     }
 
     private static InternalHistogram built(Grouped g, double... keys) {
