@@ -237,6 +237,31 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertTrue(Pattern.compile(InfinoIncludeExclude.anchored("\\W{2000}")).matcher("-".repeat(2000)).matches());
     }
 
+    /** Short patterns whose automaton would take a node's heap are refused before Lucene builds one; long plain ones are served. */
+    public void testAPatternTooLargeToBuildIsRefusedUnbuilt() {
+        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "<1-9>(a{1000}){1000}", "(a{0,100}b?){1000}")) {
+            Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("once its repetitions are written out"));
+            expectThrows(Unsupported.class, () -> filter(Map.of("exclude", pattern), KeyType.KEYWORD));
+        }
+        for (String pattern : List.of("(a?){5000}", "((a|b)?c?){3000}", "(x(a?){900}){10}")) {
+            Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("can match nothing"));
+        }
+        Unsupported both = expectThrows(
+            Unsupported.class,
+            () -> filter(Map.of("include", "(a*b){2500}", "exclude", "(b*a){2500}"), KeyType.KEYWORD)
+        );
+        assertTrue(both.getMessage(), both.getMessage().contains("together"));
+
+        for (String pattern : List.of("a{9900}", "a{0,3000}", "x.{0,3000}y", "(a?){300}", "(ab?c?){3000}")) {
+            assertNotNull(pattern, filter(Map.of("include", pattern), KeyType.KEYWORD).test());
+        }
+        // As long as an index lets a pattern be by default, both ways.
+        String names = "service-" + "a|service-".repeat(98) + "b";
+        assertNotNull(filter(Map.of("include", names, "exclude", names.replace("b", "c")), KeyType.KEYWORD).test());
+    }
+
     /**
      * A pattern is served only where this release's Lucene reads it as the
      * translation does. Two readings changed between Lucene releases the
