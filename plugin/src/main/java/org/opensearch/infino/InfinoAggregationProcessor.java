@@ -231,8 +231,11 @@ public class InfinoAggregationProcessor {
     /** The most rows one search keeps of all its tables together, beside those being read, to compute groups over several of them from. */
     static final int MAX_KEPT_ROWS = 16 * MAX_WALKED_ROWS;
 
-    /** The most bytes the values of the rows one search keeps may take together ({@link KeptRows#bytes}). */
+    /** About the most heap the rows one search keeps may take together ({@link KeptRows#bytes}). */
     static final long MAX_KEPT_BYTES = 8L * MAX_WALKED_BYTES;
+
+    /** About the heap bytes a kept row takes for its map, and again for each value beside a string's characters. */
+    static final int KEPT_VALUE_BYTES = 64;
 
     /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
@@ -6281,13 +6284,14 @@ public class InfinoAggregationProcessor {
                 || names.stream().allMatch(n -> read.contains(n) || !n.equals(InfinoQueryTranslator.OSID) && table.stream().noneMatch(c -> c.name().equals(n)));
         }
 
-        /** About how many bytes the rows' values take, which their number does not bound: a string's characters, eight for any other value. */
+        /** About how much heap the rows take, which their number does not bound. */
         long bytes() {
             long bytes = 0;
             for (Map<String, Object> row : rows) {
+                bytes += KEPT_VALUE_BYTES;
                 for (Object value : row.values()) {
                     for (Object one : value instanceof Collection<?> several ? several : Collections.singletonList(value)) {
-                        bytes += one instanceof String text ? text.length() : Long.BYTES;
+                        bytes += KEPT_VALUE_BYTES + (one instanceof String text ? text.length() : 0);
                     }
                 }
             }

@@ -336,6 +336,13 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(0, ((InternalCardinality) over(AggregationBuilders.cardinality("c").field("user"), true, WITHOUT, WITHOUT).get("c")).getValue());
     }
 
+    /** A kept row counts for itself and for each value, a list's one by one, and a string for its characters too. */
+    public void testKeptRowsAreCountedByTheHeapTheyTake() {
+        List<Map<String, Object>> rows = List.of(Map.of("n", 1L, "tag", "abc"), Map.of("n", List.of(1L, 2L)));
+        long bytes = new InfinoAggregationProcessor.KeptRows(Set.of("n", "tag"), List.of(), rows).bytes();
+        assertEquals(6L * InfinoAggregationProcessor.KEPT_VALUE_BYTES + "abc".length(), bytes);
+    }
+
     /** An index whose statistics rule the query out adds no statement to a cardinality over the rows of the others. */
     public void testACardinalityIsComputedFromTheRowsReadWhereAnotherIndexMatchesNone() {
         Index a = new Index("over_several_none_a", "_na_");
