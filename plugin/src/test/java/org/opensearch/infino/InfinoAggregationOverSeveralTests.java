@@ -328,6 +328,48 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A level nests under at most 1,000 buckets of an index. A minimum over
+     * several indices takes every bucket of each to the level below, those
+     * under the minimum too, so one more is refused.
+     */
+    public void testAMinimumCountOverSeveralNestsUnderAtMostAThousandBuckets() {
+        int most = 1_000;
+        Index a = new Index("over_several_most_a", "_na_");
+        Index b = new Index("over_several_most_b", "_na_");
+        try {
+            for (Index index : List.of(a, b)) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"v\":{\"type\":\"long\"}}}");
+            }
+            List<String> rows = new ArrayList<>();
+            for (int v = 0; v < most; v++) {
+                rows.add("{\"v\":" + v + "}");
+            }
+            index(a.getName(), rows);
+            index(b.getName(), List.of("{\"v\":7}"));
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .aggregation(
+                    AggregationBuilders.histogram("h").field("v").interval(1).minDocCount(2).subAggregation(AggregationBuilders.terms("t").field("v"))
+                );
+            // Only the bucket both indices hold reaches the minimum.
+            assertEquals(
+                "{\"aggregations\":{\"h\":{\"buckets\":[{\"key\":7.0,\"doc_count\":2,\"t\":{\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":0,"
+                    + "\"buckets\":[{\"key\":7,\"doc_count\":2}]}}]}}}",
+                aggregationsOf(List.of(a, b), source)
+            );
+            index(a.getName(), List.of("{\"v\":" + most + "}"));
+            InfinoAggregationProcessor.Unsupported e = expectThrows(
+                InfinoAggregationProcessor.Unsupported.class,
+                () -> aggregationsOf(List.of(a, b), source)
+            );
+            assertEquals("[infino] aggregation [t] would nest under 1001 buckets; at most 1000 are served", e.getMessage());
+        } finally {
+            InfinoNative.dropTable(a.getName());
+            InfinoNative.dropTable(b.getName());
+        }
+    }
+
     /** A terms level, histogram or date histogram named {@code name}, with a random minimum document count. */
     private static AggregationBuilder minimumCounted(String name) {
         int least = randomIntBetween(0, 4);
