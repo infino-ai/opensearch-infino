@@ -111,7 +111,6 @@ import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ValueCountAggregationBuilder;
-import org.opensearch.search.aggregations.support.AggregationPath;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
@@ -460,6 +459,18 @@ public class InfinoAggregationProcessor {
      * And sets of columns, by table, too long to read whole ({@link #page}).
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
+        .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
+        .setMaximumWeight(10_000)
+        .build();
+
+    /**
+     * Hashes of the group statements that lately gave more groups than are
+     * picked here ({@link #pickTopTerms}), so the same search does not read
+     * them again only to leave them to the window statement. Two statements
+     * that share a hash only lose the faster pick: both ways rank alike,
+     * whole numbers past 2^53 aside, which the pick compares as doubles.
+     */
+    private static final Cache<Integer, Boolean> MANY_GROUPS = CacheBuilder.<Integer, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
         .setMaximumWeight(10_000)
         .build();
@@ -2759,7 +2770,7 @@ public class InfinoAggregationProcessor {
          * columns, or null when the metric is no single value of them. An
          * average is its sum over its count, null for a bucket with no values,
          * which must sort last in either direction, as stock's NaN does
-         * ({@link #sortsNaNLast}).
+         * ({@link #emptyPlace}). An empty sum is stock's 0.
          * A stats is several values, each sorted on by its own path
          * ({@link #statOrderExpr}), so none stands for it alone, as stock
          * refuses an order by its name alone.
@@ -2767,7 +2778,7 @@ public class InfinoAggregationProcessor {
         String orderExpr() {
             return switch (kind) {
                 case VALUE_COUNT -> alias + "_c";
-                case SUM -> alias + "_s";
+                case SUM -> sumOrder();
                 case MIN, MAX -> alias + "_v";
                 case CARDINALITY -> alias + "_d";
                 case AVG -> average();
@@ -2780,9 +2791,8 @@ public class InfinoAggregationProcessor {
          * sorts on (the order's path is the metric's name, a dot, and one of
          * {@link #STATS_VALUES}), read from the same columns as the value
          * count's, sum's, min's, max's and avg's own; null for any other
-         * metric or value. A bucket with no values has null columns: its sum
-         * is stock's 0 and its max stock's -Infinity, both coalesced here so
-         * either direction sorts it where stock does.
+         * metric or value. A bucket with no values sorts as under
+         * {@link #orderExpr}.
          */
         String statOrderExpr(String stat) {
             if (kind != MetricKind.STATS) {
@@ -2790,24 +2800,63 @@ public class InfinoAggregationProcessor {
             }
             return switch (stat) {
                 case STAT_COUNT -> alias + "_c";
-                case STAT_SUM -> "COALESCE(" + alias + "_s, 0)";
+                case STAT_SUM -> sumOrder();
                 case STAT_MIN -> alias + "_mn";
-                case STAT_MAX -> "COALESCE(" + alias + "_mx, CAST('-inf' AS DOUBLE))";
+                case STAT_MAX -> alias + "_mx";
                 case STAT_AVG -> average();
                 default -> null;
             };
         }
 
         /**
-         * Whether the value sorted on by the path {@code stat} (null: the
-         * metric's own name) is an average, which stock sorts by
-         * {@code Comparators.compareDiscardNaN}: a bucket with no values, NaN
-         * there and SQL NULL here, comes last ascending and descending alike.
-         * SQL's default puts a NULL first descending, so the term says NULLS
-         * LAST.
+         * Where a bucket with no values, whose value by the path {@code stat}
+         * (null: the metric's own name) is SQL NULL, sorts as stock sorts it:
+         * an average, NaN there, last in either direction, and a max,
+         * -Infinity there, below every value. Empty for a min, +Infinity
+         * there: SQL puts a NULL above every value by default. Placed, not
+         * coalesced, as a max may be a date.
          */
-        boolean sortsNaNLast(String stat) {
-            return stat == null ? kind == MetricKind.AVG : kind == MetricKind.STATS && STAT_AVG.equals(stat);
+        String emptyPlace(String stat, boolean asc) {
+            if (kind == MetricKind.AVG || STAT_AVG.equals(stat)) {
+                return " NULLS LAST";
+            }
+            if (kind == MetricKind.MAX || STAT_MAX.equals(stat)) {
+                return asc ? " NULLS FIRST" : " NULLS LAST";
+            }
+            return "";
+        }
+
+        /**
+         * The value an order by the path {@code stat} (null: the metric's own
+         * name) sorts {@code row}'s bucket on, stock's own for a bucket with
+         * no values. Read from the columns, as a cardinality is costly to
+         * {@link #build}.
+         */
+        double orderValue(String stat, Map<String, Object> row) {
+            double sum = asDouble(row.get(alias + "_s"), 0.0);
+            long count = asLong(row.get(alias + "_c"));
+            return switch (kind) {
+                case VALUE_COUNT -> count;
+                case SUM -> sum;
+                case AVG -> sum / count;
+                case MIN -> asDouble(row.get(alias + "_v"), Double.POSITIVE_INFINITY);
+                case MAX -> asDouble(row.get(alias + "_v"), Double.NEGATIVE_INFINITY);
+                case CARDINALITY -> asLong(row.get(alias + "_d"));
+                case STATS -> switch (stat) {
+                    case STAT_COUNT -> count;
+                    case STAT_SUM -> sum;
+                    case STAT_AVG -> sum / count;
+                    case STAT_MIN -> asDouble(row.get(alias + "_mn"), Double.POSITIVE_INFINITY);
+                    case STAT_MAX -> asDouble(row.get(alias + "_mx"), Double.NEGATIVE_INFINITY);
+                    default -> throw new IllegalStateException("a stats has no value " + stat);
+                };
+                case PERCENTILES, PERCENTILE_RANKS, FILTER -> throw new IllegalStateException("no order reads a " + kind);
+            };
+        }
+
+        /** The sum as an order reads it: 0 for a bucket with no values, as stock has it. */
+        private String sumOrder() {
+            return "COALESCE(" + alias + "_s, 0)";
         }
 
         /** The average over the grouped row's sum and count columns: null for a bucket with no values, as an avg's order reads it. */
@@ -5235,7 +5284,7 @@ public class InfinoAggregationProcessor {
             return "{key} DESC";
         }
         for (MetricPath p : metricPaths(metrics)) {
-            String term = sortedBy(order, p.path(), p.expr(), p.nullsLast());
+            String term = sortedBy(order, p);
             if (term != null) {
                 return term;
             }
@@ -5244,48 +5293,47 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * An aggregation path a terms order can sort {@code metric} by, with the
-     * expression the window statement sorts it on and whether a NULL sorts
-     * last ({@link #sortedBy}).
+     * An aggregation path a terms order can sort by: {@code metric}'s own name
+     * ({@code stat} null) or one of its stats values, with the expression the
+     * window statement sorts it on.
      */
-    record MetricPath(Metric metric, String path, String expr, boolean nullsLast) {}
+    record MetricPath(Metric metric, String stat, String expr) {
+        String path() {
+            String name = metric.builder.getName();
+            return stat == null ? name : name + "." + stat;
+        }
+    }
 
     /**
      * The paths a terms order can sort {@code metrics} by, in the order
-     * {@link #orderTerm} tries them: each metric's own value, then each of
-     * its stats values. {@link #sortTermsOf} reads an order back over the
-     * same paths, so the two cannot fall out of step.
+     * {@link #orderTerm} tries them. {@link #sortTermsOf} reads an order back
+     * over the same paths, so the two cannot fall out of step.
      */
     private static List<MetricPath> metricPaths(List<Metric> metrics) {
         List<MetricPath> out = new ArrayList<>();
         for (Metric m : metrics) {
-            String name = m.builder.getName();
-            out.add(new MetricPath(m, name, m.orderExpr(), m.sortsNaNLast(null)));
+            out.add(new MetricPath(m, null, m.orderExpr()));
             for (String stat : STATS_VALUES) {
-                out.add(new MetricPath(m, name + "." + stat, m.statOrderExpr(stat), m.sortsNaNLast(stat)));
+                out.add(new MetricPath(m, stat, m.statOrderExpr(stat)));
             }
         }
+        out.removeIf(p -> p.expr() == null);
         return out;
     }
 
-    /**
-     * {@code expr} as a sort term in {@code order}'s direction when
-     * {@code order} sorts by the aggregation path {@code path}, else null;
-     * null too when there is no {@code expr} to sort on. With
-     * {@code nullsLast}, a NULL sorts last in both directions.
-     */
-    private static String sortedBy(BucketOrder order, String path, String expr, boolean nullsLast) {
-        if (expr == null) {
-            return null;
-        }
-        String nulls = nullsLast ? " NULLS LAST" : "";
-        if (order.equals(BucketOrder.aggregation(path, true))) {
-            return expr + " ASC" + nulls;
-        }
-        if (order.equals(BucketOrder.aggregation(path, false))) {
-            return expr + " DESC" + nulls;
+    /** The sort term of {@code order} when it sorts by {@code p}, else null. */
+    private static String sortedBy(BucketOrder order, MetricPath p) {
+        for (boolean asc : new boolean[] { true, false }) {
+            if (order.equals(BucketOrder.aggregation(p.path(), asc))) {
+                return sortTerm(p, asc);
+            }
         }
         return null;
+    }
+
+    /** {@code p} as a sort term of the window statement. */
+    private static String sortTerm(MetricPath p, boolean asc) {
+        return p.expr() + (asc ? " ASC" : " DESC") + p.metric().emptyPlace(p.stat(), asc);
     }
 
     // ---- evaluation ----
@@ -6412,7 +6460,7 @@ public class InfinoAggregationProcessor {
      * column itself ({@link #plainColumn}, one of {@link #WALKED_TERMS_KEYS}),
      * over the plain table, and this level has no include/exclude, minimum
      * count above 1 or condition of its own, orders by count and key only
-     * ({@link #termsOrder}), and has metrics {@link #walkedMetrics} computes.
+     * ({@link #ordersByMetric}), and has metrics {@link #walkedMetrics} computes.
      * Null, for the window statement, for any other level, when
      * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
      * cannot answer as the statement would.
@@ -6425,7 +6473,7 @@ public class InfinoAggregationProcessor {
             || level.filtering != null
             || level.within != null
             || level.minDocCount > 1
-            || termsOrder(level) == null) {
+            || ordersByMetric(level)) {
             return null;
         }
         List<String> columns = new ArrayList<>(i + 1);
@@ -7102,7 +7150,7 @@ public class InfinoAggregationProcessor {
                 // No row of this index matches the query: every term counts zero.
                 rows = List.of();
             } else {
-                boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && termsOrder(level) != null;
+                boolean picks = i == 0 && level.terms && restriction.isEmpty() && cut.isEmpty() && !ordersByMetric(level);
                 List<Map<String, Object>> walked = null;
                 if (picks && !readAhead.containsKey(inner)) {
                     // The level's groups computed from the rows, when they can be, for
@@ -7465,20 +7513,7 @@ public class InfinoAggregationProcessor {
         if (!zeros) {
             return rows;
         }
-        Comparator<Map<String, Object>> order = termsOrder(level);
-        if (order == null) {
-            if (!rows.isEmpty()) {
-                // Where an empty bucket sorts under a metric order depends on
-                // the metric's empty value, which is not modelled here.
-                throw new Unsupported(
-                    "aggregation [" + level.name() + "] of type [terms] with min_doc_count 0 and an order by a metric, over an index "
-                        + "that holds terms no matching row holds, is not served"
-                );
-            }
-            // Every bucket is a zero bucket, already in the engine's key order.
-            return groups;
-        }
-        groups.sort(order);
+        sortTerms(sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, groups);
         return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
     }
 
@@ -8227,7 +8262,7 @@ public class InfinoAggregationProcessor {
             && level.minDocCount <= 1
             && !level.source.multi()
             && !readsFigures(level)
-            && termsOrder(level) != null;
+            && !ordersByMetric(level);
     }
 
     /**
@@ -8422,13 +8457,12 @@ public class InfinoAggregationProcessor {
      * instead of through the window statement, which it does not: the groups
      * in the level's order, the first {@code size} kept, each carrying
      * keyed_total, the rows of every group, as the window statement's rows
-     * do. An order by a metric sorts by the value the bucket shows
-     * ({@link #sortTermsOf}). Null, for the window statement to answer, when
+     * do. An order by a metric sorts by its value
+     * ({@link Metric#orderValue}). Null, for the window statement to answer, when
      * the order reads anything else or the level has more groups than are
      * worth picking here. With a {@code fusedKeyedTotal}
      * ({@link #fusedKeyedTotals}), the groups read ahead are picked from
-     * however many, and that is the rows of every
-     * group.
+     * however many, and that is the rows of every group.
      */
     static List<Map<String, Object>> pickTopTerms(
         Grouped level,
@@ -8449,8 +8483,13 @@ public class InfinoAggregationProcessor {
                 return null;
             }
             groups = new ArrayList<>(read);
+        } else if (MANY_GROUPS.get(inner.hashCode()) != null) {
+            return null;
         } else {
             groups = new ArrayList<>(sqlRows(inner + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 1)));
+            if (groups.size() > MAX_GROUPS_PICKED_HERE) {
+                MANY_GROUPS.put(inner.hashCode(), Boolean.TRUE);
+            }
         }
         if (groups.size() > MAX_GROUPS_PICKED_HERE && fusedKeyedTotal == null) {
             return null;
@@ -8473,38 +8512,10 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * A top terms level's order over its group rows, as the engine's ORDER BY
-     * reads it: by count, and by key in the key's own order (a string by its
-     * UTF-8 bytes, false before true, numbers by value). Null when the order
-     * reads anything else.
+     * One term of a top terms level's order as it is sorted here: by a
+     * metric's value ({@code by}), else by count ({@code byCount}) or by key.
      */
-    private static Comparator<Map<String, Object>> termsOrder(Grouped level) {
-        Comparator<Map<String, Object>> out = null;
-        for (String term : level.orderTemplate.split(", ")) {
-            String[] parts = term.split(" ");
-            Comparator<Map<String, Object>> c;
-            if (parts[0].equals("doc_count")) {
-                c = Comparator.comparingLong(row -> asLong(row.get("doc_count")));
-            } else if (parts[0].equals("{key}")) {
-                c = (a, b) -> compareKeys(level.keyKind, a.get("k0"), b.get("k0"));
-            } else {
-                return null;
-            }
-            if (parts[1].equals("DESC")) {
-                c = c.reversed();
-            }
-            out = out == null ? c : out.thenComparing(c);
-        }
-        return out;
-    }
-
-    /**
-     * One term of a top terms level's order as it is sorted here: by count
-     * ({@code metric} and {@code path} null, {@code byCount}), by key (both
-     * null), or by the value of {@code metric} at the order's {@code path} as
-     * the bucket shows it.
-     */
-    record SortTerm(boolean byCount, Metric metric, String path, boolean asc) {}
+    record SortTerm(boolean byCount, MetricPath by, boolean asc) {}
 
     /**
      * A top terms level's order ({@link Grouped#orderTemplate}) as the terms
@@ -8515,12 +8526,14 @@ public class InfinoAggregationProcessor {
      */
     static List<SortTerm> sortTermsOf(String orderTemplate, List<Metric> metrics) {
         Map<String, SortTerm> known = new LinkedHashMap<>();
-        known.put("doc_count DESC", new SortTerm(true, null, null, false));
-        known.put("doc_count ASC", new SortTerm(true, null, null, true));
-        known.put("{key} ASC", new SortTerm(false, null, null, true));
-        known.put("{key} DESC", new SortTerm(false, null, null, false));
+        known.put("doc_count DESC", new SortTerm(true, null, false));
+        known.put("doc_count ASC", new SortTerm(true, null, true));
+        known.put("{key} ASC", new SortTerm(false, null, true));
+        known.put("{key} DESC", new SortTerm(false, null, false));
         for (MetricPath p : metricPaths(metrics)) {
-            sortTermsBy(known, p);
+            for (boolean asc : new boolean[] { true, false }) {
+                known.putIfAbsent(sortTerm(p, asc), new SortTerm(false, p, asc));
+            }
         }
         List<SortTerm> out = new ArrayList<>();
         String rest = orderTemplate;
@@ -8544,36 +8557,23 @@ public class InfinoAggregationProcessor {
         return out;
     }
 
-    /** The sort terms an order by {@code p} writes, ascending and descending, as {@link #orderTerm} writes them. */
-    private static void sortTermsBy(Map<String, SortTerm> known, MetricPath p) {
-        for (boolean asc : new boolean[] { true, false }) {
-            String term = sortedBy(BucketOrder.aggregation(p.path(), asc), p.path(), p.expr(), p.nullsLast());
-            if (term != null) {
-                known.putIfAbsent(term, new SortTerm(false, p.metric(), p.path(), asc));
-            }
-        }
-    }
-
     /**
      * {@code groups} sorted in {@code order} ({@link #sortTermsOf}), each
      * group's count, key and metric values read once instead of at every
      * comparison: a string key is compared by its UTF-8 bytes, so it is
-     * encoded once per group rather than twice per comparison. A metric
-     * value is the one the bucket shows, resolved and compared as stock's
-     * order by an aggregation does ({@link AggregationPath#resolveValue},
-     * {@link Comparators#compareDiscardNaN}): an empty sum is 0, an empty min
-     * and max are infinite, and an empty average, NaN, sorts last in either
-     * direction.
+     * encoded once per group rather than twice per comparison. Metric values
+     * ({@link Metric#orderValue}) are compared as stock's order by an
+     * aggregation does: NaN, an empty average, last in either direction.
      */
     private static void sortTerms(List<SortTerm> order, KeyKind keyKind, List<Map<String, Object>> groups) {
         record Keyed(Map<String, Object> group, long count, Comparable<Object> key, double[] values) {}
         Comparator<Keyed> by = null;
-        List<AggregationPath> paths = new ArrayList<>();
+        List<MetricPath> paths = new ArrayList<>();
         for (SortTerm term : order) {
             Comparator<Keyed> c;
-            if (term.metric() != null) {
+            if (term.by() != null) {
                 int i = paths.size();
-                paths.add(AggregationPath.parse(term.path()));
+                paths.add(term.by());
                 c = (a, b) -> Comparators.compareDiscardNaN(a.values()[i], b.values()[i], term.asc());
             } else {
                 c = term.byCount()
@@ -8588,12 +8588,8 @@ public class InfinoAggregationProcessor {
         List<Keyed> keyed = new ArrayList<>(groups.size());
         for (Map<String, Object> group : groups) {
             double[] values = new double[paths.size()];
-            int i = 0;
-            for (SortTerm term : order) {
-                if (term.metric() != null) {
-                    values[i] = paths.get(i).resolveValue(InternalAggregations.from(List.of(term.metric().build(group))));
-                    i++;
-                }
+            for (int i = 0; i < values.length; i++) {
+                values[i] = paths.get(i).metric().orderValue(paths.get(i).stat(), group);
             }
             keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(keyKind, group.get("k0")), values));
         }
@@ -8603,7 +8599,7 @@ public class InfinoAggregationProcessor {
         }
     }
 
-    /** A present key of {@code kind} as a value whose natural order is {@link #compareKeys}'s; null stays null. */
+    /** A present key of {@code kind} as a value whose natural order is the engine's; null stays null. */
     @SuppressWarnings("unchecked")
     private static Comparable<Object> sortKey(KeyKind kind, Object key) {
         if (key == null) {
@@ -8617,17 +8613,6 @@ public class InfinoAggregationProcessor {
             case DOUBLE -> asDouble(key, 0.0);
         };
         return (Comparable<Object>) out;
-    }
-
-    /** Two present keys of {@code kind} in the engine's order. */
-    private static int compareKeys(KeyKind kind, Object a, Object b) {
-        return switch (kind) {
-            case STR -> new BytesRef(a.toString()).compareTo(new BytesRef(b.toString()));
-            case IP -> InfinoIp.encoded(a).compareTo(InfinoIp.encoded(b));
-            case BOOL -> Boolean.compare(asBoolean(a), asBoolean(b));
-            case LONG, DATE -> Long.compare(asLong(a), asLong(b));
-            case DOUBLE -> Double.compare(asDouble(a, 0.0), asDouble(b, 0.0));
-        };
     }
 
     /**

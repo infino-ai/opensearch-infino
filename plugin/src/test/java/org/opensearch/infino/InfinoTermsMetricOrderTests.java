@@ -4,17 +4,27 @@
 
 package org.opensearch.infino;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.opensearch.common.logging.Loggers;
+import org.opensearch.core.index.Index;
 import org.opensearch.infino.InfinoAggregationProcessor.Grouped;
 import org.opensearch.infino.InfinoAggregationProcessor.SortTerm;
 import org.opensearch.infino.InfinoNative.Column;
+import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
+import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -110,6 +120,23 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
         assertEquals(List.of("b", "c", "a"), picked(level, groups));
     }
 
+    /** The exact counts decide, not the estimates of them the buckets show. */
+    public void testACardinalityOrderSortsByTheCount() {
+        Grouped level = level(
+            AggregationBuilders.terms("t")
+                .field("tag")
+                .order(BucketOrder.aggregation("u", false))
+                .subAggregation(AggregationBuilders.cardinality("u").field("n"))
+        );
+        List<Map<String, Object>> groups = new ArrayList<>();
+        List<Object> expected = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            groups.add(group("g" + i, 30_000, "m0_d", 20_000L + i));
+            expected.add(0, "g" + i);
+        }
+        assertEquals(expected.subList(0, level.size), picked(level, groups));
+    }
+
     public void testAStatsValueOrder() {
         Grouped level = level(
             AggregationBuilders.terms("t")
@@ -137,11 +164,11 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
         List<SortTerm> terms = InfinoAggregationProcessor.sortTermsOf(level.orderTemplate, level.metrics);
         assertNotNull(terms);
         assertEquals(3, terms.size());
-        assertEquals("v", terms.get(0).path());
+        assertEquals("v", terms.get(0).by().path());
         assertTrue(terms.get(0).asc());
         assertTrue(terms.get(1).byCount());
         assertFalse(terms.get(1).asc());
-        assertNull(terms.get(2).metric());
+        assertNull(terms.get(2).by());
         assertFalse(terms.get(2).byCount());
         assertTrue(terms.get(2).asc());
         // a and b tie on the average, so the count decides between them, before the key would.
@@ -151,5 +178,53 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
             group("c", 1, "m0_s", 1L, "m0_c", 1L)
         );
         assertEquals(List.of("c", "b", "a"), picked(level, groups));
+    }
+
+    /**
+     * A level of more groups than are picked from is sorted by the window statement as the picked ones are,
+     * a group with no values as 0 or -Infinity, and the same search does not read its groups again to pick from.
+     */
+    public void testALevelOfManyGroupsSortsAlikeAndReadsThemOnce() {
+        String table = "terms_metric_order_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
+        int groups = 1_001;
+        String[] ids = new String[groups];
+        String[] sources = new String[groups];
+        for (int i = 0; i < groups; i++) {
+            ids[i] = Integer.toString(i);
+            // Every value is negative, so an empty sum is the greatest and an empty max the least.
+            sources[i] = String.format(Locale.ROOT, i == 7 ? "{\"tag\":\"g%04d\"}" : "{\"tag\":\"g%04d\",\"n\":%d}", i, -1 - i);
+        }
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level before = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        try {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+            assertEquals(groups, InfinoNative.indexBatch(table, ids, sources, groups).ok());
+            for (int search = 0; search < 2; search++) {
+                assertEquals(List.of("g0007", "g0000"), topTwo(table, AggregationBuilders.sum("v").field("n")));
+                assertEquals(List.of("g0000", "g0001"), topTwo(table, AggregationBuilders.max("v").field("n")));
+            }
+            long read = statements.sql.stream().filter(s -> s.contains(" LIMIT 1001")).count();
+            assertEquals(statements.sql.toString(), 2, read);
+        } finally {
+            Loggers.removeAppender(logger, statements);
+            Loggers.setLevel(logger, before);
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** The first two terms of {@code table}'s tags ordered by {@code metric}, greatest first. */
+    private static List<String> topTwo(String table, AggregationBuilder metric) {
+        AggregationBuilder terms = AggregationBuilders.terms("t")
+            .field("tag")
+            .size(2)
+            .order(BucketOrder.aggregation(metric.getName(), false))
+            .subAggregation(metric);
+        InfinoSearch.Plan plan = InfinoSearch.plan(table, new SearchSourceBuilder().size(0).aggregation(terms), System.currentTimeMillis());
+        InternalAggregations answer = new InfinoAggregationProcessor(new Index(table, "_na_")).evaluate(List.of(terms), plan, null).aggregations();
+        return ((Terms) answer.get("t")).getBuckets().stream().limit(2).map(Terms.Bucket::getKeyAsString).toList();
     }
 }
