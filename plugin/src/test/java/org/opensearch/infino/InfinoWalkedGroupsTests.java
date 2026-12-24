@@ -27,12 +27,14 @@ import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * A histogram's or terms level's groups computed from the rows the query keeps
@@ -311,6 +313,65 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** A field with several values in some documents is grouped from the rows as by the statement, unless the condition names it. */
+    public void testAFieldOfSeveralValuesIsGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            String[] tags = { "", "\"tag\":\"a\",", "\"tag\":[\"a\",\"b\",\"a\"],", "\"tag\":[],", "\"tag\":[null,\"c\"]," };
+            String[] ips = { "\"ip\":\"10.0.0.1\",", "\"ip\":[\"10.0.0.1\",\"10.0.0.2\"],", "" };
+            index(60, i -> tags[i % 5] + ips[i % 3] + "\"n\":" + (i % 4 == 0 ? "[" + i % 40 + ",7]" : i % 40));
+            for (String field : List.of("tag", "ip")) {
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field));
+                isTheStatementsAnswer(AggregationBuilders.terms("a").field(field).size(1));
+            }
+            assertTrue(walks(() -> evaluate(AggregationBuilders.terms("a").field("n"), QueryBuilders.existsQuery("ip"))));
+            assertFalse(walks(() -> evaluate(AggregationBuilders.terms("a").field("tag"), QueryBuilders.termQuery("tag", "a"))));
+        });
+    }
+
+    /** Adds {@code size} documents of the fields {@code fieldsOf} gives each, all matching "word". */
+    private static void index(int size, IntFunction<String> fieldsOf) {
+        String[] ids = new String[size];
+        String[] docs = new String[size];
+        for (int i = 0; i < size; i++) {
+            ids[i] = Integer.toString(i);
+            docs[i] = "{" + fieldsOf.apply(i) + ",\"message\":\"word\"}";
+        }
+        assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+    }
+
+    /** Checks {@code agg} read from rows against the same documents read by the statement, which a text match leaves it to. */
+    private static void isTheStatementsAnswer(AggregationBuilder agg) {
+        QueryBuilder all = QueryBuilders.matchQuery("message", "word");
+        InternalAggregations[] answers = new InternalAggregations[2];
+        assertTrue(agg.toString(), walks(() -> answers[0] = evaluate(agg, QueryBuilders.matchAllQuery())));
+        assertFalse(agg.toString(), walks(() -> answers[1] = evaluate(agg, all)));
+        Terms walked = answers[0].get("a");
+        assertFalse(walked.getBuckets().isEmpty());
+        assertEquals(answers[1].<Terms>get("a"), walked);
+    }
+
+    /** Long lists of numbers are bounded as long strings are, whatever the number of rows. */
+    public void testAFewRowsOfLongListsAreLeftToTheStatement() {
+        withTable(() -> {
+            int size = 100;
+            String numbers = IntStream.range(1_000_000, 1_006_000).mapToObj(Integer::toString).collect(Collectors.joining(","));
+            String[] ids = new String[size];
+            String[] docs = new String[size];
+            for (int i = 0; i < size; i++) {
+                ids[i] = Integer.toString(i);
+                docs[i] = "{\"codes\":[" + numbers + "]}";
+            }
+            assertEquals(size, InfinoNative.indexBatch(TABLE, ids, docs, size).ok());
+            for (boolean first : new boolean[] { true, false }) {
+                assertEquals(first, walks(() -> {
+                    Terms answer = evaluate(AggregationBuilders.terms("a").field("codes").size(5), QueryBuilders.matchAllQuery()).get("a");
+                    assertEquals(1_000_000L, answer.getBuckets().get(0).getKeyAsNumber());
+                    assertEquals(size, answer.getBuckets().get(0).getDocCount());
+                }));
+            }
+        });
+    }
+
     /** Rows too long to hand over are read up to the bound once, then grouped by the statement with no read of them. */
     public void testAFewRowsOfLongStringsAreLeftToTheStatement() {
         withTable(() -> {
@@ -416,5 +477,52 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(agg);
         InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
         return new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null).aggregations();
+    }
+
+    /** One document of a field some documents give several values: its own column {@code t} and its list {@code t[]}. */
+    private static Map<String, Object> doc(Object own, List<?> list) {
+        Map<String, Object> row = new HashMap<>();
+        row.put("t", own);
+        row.put("t[]", list);
+        return row;
+    }
+
+    public void testValuesCountEachDocumentOnceInEachOfItsValuesGroups() {
+        List<Map<String, Object>> rows = List.of(
+            doc("a", null),
+            doc(null, List.of("a", "b", "a")),
+            doc("x", List.of("b")),
+            doc(null, null),
+            doc(null, List.of()),
+            doc(null, Arrays.asList("c", null))
+        );
+        // A document counts once per distinct value, its list's when it has one; with no value it is in no group.
+        Map<String, Map<String, Object>> present = byKey(InfinoAggregationProcessor.termsOfValues(rows, "t", "t[]"));
+        assertEquals(3, present.size());
+        assertEquals(2, present.get("a").get("doc_count"));
+        assertEquals(2, present.get("b").get("doc_count"));
+        assertEquals(1, present.get("c").get("doc_count"));
+        // A field kept in its list alone: a document with no list unnests to no row.
+        Map<String, Map<String, Object>> listOnly = byKey(
+            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of("a")), doc("ignored", null)), null, "t[]")
+        );
+        assertEquals(1, listOnly.size());
+        assertEquals(1, listOnly.get("a").get("doc_count"));
+        // Integer values group by value, as read.
+        Map<String, Map<String, Object>> numbers = byKey(
+            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1, 2)), doc(1, null)), "t", "t[]")
+        );
+        assertEquals(2, numbers.get("1").get("doc_count"));
+        assertEquals(1, numbers.get("2").get("doc_count"));
+    }
+
+    public void testValuesTheStatementMustGroupAreLeftToIt() {
+        // A float value, whose zeros and NaNs a statement may group apart.
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1.5))), "t", "t[]"));
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(1.5, null)), "t", "t[]"));
+        // A list column that does not read as a list.
+        Map<String, Object> notAList = doc(null, null);
+        notAList.put("t[]", "a");
+        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(notAList), "t", "t[]"));
     }
 }
