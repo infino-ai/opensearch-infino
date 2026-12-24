@@ -107,10 +107,12 @@ teardown:
       catch: /Trying to create too many buckets. Must be less than or equal to. \[3\] but was \[5\]/
       search: { index: hb_luc, body: { size: 0, aggs: { h: { histogram: { field: p, interval: 1, min_doc_count: 1 } } } } }
   - match: { error.reason: "" }
+  - match: { error.phase: fetch }
   - do:
       catch: /Trying to create too many buckets. Must be less than or equal to. \[3\] but was \[4\]/
       search: { index: hb_luc, body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1ms, min_doc_count: 1 }, aggs: { s: { sum: { field: p } } } } } } }
   - match: { error.reason: "" }
+  - match: { error.phase: fetch }
   - do:
       search: { index: hb_luc, body: { size: 0, aggs: { h: { histogram: { field: p, interval: 5, min_doc_count: 1 } } } } }
   - length: { aggregations.h.buckets: 3 }
@@ -118,10 +120,12 @@ teardown:
       catch: /Trying to create too many buckets. Must be less than or equal to. \[3\] but was \[5\]/
       search: { index: hb_prx, body: { size: 0, aggs: { h: { histogram: { field: p, interval: 1, min_doc_count: 1 } } } } }
   - match: { error.reason: "" }
+  - match: { error.phase: fetch }
   - do:
       catch: /Trying to create too many buckets. Must be less than or equal to. \[3\] but was \[4\]/
       search: { index: hb_prx, body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1ms, min_doc_count: 1 }, aggs: { s: { sum: { field: p } } } } } } }
   - match: { error.reason: "" }
+  - match: { error.phase: fetch }
   - do:
       search: { index: hb_prx, body: { size: 0, aggs: { h: { histogram: { field: p, interval: 5, min_doc_count: 1 } } } } }
   - length: { aggregations.h.buckets: 3 }

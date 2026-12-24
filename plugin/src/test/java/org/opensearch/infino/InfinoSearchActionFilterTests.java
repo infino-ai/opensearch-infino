@@ -368,6 +368,7 @@ public class InfinoSearchActionFilterTests extends OpenSearchTestCase {
         MultiBucketConsumerService.TooManyBucketsException tooMany = new MultiBucketConsumerService.TooManyBucketsException("over the limit", 10);
         SearchPhaseExecutionException failed = (SearchPhaseExecutionException) InfinoSearchActionFilter.asSearchFailure(tooMany);
         assertSame(tooMany, failed.getCause());
+        assertEquals("fetch", failed.getPhaseName());
         assertEquals(RestStatus.SERVICE_UNAVAILABLE, failed.status());
         IllegalArgumentException other = new IllegalArgumentException("[infino] aggregation [a] is not served");
         assertSame(other, InfinoSearchActionFilter.asSearchFailure(other));

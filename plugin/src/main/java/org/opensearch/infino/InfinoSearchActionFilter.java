@@ -10,6 +10,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchPhaseName;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -552,7 +553,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
     /** Too many buckets as the cause of the search's failure, as stock reports it; any other {@code e} unchanged. */
     static Exception asSearchFailure(Exception e) {
         return e instanceof MultiBucketConsumerService.TooManyBucketsException
-            ? new SearchPhaseExecutionException("query", "", e, ShardSearchFailure.EMPTY_ARRAY)
+            ? new SearchPhaseExecutionException(SearchPhaseName.FETCH.getName(), "", e, ShardSearchFailure.EMPTY_ARRAY)
             : e;
     }
 
