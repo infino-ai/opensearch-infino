@@ -134,7 +134,7 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
                 .order(List.of(BucketOrder.aggregation("v", true), BucketOrder.count(false)))
                 .subAggregation(AggregationBuilders.avg("v").field("n"))
         );
-        List<SortTerm> terms = InfinoAggregationProcessor.sortTermsOf(level);
+        List<SortTerm> terms = InfinoAggregationProcessor.sortTermsOf(level.orderTemplate, level.metrics);
         assertNotNull(terms);
         assertEquals(3, terms.size());
         assertEquals("v", terms.get(0).path());

@@ -205,6 +205,9 @@ public interface InfinoLib extends Library {
 
     Pointer infino_sql(Pointer h, String sql);
 
+    /** {@link #infino_sql}, or the text {@code null} when the rows' JSON passes {@code maxBytes}. */
+    Pointer infino_sql_within(Pointer h, String sql, int maxBytes);
+
     /** {@link #infino_sql} reading each table's latest commit: for a read whose answer decides what a write does. */
     Pointer infino_sql_latest(Pointer h, String sql);
 
@@ -218,11 +221,12 @@ public interface InfinoLib extends Library {
     void infino_forget_latest(Pointer h);
 
     /**
-     * Move the connection's view of table {@code name} to its latest commit,
-     * for a refresh: 0 when done or nothing to do, -2 when the table's
-     * pointer could not be read.
+     * Move the connection's view of each of the {@code count} tables
+     * {@code names} to its latest commit, for a refresh, the tables side by
+     * side: how many tables' pointers could not be read, or -1 for a bad
+     * argument.
      */
-    int infino_refresh_view(Pointer h, String name);
+    int infino_refresh_views(Pointer h, String[] names, int count);
 
     /** Keep at most {@code bytes} in each table's disk cache on the connections opened from here on (0 for 90% of the cache's disk). */
     void infino_set_cache_budget_bytes(long bytes);
@@ -233,6 +237,12 @@ public interface InfinoLib extends Library {
      * go through takes none.
      */
     void infino_set_memory_budget_bytes(long bytes);
+
+    /**
+     * Keep up to {@code bytes} of decoded columns across statements, for the whole process (0 for none). Call it
+     * before any connection opens: 1 when it took effect, 0 when the cache was already built, keeping its size.
+     */
+    int infino_set_decoded_column_cache_bytes(long bytes);
 
     /** For tests: open the connections from here on under a read staleness window of {@code ms} milliseconds (0 for the engine's default). */
     void infino_set_read_staleness_ms(long ms);

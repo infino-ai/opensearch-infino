@@ -59,7 +59,7 @@ use std::process;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
@@ -86,6 +86,7 @@ use infino::{
 use libmimalloc_sys::{mi_option_get, mi_option_set_default, mi_option_t};
 use range_field::RangeKind;
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 /// The OpenSearch `_id` of a row.
 const OSID: &str = "osid";
@@ -193,6 +194,18 @@ const MAX_VALUE_COUNTS_BYTES: usize = 32 << 20;
 /// Multilingual Plane is one unit in at most three bytes, one outside it two
 /// units in four. A string has at least a third as many units as bytes.
 const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
+/// The most predicate parses [`predicate_expr`] keeps. They are dropped all
+/// at once when there are this many, so predicates that each name a new
+/// value (an id, a moment) do not grow the kept parses without bound.
+const MAX_PARSED_PREDICATES: usize = 4096;
+/// A predicate parsed against one parse schema: that schema, held weakly,
+/// and the parse ([`predicate_expr`]). Held weakly so that the kept parses
+/// never keep a dropped table's schema, or one its mapping has moved past,
+/// alive: on a wide table that schema is far larger than the parse. A `Weak`
+/// keeps its allocation, so another schema cannot take its address while a
+/// parse names it, and an address match is the schema the parse was made
+/// against.
+type ParsedPredicate = (Weak<DFSchema>, Option<Expr>);
 /// How Lucene's refusal of a value too long for one term starts
 /// ([`immense_term`]); the plugin answers a reason that starts so as
 /// OpenSearch answers it, an `illegal_argument_exception`.
@@ -710,6 +723,10 @@ pub struct Bridge {
     /// Each table's columns by name as a document's check last read them
     /// ([`Bridge::columns`]), reused while the table's schema is the same.
     columns: RwLock<HashMap<String, Arc<Columns>>>,
+    /// Each table's Arrow schema as the [`DFSchema`] a predicate is parsed
+    /// against ([`Bridge::parse_schema`]), with the schema it was built
+    /// from, reused while the table's schema is that one.
+    parse_schemas: RwLock<HashMap<String, (SchemaRef, Arc<DFSchema>)>>,
     /// The tables an index is attached to rather than owns: tables that
     /// existed before the index, declared through `infino_attach_table`.
     /// Such a table is read as it is and never changed: it holds none of
@@ -732,6 +749,31 @@ pub struct Bridge {
     /// The readers holding [`Bridge::latest`]'s connection open
     /// ([`Bridge::hold_latest`]); it is closed when the last lets it go.
     latest_holds: AtomicUsize,
+    /// The tables a read may have opened through [`Bridge::latest`]'s
+    /// connection since it was opened ([`LatestOpened`]); cleared, under
+    /// [`Bridge::latest`]'s lock, whenever that connection is let go.
+    latest_opened: Mutex<LatestOpened>,
+}
+
+/// The tables reads have opened through [`Bridge::latest`]'s connection, so
+/// a drop closes that connection only when it may hold the dropped table's
+/// handle ([`Bridge::forget_latest_of`]). Closing it costs every table read
+/// through it a fresh open on its next latest read: the connection, the
+/// catalog, the table's manifest, a few hundred milliseconds over object
+/// storage. A name is noted before its table is opened, so a drop that does
+/// not find it noted came before the open, which then finds the catalog
+/// without the table. A statement whose tables could not be read off it
+/// marks every table.
+#[derive(Default)]
+struct LatestOpened {
+    names: HashSet<String>,
+    every: bool,
+}
+
+impl LatestOpened {
+    fn may_hold(&self, name: &str) -> bool {
+        self.every || self.names.contains(name)
+    }
 }
 
 /// The marks of [`Bridge::forgets`]: each forget of a table gives it a mark
@@ -1151,8 +1193,8 @@ impl Bridge {
     }
 
     /// Drop everything kept for `name`, a table just dropped: its handle,
-    /// its schema document and columns, the rules its mapping declared, its
-    /// writes' gate and its forget mark. A process that creates and drops
+    /// its schema document, columns and parse schema, the rules its mapping
+    /// declared, its writes' gate and its forget mark. A process that creates and drops
     /// tables all day would otherwise keep a little of each table it ever
     /// held. A table made again under the name starts from its new mapping
     /// alone.
@@ -1166,6 +1208,7 @@ impl Bridge {
         remove(&self.tables, name);
         remove(&self.schemas, name);
         remove(&self.columns, name);
+        remove(&self.parse_schemas, name);
         remove(&self.kept, name);
         remove(&self.stamps, name);
         remove(&self.engine, name);
@@ -1188,7 +1231,37 @@ impl Bridge {
             if let Ok(mut columns) = self.columns.write() {
                 columns.remove(name);
             }
+            if let Ok(mut parse_schemas) = self.parse_schemas.write() {
+                parse_schemas.remove(name);
+            }
         });
+    }
+
+    /// `table`'s Arrow schema as the [`DFSchema`] a predicate over it is
+    /// parsed against, kept while the table's schema is the same one: built
+    /// for each call, a schema of a wide table's every column cost more than
+    /// the prune or count the predicate is for.
+    fn parse_schema(
+        &self,
+        name: &str,
+        table: &Supertable,
+    ) -> Result<Arc<DFSchema>, datafusion::error::DataFusionError> {
+        let schema = table.schema();
+        let kept = self
+            .parse_schemas
+            .read()
+            .ok()
+            .and_then(|all| all.get(name).cloned());
+        if let Some((built_from, parsed)) = kept {
+            if Arc::ptr_eq(&built_from, &schema) {
+                return Ok(parsed);
+            }
+        }
+        let parsed = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
+        if let Ok(mut all) = self.parse_schemas.write() {
+            all.insert(name.to_string(), (schema, Arc::clone(&parsed)));
+        }
+        Ok(parsed)
     }
 
     /// Drop `name`'s kept handle and keep its schema document: the handle
@@ -1261,7 +1334,7 @@ impl Bridge {
         }
         let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
         if self.latest_holds.load(Ordering::SeqCst) == 0 {
-            *latest = None;
+            self.let_go_latest(&mut latest);
         }
     }
 
@@ -1290,7 +1363,21 @@ impl Bridge {
 
     /// [`Bridge::query_viewed`] on [`Bridge::latest`] ([`Bridge::on_latest`]).
     fn query_latest(&self, sql: &str) -> Result<Vec<RecordBatch>, InfinoError> {
-        self.on_latest(|conn| self.query_viewed_on(conn, sql))
+        let named = tables::tables(sql);
+        self.on_latest(|conn| {
+            // Noted on each try: a retry runs on a connection opened afresh,
+            // which has noted nothing.
+            let mut opened = self
+                .latest_opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match &named {
+                Ok(names) => opened.names.extend(names.iter().cloned()),
+                Err(_) => opened.every = true,
+            }
+            drop(opened);
+            self.query_viewed_on(conn, sql)
+        })
     }
 
     /// Close [`Bridge::latest`]'s connection, so the next latest read opens
@@ -1299,7 +1386,46 @@ impl Bridge {
     /// again under its name with "not found" ([`Bridge::forget`] does the same
     /// for `conn`'s handles, which this bridge holds itself).
     fn forget_latest(&self) {
-        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        self.let_go_latest(&mut latest);
+    }
+
+    /// [`Bridge::forget_latest`] when [`Bridge::latest`]'s connection may
+    /// hold a handle to `name`, which has been dropped: a table read through
+    /// it opened, or a statement it ran named. A connection that never opened
+    /// `name` holds nothing of it, and keeps the handles of the tables it did
+    /// open.
+    fn forget_latest_of(&self, name: &str) {
+        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        let holds = self
+            .latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .may_hold(name);
+        if holds {
+            self.let_go_latest(&mut latest);
+        }
+    }
+
+    /// Close [`Bridge::latest`]'s connection, `latest` being its lock held,
+    /// and forget which tables it opened.
+    fn let_go_latest(&self, latest: &mut Option<Connection>) {
+        *latest = None;
+        *self
+            .latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = LatestOpened::default();
+    }
+
+    /// `name` opened on `latest`, [`Bridge::latest`]'s connection, noted
+    /// first ([`LatestOpened`]).
+    fn open_latest(&self, latest: &Connection, name: &str) -> Result<Supertable, InfinoError> {
+        self.latest_opened
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .names
+            .insert(name.to_string());
+        latest.open_table(name)
     }
 
     /// Move `conn`'s view of `name` to the table's latest commit, for a
@@ -1559,11 +1685,13 @@ fn open(uri: &str, api_key: Option<&str>, cache_dir: Option<&str>) -> Result<Bri
         engine: RwLock::new(HashMap::new()),
         indexed: RwLock::new(HashMap::new()),
         columns: RwLock::new(HashMap::new()),
+        parse_schemas: RwLock::new(HashMap::new()),
         attached: RwLock::new(HashMap::new()),
         gates: Mutex::new(HashMap::new()),
         latest_from,
         latest: Mutex::new(None),
         latest_holds: AtomicUsize::new(0),
+        latest_opened: Mutex::new(LatestOpened::default()),
     })
 }
 
@@ -1659,6 +1787,18 @@ fn with_memory_budget(options: ConnectOptions, bytes: u64) -> ConnectOptions {
     } else {
         options.with_connection_memory_budget_bytes(bytes)
     }
+}
+
+/// Keep up to `bytes` of decoded columns across statements, for the whole
+/// process: the arrays a scan decompresses and decodes from a file's pages,
+/// which the next scan of the same columns then reads instead. 0 keeps none.
+/// The engine builds the cache once, at the first call that names a table,
+/// so call this before any connection opens. Returns 1 when it took effect;
+/// 0 when the cache was already built, which keeps the size it was built
+/// with.
+#[no_mangle]
+pub extern "C" fn infino_set_decoded_column_cache_bytes(bytes: u64) -> i32 {
+    i32::from(infino::set_decoded_column_cache_bytes(bytes))
 }
 
 /// The scheme of a catalog held in this process's memory.
@@ -3483,7 +3623,7 @@ fn declare_table(
     }
     let holds_score = opened
         .as_ref()
-        .is_ok_and(|(table, _)| table.schema().field_with_name(SCORE).is_ok());
+        .is_ok_and(|(table, _)| table.schema().column_with_name(SCORE).is_some());
     for f in &mut mapped {
         let in_listed = listed.get(&f.path).copied().filter(|_| f.fts);
         if takes_own_column(&f.path, holds_score) || engine_columns.contains(&f.path) {
@@ -3594,7 +3734,7 @@ fn declare_table(
             };
             let mut conflicts: Vec<String> = Vec::new();
             for f in &mapped {
-                let present = schema.field_with_name(&f.path).is_ok();
+                let present = schema.column_with_name(&f.path).is_some();
                 let indexed = table_schema.fields().iter().any(|c| {
                     c.name == f.path
                         && (is_text_index(&c.name, &c.index)
@@ -3681,7 +3821,7 @@ fn declare_table(
                 // through the view.
                 if let Some(own) = [OSID, SOURCE, SEQ]
                     .into_iter()
-                    .find(|c| schema.field_with_name(c).is_ok())
+                    .find(|c| schema.column_with_name(c).is_some())
                 {
                     return Err(format!(
                         "table {name} holds a column [{own}], which an attached index gives from the table's other columns; a table the plugin wrote is named without attaching to it"
@@ -3691,7 +3831,7 @@ fn declare_table(
                 // beside the table's columns: a column of the table's own
                 // by that name would be taken for it, and left out of the
                 // document.
-                if schema.field_with_name(attached::SCORE).is_ok() {
+                if schema.column_with_name(attached::SCORE).is_some() {
                     return Err(format!(
                         "table {name} holds a column [{}], the name a search gives a row's score under; an attached index cannot tell the two apart",
                         attached::SCORE
@@ -3703,7 +3843,7 @@ fn declare_table(
                 // field named like a reserved one would have.
                 let missing: Vec<&str> = mapped
                     .iter()
-                    .filter(|f| !f.range_end && schema.field_with_name(&f.path).is_err())
+                    .filter(|f| !f.range_end && schema.column_with_name(&f.path).is_none())
                     .map(|f| f.path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(&f.path))
                     .collect();
                 if !missing.is_empty() {
@@ -3743,7 +3883,7 @@ fn declare_table(
             let mut refused: Vec<&str> = Vec::new();
             for f in mapped
                 .iter()
-                .filter(|f| f.range_end && schema.field_with_name(&f.path).is_err())
+                .filter(|f| f.range_end && schema.column_with_name(&f.path).is_none())
             {
                 let field = range_field::field_of(&f.path);
                 if checked.contains(&field) {
@@ -3756,7 +3896,7 @@ fn declare_table(
             }
             let mut patches: Vec<FieldPatch> = mapped
                 .iter()
-                .filter(|f| schema.field_with_name(&f.path).is_err())
+                .filter(|f| schema.column_with_name(&f.path).is_none())
                 .filter(|f| !(f.range_end && refused.contains(&range_field::field_of(&f.path))))
                 .map(|f| {
                     let patch = FieldPatch::named(f.path.clone())
@@ -3778,7 +3918,7 @@ fn declare_table(
                 .collect();
             // A table made before the plugin kept sequence numbers gains the
             // column; its rows read as written at 0.
-            if schema.field_with_name(SEQ).is_err() {
+            if schema.column_with_name(SEQ).is_none() {
                 patches.push(
                     FieldPatch::named(SEQ.to_string())
                         .with_type(DataType::Int64)
@@ -3787,7 +3927,7 @@ fn declare_table(
             }
             // Likewise a table made before the plugin kept versions; its rows
             // read as version 1.
-            if schema.field_with_name(VER).is_err() {
+            if schema.column_with_name(VER).is_none() {
                 patches.push(
                     FieldPatch::named(VER.to_string())
                         .with_type(DataType::Int64)
@@ -4530,7 +4670,7 @@ fn unify_new_paths(rows: &mut [Map<String, Value>], schema: &Schema) {
     let mut seen: HashMap<String, Seen> = HashMap::new();
     for row in rows.iter() {
         for (k, v) in row {
-            if schema.field_with_name(k).is_ok() {
+            if schema.column_with_name(k).is_some() {
                 continue;
             }
             seen.entry(k.clone()).or_default().note(v);
@@ -5362,7 +5502,7 @@ fn ensure_list_columns(
             let Some(path) = key.strip_suffix(LIST_SUFFIX) else {
                 continue;
             };
-            if schema.field_with_name(key).is_ok() || wanted.contains(key) {
+            if schema.column_with_name(key).is_some() || wanted.contains(key) {
                 continue;
             }
             let Some(dt) = schema
@@ -5394,7 +5534,7 @@ fn ensure_list_columns(
     bridge.forget(name);
     if let Err(e) = applied {
         let now = bridge.table(name)?.schema();
-        if wanted.iter().any(|w| now.field_with_name(w).is_err()) {
+        if wanted.iter().any(|w| now.column_with_name(w).is_none()) {
             return Err(e);
         }
     }
@@ -6835,7 +6975,7 @@ fn held(table: &Supertable) -> Vec<&'static str> {
     let schema = table.schema();
     std::iter::once(SOURCE)
         .chain(WRITTEN)
-        .filter(|c| schema.field_with_name(c).is_ok())
+        .filter(|c| schema.column_with_name(c).is_some())
         .collect()
 }
 
@@ -8538,7 +8678,7 @@ fn get_row_latest(conn: &Bridge, name: &str, osid: &str) -> Result<Option<Row>, 
         // hosted service the describe each open asks of it.
         return row_in(&conn.table(name)?, &conn.conn, name, osid);
     }
-    conn.on_latest(|latest| row_in(&latest.open_table(name)?, latest, name, osid))
+    conn.on_latest(|latest| row_in(&conn.open_latest(latest, name)?, latest, name, osid))
 }
 
 /// The rows under `osids`, each id to its [`Row`] (an id the table does
@@ -8591,7 +8731,7 @@ fn rows_of(
         // its cached handle serves.
         found(&conn.table(name)?, &conn.conn)?
     } else {
-        conn.on_latest(|latest| found(&latest.open_table(name)?, latest))?
+        conn.on_latest(|latest| found(&conn.open_latest(latest, name)?, latest))?
     };
     Ok(osids
         .iter()
@@ -8600,29 +8740,29 @@ fn rows_of(
         .collect())
 }
 
-/// `lookup` of each of `ids`, in their order, on at most
-/// [`GET_MANY_THREADS`] threads at once, each looking up its own run of the
+/// `lookup` of each of `ids`, in their order, in at most
+/// [`GET_MANY_THREADS`] runs at once, each looking up its own run of the
 /// ids one after another: a page of lookups costs about what its slowest
-/// run does. A thread per run rather than per id, so the few thousand ids
-/// ahead of an append start a few threads, not a few thousand. The first
-/// that fails fails the whole call.
+/// run does. A run rather than a task per id, so the few thousand ids
+/// ahead of an append make a few runs, not a few thousand. The runs go to
+/// the threads [`lookup_pool`] keeps: a warm lookup takes less time than
+/// starting a thread for it, and a search over many tables asks for a few
+/// lookups per table. The first that fails fails the whole call, and a
+/// lookup that panics fails it with `panicked`.
 fn side_by_side<T: Send, E: Send>(
     ids: &[&str],
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
+    let pool = lookup_pool().map_err(panicked)?;
     let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
-    let runs: Vec<Result<Vec<T>, E>> = std::thread::scope(|scope| {
-        let lookup = &lookup;
-        let running: Vec<_> = ids
-            .chunks(run)
-            .map(|chunk| scope.spawn(move || chunk.iter().map(|id| lookup(id)).collect()))
-            .collect();
-        running
-            .into_iter()
-            .map(|r| {
-                r.join()
-                    .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
+    let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
+        ids.par_chunks(run)
+            .map(|chunk| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    chunk.iter().map(|id| lookup(id)).collect()
+                }))
+                .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
             })
             .collect()
     });
@@ -8631,6 +8771,32 @@ fn side_by_side<T: Send, E: Send>(
         out.extend(run?);
     }
     Ok(out)
+}
+
+/// The threads [`side_by_side`] runs its lookups on, built at the first
+/// call and kept for the process: [`LOOKUP_POOL_THREADS`] of them, named
+/// [`LOOKUP_THREAD_NAME`] and a number. Apart from the global pool, which
+/// converts documents: a lookup may wait on a read from storage, and a
+/// conversion must not queue behind it. Only a built pool is kept: when the
+/// threads could not be started, this call fails with the reason and the
+/// next call tries again, as the threads each call started did before.
+fn lookup_pool() -> Result<&'static ThreadPool, String> {
+    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    // One build at a time, so calls racing to the first build make one pool.
+    static BUILDING: Mutex<()> = Mutex::new(());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(LOOKUP_POOL_THREADS)
+        .thread_name(|i| format!("{LOOKUP_THREAD_NAME}{i}"))
+        .build()
+        .map_err(|e| format!("the lookup threads could not be started: {e}"))?;
+    Ok(POOL.get_or_init(|| pool))
 }
 
 /// The sequence number and version a row stores ([`SEQ`], [`VER`]), each
@@ -8691,7 +8857,7 @@ fn stamps_of(
         return stamps_by_statement(conn, name, osids, latest);
     }
     let found = |table: &Supertable| {
-        let columns: &[&str] = if table.schema().field_with_name(VER).is_ok() {
+        let columns: &[&str] = if table.schema().column_with_name(VER).is_some() {
             &[SEQ, VER]
         } else {
             &[SEQ]
@@ -8713,7 +8879,7 @@ fn stamps_of(
         // its cached handle serves.
         conn.table(name).and_then(|table| found(&table))
     } else {
-        conn.on_latest(|latest| found(&latest.open_table(name)?))
+        conn.on_latest(|latest| found(&conn.open_latest(latest, name)?))
     };
     Ok(osids
         .iter()
@@ -8736,7 +8902,7 @@ fn stamps_by_statement(
     // A table made before the plugin kept versions has no version column.
     let versions = conn
         .table(name)
-        .is_ok_and(|table| table.schema().field_with_name(VER).is_ok());
+        .is_ok_and(|table| table.schema().column_with_name(VER).is_some());
     let columns: &[&str] = if versions {
         &[OSID, SEQ, VER]
     } else {
@@ -8808,10 +8974,13 @@ fn row_in(
 /// sequence number, where the table has taken a routed write the routing,
 /// and where the table keeps versions the version.
 fn row_columns(table: &Supertable) -> &'static [&'static str] {
+    // `column_with_name`, not `field_with_name`: the latter's miss formats
+    // every column's name into its error, which a wide table without
+    // routing or versions paid on every get.
     let schema = table.schema();
     match (
-        schema.field_with_name(ROUTING).is_ok(),
-        schema.field_with_name(VER).is_ok(),
+        schema.column_with_name(ROUTING).is_some(),
+        schema.column_with_name(VER).is_some(),
     ) {
         (true, true) => &[SOURCE, SEQ, ROUTING, VER],
         (true, false) => &[SOURCE, SEQ, ROUTING],
@@ -8996,6 +9165,12 @@ pub unsafe extern "C" fn infino_get_latest(
 
 /// Most lookups [`infino_get_many`] runs at once.
 const GET_MANY_THREADS: usize = 16;
+/// Threads [`lookup_pool`] keeps, shared by every call: enough for several
+/// calls at once to each run [`GET_MANY_THREADS`] lookups side by side. A
+/// thread waiting on a lookup's read from storage holds only its stack.
+const LOOKUP_POOL_THREADS: usize = 4 * GET_MANY_THREADS;
+/// What [`lookup_pool`]'s threads are named, before their number.
+const LOOKUP_THREAD_NAME: &str = "infino-lookup-";
 
 /// The raw `_source` JSON of several osids, as `{"sources": {..}}`, an
 /// object from each id the table holds to its source; an id it does not hold
@@ -9218,7 +9393,7 @@ pub unsafe extern "C" fn infino_drop(h: *mut Bridge, name: *const c_char) -> c_i
                 -2
             }
         };
-        conn.forget_latest();
+        conn.forget_latest_of(name);
         dropped
     }))
     .unwrap_or(-99)
@@ -9448,6 +9623,29 @@ pub unsafe extern "C" fn infino_sql(h: *mut Bridge, sql: *const c_char) -> *mut 
     .unwrap_or(ptr::null_mut())
 }
 
+/// The rows of `sql` as [`infino_sql`] gives them, or `null` when their JSON
+/// passes `max_bytes`.
+#[no_mangle]
+pub unsafe extern "C" fn infino_sql_within(
+    h: *mut Bridge,
+    sql: *const c_char,
+    max_bytes: c_int,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(conn), Some(sql)) = (bridge_ref(h), unsafe { cstr(sql) }) else {
+            return ptr::null_mut();
+        };
+        match conn.query_viewed(sql) {
+            Ok(b) => out_string(
+                batches_to_json_within(&b, max_bytes.max(0) as usize)
+                    .unwrap_or_else(|| "null".to_string()),
+            ),
+            Err(e) => engine_err_json(&e),
+        }
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Run `sql` as [`infino_sql`] does, reading each table's latest commit
 /// ([`Bridge::latest`]): for a read whose answer decides what a write does.
 /// Both answer an error as [`engine_error_value`] does, so a read the
@@ -9499,23 +9697,44 @@ pub unsafe extern "C" fn infino_forget_latest(h: *mut Bridge) {
     }
 }
 
-/// Move this node's view of table `name` to its latest commit
-/// ([`Bridge::refresh_view`]): what a refresh asks of every node that
-/// answers searches of the table, so a search after it finds the writes it
-/// covered. 0 when done (or nothing to do), -1 for a bad argument, -2 when
-/// the table's pointer could not be read (the view stays where it was, and
-/// the next read past the staleness bound tries again).
+/// Move this node's view of each of the `count` tables `names` to its latest
+/// commit ([`Bridge::refresh_view`]): what a refresh asks of every node that
+/// answers searches of the tables, so a search after it finds the writes it
+/// covered. Each view costs a read of its table's pointer, and the views are
+/// moved side by side ([`side_by_side`]), so a refresh of every index costs
+/// about what its slowest few pointer reads do, not the sum of them all.
+/// Returns how many tables' pointers could not be read (each view stays where
+/// it was, and the next read past the staleness bound tries again; the reason
+/// is noted), or -1 for a bad argument.
 #[no_mangle]
-pub unsafe extern "C" fn infino_refresh_view(h: *mut Bridge, name: *const c_char) -> c_int {
+pub unsafe extern "C" fn infino_refresh_views(
+    h: *mut Bridge,
+    names: *const *const c_char,
+    count: c_int,
+) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        let (Some(bridge), Some(name)) = (bridge_ref(h), unsafe { cstr(name) }) else {
+        let Some(bridge) = bridge_ref(h) else {
             return -1;
         };
-        match bridge.refresh_view(name) {
-            Ok(()) => 0,
-            Err(e) => {
-                note!("[capi] refresh view of {name}: {e}");
-                -2
+        let names = unsafe { cstrs(names, count) };
+        let moved = side_by_side(
+            &names,
+            |name| {
+                Ok::<_, String>(match bridge.refresh_view(name) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        note!("[capi] refresh view of {name}: {e}");
+                        false
+                    }
+                })
+            },
+            |panicked| panicked,
+        );
+        match moved {
+            Ok(moved) => moved.iter().filter(|ok| !**ok).count() as c_int,
+            Err(panicked) => {
+                note!("[capi] refresh views: {panicked}");
+                -99
             }
         }
     }))
@@ -9975,7 +10194,7 @@ pub unsafe extern "C" fn infino_count_where(
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -10131,7 +10350,7 @@ pub unsafe extern "C" fn infino_count_from_index(
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -10178,21 +10397,23 @@ pub unsafe extern "C" fn infino_may_match(
         if conn.is_attached(name) {
             return possible();
         }
-        // Describe the table first, as infino_count_from_index does: over
-        // storage, that checks the open handle against the table's latest
-        // commit (within the connection's read window), so rows another
-        // connection wrote are seen and never ruled out. A false here skips a
-        // statement, so it must come from the snapshot that statement would
-        // read, not an older one. A hosted connection answers from the
-        // document it keeps, and its tables rule nothing out.
-        if let Err(e) = conn.table_schema(name) {
-            return query_err_json(&e);
+        // A false here skips a statement, so it must come from the snapshot
+        // that statement would read, not an older one. Over storage the
+        // engine's prune checks the open handle against the table's latest
+        // commit (within the connection's read window) before it reads the
+        // statistics, as a statement does, so rows another connection wrote
+        // are seen and never ruled out. A hosted connection is described
+        // first, from the document it keeps, and its tables rule nothing out.
+        if conn.hosted {
+            if let Err(e) = conn.table_schema(name) {
+                return query_err_json(&e);
+            }
         }
         let table = match conn.table(name) {
             Ok(t) => t,
             Err(e) => return query_err_json(&e),
         };
-        let schema = match DFSchema::try_from(table.schema().as_ref().clone()) {
+        let schema = match conn.parse_schema(name, &table) {
             Ok(s) => s,
             Err(e) => return err_json(&e.to_string()),
         };
@@ -10307,11 +10528,48 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
 /// is a comparison with a timestamp, which the table counts from its range
 /// index rather than by reading every row. `None` when it does not parse
 /// as an expression of `schema`'s columns.
-fn predicate_expr(predicate: &str, schema: &DFSchema) -> Option<Expr> {
+///
+/// A parse is kept per parse schema ([`Bridge::parse_schema`], which is the
+/// same `Arc` while the table's schema is the same) and predicate: a search
+/// over many daily indices hands each table the same few predicates, and
+/// parsing one cost more than the prune it is for. A table whose schema
+/// changes gets a new parse schema, so its predicates are parsed anew.
+fn predicate_expr(predicate: &str, schema: &Arc<DFSchema>) -> Option<Expr> {
+    let key = (Arc::as_ptr(schema) as usize, predicate.to_string());
+    let kept = parsed_predicates()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .filter(|(parsed_against, _)| ptr::eq(parsed_against.as_ptr(), Arc::as_ptr(schema)))
+        .map(|(_, expr)| expr.clone());
+    if let Some(expr) = kept {
+        return expr;
+    }
+    let expr = parse_predicate(predicate, schema);
+    let mut all = parsed_predicates()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if all.len() >= MAX_PARSED_PREDICATES {
+        all.clear();
+    }
+    all.insert(key, (Arc::downgrade(schema), expr.clone()));
+    expr
+}
+
+/// [`predicate_expr`]'s parse, with nothing kept.
+fn parse_predicate(predicate: &str, schema: &DFSchema) -> Option<Expr> {
     let expr = predicate_parser().parse_sql_expr(predicate, schema).ok()?;
     expr.rewrite(&mut TypeCoercionRewriter::new(schema))
         .map(|t| t.data)
         .ok()
+}
+
+/// The parses [`predicate_expr`] keeps, by the address of the parse schema
+/// each was parsed against and the predicate. Each holds that schema, so
+/// its address names no other schema while the parse is kept.
+fn parsed_predicates() -> &'static RwLock<HashMap<(usize, String), ParsedPredicate>> {
+    static PARSED: OnceLock<RwLock<HashMap<(usize, String), ParsedPredicate>>> = OnceLock::new();
+    PARSED.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// The context [`infino_count_where`] parses predicates with: one for the
@@ -11476,7 +11734,7 @@ mod tests {
         let landing = *unsafe { Box::from_raw(prepared(old, &[("auto", r#"{"level":"new"}"#)])) };
         let mut alone = *unsafe { Box::from_raw(prepared(old, &[("x", r#"{"level":"late"}"#)])) };
         alone.batch = None; // as one that could not be typed as Arrow
-        // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
+                            // "x" holds no row, so its replace looks its old rows up: the second node takes over then.
         let taken = std::cell::Cell::new(false);
         let old_rows = |ids: &[String]| {
             if !taken.replace(true) {
@@ -12349,6 +12607,57 @@ mod tests {
         close(h);
     }
 
+    #[test]
+    fn side_by_side_keeps_the_ids_order_and_runs_on_the_lookup_threads() {
+        let ids: Vec<String> = (0..100).map(|i| format!("id{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let looked = side_by_side(
+            &refs,
+            |id| Ok::<_, String>((id.to_owned(), thread::current().name().map(str::to_owned))),
+            |panicked| panicked,
+        )
+        .expect("every lookup succeeds");
+        assert_eq!(
+            looked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            ids
+        );
+        // On the kept threads, not on ones started for the call.
+        assert!(looked.iter().all(|(_, name)| name
+            .as_deref()
+            .is_some_and(|n| n.starts_with(LOOKUP_THREAD_NAME))));
+    }
+
+    #[test]
+    fn side_by_side_fails_on_a_failed_or_panicking_lookup() {
+        let ids = ["a", "b", "c"];
+        let failed = side_by_side(
+            &ids,
+            |id| {
+                if id == "b" {
+                    Err(format!("no {id}"))
+                } else {
+                    Ok(())
+                }
+            },
+            |panicked| panicked,
+        );
+        assert_eq!(failed, Err("no b".to_string()));
+        let panicked = side_by_side(
+            &ids,
+            |id| -> Result<(), String> {
+                assert_ne!(id, "c", "the lookup of c panics");
+                Ok(())
+            },
+            |panicked| panicked,
+        );
+        assert_eq!(panicked, Err("a lookup panicked".to_string()));
+        // The pool outlives a panicking lookup.
+        assert_eq!(
+            side_by_side(&ids, |_| Ok::<_, String>(1), |p| p),
+            Ok(vec![1, 1, 1])
+        );
+    }
+
     /// A table that cannot be opened is no verdict on the document: the
     /// check answers an error object, which the plugin fails the write with
     /// (one the client may try again), not a reason the document is refused.
@@ -13093,6 +13402,104 @@ mod tests {
         assert!(may(
             r#""status" > 600 OR text_match("message", 'nothing', 'or')"#
         ));
+        close(h);
+    }
+
+    /// The schema a table's predicates are parsed against is built once
+    /// and kept while the table's schema is the same; forgetting the table
+    /// drops it, and the next predicate builds it again.
+    #[test]
+    fn a_tables_parse_schema_is_kept_until_the_table_is_forgotten() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"status":200}"#)]);
+        let bridge = unsafe { &*h };
+        let table = bridge.table("logs").unwrap();
+        let first = bridge.parse_schema("logs", &table).unwrap();
+        let again = bridge.parse_schema("logs", &table).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
+        bridge.forget("logs");
+        assert!(
+            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
+            "the forget drops the kept parse schema"
+        );
+        let table = bridge.table("logs").unwrap();
+        let rebuilt = bridge.parse_schema("logs", &table).unwrap();
+        assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
+        assert_eq!(first.fields().len(), rebuilt.fields().len());
+        close(h);
+    }
+
+    /// A parse schema of one column `name` of `data_type`, as
+    /// [`Bridge::parse_schema`] builds one.
+    fn one_column_parse_schema(name: &str, data_type: DataType) -> Arc<DFSchema> {
+        Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(name, data_type, true)])).unwrap())
+    }
+
+    /// A predicate's parse is kept per parse schema: the same schema gives
+    /// the parse again, and another schema its own parse, none where it
+    /// lacks the column and a coercion of its own where the column's type
+    /// differs.
+    #[test]
+    fn predicate_parses_are_kept_per_parse_schema() {
+        let numbers = one_column_parse_schema("n", DataType::Int64);
+        let strings = one_column_parse_schema("n", DataType::Utf8);
+        let elsewhere = one_column_parse_schema("m", DataType::Int64);
+        let predicate = r#""n" > 5"#;
+        let first = predicate_expr(predicate, &numbers);
+        assert!(first.is_some());
+        assert_eq!(predicate_expr(predicate, &numbers), first);
+        assert_eq!(first, parse_predicate(predicate, &numbers));
+        let as_strings = predicate_expr(predicate, &strings);
+        assert_eq!(as_strings, parse_predicate(predicate, &strings));
+        assert_ne!(as_strings, first);
+        assert_eq!(predicate_expr(predicate, &elsewhere), None);
+        assert_eq!(predicate_expr(predicate, &numbers), first);
+    }
+
+    /// A kept parse holds its parse schema weakly, so a schema no table uses
+    /// any more is freed, and a new schema at any address parses afresh.
+    #[test]
+    fn kept_predicate_parses_do_not_keep_their_schema_alive() {
+        let schema = one_column_parse_schema("n", DataType::Int64);
+        let predicate = r#""n" > 7"#;
+        assert!(predicate_expr(predicate, &schema).is_some());
+        let weak = Arc::downgrade(&schema);
+        drop(schema);
+        assert!(weak.upgrade().is_none(), "a kept parse holds its schema only weakly");
+        let again = one_column_parse_schema("n", DataType::Int64);
+        assert_eq!(predicate_expr(predicate, &again), parse_predicate(predicate, &again));
+    }
+
+    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
+    /// predicates are parsed.
+    #[test]
+    fn kept_predicate_parses_stay_bounded() {
+        let numbers = one_column_parse_schema("n", DataType::Int64);
+        for i in 0..=MAX_PARSED_PREDICATES {
+            assert!(predicate_expr(&format!(r#""n" > {i}"#), &numbers).is_some());
+        }
+        let kept = parsed_predicates()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert!(kept <= MAX_PARSED_PREDICATES, "{kept}");
+    }
+
+    /// Dropping a table drops its kept parse schema with everything else
+    /// kept for it ([`Bridge::forget_table`]).
+    #[test]
+    fn a_dropped_tables_parse_schema_is_not_kept() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"status":200}"#)]);
+        let bridge = unsafe { &*h };
+        let table = bridge.table("logs").unwrap();
+        bridge.parse_schema("logs", &table).unwrap();
+        assert!(bridge.parse_schemas.read().unwrap().contains_key("logs"));
+        bridge.forget_table("logs");
+        assert!(
+            !bridge.parse_schemas.read().unwrap().contains_key("logs"),
+            "the drop drops the kept parse schema"
+        );
         close(h);
     }
 
@@ -19712,8 +20119,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// [`infino_refresh_views`] of `names` on `h`.
+    fn refresh_views(h: *mut Bridge, names: &[&str]) -> c_int {
+        let owned: Vec<CString> = names.iter().map(|n| c(n)).collect();
+        let ptrs: Vec<*const c_char> = owned.iter().map(|n| n.as_ptr()).collect();
+        unsafe { infino_refresh_views(h, ptrs.as_ptr(), ptrs.len() as c_int) }
+    }
+
     /// A refresh moves a node's own view of a table to another node's latest
-    /// commit: a search through `infino_sql` after `infino_refresh_view`
+    /// commit: a search through `infino_sql` after `infino_refresh_views`
     /// finds the rows that commit wrote, where before it may answer from the
     /// commit it last read for up to the engine's staleness window. A table
     /// that does not exist has no view to move.
@@ -19751,20 +20165,29 @@ mod tests {
                 "the default read answers from the commit it last read"
             );
         }
-        assert_eq!(
-            unsafe { infino_refresh_view(reader, c("logs").as_ptr()) },
-            0
-        );
+        assert_eq!(refresh_views(reader, &["logs"]), 0);
+        let read_two_at = Instant::now();
         assert_eq!(
             sql(reader, count)[0]["n"],
             2,
             "a read after the refresh finds the other node's commit"
         );
+        // A batch naming a table that does not exist still moves the rest.
+        index(writer, &[("c", r#"{"level":"error"}"#)]);
         assert_eq!(
-            unsafe { infino_refresh_view(reader, c("no_such_table").as_ptr()) },
+            refresh_views(reader, &["no_such_table", "logs"]),
             0,
             "a table that does not exist has nothing to refresh"
         );
+        let moved = sql(reader, count)[0]["n"].clone();
+        // Without the refresh, a read this soon answers from the commit it
+        // last read, as the stale read above does.
+        if read_two_at.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                moved, 3,
+                "the batch moved the view of the table that exists"
+            );
+        }
 
         close(reader);
         close(writer);
@@ -19839,6 +20262,60 @@ mod tests {
             infino_release_latest(node);
         }
         close(other);
+        close(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A drop closes the latest connection only when that connection may
+    /// hold the dropped table's handle: dropping a table no latest read
+    /// opened keeps it open with the handles of the tables it read, so their
+    /// next latest reads open nothing again. A statement whose tables cannot
+    /// be read off it counts as having opened every table.
+    #[test]
+    fn a_drop_closes_the_latest_connection_only_when_it_read_the_table() {
+        let root = std::env::temp_dir().join(format!(
+            "infino-capi-latest-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let uri = c(&format!("file://{}", data.display()));
+        let cache_dir = c(&root.join("cache").display().to_string());
+        let node = unsafe { infino_open_with(uri.as_ptr(), ptr::null(), cache_dir.as_ptr()) };
+        assert!(!node.is_null());
+        unsafe { infino_hold_latest(node) };
+        assert!(ensure(node, MAPPING).contains("\"created\":true"));
+        index(node, &[("a", r#"{"level":"info"}"#)]);
+        let make_other =
+            || take(unsafe { infino_ensure_table(node, c("other").as_ptr(), c(MAPPING).as_ptr()) });
+        assert!(make_other().contains("\"created\":true"));
+        let latest = |q: &str| take(unsafe { infino_sql_latest(node, c(q).as_ptr()) });
+
+        latest("SELECT count(*) AS n FROM logs");
+        assert!(latest_open(node));
+        assert_eq!(unsafe { infino_drop(node, c("other").as_ptr()) }, 0);
+        assert!(
+            latest_open(node),
+            "a table no latest read opened leaves the connection open"
+        );
+        assert_eq!(unsafe { infino_drop(node, c("logs").as_ptr()) }, 0);
+        assert!(!latest_open(node), "a table a latest read opened closes it");
+
+        assert!(ensure(node, MAPPING).contains("\"created\":true"));
+        latest("SELECT count(*) AS n FROM");
+        assert!(latest_open(node));
+        assert!(make_other().contains("\"created\":true"));
+        assert_eq!(unsafe { infino_drop(node, c("other").as_ptr()) }, 0);
+        assert!(
+            !latest_open(node),
+            "a statement whose tables could not be read off it may have opened any"
+        );
+
+        unsafe { infino_release_latest(node) };
         close(node);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -20153,6 +20630,18 @@ mod tests {
         let latest = bridge_ref(h).unwrap().latest();
         assert!(latest.is_ok(), "{:?}", latest.err());
         unsafe { infino_close(h) };
+    }
+
+    #[test]
+    fn sql_within_a_bound_gives_the_rows_or_null() {
+        let h = open_logs();
+        index(h, &[("a", r#"{"level":"a"}"#)]);
+        let q = c("SELECT level FROM logs");
+        let within = |max: usize| take(unsafe { infino_sql_within(h, q.as_ptr(), max as c_int) });
+        let whole = take(unsafe { infino_sql(h, q.as_ptr()) });
+        assert_eq!(within(whole.len()), whole);
+        assert_eq!(within(1), "null");
+        close(h);
     }
 
     /// A result's JSON is built up to the bound and no further, and within

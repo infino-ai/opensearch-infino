@@ -49,6 +49,9 @@ final class InfinoRangeField {
     /** A date column's type, for a literal of epoch milliseconds. */
     private static final String UTC_MILLIS = "'Timestamp(Millisecond, Some(\"UTC\"))'";
 
+    /** The greatest whole number a double holds exactly, with every whole number below it: 2^53. */
+    private static final long EXACT_DOUBLE_INTEGER = 1L << 53;
+
     /** The greatest finite double: what the table keeps a float or double range's missing bound as. */
     private static final double DOUBLE_LIMIT = Double.MAX_VALUE;
 
@@ -494,6 +497,17 @@ final class InfinoRangeField {
         return new Samples(this, agg, step, low, high, maxSamples, maxBuckets);
     }
 
+    /** Counts one row in one bucket of a histogram over a range field ({@link Samples#eachBucket}). */
+    @FunctionalInterface
+    interface BucketCounter {
+        /**
+         * Counts {@code row} in the bucket holding {@code value}, the first
+         * value read from the row's range in it; false when it cannot count
+         * the row as the statement does.
+         */
+        boolean count(Map<String, Object> row, long value);
+    }
+
     /** What {@link #samples} reads; see there. */
     record Samples(InfinoRangeField range, String agg, double step, Double low, Double high, long maxSamples, long maxBuckets) {
 
@@ -582,16 +596,106 @@ final class InfinoRangeField {
             String rows = "(" + ends("(SELECT * FROM " + from + " WHERE " + where + ") wide_a", low, high) + ") wide_b";
             String sql = "SELECT 1 AS wide FROM " + rows + " WHERE " + reaches(low, high) + " AND " + steps(low, high) + " > " + maxSamples + " LIMIT 1";
             if (!InfinoNative.sqlRows(sql).isEmpty()) {
-                throw new InfinoAggregationProcessor.Unsupported(
-                    "aggregation ["
-                        + agg
-                        + "] over the range field ["
-                        + range.field
-                        + "] would create too many buckets: a document's range reaches more than ["
-                        + maxBuckets
-                        + "] of them. This limit can be set by changing the [search.max_buckets] cluster level setting."
-                );
+                throw tooWide();
             }
+        }
+
+        /** The refusal of a histogram one of whose ranges reaches more buckets than one request may build ({@link #refuseWide}). */
+        InfinoAggregationProcessor.Unsupported tooWide() {
+            return new InfinoAggregationProcessor.Unsupported(
+                "aggregation ["
+                    + agg
+                    + "] over the range field ["
+                    + range.field
+                    + "] would create too many buckets: a document's range reaches more than ["
+                    + maxBuckets
+                    + "] of them. This limit can be set by changing the [search.max_buckets] cluster level setting."
+            );
+        }
+
+        /**
+         * Whether the values this reads can be computed from each row's two
+         * ends as whole numbers, as the statement computes them
+         * ({@link #relation}): one range per document (no lists), no bounds
+         * cutting the ranges, a whole-number step, and integer or date ends.
+         * A float range's values, and a fractional step's, are doubles the
+         * statement may round apart from Java.
+         */
+        boolean wholeValues() {
+            return !range.multi() && low == null && high == null && step == Math.rint(step) && range.kind != Kind.FLOAT;
+        }
+
+        /** The column holding each range's lowest value. */
+        String fromColumn() {
+            return range.from.name();
+        }
+
+        /** The column holding each range's highest value. */
+        String toColumn() {
+            return range.to.name();
+        }
+
+        /**
+         * Counts each of {@code rows} (each holding a row's two ends under
+         * {@link #fromColumn} and {@link #toColumn}) through {@code counter}
+         * in every bucket of the histogram of {@code interval} and
+         * {@code offset} its range reaches, as {@link #relation} reads it:
+         * once per bucket, with the first value read from the range in that
+         * bucket. A row with no range, or with its highest value below its
+         * lowest, counts in none. Each count goes straight to the counter, so
+         * a range reaching many buckets holds no copy of its row per bucket.
+         * Only where {@link #wholeValues}. False, for the statement to read
+         * the rows, as soon as the counter refuses a count, or when an end is
+         * not a whole number as read, is past the whole numbers a double holds
+         * exactly, or is a date before 1970 (which the statement's key floors
+         * where Java truncates): the ranges of the rows after it are then
+         * unchecked. Refuses the histogram ({@link #tooWide}) when a range
+         * reaches more than {@code maxSamples} values, as {@link #refuseWide}
+         * does, before counting any of its buckets.
+         */
+        boolean eachBucket(List<Map<String, Object>> rows, double interval, double offset, BucketCounter counter) {
+            for (Map<String, Object> row : rows) {
+                Object first = row.get(fromColumn());
+                Object last = row.get(toColumn());
+                if (first == null || last == null) {
+                    continue;
+                }
+                if (!(first instanceof Integer || first instanceof Long) || !(last instanceof Integer || last instanceof Long)) {
+                    return false;
+                }
+                long lo = ((Number) first).longValue();
+                long hi = ((Number) last).longValue();
+                if (!exact(lo) || !exact(hi) || (range.kind == Kind.DATE && lo < 0)) {
+                    return false;
+                }
+                if (hi < lo) {
+                    continue;
+                }
+                // The values relation reads: the lowest, then one per step, the last cut to the highest.
+                double steps = Math.ceil(((double) hi - (double) lo) / step);
+                if (steps > maxSamples) {
+                    throw tooWide();
+                }
+                double bucket = Double.NaN;
+                for (long i = 0; i <= (long) steps; i++) {
+                    long value = (long) Math.min((double) lo + i * step, (double) hi);
+                    double at = Math.floor(((double) value - offset) / interval);
+                    // Values only grow: a value in the previous value's bucket counts the row there once more, which the statement's DISTINCT drops.
+                    if (at == bucket) {
+                        continue;
+                    }
+                    bucket = at;
+                    if (!counter.count(row, value)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /** Whether {@code v} is a whole number every double arithmetic on it keeps exact. */
+        private static boolean exact(long v) {
+            return v >= -EXACT_DOUBLE_INTEGER && v <= EXACT_DOUBLE_INTEGER;
         }
 
         /** The rows with a range reaching the bucket of values from {@code start} up to {@code end}, which it excludes. */

@@ -47,6 +47,7 @@ services:
       infino.index.mode: ${INFINO_INDEX_MODE:-}                # proxy (the default) | shard
       infino.shard_mode.enabled: ${INFINO_SHARD_MODE_ENABLED:-${INFINO_DEFAULT_MODE_ENABLED:-}}  # INFINO_DEFAULT_MODE_ENABLED: its former name
       infino.sql.max_result_size: ${INFINO_SQL_MAX_RESULT_SIZE:-}
+      infino.column_cache.size: ${INFINO_COLUMN_CACHE_SIZE:-}  # unset: sized from the node; 0b keeps none
 
       # Optional HTTPS cert for port 9200 (TLS_CERT/TLS_KEY in .env); the demo cert otherwise.
       plugins.security.ssl.http.pemcert_filepath: ${TLS_CERT:+tls/cert.pem}

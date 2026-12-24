@@ -22,6 +22,7 @@ import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.DeprecationHandler;
@@ -173,6 +174,13 @@ public final class InfinoNative {
     private static volatile long cacheBudgetBytes;
     /** The node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), in bytes; 0 for no bound. */
     private static volatile long memoryBudgetBytes;
+    /** The decoded columns the engine keeps across statements (see {@link InfinoPlugin#COLUMN_CACHE_SIZE}), in bytes; 0 for none. */
+    private static volatile long columnCacheBytes;
+    /**
+     * Whether the bridge's decoded-column cache has been sized: once per process, as the library is loaded once into
+     * it and keeps the cache for its life, though a test may load it again ({@link #useLib}).
+     */
+    private static boolean columnCacheSized;
     private static volatile Pointer conn;
     /** See {@link #opens()}; written under the class lock that opens a connection. */
     private static volatile long opens;
@@ -743,6 +751,10 @@ public final class InfinoNative {
                         named.initCause(e);
                         throw named;
                     }
+                    if (!columnCacheSized) {
+                        sizeColumnCache(loaded, columnCacheBytes);
+                        columnCacheSized = true;
+                    }
                     if (READ_STALENESS_MS > 0) {
                         log.warn("[infino] connections read under a staleness window of {} ms, for tests", READ_STALENESS_MS);
                         loaded.infino_set_read_staleness_ms(READ_STALENESS_MS);
@@ -864,6 +876,33 @@ public final class InfinoNative {
     /** Take {@code bytes} as the node's connection memory budget (see {@link InfinoPlugin#MEMORY_BUDGET}), at boot, before the first open; 0 for no bound. */
     static void memoryBudgetBytes(long bytes) {
         memoryBudgetBytes = bytes;
+    }
+
+    /** Take {@code bytes} as the decoded columns the engine keeps (see {@link InfinoPlugin#COLUMN_CACHE_SIZE}), at boot, before the bridge is loaded; 0 for none. */
+    static void columnCacheBytes(long bytes) {
+        columnCacheBytes = bytes;
+    }
+
+    /** The decoded columns the bridge is sized to keep when it loads ({@link #columnCacheBytes(long)}), in bytes. */
+    static long columnCacheBytes() {
+        return columnCacheBytes;
+    }
+
+    /**
+     * Size the engine's decoded-column cache to {@code bytes}, on a bridge just loaded. The engine builds it once, at
+     * the first call that names a table, so a bridge that has already built it keeps another size than the node's
+     * setting: that fails the node's start rather than serve with it.
+     */
+    static void sizeColumnCache(InfinoLib loaded, long bytes) {
+        if (loaded.infino_set_decoded_column_cache_bytes(bytes) == 0) {
+            throw new IllegalStateException(
+                "[infino] the engine's decoded-column cache was built before the node sized it to "
+                    + new ByteSizeValue(bytes)
+                    + " (["
+                    + InfinoPlugin.COLUMN_CACHE_SIZE_KEY
+                    + "])"
+            );
+        }
     }
 
     /** Take {@code dir} as the plugin's own directory, at boot, before the bridge is loaded; null for none. */
@@ -1425,22 +1464,34 @@ public final class InfinoNative {
     }
 
     /**
-     * Move this node's view of {@code name} to the table's latest commit: a
-     * read of the table's pointer, and of its new manifest when it moved. A
-     * node reads another node's commit under the engine's staleness bound,
-     * up to its window after the commit; a refresh asks every node that
-     * answers searches of the table for this ({@link InfinoViewRefresh}), so
-     * the search after it finds the writes. Nothing to do on the hosted
-     * service, which {@link #awaitVisible} waits on instead. Whether the view
-     * moved, or had nothing to move to; false when the pointer could not be
-     * read, which leaves the view where it was.
+     * Move this node's view of each of {@code names} to the table's latest
+     * commit: a read of each table's pointer, and of its new manifest when it
+     * moved. A node reads another node's commit under the engine's staleness
+     * bound, up to its window after the commit; a refresh asks every node
+     * that answers searches of the tables for this ({@link InfinoViewRefresh}),
+     * so the search after it finds the writes. The bridge reads the pointers
+     * side by side: a refresh of every index costs about what a few pointer
+     * reads do, not one read per table in turn. Nothing to do on the hosted
+     * service, which {@link #awaitVisible} waits on instead. How many tables'
+     * pointers could not be read, which leaves their views where they were.
      */
-    static boolean refreshView(String name) {
-        if (hosted()) {
-            return true;
+    static int refreshViews(Collection<String> names) {
+        if (hosted() || names.isEmpty()) {
+            return 0;
         }
         init();
-        return lib.infino_refresh_view(connFor(name), name) == 0;
+        // Each database is a connection of its own; most nodes have one.
+        Map<Pointer, List<String>> byConn = new LinkedHashMap<>();
+        for (String name : names) {
+            byConn.computeIfAbsent(connFor(name), c -> new ArrayList<>()).add(name);
+        }
+        int unread = 0;
+        for (Map.Entry<Pointer, List<String>> conn : byConn.entrySet()) {
+            String[] tables = conn.getValue().toArray(String[]::new);
+            int failed = lib.infino_refresh_views(conn.getKey(), tables, tables.length);
+            unread += failed < 0 ? tables.length : failed;
+        }
+        return unread;
     }
 
     /** Nanoseconds from {@code now} until a write at {@code writtenAt} is visible to every read; zero or less once it is. */
@@ -3517,6 +3568,14 @@ public final class InfinoNative {
 
     public static List<Map<String, Object>> sqlRows(String q) {
         return rows(sql(q));
+    }
+
+    /** The rows of {@code q}, or null when their JSON passes {@code maxBytes}, which is then never handed over. */
+    static List<Map<String, Object>> sqlRowsWithin(String q, int maxBytes) {
+        init();
+        String out = takeOrThrow(lib.infino_sql_within(connForSql(q), q, maxBytes));
+        log.debug("[infino] sql: {} -> {} chars", q, out.length());
+        return out.equals("null") ? null : rows(out);
     }
 
     /**

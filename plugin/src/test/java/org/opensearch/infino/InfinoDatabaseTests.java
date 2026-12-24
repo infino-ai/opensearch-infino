@@ -8,16 +8,19 @@ import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexRequest;
 import org.opensearch.action.admin.indices.rollover.RolloverRequest;
 import org.opensearch.action.admin.indices.shrink.ResizeRequest;
+import org.opensearch.action.admin.indices.shrink.ResizeType;
 import org.opensearch.action.admin.indices.template.put.PutComponentTemplateAction;
 import org.opensearch.action.admin.indices.template.put.PutComposableIndexTemplateAction;
 import org.opensearch.action.admin.indices.template.put.PutIndexTemplateRequest;
 import org.opensearch.cluster.metadata.ComponentTemplate;
 import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.shard.IndexSettingProvider;
 import org.opensearch.infino.InfinoApi.Answer;
@@ -369,12 +372,81 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
             .put(index("tenant-logs", "u1", 1, DATABASE), false)
             .put(index("own-logs", "u2", 1, null), false)
             .build();
-        String refused = InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "tenant-logs"), null, metadata);
+        String refused = InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "tenant-logs"), null, metadata, null);
         assertNotNull(refused);
         assertThat(refused, containsString("tenant-logs"));
-        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), null, metadata));
-        assertNotNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), inDatabase(DATABASE), metadata));
-        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "missing"), null, metadata));
+        assertNotNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "own-logs"), inDatabase(DATABASE), metadata, null));
+        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("small", "missing"), null, metadata, null));
+    }
+
+    /**
+     * A resize copies the source's Lucene files, which hold none of an
+     * Infino-backed index's documents: such an index is not resized in
+     * either mode, a Lucene index still is, and no resize makes its target
+     * Infino-backed.
+     */
+    public void testAnInfinoBackedIndexIsNotResized() {
+        Settings.Builder shard = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexMetadata.SETTING_INDEX_UUID, "u3")
+            .put(InfinoPlugin.INFINO_ENABLED.getKey(), true)
+            .put(InfinoPlugin.INFINO_MODE.getKey(), InfinoPlugin.MODE_SHARD);
+        Settings.Builder lucene = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexMetadata.SETTING_INDEX_UUID, "u4")
+            .put(InfinoPlugin.INFINO_ENABLED.getKey(), false);
+        Metadata metadata = Metadata.builder()
+            .put(index("proxy-logs", "u2", 1, null), false)
+            .put(IndexMetadata.builder("shard-logs").settings(shard).creationDate(1).build(), false)
+            .put(IndexMetadata.builder("plain-logs").settings(lucene).creationDate(1).build(), false)
+            .build();
+        for (ResizeType type : ResizeType.values()) {
+            for (String source : List.of("proxy-logs", "shard-logs")) {
+                ResizeRequest resize = new ResizeRequest("target", source);
+                resize.setResizeType(type);
+                String refused = InfinoExplicitTableActionFilter.resizeRefusal(resize, null, metadata, null);
+                assertNotNull(type + " of " + source, refused);
+                assertThat(refused, containsString("[" + source + "]"));
+                assertThat(refused, containsString("which a " + type.name().toLowerCase(Locale.ROOT) + " does not copy"));
+            }
+        }
+        assertNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("target", "plain-logs"), null, metadata, null));
+        Settings infinoTarget = Settings.builder().put(InfinoPlugin.INFINO_ENABLED.getKey(), true).build();
+        assertNotNull(InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("target", "plain-logs"), infinoTarget, metadata, null));
+    }
+
+    /**
+     * A source given as date math ({@code <logs-{now/d}>}) is judged as the
+     * index it resolves to, as the resize resolves it: an Infino-backed or
+     * database index is refused under either name.
+     */
+    public void testADateMathSourceIsResolvedBeforeItIsJudged() {
+        IndexNameExpressionResolver names = new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY));
+        String backed = names.resolveDateMathExpression("<proxy-logs-{now/d}>");
+        String tenant = names.resolveDateMathExpression("<tenant-logs-{now/d}>");
+        Metadata metadata = Metadata.builder()
+            .put(index(backed, "u5", 1, null), false)
+            .put(index(tenant, "u6", 1, DATABASE), false)
+            .build();
+        String refused = InfinoExplicitTableActionFilter.resizeRefusal(
+            new ResizeRequest("target", "<proxy-logs-{now/d}>"),
+            null,
+            metadata,
+            names
+        );
+        assertNotNull(refused);
+        assertThat(refused, containsString("[" + backed + "]"));
+        assertNotNull(
+            InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("target", "<tenant-logs-{now/d}>"), null, metadata, names)
+        );
+        assertNull(
+            "unresolved, the date-math name finds no index",
+            InfinoExplicitTableActionFilter.resizeRefusal(new ResizeRequest("target", "<proxy-logs-{now/d}>"), null, metadata, null)
+        );
     }
 
     /**
