@@ -66,10 +66,10 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
                 .subAggregation(AggregationBuilders.sum("s").field("n"))
         );
         List<Map<String, Object>> groups = List.of(
+            group("d", 2, "m0_s", 5L),
             group("a", 1, "m0_s", 5L),
             group("b", 1, "m0_s", 9L),
             group("c", 1, "m0_s", null),
-            group("d", 2, "m0_s", 5L),
             group("e", 1, "m0_s", -3L)
         );
         // A tie on the sum goes to the lower key; a bucket with no values sums to 0.
