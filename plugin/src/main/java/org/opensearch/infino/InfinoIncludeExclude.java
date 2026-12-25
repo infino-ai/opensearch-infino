@@ -227,10 +227,23 @@ final class InfinoIncludeExclude {
     /**
      * Stock's automaton for an include and exclude pattern, as its
      * {@code IncludeExclude} builds it: the include (every string when there
-     * is none) less the exclude, determinized. A pattern too large to build is
-     * refused from its parsed form: a short one can take all of a node's heap.
+     * is none) less the exclude, determinized. Refuses what {@link #checkPatterns} does.
      */
     static Automaton stockAutomaton(String include, String exclude) {
+        checkPatterns(include, exclude);
+        Automaton a = include == null ? Automata.makeAnyString() : new RegExp(include).toAutomaton();
+        if (exclude != null) {
+            a = Operations.minus(a, new RegExp(exclude).toAutomaton(), DETERMINIZE_WORK_LIMIT);
+        }
+        return a.isDeterministic() ? a : Operations.determinize(a, DETERMINIZE_WORK_LIMIT);
+    }
+
+    /**
+     * Refuses an include and exclude too large to build, from their parsed
+     * form: a short pattern can take all of a node's heap. One Lucene cannot
+     * parse fails with Lucene's own error.
+     */
+    static void checkPatterns(String include, String exclude) {
         RegExp in = include == null ? null : new RegExp(include);
         RegExp out = exclude == null ? null : new RegExp(exclude);
         long inSize = in == null ? 0 : extent(in, include).size();
@@ -238,11 +251,6 @@ final class InfinoIncludeExclude {
         if (inSize * outSize > MAX_PAIRS) {
             throw new Unsupported("the regular expressions [" + include + "] and [" + exclude + "] are too large to read together, which is not served");
         }
-        Automaton a = in == null ? Automata.makeAnyString() : in.toAutomaton();
-        if (out != null) {
-            a = Operations.minus(a, out.toAutomaton(), DETERMINIZE_WORK_LIMIT);
-        }
-        return a.isDeterministic() ? a : Operations.determinize(a, DETERMINIZE_WORK_LIMIT);
     }
 
     /**

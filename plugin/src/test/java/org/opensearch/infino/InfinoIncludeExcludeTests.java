@@ -9,6 +9,12 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.Version;
 import org.opensearch.common.network.InetAddresses;
 import org.opensearch.infino.InfinoAggregationProcessor.Unsupported;
 import org.opensearch.infino.InfinoIncludeExclude.KeyFilter;
@@ -426,5 +432,29 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertTrue(regexOnIp.getMessage(), regexOnIp.getMessage().contains("cannot support regular expression style include/exclude"));
         expectThrows(AggregationExecutionException.class, () -> test(Map.of("include", "1.*"), KeyType.LONG));
         expectThrows(Unsupported.class, () -> test(Map.of("include", List.of("2020-01-01")), KeyType.DATE));
+    }
+
+    public void testASearchIsRefusedBeforeStockBuildsItsLargePattern() throws Exception {
+        IndexMetadata index = IndexMetadata.builder("i")
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("{\"properties\":{\"tag\":{\"type\":\"keyword\"}}}")
+            .build();
+        String large = "((a{1000}){1000}){1000}";
+        String tooLong = "b".repeat(1001);
+        for (String[] pair : new String[][] { { large, null }, { null, large }, { large, tooLong } }) {
+            Unsupported e = expectThrows(Unsupported.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("once its repetitions are written out"));
+        }
+        // Past index.max_regex_length, the refusal is stock's own.
+        for (String[] pair : new String[][] { { tooLong, null }, { null, tooLong }, { tooLong, large } }) {
+            Exception e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("The length of regex [1001]"));
+        }
+    }
+
+    private static SearchSourceBuilder termsOverTag(String include, String exclude) {
+        return new SearchSourceBuilder().aggregation(AggregationBuilders.terms("t").field("tag").includeExclude(new IncludeExclude(include, exclude)));
     }
 }
