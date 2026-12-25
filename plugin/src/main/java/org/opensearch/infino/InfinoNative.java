@@ -462,7 +462,9 @@ public final class InfinoNative {
      * {@code "index": false} has none of. {@code fieldType} is its field's
      * mapping type when the column's own type does not carry it
      * ({@link FieldType}; null for any other field). {@code readAs} is the
-     * types a statement reads it as; null for a column the table does not hold.
+     * types a statement reads it as; null for a column the table does not hold,
+     * or one an attached table's view adds, whose type is not known here: a
+     * union casts it, so every branch reads one type.
      */
     public record Column(
         String name,
