@@ -239,7 +239,7 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
     /** Short patterns whose automaton would take a node's heap are refused before Lucene builds one; long plain ones are served. */
     public void testAPatternTooLargeToBuildIsRefusedUnbuilt() {
-        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "<1-9>(a{1000}){1000}", "(a{0,100}b?){1000}")) {
+        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "<1-9>(a{1000}){1000}", "(a{0,100}b?){1000}", "(){1000000}", "(){1000000,}")) {
             Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
             assertTrue(refused.getMessage(), refused.getMessage().contains("once its repetitions are written out"));
             expectThrows(Unsupported.class, () -> filter(Map.of("exclude", pattern), KeyType.KEYWORD));

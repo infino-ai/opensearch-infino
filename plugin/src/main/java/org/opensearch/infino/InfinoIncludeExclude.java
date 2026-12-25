@@ -293,7 +293,8 @@ final class InfinoIncludeExclude {
 
     /** {@code copies} of {@code a}, at least {@code min} of them matched. */
     private static Extent repeated(Extent a, int min, long copies, String pattern) {
-        long size = a.size * copies;
+        // Lucene copies even a part that stands for nothing, so the count is bounded too.
+        long size = Math.max(a.size, 1) * copies;
         checkSize(size, pattern);
         return new Extent(size, a.empty || min == 0, a.pairs * copies + (a.empty ? size * size : 0));
     }
