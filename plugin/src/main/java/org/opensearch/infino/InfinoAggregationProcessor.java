@@ -4453,7 +4453,7 @@ public class InfinoAggregationProcessor {
 
         /**
          * {@code otherWithNone} is the rows counted as other when {@code rows} holds no bucket to
-         * say, {@code error} the most rows a bucket may miss of the shards read as one.
+         * say, {@code error} the most rows a bucket may miss of the shards read as one, or {@link #UNKNOWN_ERROR}.
          */
         private InternalAggregation buildTerms(
             List<Map<String, Object>> rows,
@@ -4501,23 +4501,25 @@ public class InfinoAggregationProcessor {
             // This level took `size` buckets from the index or shard, its shard
             // size (see shardSize): the reduce reads a result with fewer buckets
             // than this as holding every group, so with no error in its counts.
-            // With an error, the buckets there are count as its full size, for the reduce to keep it.
-            int size = error > 0 ? Math.min(this.size, rows.size()) : this.size;
+            // With an error, the buckets there are count as its full size, for the reduce to keep it;
+            // with none, as fewer, since the groups of several shards may fill it only once merged.
+            int size = error > 0 ? Math.min(this.size, rows.size()) : error == 0 ? Math.max(this.size, rows.size() + 1) : this.size;
+            long missed = Math.max(0, error);
             TermsAggregator.BucketCountThresholds thresholds = new TermsAggregator.BucketCountThresholds(t.minDocCount(), t.shardMinDocCount(), t.size(), size);
             if (source.unmappedField()) {
                 // As stock: an unmapped result, which reduces with any other index's key type.
                 return new UnmappedTerms(t.getName(), t.order(), thresholds, metadataOf(t));
             }
             if (booleanKeys) {
-                return new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.BOOLEAN, size, false, otherDocCount, lBuckets, error, thresholds);
+                return new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.BOOLEAN, size, false, otherDocCount, lBuckets, missed, thresholds);
             }
             return switch (keyKind) {
-                case STR, BOOL -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, sBuckets, error, thresholds);
+                case STR, BOOL -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, sBuckets, missed, thresholds);
                 // As stock buckets an ip field: by the 16-byte form, which the reduce orders and the format prints.
-                case IP -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.IP, size, false, otherDocCount, sBuckets, error, thresholds);
-                case LONG, DATE -> new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, lBuckets, error, thresholds);
+                case IP -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.IP, size, false, otherDocCount, sBuckets, missed, thresholds);
+                case LONG, DATE -> new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, lBuckets, missed, thresholds);
                 // The double bucket class is not public in every release built against; the object comes through its stream form.
-                case DOUBLE -> InfinoAggregationWire.doubleTerms(t.getName(), metadataOf(t), t.order(), t.size(), size, t.minDocCount(), otherDocCount, dBuckets, error);
+                case DOUBLE -> InfinoAggregationWire.doubleTerms(t.getName(), metadataOf(t), t.order(), t.size(), size, t.minDocCount(), otherDocCount, dBuckets, missed);
             };
         }
 
@@ -7169,7 +7171,7 @@ public class InfinoAggregationProcessor {
             // the groups dropped and to leave them out.
             List<Integer> dropping = perShard && level.terms ? mayDrop(from, level) : List.of();
             Map<List<String>, Long> dropped = Map.of();
-            Map<List<String>, Long> errors = new HashMap<>();
+            Map<List<String>, Long> errors = perShard ? new HashMap<>() : null;
             if (dropping == null || !dropping.isEmpty()) {
                 String shards = dropping == null ? from : shardUnion(dropping);
                 dropped = droppedRows(chain, i, shards, where, restriction + cut, errors);
@@ -7350,9 +7352,17 @@ public class InfinoAggregationProcessor {
 
     /**
      * What a terms level says of each parent besides its buckets, by the parent's keys: the rows it
-     * counts as other when it keeps no bucket, and the most rows a bucket may miss ({@link #droppedRows}).
+     * counts as other when it keeps no bucket, and the most rows a bucket may miss ({@link #droppedRows}),
+     * null when no shard was cut apart from the others.
      */
-    private record ParentCounts(Map<List<String>, Long> other, Map<List<String>, Long> errors) {}
+    private record ParentCounts(Map<List<String>, Long> other, Map<List<String>, Long> errors) {
+        long error(List<String> parent) {
+            return errors == null ? UNKNOWN_ERROR : errors.getOrDefault(parent, 0L);
+        }
+    }
+
+    /** The error of a terms level whose reduce is left to tell it from the number of buckets. */
+    private static final long UNKNOWN_ERROR = -1;
 
     /**
      * Whether a terms level over {@code from} is cut per shard
@@ -8960,7 +8970,7 @@ public class InfinoAggregationProcessor {
                         docCount
                     );
             return level.subs(row, topHits, nested);
-        }, parentTotal, countsByLevel.get(depth).other().getOrDefault(parent, 0L), countsByLevel.get(depth).errors().getOrDefault(parent, 0L));
+        }, parentTotal, countsByLevel.get(depth).other().getOrDefault(parent, 0L), countsByLevel.get(depth).error(parent));
     }
 
     /** A key tuple as one string, so tuples from two statements over the same expressions meet. */

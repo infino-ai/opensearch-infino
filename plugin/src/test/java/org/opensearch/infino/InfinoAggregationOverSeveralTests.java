@@ -925,6 +925,23 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertTrue(whole.sql.toString(), whole.sql.stream().noneMatch(s -> s.contains("AS dropped_rows")));
     }
 
+    /** Terms of several indices that fill the shard size only once merged have no error, rarest first too: each index sent every term it has. */
+    public void testTermsThatFillTheShardSizeOnlyOnceMergedHaveNoError() {
+        // A holds u0 and u1 of these, B u12 and u13.
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termsQuery("uid", "u0", "u1", "u12", "u13"))
+            .aggregation(
+                AggregationBuilders.terms("t")
+                    .field("uid")
+                    .size(3)
+                    .shardSize(3)
+                    .order(BucketOrder.count(true))
+                    .subAggregation(AggregationBuilders.cardinality("c").field("name.keyword"))
+            );
+        String answer = aggregationsOf(Map.of(new Index("over_several_a", "_na_"), MULTI_A, new Index("over_several_b", "_na_"), MULTI_B), source);
+        assertTrue(answer, answer.contains("\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":1,"));
+    }
+
     /** A terms level of {@code size} and its shard size over the rows of both {@link #MULTI_A} and {@link #MULTI_B} holding one of {@code uids}, each bucket with a cardinality, its statements kept in {@code statements}. */
     private static Terms termsWithCardinality(int size, String[] uids, InfinoSqlStatements statements) {
         Index a = new Index("over_several_a", "_na_");
