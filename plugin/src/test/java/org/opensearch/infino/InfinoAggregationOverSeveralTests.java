@@ -915,6 +915,8 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(cut.sql.toString(), 1, checks.size());
         assertTrue(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_A + "\""));
         assertFalse(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_B + "\""));
+        // B's two rows just fill a shard size of two, so its last count is part of the error beside A's.
+        assertEquals(2, termsWithCardinality(2, uids, new InfinoSqlStatements()).getDocCountError());
         InfinoSqlStatements whole = new InfinoSqlStatements();
         Terms ten = termsWithCardinality(10, uids, whole);
         assertEquals(6, ten.getBuckets().size());

@@ -7163,9 +7163,8 @@ public class InfinoAggregationProcessor {
             }
             // Over a value per row, a parent's bucket is the row's value in it.
             String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
-            // The shards that may drop groups of the level, all when not known
-            // (null). A shard with no more rows than the level keeps holds on to
-            // every group. Each table a statement reads costs it time, over a
+            // The shards that may fill the level's shard size, all when not known
+            // (null): the others keep every group and add no count error. Each table a statement reads costs it time, over a
             // hundred daily indices most of it, so only these are read to find
             // the groups dropped and to leave them out.
             List<Integer> dropping = perShard && level.terms ? mayDrop(from, level) : List.of();
@@ -7425,10 +7424,11 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The shards of {@code from} that may drop groups of terms level
-     * {@code level} ({@link #shardDrops}), in shard order, when the caller
-     * counted each shard's rows: those with more rows than the level keeps,
-     * as a shard holds at most one group a row under each parent. Under a
+     * The shards of {@code from} that may fill terms level {@code level}'s
+     * shard size, and so drop groups or add to its count error
+     * ({@link #droppedRows}), in shard order, when the caller counted each
+     * shard's rows: those with at least as many rows as the level keeps, as a
+     * shard holds at most one group a row under each parent. Under a
      * shard minimum count any shard with a row may drop one, and over a
      * field some document gives several values a row is in several groups,
      * so there it is those with a row. Null, every shard, when the rows were
@@ -7440,10 +7440,10 @@ public class InfinoAggregationProcessor {
         if (shardRows == null || (!from.equals(shardsFrom) && ordersByMetric(level))) {
             return null;
         }
-        long most = shardMinDocCount(level) > 1 || level.source.multi() ? 0 : level.size;
+        long least = shardMinDocCount(level) > 1 || level.source.multi() ? 1 : level.size;
         List<Integer> dropping = new ArrayList<>();
         for (int s = 0; s < shardRows.size(); s++) {
-            if (shardRows.get(s) > most) {
+            if (shardRows.get(s) >= least) {
                 dropping.add(s);
             }
         }
