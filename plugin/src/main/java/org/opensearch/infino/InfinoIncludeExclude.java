@@ -59,9 +59,6 @@ final class InfinoIncludeExclude {
      */
     static final long MAX_EXPANDED_SIZE = 10_000;
 
-    /** How many of those characters may be in repeated parts that can be empty: Lucene's automaton grows with the square of their number. */
-    static final long MAX_EMPTY_COPIES = 2_000;
-
     /** How much work Lucene may spend determinizing a pattern's automaton, as stock's include spends. */
     private static final int DETERMINIZE_WORK_LIMIT = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
 
@@ -224,75 +221,11 @@ final class InfinoIncludeExclude {
      * is none) less the exclude, determinized.
      */
     static Automaton stockAutomaton(String include, String exclude) {
-        checkPatterns(include, exclude);
         Automaton a = include == null ? Automata.makeAnyString() : new RegExp(include).toAutomaton();
         if (exclude != null) {
             a = Operations.minus(a, new RegExp(exclude).toAutomaton(), DETERMINIZE_WORK_LIMIT);
         }
         return a.isDeterministic() ? a : Operations.determinize(a, DETERMINIZE_WORK_LIMIT);
-    }
-
-    /** Refuses an include or exclude whose automaton is too large to build. One Lucene cannot parse fails with Lucene's own error. */
-    static void checkPatterns(String include, String exclude) {
-        RegExp in = include == null ? null : new RegExp(include);
-        RegExp out = exclude == null ? null : new RegExp(exclude);
-        if (in != null) {
-            written(include, in);
-        }
-        if (out != null) {
-            written(exclude, out);
-        }
-    }
-
-    /**
-     * What part of a pattern stands for once its repetitions are written out: how many characters,
-     * how many of them in repeated parts that can be empty, and whether it matches the empty string.
-     */
-    private record Written(long size, long emptyCopies, boolean empty) {}
-
-    /** {@code e}, a part of {@code pattern}, written out. Past either limit it is refused. */
-    private static Written written(String pattern, RegExp e) {
-        if (e.exp1 == null) {
-            return new Written(e.s == null ? 1 : e.s.codePointCount(0, e.s.length()), 0, "".equals(e.s) || e.kind == RegExp.Kind.REGEXP_ANYSTRING);
-        }
-        Written a = written(pattern, e.exp1);
-        Written b = e.exp2 == null ? new Written(0, 0, true) : written(pattern, e.exp2);
-        long count = switch (e.kind) {
-            case REGEXP_REPEAT_MIN -> Math.max(1, e.min);
-            case REGEXP_REPEAT_MINMAX -> e.max;
-            default -> 1;
-        };
-        boolean empty = switch (e.kind) {
-            case REGEXP_UNION -> a.empty() || b.empty();
-            case REGEXP_CONCATENATION, REGEXP_INTERSECTION -> a.empty() && b.empty();
-            case REGEXP_REPEAT_MIN, REGEXP_REPEAT_MINMAX -> e.min == 0 || a.empty();
-            default -> true;
-        };
-        // Checked before they are multiplied, so the product fits a long. The count alone matters too: Lucene copies even an empty part.
-        checkSize(pattern, count);
-        checkSize(pattern, a.size() + b.size());
-        long size = (a.size() + b.size()) * count;
-        checkSize(pattern, size);
-        long emptyCopies = count > 1 && a.empty() ? Math.max(size, count) : (a.emptyCopies() + b.emptyCopies()) * count;
-        if (emptyCopies > MAX_EMPTY_COPIES) {
-            throw new Unsupported(
-                "the regular expression [" + pattern + "] repeats a part that can be empty for more than " + MAX_EMPTY_COPIES + " characters, which is not served"
-            );
-        }
-        return new Written(size, emptyCopies, empty);
-    }
-
-    /** Refuses {@code pattern} when {@code size}, what it stands for written out, is past {@link #MAX_EXPANDED_SIZE}. */
-    private static void checkSize(String pattern, long size) {
-        if (size > MAX_EXPANDED_SIZE) {
-            throw new Unsupported(
-                "the regular expression ["
-                    + pattern
-                    + "] stands for more than "
-                    + MAX_EXPANDED_SIZE
-                    + " characters once its repetitions are written out, which is not served"
-            );
-        }
     }
 
     /** Whether two automata accept the same strings. */
@@ -530,7 +463,7 @@ final class InfinoIncludeExclude {
                     }
                     // Checked before the automaton is built: the engine writes {n,} as n copies and a star, {n,m} as m copies.
                     long size = e.size() * (m == -1 ? n + 1L : m);
-                    checkSize(s, size);
+                    checkSize(size);
                     Automaton a = m == -1 ? Operations.repeat(e.automaton(), n) : Operations.repeat(e.automaton(), n, m);
                     e = node("(?:" + e.re() + "){" + n + (m == n ? "" : m == -1 ? "," : "," + m) + "}", a, size);
                 }
@@ -550,14 +483,26 @@ final class InfinoIncludeExclude {
             String digits = s.substring(start, pos);
             // Compared as text first: a count past an int is past the limit too.
             if (digits.length() > Long.toString(MAX_EXPANDED_SIZE).length() || Integer.parseInt(digits) > MAX_EXPANDED_SIZE) {
-                checkSize(s, MAX_EXPANDED_SIZE + 1);
+                checkSize(MAX_EXPANDED_SIZE + 1);
             }
             return Integer.parseInt(digits);
         }
 
+        private void checkSize(long size) {
+            if (size > MAX_EXPANDED_SIZE) {
+                throw new Unsupported(
+                    "the regular expression ["
+                        + s
+                        + "] stands for more than "
+                        + MAX_EXPANDED_SIZE
+                        + " characters once its repetitions are written out, which is not served"
+                );
+            }
+        }
+
         /** A construct, its size checked against {@link #MAX_EXPANDED_SIZE}. */
         private Node node(String re, Automaton automaton, long size) {
-            checkSize(s, size);
+            checkSize(size);
             return new Node(re, automaton, size);
         }
 
