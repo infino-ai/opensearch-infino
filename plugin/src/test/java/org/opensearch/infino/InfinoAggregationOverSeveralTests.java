@@ -271,8 +271,14 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
 
     /** Longs that round to one double are different parents: each bucket has only its own rows' buckets under it, at every depth. */
     public void testNestedLevelsKeepLongsPastDoublePrecisionApart() {
+        for (long near : new long[] { 1L << 53, -(1L << 53) - 4, 1L << 62, Long.MAX_VALUE - 3, Long.MIN_VALUE }) {
+            assertNestedLongsStayApart(near);
+        }
+    }
+
+    /** Nested terms over the longs from {@code near} to {@code near + 3} count each row under its own keys. */
+    private static void assertNestedLongsStayApart(long near) {
         Index index = new Index("over_several_long_keys", "_na_");
-        long near = randomFrom(1L << 53, -(1L << 53) - 4, 1L << 62, Long.MAX_VALUE - 3, Long.MIN_VALUE);
         try {
             InfinoNative.dropTable(index.getName());
             InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"v\":{\"type\":\"long\"},\"w\":{\"type\":\"long\"},\"k\":{\"type\":\"keyword\"}}}");
@@ -315,7 +321,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                     }
                 }
             }
-            assertEquals(expected, counted);
+            assertEquals("keys from " + near, expected, counted);
         } finally {
             InfinoNative.dropTable(index.getName());
         }
