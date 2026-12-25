@@ -4269,7 +4269,8 @@ public final class InfinoSearch {
         Collection<AggregationBuilder> builders = builders(source);
         // A cardinality or percentiles result is built from the engine's exact
         // values, and two indices' results cannot be merged into the exact one
-        // over both: over several indices such an aggregation is answered once,
+        // over both; a minimum count holds for their counts together. Over
+        // several indices such an aggregation is answered once,
         // over every index's rows read as one (overAll), as the coordinating
         // node answers it over shards of shard-mode indices (InfinoExactAggregation).
         // An index the search reads no row of (the security plugin's own index)
@@ -4286,7 +4287,7 @@ public final class InfinoSearch {
         List<AggregationBuilder> perIndexBuilders = new ArrayList<>();
         List<AggregationBuilder> overAll = new ArrayList<>();
         for (AggregationBuilder b : builders) {
-            if (read.size() > 1 && InfinoAggregationProcessor.needsExactValues(List.of(b))) {
+            if (read.size() > 1 && InfinoAggregationProcessor.answeredOnce(List.of(b))) {
                 overAll.add(b);
             } else {
                 perIndexBuilders.add(b);
@@ -4360,7 +4361,7 @@ public final class InfinoSearch {
                         page = page.withTotal(0);
                     }
                 } else {
-                    counted = new InfinoAggregationProcessor(index, indices.size() > 1).evaluate(perIndexBuilders, plan, known);
+                    counted = new InfinoAggregationProcessor(index).evaluate(perIndexBuilders, plan, known);
                     if (countWithAggs) {
                         page = page.withTotal(counted.total());
                     }
@@ -4429,7 +4430,7 @@ public final class InfinoSearch {
             hits = withoutIds(hits);
         }
         if (!overAll.isEmpty()) {
-            aggs.set(0, withOverAll(aggs.get(0), overAll, builders, read, readPlans, accessOf, readTotal, readRows));
+            addOverAll(aggs, overAll, builders, read, readPlans, accessOf, readTotal, readRows);
         }
         InternalAggregations reduced = null;
         if (!aggs.isEmpty()) {
@@ -4461,21 +4462,22 @@ public final class InfinoSearch {
     }
 
     /**
-     * {@code first}, the first index's aggregations, with each of
+     * Adds to {@code aggs}, each index's aggregations, those of
      * {@code overAll} answered over the rows each of {@code indices} (those
      * the search reads rows of) matches under its plan, of {@code plans},
      * read as one ({@link InfinoAggregationProcessor#evaluateOver}), all in the
-     * order {@code builders} names them. No other index holds a part of those
-     * answers, so the reduce takes each as it is. {@code total} is the rows
+     * order {@code builders} names them. No index holds a part of those
+     * answers, so the reduce takes each as it is. One with a minimum count that
+     * cannot be read as one is added in parts ({@link InfinoExactAggregation#answers}). {@code total} is the rows
      * they match, as each index counted its own ({@code rows}, in the order of
-     * {@code plans}). Refused as over shard-mode
-     * shards: with a top_hits under it, over an index read under a field or
+     * {@code plans}). One that needs exact values is
+     * refused as over shard-mode shards: with a top_hits under it, over an index read under a field or
      * masking rule, or with a significant_terms over an index read under a
      * document rule (see {@link InfinoExactAggregation#refuseRestrictedOverSeveral}).
      * A document rule otherwise holds in each index's plan.
      */
-    private static InternalAggregations withOverAll(
-        InternalAggregations first,
+    private static void addOverAll(
+        List<InternalAggregations> aggs,
         List<AggregationBuilder> overAll,
         Collection<AggregationBuilder> builders,
         List<Index> indices,
@@ -4484,23 +4486,31 @@ public final class InfinoSearch {
         long total,
         List<Long> rows
     ) {
-        List<String> names = new ArrayList<>(indices.size());
-        for (Index index : indices) {
-            names.add(index.getName());
-        }
-        for (AggregationBuilder b : overAll) {
-            InfinoExactAggregation.refuseTopHitsOverSeveral(b);
-            for (Index index : indices) {
-                InfinoExactAggregation.refuseRestrictedOverSeveral(b, index.getName(), accessOf.apply(index));
+        List<InfinoAccess> accesses = indices.stream().map(accessOf).toList();
+        Map<String, List<InternalAggregation>> answered = new HashMap<>();
+        // The exact ones share one read of the tables.
+        List<AggregationBuilder> exact = overAll.stream().filter(b -> InfinoAggregationProcessor.needsExactValues(List.of(b))).toList();
+        if (!exact.isEmpty()) {
+            InternalAggregations together = InfinoExactAggregation.overAll(exact, indices, plans, accesses, total, rows);
+            for (AggregationBuilder b : exact) {
+                answered.put(b.getName(), List.of(together.get(b.getName())));
             }
         }
-        InternalAggregations answered = new InfinoAggregationProcessor(indices.get(0)).evaluateOver(overAll, plans.get(0), plans, names, total, rows).aggregations();
+        for (AggregationBuilder b : overAll) {
+            if (!answered.containsKey(b.getName())) {
+                answered.put(b.getName(), InfinoExactAggregation.answers(b, indices, plans, accesses, total, rows));
+            }
+        }
+        InternalAggregations first = aggs.get(0);
         List<InternalAggregation> ordered = new ArrayList<>(builders.size());
         for (AggregationBuilder b : builders) {
-            InternalAggregation a = overAll.contains(b) ? answered.get(b.getName()) : first.get(b.getName());
-            ordered.add(a);
+            List<InternalAggregation> parts = answered.get(b.getName());
+            ordered.add(parts == null ? first.get(b.getName()) : parts.get(0));
+            if (parts != null) {
+                parts.stream().skip(1).forEach(part -> aggs.add(InternalAggregations.from(List.of(part))));
+            }
         }
-        return InternalAggregations.from(ordered);
+        aggs.set(0, InternalAggregations.from(ordered));
     }
 
     /**

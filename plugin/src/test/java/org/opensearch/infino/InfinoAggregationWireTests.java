@@ -54,7 +54,8 @@ public class InfinoAggregationWireTests extends OpenSearchTestCase {
             25,
             1,
             7,
-            List.of(new InfinoAggregationWire.DoubleBucket(1.5, 4, InternalAggregations.EMPTY), new InfinoAggregationWire.DoubleBucket(2.25, 2, null))
+            List.of(new InfinoAggregationWire.DoubleBucket(1.5, 4, InternalAggregations.EMPTY), new InfinoAggregationWire.DoubleBucket(2.25, 2, null)),
+            0
         );
         assertEquals("t", terms.getName());
         // Through the public interface: the bucket class is not public in every release.

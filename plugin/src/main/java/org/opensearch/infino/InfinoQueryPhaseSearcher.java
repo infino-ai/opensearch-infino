@@ -274,10 +274,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      * {@link InfinoClock}, so a {@code now} inside query text, an
      * aggregation's filter or a date range is caught wherever it is
      * written. A search the shard cannot translate is not kept either, nor
-     * one on a copy that may not fill the cache ({@link #fillsRequestCache}),
-     * nor one of this shard alone that leaves out the groups under a minimum
-     * count: the key does not say how many shards a search reaches, and one of
-     * several needs them.
+     * one on a copy that may not fill the cache ({@link #fillsRequestCache}).
      */
     static void beforeQueryPhase(SearchContext context) {
         if (!isEngineShard(context)) {
@@ -289,9 +286,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         }
         boolean keep;
         try {
-            keep = fillsRequestCache(context)
-                && (shardOfMany(context) || !InfinoAggregationProcessor.asksMinimumCount(InfinoSearch.builders(carried.source())))
-                && readsClock(context, carried) == false;
+            keep = fillsRequestCache(context) && readsClock(context, carried) == false;
         } catch (RuntimeException e) {
             keep = false;
         }
@@ -315,11 +310,6 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         return context.indexShard().routingEntry().primary() && InfinoEngine.fillsRequestCache(context.indexShard().shardId());
     }
 
-    /** Whether the search reaches several shards (this index's, or other indices'), whose groups the coordinating node reduces. */
-    private static boolean shardOfMany(SearchContext context) {
-        return context.request().numberOfShards() > 1;
-    }
-
     /** Whether translating the search for this shard reads the clock: its query, sorts, filters and aggregations. */
     private static boolean readsClock(SearchContext context, InfinoQueryExt carried) {
         ShardId shardId = context.indexShard().shardId();
@@ -339,7 +329,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                     qb -> InfinoQueryTranslator.predicate(qb, plan.cols(), table, now),
                     access,
                     position++,
-                    shardOfMany(context),
+                    context.request().numberOfShards() > 1,
                     now
                 );
             }
@@ -395,15 +385,16 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
 
         Collection<AggregationBuilder> builders = InfinoSearch.builders(source);
         // A cardinality or percentiles result is built from the engine's exact
-        // values, and the coordinating node cannot merge such results from the
-        // shards' parts: when the search reaches more shards than this one, the
+        // values, and a minimum count holds for the shards' counts together:
+        // the coordinating node cannot merge either from the shards' parts. When
+        // the search reaches more shards than this one, the
         // coordinating node answers each such aggregation once, over every
         // reached shard's table (see InfinoExactAggregation), and this shard
         // gives where its rows are in its place.
         boolean atCoordinator = carried.exactAtCoordinator();
         List<AggregationBuilder> here = new ArrayList<>();
         for (AggregationBuilder b : builders) {
-            if (!atCoordinator || !InfinoAggregationProcessor.needsExactValues(List.of(b))) {
+            if (!atCoordinator || !InfinoAggregationProcessor.answeredOnce(List.of(b))) {
                 here.add(b);
             }
         }
@@ -421,7 +412,10 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         InfinoSearch.Page page = InfinoSearch.page(index, plan, source, !countWithAggs, scroll == null && !sharedTotal, scroll != null, sourceFrom);
         long total = page.total();
         if (!builders.isEmpty()) {
-            InfinoAggregationProcessor processor = new InfinoAggregationProcessor(index, shardOfMany(context));
+            // A search over several shards (this index's, or other indices')
+            // is reduced on the coordinating node from each shard's groups.
+            boolean shardOfMany = context.request().numberOfShards() > 1;
+            InfinoAggregationProcessor processor = new InfinoAggregationProcessor(index, shardOfMany);
             InternalAggregations answered = InternalAggregations.EMPTY;
             if (!here.isEmpty()) {
                 InfinoAggregationProcessor.Counted counted = processor.evaluate(here, plan, sharedTotal && !countWithAggs ? page.total() : null);

@@ -87,7 +87,7 @@ public class InfinoHistogramOnDateTests extends OpenSearchTestCase {
         for (double key : keys) {
             rows.add(Map.of("k0", key, "doc_count", 1L));
         }
-        return (InternalHistogram) g.build(rows, "k0", row -> InternalAggregations.EMPTY, keys.length);
+        return (InternalHistogram) g.build(rows, "k0", row -> InternalAggregations.EMPTY, keys.length, 0, 0);
     }
 
     public void testADateIsBucketedByItsEpochMilliseconds() {
