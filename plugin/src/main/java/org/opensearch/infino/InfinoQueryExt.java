@@ -46,8 +46,8 @@ public final class InfinoQueryExt extends SearchExtBuilder {
     private final SearchSourceBuilder source;
     private final String request;
     /**
-     * Whether the coordinating node answers the search's cardinality and
-     * percentiles aggregations over every reached shard's table (see
+     * Whether the coordinating node answers the search's cardinality,
+     * percentiles and minimum count aggregations over every reached shard's table (see
      * {@link InfinoExactAggregation}): when the search reaches more than one
      * shard.
      */

@@ -9,8 +9,11 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.script.Script;
@@ -19,24 +22,30 @@ import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
 import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.aggregations.metrics.ValueCount;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -325,6 +334,284 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         } finally {
             InfinoNative.dropTable(index.getName());
         }
+    }
+
+    /**
+     * A minimum document count applies to a bucket's documents in every index
+     * together: a search over several indices answers as one over an index
+     * holding all their rows, whichever levels ask for a minimum.
+     */
+    public void testAMinimumCountAppliesToTheDocumentsOfEveryIndex() {
+        List<Index> parts = List.of(new Index("over_several_min_a", "_na_"), new Index("over_several_min_b", "_na_"), new Index("over_several_min_c", "_na_"));
+        Index whole = new Index("over_several_min_all", "_na_");
+        List<Index> created = new ArrayList<>(parts);
+        created.add(whole);
+        try {
+            List<String> all = new ArrayList<>();
+            for (Index index : created) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(
+                    index.getName(),
+                    "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"v\":{\"type\":\"long\"},\"tags\":{\"type\":\"keyword\"},\"at\":{\"type\":\"date\"}}}"
+                );
+            }
+            for (Index part : parts) {
+                List<String> rows = new ArrayList<>();
+                for (int i = randomIntBetween(1, 12); i > 0; i--) {
+                    rows.add(
+                        "{\"k\":\"k" + randomIntBetween(0, 6) + "\",\"v\":" + randomIntBetween(0, 60) + ",\"tags\":[\"t" + randomIntBetween(0, 4) + "\",\"t"
+                            + randomIntBetween(0, 4) + "\"],\"at\":" + randomIntBetween(0, 6) * 86_400_000L + "}"
+                    );
+                }
+                index(part.getName(), rows);
+                all.addAll(rows);
+            }
+            index(whole.getName(), all);
+            for (int round = 0; round < 60; round++) {
+                AggregationBuilder agg = minimumCounted("outer");
+                if (randomBoolean()) {
+                    agg.subAggregation(minimumCounted("inner"));
+                }
+                if (randomBoolean()) {
+                    agg.subAggregation(AggregationBuilders.sum("s").field("v"));
+                }
+                // Zero-count terms are refused beside a cardinality over several indices.
+                boolean zeroCounts = agg instanceof TermsAggregationBuilder t && t.minDocCount() == 0;
+                if (!zeroCounts && randomIntBetween(0, 3) == 0) {
+                    agg.subAggregation(AggregationBuilders.cardinality("c").field("k"));
+                }
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+                if (randomBoolean()) {
+                    source.query(QueryBuilders.rangeQuery("v").gte(randomIntBetween(0, 30)));
+                }
+                assertEquals(source.toString(), aggregationsOf(List.of(whole), source), aggregationsOf(parts, source));
+            }
+        } finally {
+            for (Index index : created) {
+                InfinoNative.dropTable(index.getName());
+            }
+        }
+    }
+
+    /** The bucket limits count the buckets that reach the minimum over every index, not each index's own. */
+    public void testBucketLimitsCountOnlyBucketsThatReachTheMinimum() {
+        int most = 1_000;
+        int tooMany = InfinoSearch.maxBuckets() + 1;
+        Index a = new Index("over_several_most_a", "_na_");
+        Index b = new Index("over_several_most_b", "_na_");
+        try {
+            for (Index index : List.of(a, b)) {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"v\":{\"type\":\"long\"}}}");
+            }
+            List<String> rows = new ArrayList<>();
+            for (int v = 0; v < tooMany; v++) {
+                rows.add("{\"v\":" + v + "}");
+            }
+            index(a.getName(), rows);
+            index(b.getName(), List.of("{\"v\":7}"));
+            AggregationBuilder h = AggregationBuilders.histogram("h").field("v").interval(1).minDocCount(2);
+            assertEquals(
+                "{\"aggregations\":{\"h\":{\"buckets\":[{\"key\":7.0,\"doc_count\":2,\"t\":{\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":0,"
+                    + "\"buckets\":[{\"key\":7,\"doc_count\":2}]}}]}}}",
+                aggregationsOf(List.of(a, b), new SearchSourceBuilder().size(0).aggregation(h.subAggregation(AggregationBuilders.terms("t").field("v"))))
+            );
+            // Buckets that do reach it are still limited.
+            index(b.getName(), rows.subList(0, most + 1));
+            Exception e = expectThrows(
+                MultiBucketConsumerService.TooManyBucketsException.class,
+                () -> aggregationsOf(List.of(a, b), new SearchSourceBuilder().size(0).aggregation(h))
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("Trying to create too many buckets"));
+        } finally {
+            InfinoNative.dropTable(a.getName());
+            InfinoNative.dropTable(b.getName());
+        }
+    }
+
+    /** A terms level with a minimum count answers as stock's shards and reduce do, its other count under a cut included. */
+    public void testAMinimumCountUnderASizeCutCountsOtherAsStock() {
+        List<Index> parts = List.of(new Index("over_several_cut_a", "_na_"), new Index("over_several_cut_b", "_na_"), new Index("over_several_cut_none", "_na_"));
+        try {
+            List<Map<Long, Long>> counts = new ArrayList<>();
+            for (Index part : parts) {
+                InfinoNative.dropTable(part.getName());
+                InfinoNative.ensureTable(part.getName(), "{\"properties\":{\"v\":{\"type\":\"long\"}}}");
+                Map<Long, Long> held = new HashMap<>();
+                List<String> rows = new ArrayList<>();
+                for (int i = part.getName().endsWith("none") ? 0 : 60; i > 0; i--) {
+                    long v = Math.min(randomIntBetween(0, 14), randomIntBetween(0, 14));
+                    held.merge(v, 1L, Long::sum);
+                    rows.add("{\"v\":" + v + "}");
+                }
+                if (!rows.isEmpty()) {
+                    index(part.getName(), rows);
+                }
+                counts.add(held);
+            }
+            for (int round = 0; round < 80; round++) {
+                int size = randomIntBetween(1, 6);
+                int shardSize = randomIntBetween(size, 9);
+                long least = randomIntBetween(2, 12);
+                long shardLeast = randomIntBetween(0, 4);
+                boolean several = randomBoolean();
+                // One index keeps its slots for the groups that reach the minimum, so only an order that ranks those first is stock's.
+                int order = several ? randomIntBetween(0, 3) : 0;
+                AggregationBuilder agg = AggregationBuilders.terms("t")
+                    .field("v")
+                    .size(size)
+                    .shardSize(shardSize)
+                    .minDocCount(least)
+                    .shardMinDocCount(shardLeast)
+                    .order(List.of(BucketOrder.count(false), BucketOrder.count(true), BucketOrder.key(true), BucketOrder.key(false)).get(order));
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
+                List<Index> searched = several ? parts : parts.subList(0, 1);
+                Terms t = InfinoSearch.search(searched, Index::getName, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+                    .response()
+                    .getAggregations()
+                    .get("t");
+                // The reduce reads no error off an answer without buckets.
+                String error = several && !t.getBuckets().isEmpty() ? "error=" + t.getDocCountError() + " " : "";
+                StringBuilder answer = new StringBuilder(error + "other=" + t.getSumOfOtherDocCounts());
+                t.getBuckets().forEach(b -> answer.append(' ').append(b.getKeyAsString()).append('=').append(b.getDocCount()));
+                assertEquals(
+                    searched.size() + " " + source + counts,
+                    (error.isEmpty() ? "" : "error=" + stockError(counts, order, shardSize, Math.min(least, shardLeast)) + " ")
+                        + stockTerms(counts.subList(0, searched.size()), order, size, shardSize, least, Math.min(least, shardLeast)),
+                    answer.toString()
+                );
+            }
+        } finally {
+            parts.forEach(part -> InfinoNative.dropTable(part.getName()));
+        }
+    }
+
+    /** Stock's error: the last count each shard with a full shard size sends, added up; none is known (-1) when lower counts come first, and none is made by key. */
+    private static long stockError(List<Map<Long, Long>> counts, int order, int shardSize, long shardLeast) {
+        long error = 0;
+        for (Map<Long, Long> shard : counts) {
+            List<Long> sent = shard.values().stream().filter(c -> c >= shardLeast).sorted(Comparator.reverseOrder()).toList();
+            if (sent.size() >= shardSize && order < 2) {
+                if (order == 1) {
+                    return -1;
+                }
+                error += sent.get(shardSize - 1);
+            }
+        }
+        return error;
+    }
+
+    /** Terms over shards holding {@code counts}: each sends its top {@code shardSize} as stock does, leaving groups under {@code shardLeast} out, and the reduce adds them up and drops those under {@code least}. */
+    private static String stockTerms(List<Map<Long, Long>> counts, int order, int size, int shardSize, long least, long shardLeast) {
+        Comparator<Map.Entry<Long, Long>> byKey = Map.Entry.comparingByKey();
+        Comparator<Map.Entry<Long, Long>> byCount = Map.Entry.comparingByValue();
+        Comparator<Map.Entry<Long, Long>> by = List.of(byCount.reversed().thenComparing(byKey), byCount.thenComparing(byKey), byKey, byKey.reversed()).get(order);
+        long other = 0;
+        Map<Long, Long> sums = new HashMap<>();
+        for (Map<Long, Long> shard : counts) {
+            List<Map.Entry<Long, Long>> groups = new ArrayList<>(shard.entrySet().stream().filter(g -> g.getValue() >= shardLeast).sorted(by).toList());
+            for (int i = 0; i < groups.size(); i++) {
+                if (i < shardSize) {
+                    sums.merge(groups.get(i).getKey(), groups.get(i).getValue(), Long::sum);
+                } else {
+                    other += groups.get(i).getValue();
+                }
+            }
+        }
+        List<Map.Entry<Long, Long>> reduced = sums.entrySet().stream().filter(g -> g.getValue() >= least).sorted(by).toList();
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < reduced.size(); i++) {
+            if (i < size) {
+                out.append(' ').append(reduced.get(i).getKey()).append('=').append(reduced.get(i).getValue());
+            } else {
+                other += reduced.get(i).getValue();
+            }
+        }
+        return "other=" + other + out;
+    }
+
+    /** Two shards of one index are read as one with hits under a minimum, each hit from either table. */
+    public void testAMinimumCountAboveTopHitsReadsTheShardsOfOneIndexTogether() {
+        Index index = new Index("over_several_a", "_na_");
+        TermsAggregationBuilder agg = AggregationBuilders.terms("t").field("uid").minDocCount(2);
+        agg.subAggregation(AggregationBuilders.topHits("h").size(5));
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("uid", "u5")).aggregation(agg);
+        long now = System.currentTimeMillis();
+        List<InfinoSearch.Plan> plans = List.of(InfinoSearch.plan(MULTI_A, source, now, InfinoAccess.NONE), InfinoSearch.plan(MULTI_B, source, now, InfinoAccess.NONE));
+        Terms t = (Terms) InfinoExactAggregation.overAll(List.of(agg), List.of(index, index), plans, List.of(InfinoAccess.NONE, InfinoAccess.NONE), null, null).get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+        TopHits hits = t.getBuckets().get(0).getAggregations().get("h");
+        assertEquals(2, hits.getHits().getHits().length);
+    }
+
+    /** An index read under a field rule is not read with another as one: each answers its part under its own rule. */
+    public void testAMinimumCountKeepsEachIndexsFieldRule() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        InfinoAccess hidden = new InfinoAccess(null, field -> !field.equals("tags"), null);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("uid", "u5")).aggregation(AggregationBuilders.terms("t").field("uid").size(100).minDocCount(2));
+        Terms t = InfinoSearch.search(List.of(a, b), tables::get, i -> i == a ? hidden : InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+            .response()
+            .getAggregations()
+            .get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+    }
+
+    /** Conditions the indices' tables pass the engine's limit with only together are read index by index. */
+    public void testAMinimumCountUnderALongQueryOverManyIndices() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        BoolQueryBuilder any = QueryBuilders.boolQuery().should(QueryBuilders.termQuery("uid", "u5"));
+        for (int i = 0; i < 200; i++) {
+            any.should(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("uid", "no" + i)).filter(QueryBuilders.termQuery("tags", "no" + i)));
+        }
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(any).aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(2));
+        assertTrue(aggregationsOf(tables, source), aggregationsOf(tables, source).contains("{\"key\":\"u5\",\"doc_count\":2}"));
+    }
+
+    private static String aggregationsOf(Map<Index, String> tables, SearchSourceBuilder source) {
+        List<Index> indices = tables.keySet().stream().sorted(Comparator.comparing(Index::getName)).toList();
+        InfinoSearch.Searched searched = InfinoSearch.search(indices, tables::get, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime());
+        return Strings.toString(MediaTypeRegistry.JSON, searched.response().getAggregations());
+    }
+
+    /** Hits name one index, so a level holding them is answered index by index, and the minimum still applies to the sums. */
+    public void testAMinimumCountAboveTopHitsAppliesOverEveryIndex() {
+        Index a = new Index("over_several_a", "_na_");
+        Index b = new Index("over_several_b", "_na_");
+        Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termQuery("uid", "u5"))
+            .aggregation(AggregationBuilders.terms("t").field("uid").minDocCount(2).subAggregation(AggregationBuilders.topHits("h").size(5)));
+        Terms t = InfinoSearch.search(List.of(a, b), tables::get, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+            .response()
+            .getAggregations()
+            .get("t");
+        assertEquals(1, t.getBuckets().size());
+        assertEquals(2, t.getBuckets().get(0).getDocCount());
+        TopHits hits = t.getBuckets().get(0).getAggregations().get("h");
+        assertEquals(Set.of("over_several_a", "over_several_b"), Arrays.stream(hits.getHits().getHits()).map(h -> h.getIndex()).collect(Collectors.toSet()));
+    }
+
+    /** A terms level, histogram or date histogram named {@code name}, with a random minimum document count. */
+    private static AggregationBuilder minimumCounted(String name) {
+        int least = randomIntBetween(0, 4);
+        return switch (randomIntBetween(0, 3)) {
+            case 0 -> AggregationBuilders.terms(name).field("k").size(100).minDocCount(least);
+            // A term a document holds one of several of has no zero-count bucket to compare.
+            case 1 -> AggregationBuilders.terms(name).field("tags").size(100).minDocCount(Math.max(1, least));
+            case 2 -> AggregationBuilders.histogram(name).field("v").interval(10).minDocCount(least);
+            default -> AggregationBuilders.dateHistogram(name).field("at").fixedInterval(DateHistogramInterval.DAY).minDocCount(least);
+        };
+    }
+
+    /** The aggregations of {@code source} over {@code indices}, as the response prints them. */
+    private static String aggregationsOf(List<Index> indices, SearchSourceBuilder source) {
+        return aggregationsOf(indices.stream().collect(Collectors.toMap(i -> i, Index::getName)), source);
     }
 
     /**
@@ -687,12 +974,31 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(cut.sql.toString(), 1, checks.size());
         assertTrue(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_A + "\""));
         assertFalse(checks.get(0), checks.get(0).contains("FROM \"" + MULTI_B + "\""));
+        // B's two rows just fill a shard size of two, so its last count is part of the error beside A's.
+        assertEquals(2, termsWithCardinality(2, uids, new InfinoSqlStatements()).getDocCountError());
         InfinoSqlStatements whole = new InfinoSqlStatements();
         Terms ten = termsWithCardinality(10, uids, whole);
         assertEquals(6, ten.getBuckets().size());
         assertEquals(2, ten.getBucketByKey("u5").getDocCount());
         assertEquals(1, ((InternalCardinality) ten.getBucketByKey("u5").getAggregations().get("c")).getValue());
         assertTrue(whole.sql.toString(), whole.sql.stream().noneMatch(s -> s.contains("AS dropped_rows")));
+    }
+
+    /** Terms of several indices that fill the shard size only once merged have no error, rarest first too: each index sent every term it has. */
+    public void testTermsThatFillTheShardSizeOnlyOnceMergedHaveNoError() {
+        // A holds u0 and u1 of these, B u12 and u13.
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .query(QueryBuilders.termsQuery("uid", "u0", "u1", "u12", "u13"))
+            .aggregation(
+                AggregationBuilders.terms("t")
+                    .field("uid")
+                    .size(3)
+                    .shardSize(3)
+                    .order(BucketOrder.count(true))
+                    .subAggregation(AggregationBuilders.cardinality("c").field("name.keyword"))
+            );
+        String answer = aggregationsOf(Map.of(new Index("over_several_a", "_na_"), MULTI_A, new Index("over_several_b", "_na_"), MULTI_B), source);
+        assertTrue(answer, answer.contains("\"doc_count_error_upper_bound\":0,\"sum_other_doc_count\":1,"));
     }
 
     /** A terms level of {@code size} and its shard size over the rows of both {@link #MULTI_A} and {@link #MULTI_B} holding one of {@code uids}, each bucket with a cardinality, its statements kept in {@code statements}. */
