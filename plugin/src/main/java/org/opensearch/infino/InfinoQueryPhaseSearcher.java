@@ -480,8 +480,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
                 docs.add(new ScoreDoc(doc, score));
             }
             if (collapsed) {
-                DocumentField value = h.field(plan.collapse().name());
-                collapseValues.add(value == null || value.getValue() == null ? null : collapseValue(value.getValue()));
+                collapseValues.add(collapseValue(h, plan.collapse().name()));
             }
         }
         TopDocs topDocs;
@@ -785,9 +784,21 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         return out;
     }
 
-    /** A collapse value as the coordinating node compares it: text as bytes, numbers as longs. */
-    private static Object collapseValue(Object v) {
-        return v instanceof Number n ? (Object) n.longValue() : new BytesRef(v.toString());
+    /**
+     * The value {@code hit} stands for under a collapse on {@code field}, as the
+     * coordinating node compares it: text as bytes, whole numbers as longs and
+     * others as the bits of a double. Null for a hit without the field.
+     */
+    static Object collapseValue(SearchHit hit, String field) {
+        DocumentField held = hit.field(field);
+        Object v = held == null ? null : held.getValue();
+        return switch (v) {
+            case null -> null;
+            case Double d -> Double.doubleToLongBits(d);
+            case Float f -> Double.doubleToLongBits(f);
+            case Number n -> n.longValue();
+            default -> new BytesRef(v.toString());
+        };
     }
 
     private static long epochMillis(String text) {

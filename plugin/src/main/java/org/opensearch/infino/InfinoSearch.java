@@ -4465,9 +4465,10 @@ public final class InfinoSearch {
             terminatedEarly |= answer.early();
             pages.add(answer.page());
         }
+        List<String> collapsedOn = source.collapse() == null ? null : answers.stream().map(a -> a.plan().collapse().name()).toList();
         // Leaves readKept as the only reference to the rows, so they can be freed as soon as they are dropped.
         answers = List.of();
-        SearchHits hits = merge(pages, source, sorts, total);
+        SearchHits hits = merge(pages, source, sorts, total, collapsedOn);
         refuse(indices, hits, source);
         if (!fillChosen(indices, pages, hits)) {
             // A kept hit's document was deleted after its page was read: read
@@ -4795,13 +4796,28 @@ public final class InfinoSearch {
      * and the window is applied once here, as a coordinator applies it over
      * its shards. {@code fixedTotal} stands in for the pages' own count when
      * given (a scroll's later pages repeat the first page's).
+     * {@code collapsedOn} is the field each page holds one hit a value of, null
+     * without a collapse: the first hit of a value stands for it over all pages.
      */
-    private static SearchHits merge(List<Page> pages, SearchSourceBuilder source, List<SortSpec> sorts, TotalHits fixedTotal) {
+    private static SearchHits merge(
+        List<Page> pages,
+        SearchSourceBuilder source,
+        List<SortSpec> sorts,
+        TotalHits fixedTotal,
+        List<String> collapsedOn
+    ) {
         long total = 0;
         boolean exact = true;
         float maxScore = Float.NaN;
         List<SearchHit> all = new ArrayList<>();
-        for (Page p : pages) {
+        Map<SearchHit, Object> collapseValues = new IdentityHashMap<>();
+        for (int i = 0; i < pages.size(); i++) {
+            Page p = pages.get(i);
+            if (collapsedOn != null) {
+                for (SearchHit h : p.hits()) {
+                    collapseValues.put(h, InfinoQueryPhaseSearcher.collapseValue(h, collapsedOn.get(i)));
+                }
+            }
             total += p.total();
             exact &= p.exact();
             all.addAll(p.hits());
@@ -4815,6 +4831,10 @@ public final class InfinoSearch {
                 ? Comparator.comparing(SearchHit::getScore)
                 : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
             all.sort(sorted ? bySortValues(sorts) : byScore);
+            if (collapsedOn != null) {
+                Set<Object> shown = new HashSet<>();
+                all.removeIf(h -> !shown.add(collapseValues.get(h)));
+            }
         }
         int from = Math.max(0, source.from());
         int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
