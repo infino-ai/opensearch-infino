@@ -1014,13 +1014,10 @@ public class InfinoAggregationProcessor {
         // The rows a joined filter's condition is tested on.
         String filtered = isUnion(from) ? from : InfinoQueryTranslator.quoteIdent(plan.table());
         this.globalRelation = null;
-        for (Spec spec : specs) {
-            if (spec instanceof Explicit e && e.kind == ExplicitKind.GLOBAL) {
-                String all = allRows();
-                List<Spec> globals = specs.stream().filter(s -> s instanceof Explicit g && g.kind == ExplicitKind.GLOBAL).toList();
-                this.globalRelation = withHits(figured.isEmpty() ? all : perDocument(all, figured), filtered, joinedFilters(globals));
-                break;
-            }
+        List<Spec> globals = specs.stream().filter(s -> s instanceof Explicit e && e.kind == ExplicitKind.GLOBAL).toList();
+        if (!globals.isEmpty()) {
+            String all = allRows();
+            this.globalRelation = withHits(figured.isEmpty() ? all : perDocument(all, figured), filtered, joinedFilters(globals));
         }
         Map<String, InternalAggregation> byName = new HashMap<>();
         List<Metric> rootMetrics = new ArrayList<>();
