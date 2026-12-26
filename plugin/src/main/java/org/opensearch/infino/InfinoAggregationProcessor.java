@@ -6676,7 +6676,12 @@ public class InfinoAggregationProcessor {
                 reserves.add(before == null ? most : Math.min(before.bytesOf(rows), most));
             }
         }
-        if (!memory.keepable(least) || InfinoSearch.eachIndex(readers, reader -> reader.mayWalk(reader.plan.query().where())).contains(false)) {
+        if (!memory.reserve(least, false)) {
+            return null;
+        }
+        // Each read below reserves its own.
+        memory.settle(-least);
+        if (InfinoSearch.eachIndex(readers, reader -> reader.mayWalk(reader.plan.query().where())).contains(false)) {
             return null;
         }
         // Reads as many tables at once as fit at their largest expected size, and always at least one.
@@ -6684,8 +6689,8 @@ public class InfinoAggregationProcessor {
         while (next < readers.size()) {
             int from = next;
             long reserved = reserves.get(next++);
-            memory.adjustKept(reserved);
-            while (next < readers.size() && memory.keep(reserves.get(next))) {
+            memory.reserve(reserved, true);
+            while (next < readers.size() && memory.reserve(reserves.get(next), false)) {
                 reserved += reserves.get(next++);
             }
             List<KeptRows> now = InfinoSearch.eachIndex(readers.subList(from, next), InfinoAggregationProcessor::readKept);
@@ -6697,7 +6702,7 @@ public class InfinoAggregationProcessor {
                 taken += rows == null ? 0 : rows.bytes();
                 held &= rows != null && rows.hold(read);
             }
-            boolean within = memory.adjustKept(taken - reserved);
+            boolean within = memory.settle(taken - reserved);
             if (!within) {
                 shardPlans.forEach(p -> rememberKeptTooMuch(searched, p));
             }

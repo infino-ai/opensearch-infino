@@ -4413,7 +4413,7 @@ public final class InfinoSearch {
                 }
             }
             if (kept != null) {
-                boolean fits = keeps && keptCount.addAndGet(kept.rows().size()) <= InfinoAggregationProcessor.MAX_KEPT_ROWS && memory.keep(kept.bytes());
+                boolean fits = keeps && keptCount.addAndGet(kept.rows().size()) <= InfinoAggregationProcessor.MAX_KEPT_ROWS && memory.reserve(kept.bytes(), false);
                 if (!fits) {
                     memory.charge(-kept.bytes());
                     kept = null;

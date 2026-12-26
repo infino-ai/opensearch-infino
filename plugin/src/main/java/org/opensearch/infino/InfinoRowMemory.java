@@ -47,23 +47,21 @@ final class InfinoRowMemory implements Releasable {
         return true;
     }
 
-    /** Counts {@code bytes} toward {@link #MAX_KEPT_BYTES}; false, counting nothing, when they pass it. */
-    boolean keep(long bytes) {
-        if (kept.addAndGet(bytes) > MAX_KEPT_BYTES) {
+    /**
+     * Counts {@code bytes} toward {@link #MAX_KEPT_BYTES} before they are read. False, counting nothing, when they pass
+     * it; with {@code force} they are counted all the same, and the answer is true.
+     */
+    boolean reserve(long bytes, boolean force) {
+        if (kept.addAndGet(bytes) > MAX_KEPT_BYTES && !force) {
             kept.addAndGet(-bytes);
             return false;
         }
         return true;
     }
 
-    /** Adds {@code bytes}, which may be negative, to what is kept; whether the total is within {@link #MAX_KEPT_BYTES}. */
-    boolean adjustKept(long bytes) {
-        return kept.addAndGet(bytes) <= MAX_KEPT_BYTES;
-    }
-
-    /** Whether {@code bytes} more would be kept within {@link #MAX_KEPT_BYTES}. */
-    boolean keepable(long bytes) {
-        return kept.get() + bytes <= MAX_KEPT_BYTES;
+    /** Corrects what is reserved by {@code delta}, negative to give some back, and never refuses; whether the total is within {@link #MAX_KEPT_BYTES}. */
+    boolean settle(long delta) {
+        return kept.addAndGet(delta) <= MAX_KEPT_BYTES;
     }
 
     /** Gives back the memory of {@code rows}, which were kept; skips nulls. */
@@ -71,7 +69,7 @@ final class InfinoRowMemory implements Releasable {
         for (InfinoAggregationProcessor.KeptRows k : rows) {
             if (k != null) {
                 charge(-k.bytes());
-                kept.addAndGet(-k.bytes());
+                settle(-k.bytes());
             }
         }
     }
