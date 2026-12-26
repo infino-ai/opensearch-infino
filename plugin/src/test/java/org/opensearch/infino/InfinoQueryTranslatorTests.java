@@ -666,7 +666,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             NOW
         );
         String sql = InfinoSearch.hitStatement(plan, 10, false);
-        assertTrue(sql, sql.contains("COALESCE(\"status\", 3) AS \"status\""));
+        assertTrue(sql, sql.contains("COALESCE(\"status\", 3) AS \"sort0\""));
         assertTrue(sql, sql.contains(", \"status\" AS \"collapse_key\""));
     }
 

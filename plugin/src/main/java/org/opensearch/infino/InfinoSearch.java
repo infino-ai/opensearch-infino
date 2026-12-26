@@ -299,8 +299,24 @@ public final class InfinoSearch {
      * comparator reads as a 32-bit int. {@code ip} marks a sort on an ip
      * field: {@code expr} is the addresses' key ({@link InfinoIp#key}), which
      * orders them as stock does, and a hit carries the address the key holds.
+     * {@code column} is the name the sort was made with, which
+     * {@link #selectedAs} leaves as it is.
      */
-    record SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt, boolean ip) {
+    record SortSpec(
+        String expr,
+        String name,
+        SqlType type,
+        boolean desc,
+        boolean nullsFirst,
+        boolean noneMissing,
+        boolean asInt,
+        boolean ip,
+        String column
+    ) {
+        SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt, boolean ip) {
+            this(expr, name, type, desc, nullsFirst, noneMissing, asInt, ip, name);
+        }
+
         SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt) {
             this(expr, name, type, desc, nullsFirst, noneMissing, asInt, false);
         }
@@ -311,6 +327,11 @@ public final class InfinoSearch {
 
         SortSpec(String expr, String name, SqlType type, boolean desc) {
             this(expr, name, type, desc, false, false);
+        }
+
+        /** This sort with its value selected under {@code alias}. */
+        SortSpec selectedAs(String alias) {
+            return new SortSpec(expr, alias, type, desc, nullsFirst, noneMissing, asInt, ip, column);
         }
 
         /** This sort on a field stock's comparator reads as a 32-bit int when {@code asInt} ({@link #standIn}). */
@@ -1046,7 +1067,28 @@ public final class InfinoSearch {
             boolean greatest = mode == null ? desc : mode == SortMode.MAX;
             out.add(SortSpec.ofValues(c, values, greatest, desc).asInt(asInt).withMissing(fs.missing(), asFloat, nowMillis));
         }
+        nameRepeatsApart(out, cols);
         return out;
+    }
+
+    /**
+     * Gives each sort that is not a plain read of its column, or repeats one,
+     * a name of its own: a value selected under a column's name is what the
+     * ORDER BY reads for the column.
+     */
+    private static void nameRepeatsApart(List<SortSpec> sorts, Map<String, Column> cols) {
+        Set<String> kept = new HashSet<>();
+        for (int i = 0; i < sorts.size(); i++) {
+            SortSpec s = sorts.get(i);
+            if (s.isScore() || s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name())) && kept.add(s.name())) {
+                continue;
+            }
+            String alias = "sort" + i;
+            while (cols.containsKey(alias)) {
+                alias = "_" + alias;
+            }
+            sorts.set(i, s.selectedAs(alias));
+        }
     }
 
     /**
@@ -2949,7 +2991,7 @@ public final class InfinoSearch {
                 same = col + " IS NULL";
             } else {
                 // A date sort's value as text is read by its field's own format, as stock reads it.
-                Column sorted = plan.cols().get(s.name());
+                Column sorted = plan.cols().get(s.column());
                 // An ip field's address is compared by its key, as the sort orders it.
                 String lit = s.name().equals(InfinoSql.ROW_ID) ? rowIdLiteral(value)
                     : s.ip() ? InfinoIp.keyLiteral(value)
