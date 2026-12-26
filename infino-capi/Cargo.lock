@@ -2288,6 +2288,7 @@ dependencies = [
  "infino",
  "libmimalloc-sys",
  "rayon",
+ "stacker",
  "ureq",
 ]
 

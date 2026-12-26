@@ -207,6 +207,15 @@ const MAX_PARSED_PREDICATES: usize = 4096;
 /// The most sets of column types one predicate's expressions are kept for
 /// ([`Predicate`]).
 const MAX_PREDICATE_TYPES: usize = 64;
+/// The most `AND`s and `OR`s of a predicate [`predicate_expr`] reads, as many
+/// as the engine takes in a statement.
+const MAX_CONNECTIVES: usize = 1024;
+/// A predicate is a tree one level deep per `AND` or `OR`, and past this many
+/// levels it is read and dropped on a stack of its own.
+const MAX_CONNECTIVES_ON_CALLER: usize = 64;
+/// Room for [`MAX_CONNECTIVES`] levels, each of which takes under a KiB in a
+/// release build and a few in a debug one.
+const PREDICATE_STACK_BYTES: usize = 16 << 20;
 /// A predicate's expression for each set of columns it was planned over:
 /// those it names, with their types, and none where it does not plan.
 type PlannedPredicate = Vec<(Vec<FieldRef>, Option<Expr>)>;
@@ -10284,47 +10293,49 @@ pub unsafe extern "C" fn infino_count_where(
         else {
             return ptr::null_mut();
         };
-        let predicates: Vec<String> = match serde_json::from_str(predicates) {
-            Ok(p) => p,
-            Err(e) => return err_json(&format!("predicates: {e}")),
-        };
-        // An attached table is counted by statements, each predicate under
-        // its own WHERE, which lets the scan skip the files the predicate
-        // rules out. The engine's count leans on the range index the plugin
-        // gives its own tables' numbers and dates; a table made elsewhere
-        // has none, and on the hosted service that count is one aggregate
-        // with the predicate in a FILTER clause, read over every row: an
-        // hour of a trillion-row table was counted by reading all of it.
-        if conn.is_attached(name) {
-            return count_where_by_sql(conn, name, &predicates);
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = conn.parse_schema(name, &table);
-        // A predicate over another relation (a subquery) is no expression of
-        // this table's columns alone, and the parser plans its subquery
-        // against its own context, not the table's: such counts run as one
-        // statement.
-        // Each predicate as a statement would read it: coerced to the
-        // columns' types, so a date compared with a string literal is a
-        // comparison with a timestamp, which the table counts from its range
-        // index rather than by reading every row.
-        let Some(exprs) = predicates
-            .iter()
-            .map(|p| predicate_expr(p, &schema))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return count_where_by_sql(conn, name, &predicates);
-        };
-        if exprs.iter().any(holds_subquery) {
-            return count_where_by_sql(conn, name, &predicates);
-        }
-        match table.count_where(&exprs) {
-            Ok(counts) => out_string(json!(counts).to_string()),
-            Err(e) => query_err_json(&e),
-        }
+        with_predicate_stack(predicates, || {
+            let predicates: Vec<String> = match serde_json::from_str(predicates) {
+                Ok(p) => p,
+                Err(e) => return err_json(&format!("predicates: {e}")),
+            };
+            // An attached table is counted by statements, each predicate under
+            // its own WHERE, which lets the scan skip the files the predicate
+            // rules out. The engine's count leans on the range index the plugin
+            // gives its own tables' numbers and dates; a table made elsewhere
+            // has none, and on the hosted service that count is one aggregate
+            // with the predicate in a FILTER clause, read over every row: an
+            // hour of a trillion-row table was counted by reading all of it.
+            if conn.is_attached(name) {
+                return count_where_by_sql(conn, name, &predicates);
+            }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            // A predicate over another relation (a subquery) is no expression of
+            // this table's columns alone, and the parser plans its subquery
+            // against its own context, not the table's: such counts run as one
+            // statement.
+            // Each predicate as a statement would read it: coerced to the
+            // columns' types, so a date compared with a string literal is a
+            // comparison with a timestamp, which the table counts from its range
+            // index rather than by reading every row.
+            let Some(exprs) = predicates
+                .iter()
+                .map(|p| predicate_expr(p, &schema))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return count_where_by_sql(conn, name, &predicates);
+            };
+            if exprs.iter().any(holds_subquery) {
+                return count_where_by_sql(conn, name, &predicates);
+            }
+            match table.count_where(&exprs) {
+                Ok(counts) => out_string(json!(counts).to_string()),
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -10438,38 +10449,40 @@ pub unsafe extern "C" fn infino_count_from_index(
         else {
             return ptr::null_mut();
         };
-        let none = || out_string(Value::Null.to_string());
-        if conn.is_attached(name) {
-            return none();
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = conn.parse_schema(name, &table);
-        let Some(expr) = predicate_expr(predicate, &schema) else {
-            return none();
-        };
-        if holds_subquery(&expr) {
-            return none();
-        }
-        if !counted_as_interval(&expr) {
-            return none();
-        }
-        if let Some(column) = expr.column_refs().iter().next() {
-            match conn.range_indexed(name, &schema, &column.name) {
-                Ok(true) => {}
-                Ok(false) => return none(),
-                Err(e) => return query_err_json(&e),
+        with_predicate_stack(predicate, || {
+            let none = || out_string(Value::Null.to_string());
+            if conn.is_attached(name) {
+                return none();
             }
-        }
-        match table.count_where(&[expr]) {
-            Ok(counts) => match counts.first() {
-                Some(count) => out_string(json!(count).to_string()),
-                None => err_json("count_from_index: the engine gave no count"),
-            },
-            Err(e) => query_err_json(&e),
-        }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            let Some(expr) = predicate_expr(predicate, &schema) else {
+                return none();
+            };
+            if holds_subquery(&expr) {
+                return none();
+            }
+            if !counted_as_interval(&expr) {
+                return none();
+            }
+            if let Some(column) = expr.column_refs().iter().next() {
+                match conn.range_indexed(name, &schema, &column.name) {
+                    Ok(true) => {}
+                    Ok(false) => return none(),
+                    Err(e) => return query_err_json(&e),
+                }
+            }
+            match table.count_where(&[expr]) {
+                Ok(counts) => match counts.first() {
+                    Some(count) => out_string(json!(count).to_string()),
+                    None => err_json("count_from_index: the engine gave no count"),
+                },
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -10496,37 +10509,39 @@ pub unsafe extern "C" fn infino_may_match(
         else {
             return ptr::null_mut();
         };
-        let possible = || out_string(json!(true).to_string());
-        if conn.is_attached(name) {
-            return possible();
-        }
-        // A false here skips a statement, so it must come from the snapshot
-        // that statement would read, not an older one. Over storage the
-        // engine's prune checks the open handle against the table's latest
-        // commit (within the connection's read window) before it reads the
-        // statistics, as a statement does, so rows another connection wrote
-        // are seen and never ruled out. A hosted connection is described
-        // first, from the document it keeps, and its tables rule nothing out.
-        if conn.hosted {
-            if let Err(e) = conn.table_schema(name) {
-                return query_err_json(&e);
+        with_predicate_stack(predicate, || {
+            let possible = || out_string(json!(true).to_string());
+            if conn.is_attached(name) {
+                return possible();
             }
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = conn.parse_schema(name, &table);
-        let Some(expr) = predicate_expr(predicate, &schema) else {
-            return possible();
-        };
-        if holds_subquery(&expr) {
-            return possible();
-        }
-        match table.may_match(&expr) {
-            Ok(may) => out_string(json!(may).to_string()),
-            Err(e) => query_err_json(&e),
-        }
+            // A false here skips a statement, so it must come from the snapshot
+            // that statement would read, not an older one. Over storage the
+            // engine's prune checks the open handle against the table's latest
+            // commit (within the connection's read window) before it reads the
+            // statistics, as a statement does, so rows another connection wrote
+            // are seen and never ruled out. A hosted connection is described
+            // first, from the document it keeps, and its tables rule nothing out.
+            if conn.hosted {
+                if let Err(e) = conn.table_schema(name) {
+                    return query_err_json(&e);
+                }
+            }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            let Some(expr) = predicate_expr(predicate, &schema) else {
+                return possible();
+            };
+            if holds_subquery(&expr) {
+                return possible();
+            }
+            match table.may_match(&expr) {
+                Ok(may) => out_string(json!(may).to_string()),
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -10640,7 +10655,13 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
 /// The text is parsed once, and planned once for each set of types the columns
 /// it names have: a search over many indices hands each table the same few
 /// predicates, and most of those tables hold the columns alike.
+///
+/// Also `None` past [`MAX_CONNECTIVES`]: the statement then answers it, or
+/// refuses it. The caller holds the stack for it ([`with_predicate_stack`]).
 fn predicate_expr(predicate: &str, schema: &ParseSchema) -> Option<Expr> {
+    if connectives_at_most(predicate) > MAX_CONNECTIVES {
+        return None;
+    }
     let kept = predicates()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -10650,12 +10671,36 @@ fn predicate_expr(predicate: &str, schema: &ParseSchema) -> Option<Expr> {
         let parsed = Arc::new(Predicate::parse(predicate));
         let mut all = predicates().write().unwrap_or_else(PoisonError::into_inner);
         if all.len() >= MAX_PARSED_PREDICATES {
-            all.clear();
+            stacker::grow(PREDICATE_STACK_BYTES, || all.clear());
         }
         all.insert(predicate.to_string(), Arc::clone(&parsed));
         parsed
     });
     parsed.over(schema)
+}
+
+/// At least as many `AND`s and `OR`s as `text` holds: every place either is
+/// spelled, in a value or a name too.
+fn connectives_at_most(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let spelled = |word: &[u8]| {
+        bytes
+            .windows(word.len())
+            .filter(|w| w.eq_ignore_ascii_case(word))
+            .count()
+    };
+    spelled(b"and") + spelled(b"or")
+}
+
+/// `read`, which handles the predicates of `text` as trees, on a stack that
+/// holds them: a caller's of 1 MiB overflows within the limits of a legal
+/// search, and that ends the process.
+fn with_predicate_stack<T>(text: &str, read: impl FnOnce() -> T) -> T {
+    if connectives_at_most(text) > MAX_CONNECTIVES_ON_CALLER {
+        stacker::grow(PREDICATE_STACK_BYTES, read)
+    } else {
+        read()
+    }
 }
 
 /// A table's Arrow schema, with where each column is by name: finding one in
@@ -13937,6 +13982,49 @@ mod tests {
             assert!(one.over(&table).is_some());
         }
         assert!(one.planned.read().unwrap().len() <= MAX_PREDICATE_TYPES);
+    }
+
+    /// A predicate of as many `OR`s as a statement may hold is counted on a
+    /// thread of a node's stack size, and one of more is refused.
+    #[test]
+    fn a_long_predicate_is_counted_on_a_small_stack() {
+        const NODE_STACK_BYTES: usize = 1 << 20;
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+            ],
+        );
+        let bridge = h as usize;
+        let ask = move |clauses: usize| {
+            thread::Builder::new()
+                .stack_size(NODE_STACK_BYTES)
+                .spawn(move || {
+                    let h = bridge as *mut Bridge;
+                    let text = (0..clauses)
+                        .map(|i| format!(r#"("status" >= {i} AND "level" = 'info')"#))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let (name, one) = (c("logs"), c(&text));
+                    let all = c(&json!([text]).to_string());
+                    [
+                        take(unsafe { infino_count_where(h, name.as_ptr(), all.as_ptr()) }),
+                        take(unsafe { infino_count_from_index(h, name.as_ptr(), one.as_ptr()) }),
+                        take(unsafe { infino_may_match(h, name.as_ptr(), one.as_ptr()) }),
+                    ]
+                })
+                .expect("a thread")
+                .join()
+                .expect("an answer")
+        };
+        // Two connectives a clause, less the first's.
+        assert_eq!(ask(MAX_CONNECTIVES / 2), ["[1]", "null", "true"]);
+        let [refused, count, may] = ask(MAX_CONNECTIVES);
+        assert!(refused.contains("AND/OR connectives"), "{refused}");
+        assert_eq!([count, may], ["null", "true"]);
+        close(h);
     }
 
     /// Dropping a table drops its kept parse schema with everything else

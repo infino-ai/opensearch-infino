@@ -49,6 +49,9 @@ datafusion = "56"
 # Documents of one batch are parsed and conformed in parallel before the
 # engine's single append; the engine's own build runs on rayon as well.
 rayon = "1"
+# A long filter is a deep tree, which a node's 1 MiB thread cannot walk; the
+# parser and planner the engine builds on grow their stacks with this crate.
+stacker = "0.1"
 # The trial is the one hosted route the engine's client does not carry: it
 # asks for a key, so it cannot go through a connection that needs one. The
 # same crate and features the engine's hosted client is built on.
