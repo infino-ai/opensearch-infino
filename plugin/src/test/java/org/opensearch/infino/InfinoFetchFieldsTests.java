@@ -266,6 +266,57 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         assertEquals(List.of("x", "y"), maskedA.field("target").getValues());
     }
 
+    public void testAValueLongerThanIgnoreAboveIsNoValueOfTheField() {
+        InfinoNative.Column k = new InfinoNative.Column("k", "str", false, false);
+        InfinoNative.Column t = new InfinoNative.Column("t", "str", true, false);
+        Map<String, InfinoNative.Column> cols = Map.of("k", k, "o.k", new InfinoNative.Column("o.k", "str", false, false), "t", t, "t.raw", t, "alias", k);
+        String keyword = "{\"type\":\"keyword\",\"ignore_above\":5}";
+        Map<String, InfinoSourceRule> rules = InfinoNative.Mapping.of(
+            "{\"properties\":{\"k\":" + keyword + ",\"o\":{\"properties\":{\"k\":" + keyword + "}},\"alias\":{\"type\":\"alias\",\"path\":\"k\"},"
+                + "\"t\":{\"type\":\"text\",\"fields\":{\"raw\":" + keyword + "}}}}"
+        ).sourceRules();
+        String raw = "{\"k\":[\"b\",\"eps ilon\",\"a\",\"b\"],\"t\":[\"ab\",\"long text\"],\"o\":[{\"k\":\"abcdef\"},{\"k\":\"abcde\"}]}";
+        List<FieldAndFormat> all = List.of(field("k"), field("alias"), field("o.*"), field("o.k"), field("t"), field("t.raw"));
+        for (boolean docValues : new boolean[] { true, false }) {
+            SearchHit h = hit(raw, docValues ? all : List.of(), docValues ? List.of() : all, cols, rules);
+            List<String> kept = docValues ? List.of("a", "b") : List.of("b", "a", "b");
+            assertEquals(kept, h.field("k").getValues());
+            assertEquals(kept, h.field("alias").getValues());
+            assertEquals(List.of("abcde"), h.field("o.k").getValues());
+            assertEquals(List.of("ab"), h.field("t.raw").getValues());
+            assertEquals("the text itself has no limit", List.of("ab", "long text"), h.field("t").getValues());
+            // Lengths are counted in UTF-16 units, a number's by its text; a field left with no value is not shown.
+            for (String value : List.of("\"abcdef\"", "123456", "\"\ud83d\ude00\ud83d\ude00\ud83d\ude00\"")) {
+                SearchHit none = hit("{\"k\":" + value + "}", docValues ? all : List.of(), docValues ? List.of() : all, cols, rules);
+                assertEquals(value, Set.of(), none.getDocumentFields().keySet());
+            }
+        }
+    }
+
+    private static SearchHit hit(
+        String raw,
+        List<FieldAndFormat> docValues,
+        List<FieldAndFormat> fetched,
+        Map<String, InfinoNative.Column> cols,
+        Map<String, InfinoSourceRule> rules
+    ) {
+        SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            h,
+            raw,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            docValues,
+            fetched,
+            cols,
+            List.of(),
+            InfinoSearch.CopyTargets.of(Map.of(), rules, docValues, fetched, cols),
+            Map.of(),
+            InfinoAccess.NONE
+        );
+        return h;
+    }
+
     public void testATargetFollowsTheCopyItsDocumentWasIndexedUnder() {
         // Indexed before the mapping gained the copy: the column holds the target's own value alone, as stock's doc values do.
         String raw = "{\"a\":\"x\",\"target\":\"y\"}";

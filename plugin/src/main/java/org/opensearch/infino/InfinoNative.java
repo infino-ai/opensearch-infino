@@ -284,7 +284,7 @@ public final class InfinoNative {
     private static final String TYPE = "type";
     /** The mapping key naming a text field's index analyzer. */
     private static final String ANALYZER = "analyzer";
-    private static final String ALIAS_TYPE = "alias";
+    static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
     private static final String LOCALE = "locale";
@@ -1935,7 +1935,8 @@ public final class InfinoNative {
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
-     * each typed field reads a value the fields option takes from the source
+     * each typed field reads a value the fields option takes from the source,
+     * and which values {@code docvalue_fields} shows
      * ({@link InfinoSourceRule}), by its path. {@code textFields} are each
      * text field's mapping by its path, which names its analyzers.
      * {@code analyzers} are the index analyzer each field names
@@ -2092,6 +2093,9 @@ public final class InfinoNative {
                         String subPath = path + "." + sub.getKey();
                         paths.add(subPath);
                         multiFields.add(subPath);
+                        if (sub.getValue() instanceof Map<?, ?> declared && declared.get(TYPE) instanceof String) {
+                            sourceRules.put(subPath, InfinoSourceRule.of(declared));
+                        }
                         if (sub.getValue() instanceof Map<?, ?> subField && normalizes(subField)) {
                             normalized.add(subPath);
                         } else if (sub.getValue() instanceof Map<?, ?> subField

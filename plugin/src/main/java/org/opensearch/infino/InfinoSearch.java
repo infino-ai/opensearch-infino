@@ -3303,12 +3303,12 @@ public final class InfinoSearch {
                     }
                 }
             }
-            fillFields(h, docValues, docValueFields, cols, true, nested);
+            fillFields(h, docValues, docValueFields, cols, copies.rules(), true, nested);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
             if (ranges.isEmpty()) {
                 Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
-                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
+                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -3316,7 +3316,7 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
+            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
             ranges.fill(h, kept, ignored);
         }
     }
@@ -3324,7 +3324,7 @@ public final class InfinoSearch {
     /**
      * The {@code copy_to} targets a request's hits read, resolved once for all
      * of them: each field's targets ({@code copies}, by the field's path), how
-     * each target reads a source value ({@code rules}, by its path), and the
+     * each field reads a source value ({@code rules}, by its path), and the
      * targets its {@code docvalue_fields} and {@code fields} name
      * ({@link #requestedTargets}).
      */
@@ -3334,13 +3334,13 @@ public final class InfinoSearch {
         Set<String> docValues,
         Set<String> fetched
     ) {
-        /** A table with no copy_to, or a request that names no target. */
+        /** No target, and no rule. */
         static final CopyTargets NONE = new CopyTargets(Map.of(), Map.of(), Set.of(), Set.of());
 
         /** The targets of {@code table}'s mapping that {@code docValueFields} and {@code fetchFields} name. */
         static CopyTargets of(String table, List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields, Map<String, Column> cols) {
             Map<String, List<String>> copies = InfinoNative.copies(table);
-            return copies.isEmpty() ? NONE : of(copies, InfinoNative.sourceRules(table), docValueFields, fetchFields, cols);
+            return of(copies, InfinoNative.sourceRules(table), docValueFields, fetchFields, cols);
         }
 
         static CopyTargets of(
@@ -3746,6 +3746,7 @@ public final class InfinoSearch {
         Map<String, Object> flat,
         List<FieldAndFormat> fields,
         Map<String, Column> cols,
+        Map<String, InfinoSourceRule> rules,
         boolean docValues,
         Set<String> nested
     ) {
@@ -3756,7 +3757,7 @@ public final class InfinoSearch {
             if (!pattern) {
                 // A plain name matches only the leaf of that path: one lookup, not a match against every leaf.
                 if (flat.containsKey(f.field) && !(docValues && underNested(f.field, nested))) {
-                    fillField(h, f.field, flat.get(f.field), cols.get(f.field), f.format, docValues);
+                    fillField(h, f.field, flat.get(f.field), cols.get(f.field), rules.get(f.field), f.format, docValues);
                     found = true;
                 }
             } else {
@@ -3765,7 +3766,7 @@ public final class InfinoSearch {
                         continue;
                     }
                     if (Regex.simpleMatch(f.field, e.getKey())) {
-                        fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+                        fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), rules.get(e.getKey()), f.format, docValues);
                         found = true;
                     }
                 }
@@ -3773,7 +3774,7 @@ public final class InfinoSearch {
             if (!found && !pattern && !(docValues && underNested(f.field, nested))) {
                 List<Object> inObjects = valuesAt(flat, f.field);
                 if (!inObjects.isEmpty()) {
-                    fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
+                    fillField(h, f.field, inObjects, cols.get(f.field), rules.get(f.field), f.format, docValues);
                 }
             }
             for (Map.Entry<String, Column> e : aliases) {
@@ -3783,7 +3784,10 @@ public final class InfinoSearch {
                     if (docValues && (underNested(e.getKey(), nested) || underNested(target, nested))) {
                         continue;
                     }
-                    fillField(h, e.getKey(), flat.get(target), c, f.format, docValues);
+                    // A multi-field has a rule of its own; a field alias reads by its target's.
+                    InfinoSourceRule own = rules.get(e.getKey());
+                    InfinoSourceRule rule = own == null || InfinoNative.ALIAS_TYPE.equals(own.type()) ? rules.get(target) : own;
+                    fillField(h, e.getKey(), flat.get(target), c, rule, f.format, docValues);
                 }
             }
         }
@@ -3810,13 +3814,26 @@ public final class InfinoSearch {
      * One field on the hit under {@code name}: the source's value at its path, a date in
      * {@code format}, and a number of {@code docvalue_fields} in its decimal {@code format}, as
      * stock's doc values format gives it ({@code "#.0"} gives {@code 1} as {@code "1.0"}).
+     * A value longer than the {@code ignore_above} of {@code rule}, the field's, is left out.
      */
-    private static void fillField(SearchHit h, String name, Object value, Column c, String format, boolean docValues) {
+    private static void fillField(
+        SearchHit h,
+        String name,
+        Object value,
+        Column c,
+        InfinoSourceRule rule,
+        String format,
+        boolean docValues
+    ) {
         DocValueFormat decimal = docValues && c != null && c.element().isNumeric() && format != null && !USE_FIELD_MAPPING.equals(format)
             ? new DocValueFormat.Decimal(format)
             : null;
         List<Object> values = new ArrayList<>();
         List<Object> read = leaves(value, new ArrayList<>());
+        // A masked value is the mask, whose length says nothing of the value's.
+        if (rule != null && !(c != null && c.masked()) && read.removeIf(v -> !rule.holds(v)) && read.isEmpty()) {
+            return;
+        }
         for (Object v : docValues ? inDocValueOrder(read, c) : read) {
             if (decimal != null && v instanceof Number n) {
                 // A long field's doc values are longs, a double field's doubles.

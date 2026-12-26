@@ -17,7 +17,8 @@ import java.util.Set;
  * How a field's mapping reads a value that the {@code fields} option takes
  * from a document's source, as stock's value fetcher parses each value: by
  * the field's type, its {@code ignore_above}, whether it coerces a number,
- * and a date field's format. The fields option reads a {@code copy_to}
+ * and a date field's format. {@code docvalue_fields} leaves out a keyword
+ * value longer than the same {@code ignore_above}. The fields option reads a {@code copy_to}
  * target from the source at the target's path and at each path that copies
  * into it, so the copied values are read by the target's rules, not by
  * those of the field they come from.
@@ -56,6 +57,11 @@ record InfinoSourceRule(String type, Integer ignoreAbove, boolean coerce, String
         return new InfinoSourceRule(type, above, coerce, format);
     }
 
+    /** Whether the field holds {@code v}, a value of the source, rather than leave it out for its length. */
+    boolean holds(Object v) {
+        return ignoreAbove == null || v.toString().length() <= ignoreAbove;
+    }
+
     /**
      * {@code v}, one value of the source, as the fields option shows it on
      * this field: a keyword or text field's as a string (none when longer
@@ -73,8 +79,7 @@ record InfinoSourceRule(String type, Integer ignoreAbove, boolean coerce, String
         }
         try {
             if (STRING_TYPES.contains(type)) {
-                String s = v.toString();
-                return ignoreAbove != null && s.length() > ignoreAbove ? null : s;
+                return holds(v) ? v.toString() : null;
             }
             if ("boolean".equals(type)) {
                 return v instanceof Boolean ? v : Booleans.parseBoolean(v.toString());
