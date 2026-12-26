@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.unit.TimeValue;
@@ -24,13 +25,15 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * An aggregation over shards of shard-mode indices that the coordinating node answers
  * once, over every reached shard's table, instead of reducing the shards'
  * parts: a cardinality or percentiles result is built from the engine's exact
  * values, and two such results cannot be merged into the exact value over
- * both. Each reached shard returns this in its place (see
+ * both. A minimum document count over 1 comes here too: it holds for a
+ * bucket's documents on every shard together. Each reached shard returns this in its place (see
  * {@link InfinoQueryPhaseSearcher}), naming its table and the rows its
  * search read (its skeleton reader's cut); the final reduce runs the
  * aggregation over all of them as one relation, with each table read at its
@@ -135,13 +138,13 @@ final class InfinoExactAggregation extends InternalAggregation {
             return new InfinoExactAggregation(getName(), getMetadata(), request, all);
         }
         // The answer is built as one shard's part would be, every bucket kept;
-        // reduced alone as stock's final reduce reduces the shards' parts, a
+        // reduced as stock's final reduce reduces the shards' parts, a
         // terms level keeps its size buckets and counts the rest as other documents.
-        InternalAggregation answered = answer(all);
-        return InternalAggregations.reduce(List.of(InternalAggregations.from(List.of(answered))), reduceContext).get(getName());
+        List<InternalAggregations> answered = answer(all).stream().map(a -> InternalAggregations.from(List.of(a))).toList();
+        return InternalAggregations.reduce(answered, reduceContext).get(getName());
     }
 
-    private InternalAggregation answer(List<Part> all) {
+    private List<InternalAggregation> answer(List<Part> all) {
         Routed routed = ROUTED.get(request);
         if (routed == null) {
             throw new IllegalStateException("[infino] the aggregation [" + getName() + "] is answered on the node that routed the search, and it no longer holds it");
@@ -170,30 +173,81 @@ final class InfinoExactAggregation extends InternalAggregation {
         }
         // One order whatever order the shards answered in, so the statement is the same.
         all.sort(Comparator.comparing(Part::index).thenComparing(Part::table));
-        boolean severalIndices = all.stream().map(Part::index).distinct().count() > 1;
-        if (severalIndices) {
-            refuseTopHitsOverSeveral(builder);
-        }
         List<InfinoSearch.Plan> plans = new ArrayList<>(all.size());
-        List<String> indices = new ArrayList<>(all.size());
+        List<Index> indices = new ArrayList<>(all.size());
+        List<InfinoAccess> accesses = new ArrayList<>(all.size());
         for (Part p : all) {
             // Fail closed: a part of an index the routing node did not record the user's access to is not read.
             InfinoAccess access = routed.access().get(p.index());
             if (access == null) {
                 throw InfinoAccess.refused("the access to [" + p.index() + "] was not recorded for the search");
             }
-            if (severalIndices) {
-                refuseRestrictedOverSeveral(builder, p.index(), access);
-            }
             InfinoSearch.Plan plan = InfinoSearch.plan(p.table(), routed.source(), routed.nowMillis(), access);
             plans.add(InfinoQueryPhaseSearcher.visibleTo(plan, p.cut(), p.generation()));
-            indices.add(p.index());
+            indices.add(new Index(p.index(), p.indexUuid()));
+            accesses.add(access);
         }
-        Part first = all.get(0);
-        InfinoAggregationProcessor processor = new InfinoAggregationProcessor(new Index(first.index(), first.indexUuid()), false);
         try (InfinoRowMemory memory = new InfinoRowMemory()) {
-            return processor.evaluateOver(List.of(builder), plans.get(0), plans, indices, null, null, null, memory).aggregations().get(getName());
+            return answers(builder, indices, plans, accesses, null, null, null, memory);
         }
+    }
+
+    /** {@code builders} over the rows of every plan read as one ({@link InfinoAggregationProcessor#evaluateOver}). */
+    static InternalAggregations overAll(
+        List<AggregationBuilder> builders,
+        List<Index> indices,
+        List<InfinoSearch.Plan> plans,
+        List<InfinoAccess> accesses,
+        Long total,
+        List<Long> rows,
+        List<InfinoAggregationProcessor.KeptRows> kept,
+        InfinoRowMemory memory
+    ) {
+        List<String> names = indices.stream().map(Index::getName).toList();
+        if (Set.copyOf(names).size() > 1) {
+            for (AggregationBuilder b : builders) {
+                refuseTopHitsOverSeveral(b);
+                for (int i = 0; i < names.size(); i++) {
+                    refuseRestrictedOverSeveral(b, names.get(i), accesses.get(i));
+                }
+            }
+        }
+        return new InfinoAggregationProcessor(indices.get(0)).evaluateOver(builders, plans.get(0), plans, names, total, rows, kept, memory).aggregations();
+    }
+
+    /**
+     * {@code builder}'s answer over every plan's rows, for the final reduce. One that only a minimum
+     * count brought here, over tables that cannot be read as one, is each table's part instead, every
+     * group in it: the reduce adds the parts up and applies the minimum.
+     */
+    static List<InternalAggregation> answers(
+        AggregationBuilder builder,
+        List<Index> indices,
+        List<InfinoSearch.Plan> plans,
+        List<InfinoAccess> accesses,
+        Long total,
+        List<Long> rows,
+        List<InfinoAggregationProcessor.KeptRows> kept,
+        InfinoRowMemory memory
+    ) {
+        try {
+            return List.of(overAll(List.of(builder), indices, plans, accesses, total, rows, kept, memory).get(builder.getName()));
+        } catch (InfinoAggregationProcessor.Unsupported | OpenSearchSecurityException e) {
+            if (InfinoAggregationProcessor.needsExactValues(List.of(builder))) {
+                throw e;
+            }
+        } catch (InfinoNative.InfinoException e) {
+            // The tables' conditions together may pass the engine's limit where each alone does not.
+            if (!InfinoNative.isTooManyConnectives(e) || InfinoAggregationProcessor.needsExactValues(List.of(builder))) {
+                throw e;
+            }
+        }
+        List<InternalAggregation> parts = new ArrayList<>(plans.size());
+        for (int i = 0; i < plans.size(); i++) {
+            InfinoAggregationProcessor part = new InfinoAggregationProcessor(indices.get(i), true);
+            parts.add(part.evaluate(List.of(builder), plans.get(i), rows == null ? null : rows.get(i)).aggregations().get(builder.getName()));
+        }
+        return parts;
     }
 
     /** Refuses an aggregation over several indices' rows read as one when a top_hits is under it: its hits name one index. */
