@@ -7,6 +7,8 @@ package org.opensearch.infino;
 import org.opensearch.common.Rounding;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.util.BigArrays;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.io.stream.ByteBufferStreamInput;
 import org.opensearch.core.common.io.stream.NamedWriteableAwareStreamInput;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.io.stream.StreamInput;
@@ -29,6 +31,7 @@ import org.opensearch.search.aggregations.metrics.InternalCardinality;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 
@@ -53,8 +56,15 @@ final class InfinoAggregationWire {
     private static final int LINEAR_COUNTING_MAX = (int) ((HLL_REGISTERS / 4) * 0.75);
     /** The linear-counting hash space is 2^25 wide; a hash's top 25 bits index it. */
     private static final int LINEAR_COUNTING_BITS = 25;
-    /** Iterations of the register search; the estimator is monotone in the register split. */
-    private static final int REGISTER_SEARCH_STEPS = 24;
+    /** The highest estimate OpenSearch reads from the empty registers at its default precision. */
+    private static final int EMPTY_REGISTERS_MAX = 11_500;
+    /**
+     * Splits of the registers tried by the estimator's own formula. Two or three mostly find the closest; where the
+     * bias correction jumps they may not, and the search then halves what is left unless one is {@link #CLOSE_ENOUGH}.
+     */
+    private static final int REGISTER_GUESSES = 6;
+    /** The error, as a share of the count, that ends the search after the guesses: a tenth of the sketch's own. */
+    private static final double CLOSE_ENOUGH = 0.001;
 
     /** An {@code InternalFilter}: the one bucket of a {@code filter} aggregation, its count and its sub-aggregations. */
     static InternalFilter filter(String name, Map<String, Object> metadata, long docCount, InternalAggregations subAggregations) {
@@ -312,10 +322,9 @@ final class InfinoAggregationWire {
      * counts distinct values exactly. A count the linear-counting form can
      * hold is written as that many distinct entries, which the sketch reads
      * back exactly. A larger count is written as registers chosen so that
-     * OpenSearch's own estimator returns the count: the split of registers
-     * between two adjacent run lengths is searched against the estimator
-     * read back from the bytes, so the bias correction it applies is
-     * accounted for rather than modelled.
+     * OpenSearch's own estimator returns the count, or close to it: the split of
+     * registers between two adjacent run lengths is searched against the estimator
+     * read back from the bytes, which accounts for its bias correction.
      */
     static InternalCardinality cardinality(String name, Map<String, Object> metadata, long count) {
         if (count <= LINEAR_COUNTING_MAX) {
@@ -331,12 +340,16 @@ final class InfinoAggregationWire {
         a = Math.max(0, Math.min(a, 60));
         byte[] best = null;
         long bestError = Long.MAX_VALUE;
-        for (int shift = 0; shift <= 1 && bestError > 0; shift++) {
-            int runLen = a + shift;
-            int lo = 0;
+        int lo = HLL_REGISTERS;
+        // Only a count past every split between two run lengths needs the next two.
+        for (int runLen = a; runLen <= a + 1 && lo == HLL_REGISTERS; runLen++) {
+            lo = 0;
             int hi = HLL_REGISTERS;
-            for (int step = 0; step < REGISTER_SEARCH_STEPS && lo < hi; step++) {
-                int mid = (lo + hi) >>> 1;
+            // What the estimator would read with no bias to correct: off by about the same at every split nearby.
+            double aim = count;
+            for (int step = 0; lo < hi && bestError > (step < REGISTER_GUESSES ? 0 : count * CLOSE_ENOUGH); step++) {
+                int guess = step < REGISTER_GUESSES ? atLonger(runLen, aim, alpha, count <= EMPTY_REGISTERS_MAX) : (lo + hi) >>> 1;
+                int mid = Math.max(lo, Math.min(guess, hi - 1));
                 byte[] bytes = registerBytes(runLen, mid);
                 long estimate = estimate(bytes);
                 long error = estimate > count ? estimate - count : count - estimate;
@@ -349,9 +362,19 @@ final class InfinoAggregationWire {
                 } else {
                     hi = mid;
                 }
+                aim = Math.max(1, aim + count - estimate);
             }
         }
         return readCardinality(name, metadata, best);
+    }
+
+    /**
+     * How many registers at run length {@code runLen + 1}, the rest at {@code runLen}, the estimator reads as {@code count}
+     * before its bias correction: from the empty registers alone when {@code byEmpty}, else from the inverse sum.
+     */
+    private static int atLonger(int runLen, double count, double alpha, boolean byEmpty) {
+        double share = byEmpty ? 1 - Math.exp(-count / HLL_REGISTERS) : 2 - Math.scalb(2 * alpha * HLL_REGISTERS / count, runLen);
+        return (int) Math.round(HLL_REGISTERS * share);
     }
 
     /** Linear-counting form: {@code count} distinct encoded hashes with the plain (non-run-length) encoding. */
@@ -366,7 +389,7 @@ final class InfinoAggregationWire {
                 long index = (i << (LINEAR_COUNTING_BITS - HLL_PRECISION - 10)) | 1L;
                 out.writeInt((int) (index << 1));
             }
-            return out.bytes().toBytesRef().bytes.clone();
+            return BytesReference.toBytes(out.bytes());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -380,7 +403,7 @@ final class InfinoAggregationWire {
             for (int i = 0; i < HLL_REGISTERS; i++) {
                 out.writeByte((byte) (i < atLonger ? runLen + 1 : runLen));
             }
-            return out.bytes().toBytesRef().bytes.clone();
+            return BytesReference.toBytes(out.bytes());
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -402,7 +425,9 @@ final class InfinoAggregationWire {
             out.writeNamedWriteable(DocValueFormat.RAW);
             out.writeBoolean(true);
             out.writeBytes(sketch, 0, sketch.length);
-            try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry())) {
+            // A buffer gives the sketch's thousands of ints whole, not a byte at a time.
+            ByteBuffer written = ByteBuffer.wrap(BytesReference.toBytes(out.bytes()));
+            try (StreamInput in = new NamedWriteableAwareStreamInput(new ByteBufferStreamInput(written), registry())) {
                 return new InternalCardinality(in);
             }
         } catch (IOException e) {

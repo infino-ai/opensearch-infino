@@ -20,6 +20,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -31,7 +32,7 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
     private static final long DAY = 24 * HOUR;
     /** More runs of one key than the hours around one change hold, whatever the offset. */
     private static final int MOST_RUNS_PER_CHANGE = 10;
-    /** The source in UTC milliseconds, floored. */
+    /** The source in UTC milliseconds, floored: how a date of no known unit is read. */
     private static final String MILLIS = "arrow_cast(date_trunc('millisecond', (ts)), 'Timestamp(Millisecond, Some(\"UTC\"))')";
     private static final String KOLKATA = "'Timestamp(Millisecond, Some(\"Asia/Kolkata\"))'";
     /** The source read as UTC, which a zoned key does before it reads it in the zone. */
@@ -52,6 +53,27 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * A column is read as it is only where every way of reading its table gives milliseconds: the Int64 of one in
+     * micro- or nanoseconds would be taken for milliseconds and land in the wrong bucket.
+     */
+    public void testOnlyADateKnownToBeInMillisecondsIsReadAsItIs() {
+        String millis = "Timestamp(ms, \"UTC\")";
+        String micros = "Timestamp(µs)";
+        String bare = InfinoAggregationProcessor.Grouped.utcBin("(\"ts\")", HOUR, 0);
+        String floored = InfinoAggregationProcessor.Grouped.utcBin(MILLIS.replace("(ts)", "(\"ts\")"), HOUR, 0);
+        assertEquals(bare, hourKey(new InfinoNative.ReadAs(millis, millis)));
+        for (InfinoNative.ReadAs other : Arrays.asList(null, new InfinoNative.ReadAs(micros, micros), new InfinoNative.ReadAs(micros, millis), new InfinoNative.ReadAs(millis, micros))) {
+            assertEquals(floored, hourKey(other));
+        }
+    }
+
+    private static String hourKey(InfinoNative.ReadAs readAs) {
+        Column ts = new Column("ts", "ts", false, false).readAs(readAs);
+        InfinoAggregationProcessor.Source source = InfinoAggregationProcessor.Source.of(ts, Map.of("ts", ts), "t");
+        return InfinoAggregationProcessor.Grouped.dateExpr("h", source, ZoneOffset.UTC, null, DateHistogramInterval.HOUR, 0).keyExpr();
+    }
+
     /** The engine gives stock's bucket for any date: before 1970, on an edge, with a part of a millisecond, past what nanoseconds hold, or none. */
     public void testAUtcKeyIsStocksForAnyDate() {
         long[] intervals = { 1, 7, 60_000, HOUR, DAY, 7 * DAY };
@@ -64,7 +86,7 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         for (long ms : intervals) {
             for (long offset : offsets) {
                 Rounding.Prepared stock = Rounding.builder(TimeValue.timeValueMillis(ms)).offset(offset).build().prepareForUnknown();
-                String date = MILLIS.replace("(ts)", "arrow_cast(d, 'Timestamp(Millisecond, Some(\"UTC\"))')");
+                String date = "arrow_cast(d, 'Timestamp(Millisecond, Some(\"UTC\"))')";
                 String key = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin(date, ms, offset) + ", 'Int64')";
                 for (Map<String, Object> row : InfinoNative.sqlRows("SELECT d, " + key + " AS k FROM (VALUES " + rows + ", (NULL)) AS t(d)")) {
                     Object d = row.get("d");

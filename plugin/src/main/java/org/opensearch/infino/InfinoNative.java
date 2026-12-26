@@ -460,6 +460,15 @@ public final class InfinoNative {
         static ReadAs of(Object json) {
             return json instanceof Map<?, ?> types ? new ReadAs((String) types.get("table"), (String) types.get("search")) : null;
         }
+
+        /** Whether a statement reads the column as a timestamp in milliseconds, whichever way it reads the table. */
+        boolean inMillis() {
+            return isMillis(table) && isMillis(search);
+        }
+
+        private static boolean isMillis(String type) {
+            return type != null && type.startsWith("Timestamp(ms");
+        }
     }
 
     /**

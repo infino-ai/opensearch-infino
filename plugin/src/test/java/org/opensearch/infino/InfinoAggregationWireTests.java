@@ -142,4 +142,12 @@ public class InfinoAggregationWireTests extends OpenSearchTestCase {
             assertTrue("count " + count + " came back as " + value, error <= HLL_TOLERANCE);
         }
     }
+
+    /** Below the count read from the empty registers a sketch comes back within one register, as close as it can. */
+    public void testCardinalityIsWithinARegisterWhereEmptyOnesAreCounted() {
+        for (int i = 0; i < 50; i++) {
+            long count = randomIntBetween(3_073, 11_400);
+            assertEquals(count, InfinoAggregationWire.cardinality("u", Map.of(), count).getValue(), 1);
+        }
+    }
 }

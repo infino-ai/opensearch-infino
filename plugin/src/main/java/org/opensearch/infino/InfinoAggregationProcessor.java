@@ -10,6 +10,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.WeakIdentityMap;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
@@ -19,6 +20,7 @@ import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.CachedSupplier;
 import org.opensearch.common.util.Comparators;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentHelper;
@@ -138,6 +140,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
@@ -146,11 +149,14 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongFunction;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.HdrHistogram.DoubleHistogram;
 
@@ -161,7 +167,10 @@ import static org.opensearch.infino.InfinoQueryTranslator.quoteIdent;
  * Serves aggregations from Infino SQL for Infino-backed indices, over the
  * table's typed columns, scoped by the same relation and predicate the hits
  * use (so a full-text query scopes its aggregations through the engine's
- * token index, never through a materialized id list).
+ * token index, never through a materialized id list). Where the engine has
+ * counted a column's values already they are taken from it, and where the
+ * query keeps few rows ({@link #MAX_WALKED_ROWS}) those are read once and
+ * grouped here; a statement answers the rest.
  *
  * <p>Four kinds of aggregation are planned:
  * <ul>
@@ -213,7 +222,10 @@ public class InfinoAggregationProcessor {
 
     /** The alias the request's total takes when it is read beside the root metrics. */
     private static final String TOTAL_ALIAS = "request_total";
-    /** Parent buckets a nested grouped level is restricted to; past this the key list is not worth a predicate. */
+    /**
+     * The most buckets a significant_terms level or top hits are read under at once. Under more, a
+     * grouped level's rows are read only up to the request's limit of buckets ({@link #levelRows}).
+     */
     private static final int MAX_PARENT_TUPLES = 1_000;
     /** Terms a significant_terms background reads in one IN list. */
     private static final int MAX_PREFETCHED_ROWS = MAX_TERMS_SIZE;
@@ -225,16 +237,16 @@ public class InfinoAggregationProcessor {
      */
     private static final int MAX_BATCHED_FOREGROUND_ROWS = 100_000;
 
-    /** A table with more rows than this has its groups computed by the engine, never here from its rows. */
+    /** The groups of more rows than this are computed by the engine, never here from the rows. */
     static final int MAX_WALKED_ROWS = 4096;
 
-    /** The most bytes of JSON those rows may take, a KiB a row. */
+    /** The most bytes those rows' values may take as they are handed over, a KiB a row. */
     static final int MAX_WALKED_BYTES = MAX_WALKED_ROWS << 10;
 
     /** The most rows one search keeps of all its tables together, beside those being read, to compute groups over several of them from. */
     static final int MAX_KEPT_ROWS = 16 * MAX_WALKED_ROWS;
 
-    /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds: what date_bin works in, and what date text is read as. */
+    /** The earliest and latest epoch milliseconds a nanosecond timestamp in an i64 holds, which date text is read as. */
     private static final long NANOS_MIN_MILLIS = Long.MIN_VALUE / 1_000_000L;
     private static final long NANOS_MAX_MILLIS = Long.MAX_VALUE / 1_000_000L;
     /** The Arrow type of a date in UTC epoch milliseconds, as a cast names it: what a date key is computed in. */
@@ -312,6 +324,7 @@ public class InfinoAggregationProcessor {
      */
     private static final String VALUE_LAYER = "value_layer_";
     private static final String VALUE_ROWS = "value_rows";
+    private static final String VALUE_BESIDE = " value_";
     private static final String BUCKET_KEYS = "bucket_keys";
     private static final String BUCKET_DOC = "bucket_doc";
     private static final String BUCKET_DOCS = "bucket_docs";
@@ -407,6 +420,8 @@ public class InfinoAggregationProcessor {
      * with more groups than are picked here (see {@link #totalFromTopTerms}).
      */
     private final Map<String, List<Map<String, Object>>> readAhead = new HashMap<>();
+    /** The levels read together to count the request, by the statement the first of them would run. */
+    private final Map<String, LevelsTogether> levelsAhead = new HashMap<>();
     /**
      * The background of each significant_terms level read so far in this
      * request, by its relation ({@link #backgroundRows}): its size and the
@@ -467,7 +482,6 @@ public class InfinoAggregationProcessor {
      * The engine counts every value before the bridge sees there are too
      * many, so a read of such a column is left to the statements until the
      * entry expires, rather than paying that count again on every request.
-     * And sets of columns, by table, too long to read whole ({@link #page}).
      */
     private static final Cache<String, Boolean> WIDE_COLUMNS = CacheBuilder.<String, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -475,7 +489,7 @@ public class InfinoAggregationProcessor {
         .build();
 
     /**
-     * Hashes of the group statements that lately gave more groups than are
+     * Hashes of the group statements, and of the columns ({@link #valuesOf}), that lately gave more groups than are
      * picked here ({@link #pickTopTerms}), so the same search does not read
      * them again only to leave them to the window statement. Two statements
      * that share a hash only lose the faster pick: both ways rank alike,
@@ -548,8 +562,30 @@ public class InfinoAggregationProcessor {
         return rows;
     }
 
-    /** The largest recent read of a table with a set of columns ({@link #pageKey}): how many rows, and the heap they took. */
-    private static final Cache<String, RowsRead> ROWS_READ = CacheBuilder.<String, RowsRead>builder()
+    /** Columns read together from the rows of a table. */
+    private record PageKey(String table, Set<String> columns) {
+        PageKey {
+            columns = Set.copyOf(columns);
+        }
+    }
+
+    /** A page's columns under a condition, held as its hash, since a condition can be long: a collision only costs speed. */
+    private record ReadKey(PageKey page, int where) {}
+
+    /** The pages that were lately too long to read whole ({@link #page}). */
+    private static final Cache<PageKey, Boolean> WIDE_PAGES = CacheBuilder.<PageKey, Boolean>builder()
+        .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
+        .setMaximumWeight(10_000)
+        .build();
+
+    /** The columns of a table that were lately too long to read even alone ({@link #page}). */
+    private static final Cache<String, Set<String>> WIDE_ALONE = CacheBuilder.<String, Set<String>>builder()
+        .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
+        .setMaximumWeight(10_000)
+        .build();
+
+    /** The largest recent read of each page: how many rows, and the heap they took. */
+    private static final Cache<PageKey, RowsRead> ROWS_READ = CacheBuilder.<PageKey, RowsRead>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
         .setMaximumWeight(10_000)
         .build();
@@ -562,7 +598,7 @@ public class InfinoAggregationProcessor {
     }
 
     /** Recent searches whose rows, over all their tables, passed what one search may keep ({@link #keptKey}, one entry a table). */
-    private static final Cache<String, Boolean> KEPT_TOO_MUCH = CacheBuilder.<String, Boolean>builder()
+    private static final Cache<ReadKey, Boolean> KEPT_TOO_MUCH = CacheBuilder.<ReadKey, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
         .setMaximumWeight(10_000)
         .build();
@@ -572,6 +608,12 @@ public class InfinoAggregationProcessor {
 
     /** Whether {@link #walkedRows} may read {@link #table}'s rows; null until a level asks. */
     private Boolean walkable;
+    /** How many rows {@link #plan}'s query keeps of its own table, once counted; null over several tables. */
+    private Long matched;
+    /** The sort of the page the rows are read for too ({@link #readInPageOrder}); none for the aggregations alone. */
+    private List<SortSpec> pageSorts = List.of();
+    /** The most rows a table may hold for its rows to be read. */
+    private int mostRows = MAX_WALKED_ROWS;
 
     /** The rows of {@link #table} the query keeps, once read; null before. */
     private KeptRows keptRows;
@@ -589,7 +631,7 @@ public class InfinoAggregationProcessor {
     private List<Plan> shardPlans = List.of();
 
     /** Every aggregation of the search, whose columns are read with the first that reads rows. */
-    private Collection<AggregationBuilder> searched = List.of();
+    private InfinoRowReads searched = new InfinoRowReads(List.of());
 
     /** A processor whose top hits name {@code index}; null for planning only. */
     InfinoAggregationProcessor(Index index) {
@@ -656,7 +698,7 @@ public class InfinoAggregationProcessor {
      */
     Counted evaluate(Collection<AggregationBuilder> builders, Plan plan, Long total) {
         try (InfinoRowMemory memory = new InfinoRowMemory()) {
-            return evaluate(builders, plan, total, null, builders, memory);
+            return evaluate(builders, plan, total, null, new InfinoRowReads(builders), memory);
         }
     }
 
@@ -671,7 +713,7 @@ public class InfinoAggregationProcessor {
         Plan plan,
         Long total,
         KeptRows kept,
-        Collection<AggregationBuilder> searched,
+        InfinoRowReads searched,
         InfinoRowMemory memory
     ) {
         Translation q = plan.query();
@@ -683,6 +725,18 @@ public class InfinoAggregationProcessor {
         shardBranches = List.of();
         shardsFrom = null;
         shardRows = null;
+        this.plan = plan;
+        table = plan.table();
+        walkable = null;
+        matched = total;
+        if (total == null && severalStatements(builders)) {
+            total = countedByTrying(q.where());
+            matched = total;
+        }
+        List<List<AggregationBuilder>> parts = keptRows == null && !mayWalk(q.where()) ? parts(builders) : List.of();
+        if (parts.size() > 1) {
+            return evaluateApart(builders, parts, total);
+        }
         Counted counted = evaluate(
             builders,
             plan,
@@ -698,6 +752,46 @@ public class InfinoAggregationProcessor {
         );
         releaseLevelRows();
         return counted;
+    }
+
+    /** {@code builders} by the statements they share: the top-level metrics together, first as they count the rows too, and each bucket level. */
+    private static List<List<AggregationBuilder>> parts(Collection<AggregationBuilder> builders) {
+        List<List<AggregationBuilder>> parts = new ArrayList<>();
+        List<AggregationBuilder> metrics = builders.stream().filter(b -> isMetric(b) || Metric.filterOfMetrics(b)).toList();
+        if (!metrics.isEmpty()) {
+            parts.add(metrics);
+        }
+        builders.stream().filter(b -> !metrics.contains(b)).forEach(b -> parts.add(List.of(b)));
+        return parts;
+    }
+
+    /**
+     * {@link #evaluate} with each of {@code parts} by a processor of its own,
+     * several at once ({@link InfinoSearch#eachIndex}), for a query that keeps
+     * too many rows to read once for all of them. The first goes alone where
+     * the count is not known, as it tells it to the others.
+     */
+    private Counted evaluateApart(Collection<AggregationBuilder> builders, List<List<AggregationBuilder>> parts, Long total) {
+        List<Counted> answers = new ArrayList<>();
+        List<List<AggregationBuilder>> left = parts;
+        if (total == null) {
+            answers.add(evaluatePart(parts.get(0), null));
+            left = parts.subList(1, parts.size());
+        }
+        long counted = total != null ? total : answers.get(0).total();
+        matched = counted;
+        if (mayWalk(plan.query().where())) {
+            // Few enough to be read once for all that is left.
+            left = List.of(left.stream().flatMap(List::stream).toList());
+        }
+        answers.addAll(InfinoSearch.eachIndex(left, part -> evaluatePart(part, counted)));
+        Map<String, InternalAggregation> byName = new HashMap<>();
+        answers.forEach(answer -> answer.aggregations().copyResults().forEach(a -> byName.put(a.getName(), a)));
+        return new Counted(InternalAggregations.from(builders.stream().map(b -> byName.get(b.getName())).toList()), counted);
+    }
+
+    private Counted evaluatePart(List<AggregationBuilder> part, Long total) {
+        return new InfinoAggregationProcessor(index, shardOfMany).evaluate(part, plan, total, null, new InfinoRowReads(part), memory);
     }
 
     /** The rows {@link #evaluate} was given or read; null when it has none. */
@@ -755,7 +849,7 @@ public class InfinoAggregationProcessor {
         shardsFrom = from;
         shardRows = rows == null || rows.size() != shardPlans.size() ? null : List.copyOf(rows);
         keptRows = null;
-        searched = builders;
+        searched = new InfinoRowReads(builders);
         shardKeptRows = kept;
         this.shardPlans = shardPlans;
         List<String> shardTables = new ArrayList<>();
@@ -815,55 +909,8 @@ public class InfinoAggregationProcessor {
      * does not exist, for the others; stock reads each index's own column.
      */
     static Map<String, Column> columnsOver(Collection<AggregationBuilder> builders, List<Plan> plans, List<String> indices) {
-        Map<String, Column> cols = new LinkedHashMap<>();
-        Set<String> mixed = new HashSet<>();
-        Set<String> apart = new HashSet<>();
-        List<Map<String, Column>> each = new ArrayList<>(plans.size());
-        List<Set<String>> held = new ArrayList<>(plans.size());
-        for (Plan p : plans) {
-            each.add(p.cols());
-            Set<String> names = new HashSet<>();
-            held.add(names);
-            // Keyed as the plan keys them, by field: a keyword multi-field
-            // (user.keyword) and a field alias name a column under their own key.
-            for (Map.Entry<String, Column> e : p.cols().entrySet()) {
-                names.add(e.getValue().name());
-                Column seen = cols.putIfAbsent(e.getKey(), e.getValue());
-                if (seen == null) {
-                    continue;
-                }
-                if (!seen.name().equals(e.getValue().name())) {
-                    apart.add(e.getKey());
-                } else if (!sameKind(seen, e.getValue())) {
-                    mixed.add(e.getKey());
-                }
-            }
-        }
-        // The union carries one column per name. A key one table lacks while
-        // that table holds its column under another key (user.keyword where
-        // the field is a plain keyword; an alias one index does not map)
-        // would read that table's values, which stock reads as unmapped.
-        for (Map.Entry<String, Column> e : cols.entrySet()) {
-            for (int i = 0; i < each.size(); i++) {
-                if (!each.get(i).containsKey(e.getKey()) && held.get(i).contains(e.getValue().name())) {
-                    apart.add(e.getKey());
-                }
-            }
-        }
-        Set<String> numbers = new HashSet<>();
-        for (String name : mixed) {
-            String list = cols.get(name).name() + InfinoQueryTranslator.LIST_SUFFIX;
-            if (!apart.contains(name) && numbersOnly(name, each) && !mixed.contains(list)) {
-                numbers.add(name);
-            }
-        }
-        refuseMixed(builders, plans, indices, cols, mixed, numbers, apart);
-        for (String name : numbers) {
-            cols.put(name, asDouble(cols.get(name)));
-        }
-        mixed.removeAll(numbers);
-        cols.keySet().removeAll(mixed);
-        cols.keySet().removeAll(apart);
+        InfinoUnionColumns cols = new InfinoUnionColumns(plans.stream().map(Plan::cols).toList());
+        refuseMixed(builders, plans, indices, cols);
         return cols;
     }
 
@@ -891,24 +938,8 @@ public class InfinoAggregationProcessor {
         return first != null;
     }
 
-    /**
-     * The key of {@code cols} an aggregation on {@code field} reads, as
-     * {@link InfinoSearch#columnFor} finds it: the field's own, else for
-     * {@code name.keyword} the string field {@code name}'s.
-     */
-    private static String keyOf(Map<String, Column> cols, String field) {
-        if (!cols.containsKey(field) && field.endsWith(".keyword")) {
-            String base = field.substring(0, field.length() - ".keyword".length());
-            Column c = cols.get(base);
-            if (c != null && c.isString()) {
-                return base;
-            }
-        }
-        return field;
-    }
-
     /** {@code c} read as doubles, of no narrower mapping type. */
-    private static Column asDouble(Column c) {
+    static Column asDouble(Column c) {
         return new Column(
             c.name(),
             "f64",
@@ -940,11 +971,11 @@ public class InfinoAggregationProcessor {
 
     /**
      * Refuses an aggregation of {@code builders}, at any depth, whose field
-     * is of {@code mixed} (see {@link #columnsOver}) or is one a plan's table
-     * does not serve. A field of {@code numbers}, read as doubles, is refused
-     * only to an aggregation keyed on each kind's exact value. A field of
-     * {@code apart}, which the tables do not map to one column, is refused
-     * to every aggregation. A range field in every table is left to
+     * the tables hold as different kinds (see {@link #columnsOver}) or is one a
+     * plan's table does not serve. Numbers of different kinds, read as doubles,
+     * are refused only to an aggregation keyed on each kind's exact value. A
+     * field the tables do not map to one column is refused to every
+     * aggregation. A range field in every table is left to
      * {@link InfinoRangeField}, which reads each table's ranges; one that
      * some tables map as a range and others do not is refused.
      */
@@ -952,10 +983,7 @@ public class InfinoAggregationProcessor {
         Collection<AggregationBuilder> builders,
         List<Plan> plans,
         List<String> indices,
-        Map<String, Column> cols,
-        Set<String> mixed,
-        Set<String> numbers,
-        Set<String> apart
+        InfinoUnionColumns cols
     ) {
         for (AggregationBuilder b : builders) {
             List<String> fields = new ArrayList<>();
@@ -989,20 +1017,20 @@ public class InfinoAggregationProcessor {
                 for (Plan p : plans) {
                     refuseUnserved("aggregation [" + b.getName() + "]", p.table(), field);
                 }
-                String key = keyOf(cols, field);
-                if (apart.contains(key)) {
+                InfinoUnionColumns.Held held = cols.heldBy(field);
+                if (held.apart()) {
                     throw new Unsupported(
                         "aggregation [" + b.getName() + "] on [" + field + "] over several indices that do not map it to the same field is not served"
                     );
                 }
-                boolean asDoubles = numbers.contains(key)
+                boolean asDoubles = held.numbers()
                     && !(b instanceof CardinalityAggregationBuilder)
                     && !(b instanceof CompositeAggregationBuilder);
-                if (mixed.contains(key) && !asDoubles) {
+                if (held.mixed() && !asDoubles) {
                     throw mixedTypes(b, field, indices);
                 }
             }
-            refuseMixed(b.getSubAggregations(), plans, indices, cols, mixed, numbers, apart);
+            refuseMixed(b.getSubAggregations(), plans, indices, cols);
         }
     }
 
@@ -1096,6 +1124,7 @@ public class InfinoAggregationProcessor {
         this.tables = tables;
         this.table = tables.size() == 1 ? tables.get(0) : null;
         this.walkable = null;
+        this.matched = own == null ? null : total;
         // Only the plan's own relation is one table; a union holds only the query's rows.
         this.ownTable = own == null ? null : plan.table();
         this.globalWhere = null;
@@ -1119,9 +1148,16 @@ public class InfinoAggregationProcessor {
         }
         Map<String, InternalAggregation> byName = new HashMap<>();
         List<Metric> rootMetrics = new ArrayList<>();
+        // Rows that one level reads cost the others less than the index's counts of their values.
+        boolean counts = own != null && specs.stream().allMatch(s -> readsCounts(s, own));
         for (Spec spec : specs) {
             if (spec instanceof Metric m) {
-                rootMetrics.add(m);
+                Map<String, Object> none = figuresOfNoValue(m);
+                if (none == null) {
+                    rootMetrics.add(m);
+                } else {
+                    byName.put(m.name(), m.build(none));
+                }
                 continue;
             }
             // A global bucket's statement counts the request's matches too only
@@ -1138,10 +1174,14 @@ public class InfinoAggregationProcessor {
             } else if (own != null) {
                 // The total is known; a later filtered level still reads its kept groups so.
                 filteredTopTerms(spec, own);
+                if (counts || total > MAX_WALKED_ROWS) {
+                    countedTopTerms(spec, own);
+                }
             }
             if (total == null) {
                 total = counter.get();
             }
+            matched = own == null ? null : total;
             if (spec instanceof TopHits th) {
                 byName.put(spec.name(), th.build(topHitRows(th, relation, where), total, index));
                 continue;
@@ -1215,7 +1255,7 @@ public class InfinoAggregationProcessor {
      * indices made it some 8 MB, which took about a minute to plan.
      */
     static Set<String> columnsRead(Collection<AggregationBuilder> builders, Map<String, Column> cols, long nowMillis) {
-        Set<String> read = new HashSet<>();
+        Set<String> read = new LinkedHashSet<>();
         read.add(InfinoQueryTranslator.OSID);
         return columnsRead(builders, cols, nowMillis, read) ? read : null;
     }
@@ -1326,8 +1366,8 @@ public class InfinoAggregationProcessor {
         for (Plan p : plans) {
             Map<String, Column> cols = InfinoNative.columns(p.table());
             each.add(cols);
-            for (Column c : cols.values()) {
-                if (!c.vector() && (only == null || only.contains(c.name()))) {
+            for (Column c : columnsNamed(cols, only)) {
+                if (!c.vector()) {
                     all.putIfAbsent(c.name(), c);
                 }
             }
@@ -1335,7 +1375,7 @@ public class InfinoAggregationProcessor {
         // A field the tables hold as numbers of different kinds is read as doubles (see columnsOver).
         Set<String> doubles = new HashSet<>();
         for (Map<String, Column> cols : each) {
-            for (Column c : cols.values()) {
+            for (Column c : columnsNamed(cols, only)) {
                 Column seen = all.get(c.name());
                 if (seen != null && !sameKind(seen, c) && numbersOnly(InfinoQueryTranslator.keyOf(c.name()), each)) {
                     doubles.add(c.name());
@@ -1359,6 +1399,21 @@ public class InfinoAggregationProcessor {
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
         }
         return branches;
+    }
+
+    /** The columns of {@code cols} that {@code names} names, each found under its own key; every column when it is null. */
+    private static Collection<Column> columnsNamed(Map<String, Column> cols, Set<String> names) {
+        if (names == null) {
+            return cols.values();
+        }
+        List<Column> out = new ArrayList<>(names.size());
+        for (String name : names) {
+            Column c = cols.get(InfinoQueryTranslator.keyOf(name));
+            if (c != null && c.name().equals(name)) {
+                out.add(c);
+            }
+        }
+        return out;
     }
 
     /**
@@ -1636,7 +1691,7 @@ public class InfinoAggregationProcessor {
                 select.append(", ").append(alias).append('.').append(v.figure(figure.getKey()));
             }
             // Over one table its every row; over several read as one, the union's rows, each table's own.
-            String values = "SELECT " + String.join(", ", docsAs) + ", unnest(" + v.each(s.expr()) + ") AS " + FIGURE_VALUE + " FROM "
+            String values = "SELECT " + String.join(", ", docsAs) + ", unnest(" + v.each() + ") AS " + FIGURE_VALUE + " FROM "
                 + (v.table() == null ? from : quoteIdent(v.table()));
             joins.append(
                 " LEFT JOIN (SELECT " + String.join(", ", docs) + ", " + String.join(", ", computed) + " FROM (" + values + ") GROUP BY "
@@ -1683,24 +1738,29 @@ public class InfinoAggregationProcessor {
      * over the rows keys every value a document has.
      */
     static String valuesRelation(String from, Collection<Source> multi) {
+        return valuesRelation(from, multi, false);
+    }
+
+    /** {@link #valuesRelation}, a value a document's list repeats on one row when {@code distinct}. */
+    private static String valuesRelation(String from, Collection<Source> multi, boolean distinct) {
         String relation = aliasable(from);
-        List<String> done = new ArrayList<>();
-        for (Source s : multi) {
-            if (done.contains(s.expr())) {
+        Set<String> done = new HashSet<>();
+        // Values read beside the row's columns come first: one that takes its field's name hides the document's own.
+        List<Source> ordered = new ArrayList<>(multi);
+        ordered.sort(Comparator.comparing(s -> s.values().replacesItsColumn(s.expr())));
+        for (Source s : ordered) {
+            if (!done.add(s.expr())) {
                 continue;
             }
-            InfinoRangeField.Samples samples = s.values().samples();
-            if (samples != null) {
+            Values v = s.values();
+            String layer = VALUE_LAYER + (done.size() - 1);
+            if (v.samples() != null) {
                 // A range field has no column of its own: its values are read beside the row's columns.
-                relation = samples.relation(relation, s.expr(), VALUE_LAYER + done.size());
-            } else if (s.values().derived()) {
-                // A script's values have no column to stand in for: they are read beside the row's columns.
-                relation = "(SELECT *, unnest(" + s.values().list() + ") AS " + s.expr() + " FROM " + relation + " " + VALUE_LAYER + done.size() + ")";
-            } else {
-                relation = "(SELECT * EXCLUDE (" + s.expr() + "), unnest(" + s.values().each(s.expr()) + ") AS " + s.expr() + " FROM " + relation + " "
-                    + VALUE_LAYER + done.size() + ")";
+                relation = v.samples().relation(relation, s.expr(), layer);
+                continue;
             }
-            done.add(s.expr());
+            String kept = v.replacesItsColumn(s.expr()) ? "* EXCLUDE (" + s.expr() + ")" : "*";
+            relation = "(SELECT " + kept + ", unnest(" + (distinct ? v.eachDistinct() : v.each()) + ") AS " + s.expr() + " FROM " + relation + " " + layer + ")";
         }
         return relation;
     }
@@ -1716,7 +1776,7 @@ public class InfinoAggregationProcessor {
      * id, each once per bucket, as stock counts a multi-valued field.
      */
     static String groupStatement(List<String> keyCols, String metrics, String from, String where, List<Source> multi, String having) {
-        return groupStatement(keyCols, metrics, from, where, multi, having, tableColumns(from, InfinoNative::cachedColumns));
+        return groupStatement(keyCols, metrics, from, where, multi, having, multi.isEmpty() ? null : tableColumns(from, InfinoNative::cachedColumns));
     }
 
     /**
@@ -1745,6 +1805,13 @@ public class InfinoAggregationProcessor {
         for (int j = 0; j < keyCols.size(); j++) {
             keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
         }
+        if (keysAreValues(keyCols, metrics, multi)) {
+            List<String> named = new ArrayList<>(keyCols);
+            named.add(metrics);
+            List<String> read = readColumns(from, named, where, multi, columns);
+            return "SELECT " + String.join(", ", keyCols) + ", COUNT(*) AS doc_count" + tail + " FROM "
+                + valuesRelation(read == null ? from : narrowed(from, read), multi, true) + " " + VALUE_ROWS + " WHERE " + where + " GROUP BY " + positions + having;
+        }
         // A document is its id, and over several tables read as one its table too.
         List<String> key = documentKey(from);
         List<String> docs = documentNames(key, BUCKET_DOC);
@@ -1753,6 +1820,31 @@ public class InfinoAggregationProcessor {
         String documents = metrics.isEmpty() ? "" : " JOIN " + aliased(from, BUCKET_DOCS) + " ON " + sameDocument(BUCKET_DOCS, key, BUCKET_KEYS, docs);
         return "SELECT " + String.join(", ", keys) + ", COUNT(*) AS doc_count" + tail + " FROM (" + perDocument + ") " + BUCKET_KEYS + documents + " GROUP BY "
             + positions + having;
+    }
+
+    /**
+     * Whether a document stands once in each group of its value rows
+     * ({@link #valuesRelation}) when its lists repeat no value: every key is
+     * one of its values as they are, or reads none of them, and so do the
+     * {@code metrics}. A key made from a value (a date's hour) may be the same
+     * for two of them.
+     */
+    private static boolean keysAreValues(List<String> keyCols, String metrics, List<Source> multi) {
+        for (Source s : multi) {
+            if (s.values().samples() != null || metrics.contains(s.expr())) {
+                return false;
+            }
+            for (int j = 0; j < keyCols.size(); j++) {
+                if (keyCols.get(j).contains(s.expr()) && !keyCols.get(j).equals(s.expr() + " AS k" + j)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static String distinctValues(String list) {
+        return "array_distinct(" + list + ")";
     }
 
     /**
@@ -1821,11 +1913,7 @@ public class InfinoAggregationProcessor {
         if (cols == null || cols.isEmpty()) {
             return null;
         }
-        Set<String> names = new HashSet<>();
-        for (Column c : cols.values()) {
-            names.add(c.name());
-        }
-        return names;
+        return InfinoNative.names(cols);
     }
 
     /**
@@ -1882,14 +1970,19 @@ public class InfinoAggregationProcessor {
             }
             InfinoRangeField.Samples samples = s.values().samples();
             if (samples == null) {
-                parts.add(s.values().each(s.expr()));
-                continue;
+                parts.add(s.values().each());
+                if (s.values().replacesItsColumn(s.expr())) {
+                    continue;
+                }
             }
             Matcher name = QUOTED.matcher(s.expr());
             if (!name.matches()) {
                 return null;
             }
             written.add(name.group(1).replace("\"\"", "\""));
+            if (samples == null) {
+                continue;
+            }
             for (String c : samples.columns()) {
                 parts.add(quoteIdent(c));
             }
@@ -2372,8 +2465,38 @@ public class InfinoAggregationProcessor {
             if (literal == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] has [missing: " + b.missing() + "], which " + source.label() + " cannot hold");
             }
+            Object key = switch (source.type()) {
+                case STRING -> ip ? InfinoIp.shown(InfinoIp.keyOf(b.missing())) : b.missing().toString();
+                case BOOL -> Boolean.valueOf(literal);
+                case INT -> wholeNumber(literal);
+                default -> null;
+            };
             // No column: the fast paths that read a column's own values would skip the stand-in.
-            return new Source("COALESCE(" + source.expr() + ", " + literal + ")", source.type(), source.label(), null, null, source.dateFormat(), null, source.onlyWhere());
+            return new Source(
+                "COALESCE(" + source.expr() + ", " + literal + ")",
+                source.type(),
+                source.label(),
+                null,
+                null,
+                source.dateFormat(),
+                null,
+                source.onlyWhere(),
+                key == null || !plainColumn(source) ? null : new WalkedKey(source.column(), key),
+                false
+            );
+        }
+
+        /** The whole number {@code literal} writes, as a row gives one ({@link InfinoRow}); null when it writes a fraction or passes a long. */
+        private static Number wholeNumber(String literal) {
+            try {
+                long value = Long.parseLong(literal);
+                if (value == (int) value) {
+                    return (int) value;
+                }
+                return value;
+            } catch (NumberFormatException e) {
+                return null;
+            }
         }
 
         /**
@@ -2413,7 +2536,10 @@ public class InfinoAggregationProcessor {
      * but a mapped field). {@code values} is where a field keeps its values
      * for the documents that give it several (null when none does), and
      * {@code onlyWhere} the predicate a metric under a filter reads such a
-     * field's values where.
+     * field's values where. {@code withStandIn} is how a row gives the key
+     * when a {@code missing} value stands in for an absent one of a column
+     * (null for any other source). {@code inMillis} is whether every value is
+     * known to be a timestamp in milliseconds.
      */
     record Source(
         String expr,
@@ -2423,10 +2549,25 @@ public class InfinoAggregationProcessor {
         String column,
         String dateFormat,
         Values values,
-        String onlyWhere
+        String onlyWhere,
+        WalkedKey withStandIn,
+        boolean inMillis
     ) {
         Source(String expr, SqlType type, String label, UnaryOperator<String> mask) {
             this(expr, type, label, mask, null, null, null, null);
+        }
+
+        Source(
+            String expr,
+            SqlType type,
+            String label,
+            UnaryOperator<String> mask,
+            String column,
+            String dateFormat,
+            Values values,
+            String onlyWhere
+        ) {
+            this(expr, type, label, mask, column, dateFormat, values, onlyWhere, null, false);
         }
 
         /** A field's column, and the list column it keeps several values in when a document gives it some. */
@@ -2434,7 +2575,7 @@ public class InfinoAggregationProcessor {
             Column list = c.isList() ? c : InfinoQueryTranslator.listOf(cols, c);
             // Over several tables read as one (which carries the index column) no one table holds the values.
             String valuesTable = cols.containsKey(INDEX_COLUMN) ? null : table;
-            Values values = list == null ? null : new Values(c.name(), quoteIdent(list.name()), c.isList(), valuesTable);
+            Values values = list == null ? null : new Values(c.name(), quoteIdent(list.name()), c.isList() ? null : quoteIdent(c.name()), valuesTable);
             return new Source(
                 quoteIdent(c.name()),
                 InfinoScriptTranslator.typeOf(c.element()),
@@ -2443,7 +2584,9 @@ public class InfinoAggregationProcessor {
                 c.name(),
                 c.dateFormat(),
                 values,
-                null
+                null,
+                null,
+                list == null && c.readAs() != null && c.readAs().inMillis()
             );
         }
 
@@ -2466,7 +2609,7 @@ public class InfinoAggregationProcessor {
                 // Stock keys a script's values as their text; a number or date would key here as itself.
                 throw new Unsupported(label + " returns a list of " + type.name().toLowerCase(Locale.ROOT) + " values; a list of strings is served");
             }
-            Values values = new Values(name, list.expr(), true, valuesTable, null, true);
+            Values values = new Values(name, list.expr(), null, valuesTable, null, true);
             return new Source(quoteIdent(name), type, label, null, null, null, values, null);
         }
 
@@ -2482,6 +2625,36 @@ public class InfinoAggregationProcessor {
                     return name;
                 }
             }
+        }
+
+        /**
+         * This source for a level over {@code child}: read under a name of its
+         * own where levels under it read the same field's several values, so a
+         * row holds a value for each level, not one for all of them.
+         */
+        Source above(BucketSpec child, Map<String, Column> cols) {
+            int others = 0;
+            for (BucketSpec b = child; b instanceof Grouped g; b = g.child) {
+                others += readsValuesOf(g.source) ? 1 : 0;
+            }
+            return apart(others, cols);
+        }
+
+        /** Whether this and {@code other} read the several values of one field. */
+        boolean readsValuesOf(Source other) {
+            return multi() && other.multi() && values.field().equals(other.values.field());
+        }
+
+        /** This source under a name no column has, the {@code nth} beside the field's own; itself for none. */
+        Source apart(int nth, Map<String, Column> cols) {
+            if (nth == 0) {
+                return this;
+            }
+            String name = values.field() + VALUE_BESIDE + nth;
+            while (cols.containsKey(name)) {
+                name += "_";
+            }
+            return new Source(quoteIdent(name), type, label, mask, null, dateFormat, values, onlyWhere);
         }
 
         /** Whether some document gives the field several values. */
@@ -2522,7 +2695,7 @@ public class InfinoAggregationProcessor {
                 // A script's values are an expression of the row's own columns, not a list column of the table.
                 return InfinoQueryTranslator.anyDerivedValue(from, where, values.list(), test);
             }
-            return InfinoQueryTranslator.anyValue(values.table(), values.listOnly() ? null : expr, values.list(), test);
+            return InfinoQueryTranslator.anyValue(values.table(), values.own(), values.list(), test);
         }
 
         /** The documents with no value of this source: neither the field's own column nor its list holds one. */
@@ -2530,7 +2703,7 @@ public class InfinoAggregationProcessor {
             if (values == null) {
                 return expr + " IS NULL";
             }
-            return "(" + (values.listOnly() ? "" : expr + " IS NULL AND ") + values.list() + " IS NULL)";
+            return "(" + (values.own() == null ? "" : values.own() + " IS NULL AND ") + values.list() + " IS NULL)";
         }
 
         /** A field the index does not map: no value in any document, of the type the aggregation reads. */
@@ -2614,7 +2787,7 @@ public class InfinoAggregationProcessor {
     /**
      * Where a field keeps its values for the documents that give it several:
      * {@code field} its name, {@code list} its list column (quoted),
-     * {@code listOnly} whether the field has no column of its own (one the
+     * {@code own} its own column (quoted; null where it has none, as one the
      * mapping does not name, which the engine made a list), and the
      * {@code table} a subquery over the list reads (null over several
      * tables read as one, {@link #unionOf}, whose rows are read in place of
@@ -2623,14 +2796,14 @@ public class InfinoAggregationProcessor {
      * field from each document's own figures over its values, which
      * {@link #perDocument} joins in under {@link #figure}.
      */
-    record Values(String field, String list, boolean listOnly, String table, InfinoRangeField.Samples samples, boolean derived) {
-        Values(String field, String list, boolean listOnly, String table) {
-            this(field, list, listOnly, table, null, false);
+    record Values(String field, String list, String own, String table, InfinoRangeField.Samples samples, boolean derived) {
+        Values(String field, String list, String own, String table) {
+            this(field, list, own, table, null, false);
         }
 
         /** A range field's values as a histogram reads them ({@link InfinoRangeField#samples}): no list of its own. */
         static Values ofRanges(InfinoRangeField.Samples samples) {
-            return new Values(samples.range().field, null, false, samples.range().table, samples, false);
+            return new Values(samples.range().field, null, null, samples.range().table, samples, false);
         }
 
         /** A document's figure over its values, as the column {@link #perDocument} names it. */
@@ -2639,8 +2812,22 @@ public class InfinoAggregationProcessor {
         }
 
         /** Every value of a document, its own or its list's, as one list. */
-        String each(String own) {
-            return listOnly ? list : "CASE WHEN " + list + " IS NULL THEN make_array(" + own + ") ELSE " + list + " END";
+        String each() {
+            return each(list);
+        }
+
+        /** Whether values read under {@code name} stand in the place of the field's own column or list, rather than beside them. */
+        boolean replacesItsColumn(String name) {
+            return samples == null && !derived && name.equals(quoteIdent(field));
+        }
+
+        /** {@link #each}, a value the list repeats only once. */
+        String eachDistinct() {
+            return each(distinctValues(list));
+        }
+
+        private String each(String values) {
+            return own == null ? values : "CASE WHEN " + list + " IS NULL THEN make_array(" + own + ") ELSE " + values + " END";
         }
     }
 
@@ -3646,7 +3833,7 @@ public class InfinoAggregationProcessor {
             boolean shardOfMany,
             long now
         ) {
-            Source c = sourceOf(t, cols, table, now);
+            Source c = sourceOf(t, cols, table, now).above(child, cols);
             if (t.size() > MAX_TERMS_SIZE) {
                 throw new Unsupported("aggregation [" + t.getName() + "] asks for " + t.size() + " buckets; at most " + MAX_TERMS_SIZE + " are served");
             }
@@ -3760,7 +3947,7 @@ public class InfinoAggregationProcessor {
                 Double high = hardMax == null ? null : (double) hardMax;
                 long perBucket = (long) Math.ceil(widestBucketMillis(dh.getFixedInterval(), dh.getCalendarInterval()) / step);
                 return ranges.samples(dh.getName(), step, low, high, (maxBuckets + 1) * perBucket, maxBuckets);
-            });
+            }).above(child, cols);
             if (c.masked()) {
                 throw masked(dh, c);
             }
@@ -3838,7 +4025,7 @@ public class InfinoAggregationProcessor {
                 Double low = hardBounds == null ? null : hardBounds.getMin();
                 Double high = hardBounds == null ? null : hardBounds.getMax();
                 return ranges.samples(h.getName(), interval, low, high, maxBuckets + 1, maxBuckets);
-            });
+            }).above(child, cols);
             if (c.masked()) {
                 throw masked(h, c);
             }
@@ -3985,6 +4172,9 @@ public class InfinoAggregationProcessor {
          * JSON form.
          */
         private static Long dateBound(DateHistogramAggregationBuilder dh, String end, String format, ZoneId tz, long now) {
+            if (dh.hardBounds() == null) {
+                return null;
+            }
             Object bounds = bodyOf(dh, DateHistogramAggregationBuilder.NAME).get(Histogram.HARD_BOUNDS_FIELD.getPreferredName());
             if (!(bounds instanceof Map<?, ?> m) || m.get(end) == null) {
                 return null;
@@ -4038,9 +4228,18 @@ public class InfinoAggregationProcessor {
             };
         }
 
+        /** The hard bounds of the histograms being served: each index of a search asks for them, more than once. */
+        private static final WeakIdentityMap<HistogramAggregationBuilder, Optional<DoubleBounds>> HARD_BOUNDS = WeakIdentityMap
+            .newConcurrentHashMap(false);
+
         /** A histogram's hard bounds, which its builder keeps without a getter: read back from its own JSON form. */
         private static DoubleBounds hardBounds(HistogramAggregationBuilder h) {
-            return histBounds(bodyOf(h, HistogramAggregationBuilder.NAME), Histogram.HARD_BOUNDS_FIELD.getPreferredName());
+            Optional<DoubleBounds> known = HARD_BOUNDS.get(h);
+            if (known == null) {
+                known = Optional.ofNullable(histBounds(bodyOf(h, HistogramAggregationBuilder.NAME), Histogram.HARD_BOUNDS_FIELD.getPreferredName()));
+                HARD_BOUNDS.put(h, known);
+            }
+            return known.orElse(null);
         }
 
         /**
@@ -4110,6 +4309,7 @@ public class InfinoAggregationProcessor {
             }
             String plain = "(" + c.expr() + ")";
             String source = plain;
+            String millis = inMillis(c, plain);
             boolean zoned = !ZoneOffset.UTC.equals(tz) && !"UTC".equals(tz.getId());
             String zone = "'Timestamp(Millisecond, Some(\"" + tz.getId() + "\"))'";
             if (zoned) {
@@ -4128,9 +4328,9 @@ public class InfinoAggregationProcessor {
                     throw new Unsupported("aggregation [" + agg + "] has an interval of no length");
                 }
                 if (zoned) {
-                    keyExpr = steadyBin(plain, tz, zone, ms, offset, from, to, zonedBin(source, zone, ms, offset));
+                    keyExpr = steadyBin(millis, tz, zone, ms, offset, from, to, zonedBin(source, zone, ms, offset));
                 } else {
-                    keyExpr = utcBin(flooredMillis(source), ms, offset);
+                    keyExpr = utcBin(millis, ms, offset);
                 }
                 wrapper.fixedInterval(fixed);
             } else if (calendar != null) {
@@ -4141,7 +4341,7 @@ public class InfinoAggregationProcessor {
                 long unitMillis = fixedUnitMillis(unit);
                 if (offset == 0 && !zoned && unitMillis > 0) {
                     // In UTC a minute, hour or day is a fixed length from the epoch.
-                    keyExpr = utcBin(flooredMillis(source), unitMillis, 0);
+                    keyExpr = utcBin(millis, unitMillis, 0);
                 } else if (offset == 0) {
                     keyExpr = "date_trunc('" + unit + "', " + source + ")";
                     if (zoned && HOUR.equals(unit) && partHourGaps(tz)) {
@@ -4160,7 +4360,7 @@ public class InfinoAggregationProcessor {
                 if (zoned && unitMillis > 0) {
                     // Around a clock change in the span, an hour takes stock's own key.
                     Rounding exact = HOUR.equals(unit) ? wrapper.createRounding(tz, offset) : null;
-                    keyExpr = steadyBin(plain, tz, zone, unitMillis, offset, from, to, keyExpr, exact);
+                    keyExpr = steadyBin(millis, tz, zone, unitMillis, offset, from, to, keyExpr, exact);
                 }
             } else {
                 throw new Unsupported("aggregation [" + agg + "] names no interval");
@@ -4312,7 +4512,8 @@ public class InfinoAggregationProcessor {
         }
 
         /**
-         * The bucket of {@code plain}, a date not yet read in any zone, at a
+         * The bucket of {@code millis}, a date in milliseconds
+         * ({@link #inMillis}) not yet read in any zone, at a
          * length of {@code ms} that is the same everywhere (a fixed interval,
          * or a calendar minute, hour or day) with its boundaries on local
          * time in {@code tz}: {@code zonedKey}, the key worked out through
@@ -4333,8 +4534,8 @@ public class InfinoAggregationProcessor {
          * is never the start. The request's offset moves the instant before
          * it is floored, so it narrows both ends by its size.
          */
-        static String steadyBin(String plain, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey) {
-            return steadyBin(plain, tz, zone, ms, offset, from, to, zonedKey, null);
+        static String steadyBin(String millis, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey) {
+            return steadyBin(millis, tz, zone, ms, offset, from, to, zonedKey, null);
         }
 
         /**
@@ -4348,8 +4549,8 @@ public class InfinoAggregationProcessor {
          * one the clocks skipped, and stock's rule that a key is not before
          * the change before its date moves the key back.
          */
-        static String steadyBin(String plain, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey, Rounding exact) {
-            String epoch = epochMillis(plain);
+        static String steadyBin(String millis, ZoneId tz, String zone, long ms, long offset, Long from, Long to, String zonedKey, Rounding exact) {
+            String epoch = "arrow_cast(" + millis + ", 'Int64')";
             StringBuilder cases = new StringBuilder();
             List<Steady> stretches = steady(tz, from, to);
             if (exact != null) {
@@ -4368,7 +4569,7 @@ public class InfinoAggregationProcessor {
                 }
             }
             for (Steady s : stretches) {
-                String floor = "arrow_cast(" + utcBin(flooredMillis(plain), ms, offset - s.offsetMillis()) + ", " + zone + ")";
+                String floor = "arrow_cast(" + utcBin(millis, ms, offset - s.offsetMillis()) + ", " + zone + ")";
                 Long lo = s.first(ms, offset);
                 Long hi = s.last(offset);
                 if (lo == null && hi == null) {
@@ -4443,7 +4644,7 @@ public class InfinoAggregationProcessor {
 
         /**
          * The UTC bucket of {@code millis}, a date in milliseconds
-         * ({@link #flooredMillis}), at a fixed interval of {@code ms} counted from
+         * ({@link #inMillis}), at a fixed interval of {@code ms} counted from
          * the epoch shifted by {@code offset}: a floor of its Int64, which
          * holds any date the field can. date_bin costs more a row, and its
          * nanoseconds hold only the dates from 1677-09-21 to 2262-04-11.
@@ -4528,12 +4729,17 @@ public class InfinoAggregationProcessor {
 
         /** {@code value}, an expression of {@code c}'s type, as the number a histogram buckets: a date as its epoch milliseconds. */
         static String histNumber(Source c, String value) {
-            return c.isTimestamp() ? epochMillis(value) : value;
+            return c.isTimestamp() ? "arrow_cast(" + inMillis(c, value) + ", 'Int64')" : value;
         }
 
         /** {@code date} as an Int64 of UTC epoch milliseconds, floored ({@link #flooredMillis}). */
         private static String epochMillis(String date) {
             return "arrow_cast(" + flooredMillis(date) + ", 'Int64')";
+        }
+
+        /** {@code value}, a date of {@code c}'s, in milliseconds: as it is where {@code c} is known to hold them. */
+        private static String inMillis(Source c, String value) {
+            return c.inMillis() ? value : flooredMillis(value);
         }
 
         /**
@@ -4631,7 +4837,9 @@ public class InfinoAggregationProcessor {
          * {@code missing} stand-in, a script or a filtered include.
          */
         boolean keyIsColumn() {
-            return source.column() != null && keyExpr.equals(quoteIdent(source.column()));
+            // A field's several values are opened as a column of the rows the level groups.
+            String column = source.multi() ? source.expr() : source.column() == null ? null : quoteIdent(source.column());
+            return keyExpr.equals(column);
         }
 
         /**
@@ -5321,7 +5529,7 @@ public class InfinoAggregationProcessor {
             }
             List<CompositeSource> sources = new ArrayList<>();
             for (CompositeValuesSourceBuilder<?> s : c.sources()) {
-                sources.add(source(c.getName(), s, cols, table, now));
+                sources.add(source(c.getName(), s, sources, cols, table, now));
             }
             Object[] after = null;
             Map<String, Object> afterKey = afterOf(c);
@@ -5352,7 +5560,15 @@ public class InfinoAggregationProcessor {
             return (Map<String, Object>) bodyOf(c, CompositeAggregationBuilder.NAME).get(CompositeAggregationBuilder.AFTER_FIELD_NAME.getPreferredName());
         }
 
-        private static CompositeSource source(String agg, CompositeValuesSourceBuilder<?> s, Map<String, Column> cols, String table, long now) {
+        /** A source of composite {@code agg}, after those {@code before} it. */
+        private static CompositeSource source(
+            String agg,
+            CompositeValuesSourceBuilder<?> s,
+            List<CompositeSource> before,
+            Map<String, Column> cols,
+            String table,
+            long now
+        ) {
             Column column = null;
             Source unmapped = null;
             Source onIndex = null;
@@ -5384,7 +5600,8 @@ public class InfinoAggregationProcessor {
                 Sql sql = InfinoScriptTranslator.translate(s.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
                 c = Spec.whereFieldHasValue(agg, new Source(sql.expr(), sql.type(), "script [" + s.script().getIdOrCode() + "]", null), false, column, cols, table);
             } else if (column != null) {
-                c = Source.of(column, cols, table);
+                Source of = Source.of(column, cols, table);
+                c = of.apart((int) before.stream().filter(b -> b.source().readsValuesOf(of)).count(), cols);
             } else {
                 throw new Unsupported("aggregation [" + agg + "] source [" + s.name() + "] names no field or script");
             }
@@ -5719,17 +5936,20 @@ public class InfinoAggregationProcessor {
      * Attach to each of {@code rows} the histogram of {@code m} that
      * {@code sql} counts for the row's bucket: a row of {@code sql} per
      * bucket ({@code k0} to {@code k(n-1)}) and histogram bucket
-     * ({@code kN}, a value in it; a row without one is skipped), with the
-     * count of values in it ({@code doc_count}).
+     * ({@code kN}, a value in it; a row without one, or of another bucket, is
+     * skipped), with the count of values in it ({@code doc_count}).
      */
     private static void attachHistograms(Metric m, List<Map<String, Object>> rows, String sql, int n) {
         String bucket = "k" + n;
         Map<String, DoubleHistogram> byKeys = new HashMap<>();
+        Set<String> asked = new HashSet<>();
+        rows.forEach(row -> asked.add(keyString(keysOf(row, n))));
         for (Map<String, Object> r : sqlRows(sql)) {
-            if (r.get(bucket) == null) {
+            String keys = keyString(keysOf(r, n));
+            if (r.get(bucket) == null || !asked.contains(keys)) {
                 continue;
             }
-            byKeys.computeIfAbsent(keyString(keysOf(r, n)), k -> m.newHistogram())
+            byKeys.computeIfAbsent(keys, k -> m.newHistogram())
                 .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
         }
         for (Map<String, Object> row : rows) {
@@ -5772,7 +5992,7 @@ public class InfinoAggregationProcessor {
             Values v = m.source.values();
             String own = v.table() == null ? from : quoteIdent(v.table());
             // A row per value, a value the document repeats on a row each time.
-            String each = "SELECT " + String.join(", ", valueDocsAs) + ", unnest(" + v.each(m.source.expr()) + ") AS " + VALUE + " FROM " + own;
+            String each = "SELECT " + String.join(", ", valueDocsAs) + ", unnest(" + v.each() + ") AS " + VALUE + " FROM " + own;
             String values = "SELECT * FROM (" + each + ") WHERE " + VALUE + " IS NOT NULL";
             String joined = " FROM (" + documents + ") " + BUCKET_KEYS + " JOIN (" + values + ") " + DOCUMENT_VALUES + " ON "
                 + sameDocument(DOCUMENT_VALUES, valueDocs, BUCKET_KEYS, docs);
@@ -6372,7 +6592,6 @@ public class InfinoAggregationProcessor {
             || table == null
             || !level.metrics.isEmpty()
             || !level.hits.isEmpty()
-            || level.child != null
             || !(level.builder instanceof DateHistogramAggregationBuilder dh)
             || dh.missing() != null
             || dh.hardBounds() != null
@@ -6389,12 +6608,12 @@ public class InfinoAggregationProcessor {
         long until;
         boolean unfiltered = InfinoQueryTranslator.ALL.equals(where);
         if (unfiltered) {
-            List<Map<String, Object>> ends = sqlRows("SELECT MIN(" + column + ") AS lo, MAX(" + column + ") AS hi FROM " + from);
-            if (ends.isEmpty() || ends.get(0).get("lo") == null || ends.get(0).get("hi") == null) {
+            long[] ends = endsOf(level.source.column());
+            if (ends == null) {
                 return null;
             }
-            lo = asLong(ends.get(0).get("lo"));
-            until = asLong(ends.get(0).get("hi")) + 1;
+            lo = ends[0];
+            until = ends[1] + 1;
         } else {
             Translation q = plan.query();
             InfinoQueryTranslator.Span span = q.span();
@@ -6441,52 +6660,139 @@ public class InfinoAggregationProcessor {
         return rows;
     }
 
+    /**
+     * The least and the greatest value of the table's date {@code column}, null
+     * when it holds none: the first row by it from each end of its range index,
+     * or one statement where it has no such index and on the hosted service,
+     * where each read is a request.
+     */
+    private long[] endsOf(String column) {
+        List<Map<String, Object>> first = InfinoNative.hosted() ? null : InfinoNative.sortedRows(table, column, false, 1, false);
+        List<Map<String, Object>> last = first == null ? null : InfinoNative.sortedRows(table, column, true, 1, false);
+        Object lo;
+        Object hi;
+        if (last == null) {
+            String ident = InfinoQueryTranslator.quoteIdent(column);
+            Map<String, Object> ends = sqlRows("SELECT MIN(" + ident + ") AS lo, MAX(" + ident + ") AS hi FROM " + InfinoQueryTranslator.quoteIdent(table)).get(0);
+            lo = ends.get("lo");
+            hi = ends.get("hi");
+        } else {
+            lo = first.isEmpty() ? null : first.get(0).get(column);
+            hi = last.isEmpty() ? null : last.get(0).get(column);
+        }
+        return lo == null || hi == null ? null : new long[] { asLong(lo), asLong(hi) };
+    }
+
     /** A metric {@link #walkedHistogram} computes: its kind, the alias its columns are named by, and the column it reads. */
     record WalkedMetric(MetricKind kind, String alias, String column) {}
 
     /**
-     * A histogram's groups, as {@link #boundedByMaxBuckets} reads them from the
-     * level's grouped statement, computed from the rows the query keeps
+     * The groups of histogram level {@code i} of {@code chain}, under each of
+     * the terms buckets {@code kept} when it is below the top, as
+     * {@link #boundedByMaxBuckets} reads them from the level's grouped statement, computed from the rows the query keeps
      * ({@link #walkedRows}): over a small table, planning the grouped
      * statement is most of its time. Only where the computed groups are the
-     * statement's, value for value: a histogram (not a date histogram) of a
+     * statement's, value for value: a histogram of a
      * field that is the column itself, an integer or a date, with no hard bounds, child level,
      * top hits or missing value, over the plain table, whose metrics are
      * value counts of a column, or sums, averages, minimums, maximums or stats
-     * of an integer column. Null, and the statement reads the groups, for any
-     * other histogram, when {@link #walkedRows} leaves the rows unread, or when
+     * of an integer column. A date is keyed by stock's own {@link Rounding}.
+     * Null, and the statement reads the groups, for any other histogram, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #histogramOfRows} cannot answer as the statement would.
      */
-    private List<Map<String, Object>> walkedHistogram(Grouped level, String from, String where) {
-        if (table == null
-            || level.hist == null
-            || level.date != null
-            || level.child != null
-            || !level.hits.isEmpty()
-            || level.within != null
-            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
-            || !plainColumn(level.source)
-            || !(level.source.isTimestamp() || level.source.type() == SqlType.INT)) {
+    private List<Map<String, Object>> walkedHistogram(
+        List<Grouped> chain,
+        int i,
+        String from,
+        String where,
+        Supplier<String> restriction,
+        List<List<Object>> kept
+    ) {
+        Grouped level = chain.get(i);
+        if (table == null || !from.equals(InfinoQueryTranslator.quoteIdent(table)) || !plainHistogram(level)) {
             return null;
         }
+        List<WalkedKey> parents = walkedKeys(chain.subList(0, i));
         List<WalkedMetric> metrics = walkedMetrics(level);
-        if (metrics == null) {
+        if (parents == null || metrics == null) {
             return null;
         }
-        List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
-        if (rows == null) {
+        List<String> columns = new ArrayList<>(columnsOf(parents));
+        columns.add(level.source.column());
+        List<Map<String, Object>> rows = walkedRows(columns, keptRowsHold(columns, where, metrics) ? where : where + restriction.get(), metrics);
+        return rows == null ? null : nestedHistogramOfRows(rows, parents, i == 0 ? List.of(List.of()) : kept, level, metrics);
+    }
+
+    /** The groups of {@code level}, a {@link #plainHistogram}, under each of the buckets {@code kept} of {@code parents}, over {@code rows}; null where {@link #histogramOfRows} is. */
+    private static List<Map<String, Object>> nestedHistogramOfRows(
+        List<Map<String, Object>> rows,
+        List<WalkedKey> parents,
+        List<List<Object>> kept,
+        Grouped level,
+        List<WalkedMetric> metrics
+    ) {
+        Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, parents, kept);
+        if (under == null) {
             return null;
         }
-        return histogramOfRows(
-            rows,
-            level.source.column(),
-            level.source.isTimestamp(),
-            level.hist.interval(),
-            level.hist.offset(),
-            metrics,
-            level.minDocCount,
-            InfinoSearch.maxBuckets()
-        );
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (List<Object> parent : kept) {
+            List<Map<String, Object>> groups = histogramOfRows(under.getOrDefault(tupleKey(parent), List.of()), level, metrics);
+            if (groups == null || out.size() + groups.size() > InfinoSearch.maxBuckets()) {
+                return null;
+            }
+            groups.forEach(group -> out.add(underParent(group, parent)));
+        }
+        return out;
+    }
+
+    /** {@code group}, keyed {@code k0}, as the row of a level under the bucket {@code parent}. */
+    private static Map<String, Object> underParent(Map<String, Object> group, List<Object> parent) {
+        Map<String, Object> row = new HashMap<>(group);
+        Object key = row.remove("k0");
+        for (int j = 0; j < parent.size(); j++) {
+            row.put("k" + j, parent.get(j));
+        }
+        row.put("k" + parent.size(), key);
+        return row;
+    }
+
+    /** The keys of each of {@code rows}, buckets of level {@code i}, its parents' first. */
+    private static List<List<Object>> keyTuples(List<Map<String, Object>> rows, int i) {
+        List<List<Object>> tuples = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            List<Object> tuple = new ArrayList<>(i + 1);
+            for (int j = 0; j <= i; j++) {
+                tuple.add(row.get("k" + j));
+            }
+            tuples.add(tuple);
+        }
+        return tuples;
+    }
+
+    /** Whether {@code level} is a histogram {@link #walkedHistogram} computes, its metrics and table aside. */
+    private static boolean plainHistogram(Grouped level) {
+        return !level.terms
+            && level.hits.isEmpty()
+            && level.within == null
+            && plainColumn(level.source)
+            && (level.source.isTimestamp() || level.date == null && level.source.type() == SqlType.INT);
+    }
+
+    /** The groups of {@code level}, a {@link #plainHistogram}, over {@code rows}. */
+    private static List<Map<String, Object>> histogramOfRows(List<Map<String, Object>> rows, Grouped level, List<WalkedMetric> metrics) {
+        return histogramOfRows(rows, level.source.column(), bucketOf(level), metrics, level.minDocCount, InfinoSearch.maxBuckets());
+    }
+
+    /** The key of the bucket of {@code level}, a {@link #plainHistogram}, a value is in; {@link #UNSERVED_KEY} for one the statement must group. */
+    private static LongFunction<Object> bucketOf(Grouped level) {
+        if (level.date == null) {
+            HistKey h = level.hist;
+            boolean dateKey = level.source.isTimestamp();
+            return value -> histogramKey(value, dateKey, h.interval(), h.offset());
+        }
+        Rounding.Prepared rounding = level.date.rounding().prepareForUnknown();
+        return at -> at < 0 ? UNSERVED_KEY : rounding.round(at);
     }
 
     /**
@@ -6581,20 +6887,75 @@ public class InfinoAggregationProcessor {
         return metrics;
     }
 
-    /** Whether {@link #walkedRows} may read the rows {@code where} keeps. */
+    /** Whether {@link #walkedRows} may read the rows {@code where} keeps: few enough, as the table or the query's own count tells. */
     private boolean mayWalk(String where) {
         if (InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where) || where.contains(InfinoQueryTranslator.ID_SUBQUERY)) {
             return false;
         }
+        if (matched != null && matched <= mostRows && readsTable(plan) && where.equals(plan.query().where())) {
+            return true;
+        }
         if (walkable == null) {
             Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
-            walkable = tableRows != null && tableRows <= MAX_WALKED_ROWS;
+            walkable = tableRows != null && tableRows <= mostRows;
         }
         return walkable;
     }
 
+    /** Whether {@code builders} take more than one statement: every bucket level its own, and the top-level metrics one. */
+    private static boolean severalStatements(Collection<AggregationBuilder> builders) {
+        long levels = builders.stream().filter(b -> !isMetric(b)).count();
+        return levels > 1
+            || levels == 1 && builders.size() > 1
+            || builders.stream().anyMatch(b -> b.getSubAggregations().stream().anyMatch(sub -> !isMetric(sub)));
+    }
+
+    /**
+     * How many rows the query keeps, uncounted before: from an index with no
+     * statement, or when they are few enough to be {@link #keptRows}, by
+     * reading them, which stops past the bound. Null otherwise, and a query
+     * that differs in its values alone is not tried again soon.
+     */
+    private Long countedByTrying(String where) {
+        if (where.equals(InfinoQueryTranslator.ALL) || !readsTable(plan) || !where.equals(plan.query().where()) || !searched.any(plan, false)) {
+            return null;
+        }
+        Long counted = countWithNoStatement(plan);
+        if (counted != null) {
+            return counted;
+        }
+        ReadKey key = shapeKey(searched, plan);
+        if (TRIED_IN_VAIN.get(key) != null) {
+            return null;
+        }
+        // As if counted, for the read alone: it finds out itself.
+        matched = 0L;
+        KeptRows read = readKept();
+        matched = null;
+        if (read == null) {
+            TRIED_IN_VAIN.put(key, Boolean.TRUE);
+            return null;
+        }
+        return (long) read.rows().size();
+    }
+
+    /** A string or a number in a condition. */
+    private static final Pattern LITERAL = Pattern.compile("'(?:[^']|'')*'|\\b\\d+(?:\\.\\d+)?\\b");
+
+    /** The queries {@link #countedByTrying} lately read too many rows of, by table, columns and condition without its values. */
+    private static final Cache<ReadKey, Boolean> TRIED_IN_VAIN = CacheBuilder.<ReadKey, Boolean>builder()
+        .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
+        .setMaximumWeight(10_000)
+        .build();
+
+    /** The searches {@link #countsFirst} is true for, by the first table they read. */
+    private static final Cache<ReadKey, Boolean> COUNTS_FIRST = CacheBuilder.<ReadKey, Boolean>builder()
+        .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
+        .setMaximumWeight(10_000)
+        .build();
+
     /** The {@link #keptRows} of a table none of whose rows the query keeps. */
-    static final KeptRows NO_ROWS = new KeptRows(Set.of(), List.of(), List.of(), 0);
+    static final KeptRows NO_ROWS = new KeptRows(Set.of(), Set.of(), List.of(), 0);
 
     /** Whether {@link #keptRows} are the rows {@code where} keeps, with {@code keyColumns} and the columns of {@code metrics}. */
     private boolean keptRowsHold(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
@@ -6611,30 +6972,25 @@ public class InfinoAggregationProcessor {
      * read, every column of the table, each row's values, and about how much
      * heap they take.
      */
-    record KeptRows(Set<String> read, Collection<Column> table, List<Map<String, Object>> rows, long bytes) {
+    record KeptRows(Set<String> read, Set<String> table, List<Map<String, Object>> rows, long bytes) {
         /** Whether the rows give every value of {@code names}: a column the table does not have holds none, but every table has the id's. */
         boolean hold(Collection<String> names) {
             return rows.isEmpty()
-                || names.stream().allMatch(n -> read.contains(n) || !n.equals(InfinoQueryTranslator.OSID) && table.stream().noneMatch(c -> c.name().equals(n)));
+                || names.stream().allMatch(n -> read.contains(n) || !n.equals(InfinoQueryTranslator.OSID) && !table.contains(n));
         }
     }
 
-    /**
-     * How many rows {@code plan}'s query keeps of its plain table, where the
-     * engine tells with no statement: none, as the table's statistics rule
-     * every row out ({@link InfinoNative#mayMatch}), or counted from an index
-     * ({@link InfinoNative#countFromIndex}). Null otherwise.
-     */
+    /** How many rows {@code plan}'s query keeps, where the table's statistics alone tell: none, or every row. Null otherwise. */
+    static Long countFromStatistics(Plan plan) {
+        if (plan.query().where().equals(InfinoQueryTranslator.ALL)) {
+            return countWithNoStatement(plan);
+        }
+        return asksTable(plan) && !InfinoNative.mayMatch(plan.table(), plan.query().where()) ? 0L : null;
+    }
+
+    /** How many rows {@code plan}'s query keeps, where the engine counts them from an index with no statement; null otherwise. */
     static Long countWithNoStatement(Plan plan) {
-        String where = plan.query().where();
-        if (!asksTable(plan)) {
-            return null;
-        }
-        // Asked first: over many tables, a narrow query is ruled out of most.
-        if (!where.equals(InfinoQueryTranslator.ALL) && !InfinoNative.mayMatch(plan.table(), where)) {
-            return 0L;
-        }
-        return InfinoNative.countFromIndex(plan.table(), where);
+        return asksTable(plan) ? InfinoNative.countFromIndex(plan.table(), plan.query().where()) : null;
     }
 
     /** Whether the engine may answer for {@code plan}'s query from what it keeps of the table: a condition on columns alone. */
@@ -6650,83 +7006,115 @@ public class InfinoAggregationProcessor {
      * them, and where {@link #walkedRows} leaves them unread.
      */
     static KeptRows countedByReading(
-        Collection<AggregationBuilder> builders,
-        Collection<AggregationBuilder> perIndex,
+        InfinoRowReads searched,
+        InfinoRowReads perIndex,
         boolean overAll,
         Plan plan,
         InfinoRowMemory memory
     ) {
-        if (!readsTable(plan) || columnsRowComputed(builders, plan).isEmpty() || !(overAll || anyRowComputed(perIndex, plan, false))) {
+        if (!readsTable(plan) || searched.columns(plan).isEmpty() || !(overAll || perIndex.any(plan, false))) {
             return null;
         }
-        return rowReader(builders, plan, memory).readKept();
+        return rowReader(searched, plan, memory).readKept();
     }
 
     /**
-     * Whether any of {@code builders} can be computed from {@code plan}'s
-     * rows. One statement answers all the top-level metrics, so they count
-     * only when every one can be. A bucket aggregation counts when its own
-     * groups can be or, with {@code whole}, only when every level under it can
-     * be too and none has a minimum count of 0.
+     * The rows {@link #countedByReading} gives, in the order of {@code plan}'s
+     * page and with the columns its hits are chosen by: one read in the place
+     * of the page's own and the aggregations'. Only for a table of at most
+     * {@code fetch} rows, all of which the page may read anyway. Null, too,
+     * for a page the plain table's columns do not sort alone.
      */
-    static boolean anyRowComputed(Collection<AggregationBuilder> builders, Plan plan, boolean whole) {
-        boolean metrics = false;
-        boolean everyMetric = true;
-        for (AggregationBuilder b : builders) {
-            Set<String> read = new HashSet<>();
-            boolean all = rowComputed(b, plan, read, true);
-            boolean narrow = read.stream().noneMatch(column -> wide(plan.table(), List.of(column)));
-            if (isMetric(b)) {
-                metrics = true;
-                everyMetric &= all && narrow;
-            } else if (narrow && (whole ? all && !listsEmptyTerms(b) : !read.isEmpty())) {
-                return true;
-            }
+    static KeptRows readInPageOrder(
+        InfinoRowReads searched,
+        InfinoRowReads perIndex,
+        boolean overAll,
+        Plan plan,
+        InfinoRowMemory memory,
+        int fetch
+    ) {
+        if (!InfinoSearch.sortsByColumns(plan)
+            || plan.postWhere() != null
+            || !readsTable(plan)
+            || searched.columns(plan).isEmpty()
+            || !(overAll || perIndex.any(plan, false))) {
+            return null;
         }
-        return metrics && everyMetric;
+        InfinoAggregationProcessor reader = rowReader(searched, plan, memory);
+        reader.pageSorts = plan.sorts();
+        reader.mostRows = Math.min(fetch, MAX_WALKED_ROWS);
+        return reader.readKept();
     }
 
-    private static boolean isMetric(AggregationBuilder b) {
+    static boolean isMetric(AggregationBuilder b) {
         return b.bucketCardinality() == AggregationBuilder.BucketCardinality.NONE;
-    }
-
-    private static boolean listsEmptyTerms(AggregationBuilder b) {
-        return b instanceof TermsAggregationBuilder t && t.minDocCount() == 0
-            || b.getSubAggregations().stream().anyMatch(InfinoAggregationProcessor::listsEmptyTerms);
     }
 
     /** Forgets how large the rows of {@code table} were, once it is dropped: a table built again by that name may hold other rows. */
     static void forgetTable(String table) {
-        forgetTable(table, WIDE_COLUMNS);
-        forgetTable(table, ROWS_READ);
-        forgetTable(table, KEPT_TOO_MUCH);
+        WIDE_ALONE.invalidate(table);
+        forget(WIDE_COLUMNS, key -> key.startsWith(table + "\u0000"));
+        forget(WIDE_PAGES, key -> key.table().equals(table));
+        forget(ROWS_READ, key -> key.table().equals(table));
+        forget(KEPT_TOO_MUCH, key -> key.page().table().equals(table));
+        forget(TRIED_IN_VAIN, key -> key.page().table().equals(table));
+        forget(COUNTS_FIRST, key -> key.page().table().equals(table));
     }
 
-    private static <V> void forgetTable(String table, Cache<String, V> remembered) {
-        remembered.keysSnapshot().stream().filter(key -> key.startsWith(table + "\u0000")).forEach(remembered::invalidate);
+    private static <K> void forget(Cache<K, ?> remembered, Predicate<K> of) {
+        remembered.keysSnapshot().stream().filter(of).forEach(remembered::invalidate);
+    }
+
+    /**
+     * Whether a search that differs from this one in its values alone lately read more rows than one search may
+     * keep, so this one counts them first.
+     */
+    static boolean countsFirst(InfinoRowReads searched, Plan plan) {
+        return COUNTS_FIRST.get(shapeKey(searched, plan)) != null;
+    }
+
+    /** Makes {@link #countsFirst} true for searches like this one; {@code plan} is that of the first table read. */
+    static void rememberCountsFirst(InfinoRowReads searched, Plan plan) {
+        COUNTS_FIRST.put(shapeKey(searched, plan), Boolean.TRUE);
+    }
+
+    /** What {@code plan}'s query reads of its table, with the condition's values left out. */
+    private static ReadKey shapeKey(InfinoRowReads searched, Plan plan) {
+        return new ReadKey(new PageKey(plan.table(), searched.columns(plan)), LITERAL.matcher(plan.query().where()).replaceAll("?").hashCode());
+    }
+
+    /** Whether the rows of tables that hold {@code counts} of them (null: not known) may be kept together ({@link #shardRowsWith}). */
+    static boolean mayKeep(List<Long> counts) {
+        long total = 0;
+        for (Long rows : counts) {
+            total += rows == null ? 0 : rows;
+            if (total > MAX_KEPT_ROWS || rows != null && rows > MAX_WALKED_ROWS) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Whether this search recently read more rows than one search may keep. */
-    static boolean keptTooMuch(Collection<AggregationBuilder> builders, Plan plan) {
-        return KEPT_TOO_MUCH.get(keptKey(builders, plan)) != null;
+    static boolean keptTooMuch(InfinoRowReads searched, Plan plan) {
+        return KEPT_TOO_MUCH.get(keptKey(searched, plan)) != null;
     }
 
     /** Makes {@link #keptTooMuch} true for this search. */
-    static void rememberKeptTooMuch(Collection<AggregationBuilder> builders, Plan plan) {
-        KEPT_TOO_MUCH.put(keptKey(builders, plan), Boolean.TRUE);
+    static void rememberKeptTooMuch(InfinoRowReads searched, Plan plan) {
+        KEPT_TOO_MUCH.put(keptKey(searched, plan), Boolean.TRUE);
     }
 
-    /** Holds the condition's hash, since a condition can be long. A collision only costs speed: the statements answer. */
-    private static String keptKey(Collection<AggregationBuilder> builders, Plan plan) {
-        return pageKey(plan.table(), columnsRowComputed(builders, plan)) + "\u0000" + plan.query().where().hashCode();
+    private static ReadKey keptKey(InfinoRowReads searched, Plan plan) {
+        return new ReadKey(new PageKey(plan.table(), searched.columns(plan)), plan.query().where().hashCode());
     }
 
-    /** A processor that only reads the rows {@code plan}'s query keeps, with the columns {@code builders} read. */
-    private static InfinoAggregationProcessor rowReader(Collection<AggregationBuilder> builders, Plan plan, InfinoRowMemory memory) {
+    /** A processor that only reads the rows {@code plan}'s query keeps, with the columns {@code searched} reads. */
+    private static InfinoAggregationProcessor rowReader(InfinoRowReads searched, Plan plan, InfinoRowMemory memory) {
         InfinoAggregationProcessor reader = new InfinoAggregationProcessor(null);
         reader.table = plan.table();
         reader.plan = plan;
-        reader.searched = builders;
+        reader.searched = searched;
         reader.memory = memory;
         return reader;
     }
@@ -6791,14 +7179,15 @@ public class InfinoAggregationProcessor {
             } else if (all.get(i) == null || !all.get(i).hold(read)) {
                 Plan p = shardPlans.get(i);
                 InfinoAggregationProcessor reader = rowReader(searched, p, memory);
+                reader.matched = rows;
                 Set<String> columns = reader.keptColumns(Set.of());
-                if (!readsTable(p) || read.stream().anyMatch(column -> wide(p.table(), List.of(column))) || wide(p.table(), columns)) {
+                if (!readsTable(p) || anyWide(p.table(), read) || wide(p.table(), columns)) {
                     return null;
                 }
                 unread.add(i);
                 readers.add(reader);
-                long fixed = rows * (InfinoRowMemory.ROW_BYTES + (long) columns.size() * InfinoRowMemory.VALUE_BYTES);
-                RowsRead before = ROWS_READ.get(pageKey(p.table(), columns));
+                long fixed = InfinoRowMemory.bytesOf(rows, columns.size());
+                RowsRead before = ROWS_READ.get(new PageKey(p.table(), columns));
                 // Capped at the bytes seen, so a few long rows do not rule out reading many short ones.
                 least += before == null ? fixed : Math.min(before.bytesOf(rows), before.bytes());
                 long most = oneSize(columns, p) ? fixed : fixed + MAX_WALKED_BYTES;
@@ -6862,19 +7251,6 @@ public class InfinoAggregationProcessor {
         return q.principal() == null && q.from().equals(InfinoQueryTranslator.quoteIdent(plan.table()));
     }
 
-    /** The columns those of {@code builders} read that may be computed from {@code plan}'s rows, but none too {@link #wide}. */
-    private static Set<String> columnsRowComputed(Collection<AggregationBuilder> builders, Plan plan) {
-        Set<String> columns = new LinkedHashSet<>();
-        for (AggregationBuilder b : builders) {
-            Set<String> read = new LinkedHashSet<>();
-            rowComputed(b, plan, read, true);
-            if (read.stream().noneMatch(column -> wide(plan.table(), List.of(column)))) {
-                columns.addAll(read);
-            }
-        }
-        return columns;
-    }
-
     /**
      * Whether {@code b} and every level under it may be computed from rows,
      * adding to {@code columns} what the levels that may be read; {@code top}
@@ -6882,12 +7258,16 @@ public class InfinoAggregationProcessor {
      * {@link #walkedNestedTerms}, {@link #walkedHistogram} and
      * {@link #walkedMetrics} each decide for themselves whether to read rows.
      */
-    private static boolean rowComputed(AggregationBuilder b, Plan plan, Set<String> columns, boolean top) {
-        if (!(b instanceof ValuesSourceAggregationBuilder<?> v) || v.script() != null || v.field() == null || v.missing() != null) {
+    static boolean rowComputed(AggregationBuilder b, Plan plan, Set<String> columns, boolean top) {
+        if (!(b instanceof ValuesSourceAggregationBuilder<?> v) || v.script() != null || v.field() == null) {
             return false;
         }
         boolean terms = b instanceof TermsAggregationBuilder;
-        boolean histogram = b instanceof HistogramAggregationBuilder;
+        if (v.missing() != null && !terms) {
+            return false;
+        }
+        boolean dates = b instanceof DateHistogramAggregationBuilder;
+        boolean histogram = dates || b instanceof HistogramAggregationBuilder;
         MetricKind kind = ROW_COMPUTED_METRICS.get(b.getType());
         if (!terms && !histogram && kind == null) {
             return false;
@@ -6906,9 +7286,9 @@ public class InfinoAggregationProcessor {
             boolean typed;
             if (terms) {
                 typed = (type == SqlType.INT || type == SqlType.STRING || type == SqlType.BOOL)
-                    && (list == null || top && b.getSubAggregations().isEmpty() && !namesAny(plan.query().where(), c, list));
+                    && (list == null || v.missing() == null && top && b.getSubAggregations().isEmpty());
             } else {
-                typed = list == null && (histogram ? type == SqlType.INT || type == SqlType.DATE : rowComputed(kind, type));
+                typed = list == null && (histogram ? type == SqlType.DATE || type == SqlType.INT && !dates : rowComputed(kind, type));
             }
             if (!typed || c.masked()) {
                 return false;
@@ -6921,7 +7301,8 @@ public class InfinoAggregationProcessor {
         Set<String> own = new LinkedHashSet<>(key);
         boolean grouped = !terms && !histogram
             || b instanceof TermsAggregationBuilder t && t.includeExclude() == null && t.minDocCount() <= 1 && ordersByCountAndKey(t.order())
-            || b instanceof HistogramAggregationBuilder h && top && levels.isEmpty() && Grouped.hardBounds(h) == null;
+            || b instanceof DateHistogramAggregationBuilder d && d.hardBounds() == null
+            || b instanceof HistogramAggregationBuilder h && Grouped.hardBounds(h) == null;
         for (AggregationBuilder metric : metrics) {
             grouped = grouped && rowComputed(metric, plan, own, false);
         }
@@ -6933,7 +7314,7 @@ public class InfinoAggregationProcessor {
         }
         // Sibling levels run a statement per parent bucket, which the query's rows do not answer.
         Set<String> below = new LinkedHashSet<>();
-        boolean all = terms && levels.size() == 1 && rowComputed(levels.get(0), plan, below, false);
+        boolean all = (terms || histogram) && levels.size() == 1 && rowComputed(levels.get(0), plan, below, false);
         if (!below.isEmpty()) {
             // Even when a statement picks the buckets here, the level below can be computed from the rows.
             columns.addAll(key);
@@ -6942,18 +7323,13 @@ public class InfinoAggregationProcessor {
         return grouped && all;
     }
 
-    /** Whether condition {@code where} names one of {@code columns}, which {@link #walkedValues} leaves to the statement. */
-    private static boolean namesAny(String where, Column... columns) {
-        return Arrays.stream(columns).anyMatch(c -> where.contains(InfinoQueryTranslator.quoteIdent(c.name())));
-    }
-
     /** Whether {@code order} uses only the count and the key, no metric ({@link #ordersByMetric}). */
     private static boolean ordersByCountAndKey(BucketOrder order) {
         return orderClause(order, List.of()) != null;
     }
 
     /** The metric types {@link #walkedMetrics} computes. */
-    private static final Map<String, MetricKind> ROW_COMPUTED_METRICS = Map.of(
+    static final Map<String, MetricKind> ROW_COMPUTED_METRICS = Map.of(
         "sum",
         MetricKind.SUM,
         "avg",
@@ -6984,10 +7360,10 @@ public class InfinoAggregationProcessor {
     /**
      * The {@code keyColumns} and the columns of {@code metrics} of every row
      * of the table {@code where} keeps. Null where reading the rows
-     * costs more than grouping them in the engine: a table that is hosted,
-     * attached or over {@link #MAX_WALKED_ROWS} rows, columns too long to
-     * read whole ({@link #page}), or a condition with a text match or a
-     * subquery.
+     * costs more than grouping them in the engine: a table that is hosted or
+     * attached, more than {@link #MAX_WALKED_ROWS} rows kept or, uncounted, in
+     * the table, columns too long to read whole ({@link #page}), or a
+     * condition with a text match or a subquery.
      */
     private List<Map<String, Object>> walkedRows(List<String> keyColumns, String where, List<WalkedMetric> metrics) {
         if (keptRowsHold(keyColumns, where, metrics)) {
@@ -7031,27 +7407,29 @@ public class InfinoAggregationProcessor {
     /** The columns read with {@code columns} for the search's other aggregations too: the id's where none reads one. */
     private Set<String> keptColumns(Set<String> columns) {
         Set<String> kept = new LinkedHashSet<>(columns);
-        kept.addAll(columnsRowComputed(searched, plan));
-        if (kept.isEmpty()) {
+        kept.addAll(searched.columns(plan));
+        if (kept.isEmpty() || !pageSorts.isEmpty()) {
             kept.add(InfinoQueryTranslator.OSID);
         }
+        pageSorts.forEach(s -> kept.add(s.name()));
         return kept;
     }
 
-    /** Whether a page of {@code columns} was lately too long to read ({@link #page}). */
-    static boolean wide(String table, Collection<String> columns) {
-        return WIDE_COLUMNS.get(pageKey(table, columns)) != null;
+    /** Whether one of {@code columns} was lately too long to read even alone ({@link #page}). */
+    static boolean anyWide(String table, Collection<String> columns) {
+        Set<String> wide = WIDE_ALONE.get(table);
+        return wide != null && columns.stream().anyMatch(wide::contains);
     }
 
-    /** What {@link #WIDE_COLUMNS} remembers a page of {@code columns} by. */
-    private static String pageKey(String table, Collection<String> columns) {
-        return table + "\u0000page\u0000" + String.join("\u0000", new TreeSet<>(columns));
+    /** Whether a page of {@code columns}, or of one of them alone, was lately too long to read ({@link #page}). */
+    private static boolean wide(String table, Set<String> columns) {
+        return anyWide(table, columns) || WIDE_PAGES.get(new PageKey(table, columns)) != null;
     }
 
     /**
      * {@code columns} of every row of the table {@code where} keeps. Null past
      * {@link #MAX_WALKED_ROWS} rows or {@link #MAX_WALKED_BYTES} of them, which
-     * long strings and long lists reach; {@link #WIDE_COLUMNS} then remembers
+     * long strings and long lists reach; {@link #WIDE_PAGES} then remembers
      * the columns, so the next search does not read them to find out again.
      * Null too when {@link #memory} has no room. The longest text a read may
      * return is charged before it, then corrected to what the rows take, which
@@ -7067,18 +7445,19 @@ public class InfinoAggregationProcessor {
             if (page == null || page.rows().isEmpty()) {
                 return page == null ? null : NO_ROWS;
             }
-            List<Map<String, Object>> rows = page.rows();
+            // Every row is read, and a statement with no order needs no planning.
+            List<Map<String, Object>> rows = pageSorts.isEmpty() ? page.rows() : InfinoSearch.inOrder(page.rows(), pageSorts);
             long bytes = page.bytes();
             if (!memory.charge(bytes - left)) {
                 return null;
             }
             left = 0;
-            String key = pageKey(table, columns);
+            PageKey key = new PageKey(table, columns);
             RowsRead before = ROWS_READ.get(key);
             if (before == null || before.rows() <= rows.size()) {
                 ROWS_READ.put(key, new RowsRead(rows.size(), bytes));
             }
-            return new KeptRows(columns, plan.cols().values(), rows, bytes);
+            return new KeptRows(columns, InfinoNative.names(plan.cols()), rows, bytes);
         } finally {
             memory.charge(-left);
         }
@@ -7087,11 +7466,18 @@ public class InfinoAggregationProcessor {
     /** {@link #page}'s rows as the engine reads them. */
     private InfinoRow.Page pageRows(Set<String> columns, String where) {
         InfinoRow.Page page = InfinoNative.sqlRowsWithin(
-            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
+            "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where
+                + " LIMIT " + (MAX_WALKED_ROWS + 1),
             MAX_WALKED_BYTES
         );
         if (page == null) {
-            WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
+            WIDE_PAGES.put(new PageKey(table, columns), Boolean.TRUE);
+            if (columns.size() == 1) {
+                Set<String> wide = new HashSet<>(columns);
+                Set<String> known = WIDE_ALONE.get(table);
+                wide.addAll(known == null ? Set.of() : known);
+                WIDE_ALONE.put(table, wide);
+            }
             return null;
         }
         // Rows added since the count can take the table past the bound, and this page then misses some.
@@ -7106,7 +7492,7 @@ public class InfinoAggregationProcessor {
      * small table, planning the grouped statement is most of its time.
      * Only where the computed groups are the statement's, value for value: a
      * terms level keyed by a column itself (a string, boolean, integer or ip
-     * column; no include/exclude, missing value or script), over the plain
+     * column, a missing value standing in or not; no include/exclude or script), over the plain
      * table, whose metrics {@link #walkedMetrics} computes. A field some
      * document gives several values is walked too ({@link #walkedValues}),
      * with no metrics. Null, and the statement reads the groups, for any
@@ -7129,14 +7515,15 @@ public class InfinoAggregationProcessor {
         if (metrics == null) {
             return null;
         }
-        if (!plainColumn(level.source)) {
+        WalkedKey key = walkedKey(level.source);
+        if (key == null) {
             return present && metrics.isEmpty() ? walkedValues(level.source, where) : null;
         }
-        List<Map<String, Object>> rows = walkedRows(List.of(level.source.column()), where, metrics);
+        List<Map<String, Object>> rows = walkedRows(List.of(key.column()), where, metrics);
         if (rows == null) {
             return null;
         }
-        return termsOfRows(rows, level.source.column(), !present, metrics);
+        return termsOfRows(rows, key, !present, metrics);
     }
 
     /**
@@ -7145,9 +7532,9 @@ public class InfinoAggregationProcessor {
      * ({@link #groupStatement}: each document once in the group of each of
      * its values, its own or its list's), computed from the rows the query
      * keeps, read with the field's column and its list column in one engine
-     * call. Only for a field read as it is ({@link #walkedField}) under a
-     * condition that names neither column: the statement checks its condition
-     * on each value's row, where a condition on the field reads the one value,
+     * call. Only for a field read as it is ({@link #walkedField}) under the
+     * query's own condition, which keeps whole documents, or one that names
+     * neither column: a level's condition on the field is about each value,
      * and here it is checked on the document. Null, for the statement, for
      * any other field or condition, when {@link #walkedRows} leaves the rows
      * unread, or when {@link #termsOfValues} cannot answer as the statement
@@ -7155,16 +7542,69 @@ public class InfinoAggregationProcessor {
      */
     private List<Map<String, Object>> walkedValues(Source source, String where) {
         String list = walkedField(source);
-        if (list == null || where.contains(source.expr()) || where.contains(source.values().list())) {
+        if (list == null) {
             return null;
         }
-        String column = source.values().listOnly() ? null : source.column();
+        boolean perValue = !where.equals(plan.query().where()) && (where.contains(source.expr()) || where.contains(source.values().list()));
+        if (perValue) {
+            return null;
+        }
+        String column = source.values().own() == null ? null : source.column();
         List<String> columns = column == null ? List.of(list) : List.of(column, list);
         List<Map<String, Object>> rows = walkedRows(columns, where, List.of());
         if (rows == null) {
             return null;
         }
         return termsOfValues(rows, column, list);
+    }
+
+    /**
+     * The groups of a terms level with no metrics over the whole table, keyed by a keyword field some
+     * document gives several values: the counts of its column, from the term index, and those of its
+     * lists, which a statement reads. A document with a list has no value in the column, so it counts
+     * in one of the two only. Null, for the level's own statement, for any other level or column and
+     * for more than {@link #MAX_GROUPS_PICKED_HERE} values.
+     */
+    private List<Map<String, Object>> listedValueCounts(Grouped level, String from, String where) {
+        Source source = level.source;
+        String list = source.multi() ? walkedField(source) : null;
+        if (list == null
+            || table == null
+            || source.values().own() == null
+            || !level.metrics.isEmpty()
+            || !countedFromRows(level)
+            || !level.keyExpr.equals(source.expr())
+            || !where.equals(InfinoQueryTranslator.ALL)
+            || !from.equals(InfinoQueryTranslator.quoteIdent(table))
+            || MANY_GROUPS.get(Objects.hash(table, list)) != null) {
+            return null;
+        }
+        Map<String, Object> top = InfinoNative.valueCountsTop(table, source.column(), MAX_GROUPS_PICKED_HERE);
+        List<Map<String, Object>> groups = topGroups(top, source.column());
+        if (groups == null) {
+            return null;
+        }
+        List<Map<String, Object>> listed = asLong(top.get("groups")) > MAX_GROUPS_PICKED_HERE
+            ? null
+            : sqlRows(
+                "SELECT " + source.expr() + " AS k0, COUNT(*) AS doc_count FROM (SELECT unnest(" + distinctValues(source.values().list()) + ") AS "
+                    + source.expr() + " FROM " + from + ") " + VALUE_ROWS + " GROUP BY 1 LIMIT " + (MAX_GROUPS_PICKED_HERE + 1)
+            );
+        if (listed == null || listed.size() > MAX_GROUPS_PICKED_HERE) {
+            MANY_GROUPS.put(Objects.hash(table, list), Boolean.TRUE);
+            return null;
+        }
+        Map<Object, Long> counts = new HashMap<>();
+        for (List<Map<String, Object>> part : List.of(groups, listed)) {
+            for (Map<String, Object> group : part) {
+                if (group.get("k0") != null) {
+                    counts.merge(group.get("k0"), asLong(group.get("doc_count")), Long::sum);
+                }
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>(counts.size());
+        counts.forEach((key, count) -> out.add(Map.of("k0", key, "doc_count", count)));
+        return out.size() > MAX_GROUPS_PICKED_HERE ? null : out;
     }
 
     /**
@@ -7240,7 +7680,7 @@ public class InfinoAggregationProcessor {
      * {@code where} keeps (the query and the parents' buckets), read with
      * every level's column ({@link #walkedRows}).
      * Only where every level down to this one is a terms level keyed by a
-     * column itself ({@link #plainColumn}, one of {@link #WALKED_TERMS_KEYS}),
+     * column itself ({@link #walkedKey}, one of {@link #WALKED_TERMS_KEYS}),
      * over the plain table, and this level has no include/exclude, minimum
      * count above 1 or condition of its own, orders by count and key only
      * ({@link #ordersByMetric}), and has metrics {@link #walkedMetrics} computes.
@@ -7253,28 +7693,29 @@ public class InfinoAggregationProcessor {
         int i,
         String from,
         String where,
-        String restriction,
+        Supplier<String> restriction,
         List<List<Object>> kept
     ) {
         Grouped level = chain.get(i);
         if (table == null || kept == null || !from.equals(InfinoQueryTranslator.quoteIdent(table)) || !countedFromRows(level)) {
             return null;
         }
-        List<String> columns = plainTermsColumns(chain.subList(0, i + 1));
-        if (columns == null) {
+        List<WalkedKey> keys = walkedKeys(chain.subList(0, i + 1));
+        if (keys == null) {
             return null;
         }
+        List<String> columns = columnsOf(keys);
         List<WalkedMetric> metrics = walkedMetrics(level);
         if (metrics == null) {
             return null;
         }
         // Rows read already are not read again for the parents' buckets: the rows under no kept one are left out below.
-        String read = keptRowsHold(columns, where, metrics) ? where : where + restriction;
+        String read = keptRowsHold(columns, where, metrics) ? where : where + restriction.get();
         List<Map<String, Object>> rows = walkedRows(columns, read, metrics);
         if (rows == null) {
             return null;
         }
-        return nestedTermsOfRows(rows, columns, kept, metrics, level.orderTemplate, level.keyKind, level.size);
+        return nestedTermsOfRows(rows, keys, kept, metrics, level.orderTemplate, level.keyKind, level.size);
     }
 
     /** Whether a terms level's groups are its rows' alone: no condition or minimum count of its own, and an order by count and key only. */
@@ -7282,16 +7723,52 @@ public class InfinoAggregationProcessor {
         return level.filtering == null && level.within == null && level.minDocCount <= 1 && !ordersByMetric(level);
     }
 
-    /** The key column of each of {@code levels}, when every one is a terms level keyed by a column itself ({@link #WALKED_TERMS_KEYS}); null otherwise. */
-    private static List<String> plainTermsColumns(List<Grouped> levels) {
-        List<String> columns = new ArrayList<>(levels.size());
+    /**
+     * A level's key as a row gives it: its value of {@code column}, or {@code standIn} where it has none
+     * (null when nothing stands in). With {@code bucketOf}, a histogram's: the bucket of the value,
+     * {@link #UNSERVED_KEY} for one the statement must group.
+     */
+    record WalkedKey(String column, Object standIn, LongFunction<Object> bucketOf) {
+        WalkedKey(String column, Object standIn) {
+            this(column, standIn, null);
+        }
+
+        Object of(Map<String, Object> row) {
+            Object value = row.get(column);
+            if (value == null) {
+                return standIn;
+            }
+            if (bucketOf == null) {
+                return value;
+            }
+            return value instanceof Integer || value instanceof Long ? bucketOf.apply(((Number) value).longValue()) : UNSERVED_KEY;
+        }
+    }
+
+    /** How a row gives {@code source}'s value: its column's own, or one a missing value stands in for; null for any other source. */
+    private static WalkedKey walkedKey(Source source) {
+        return plainColumn(source) ? new WalkedKey(source.column(), null) : source.withStandIn();
+    }
+
+    /** The key of each of {@code levels}, when every one is a terms level keyed by a column itself ({@link #WALKED_TERMS_KEYS}) or a {@link #plainHistogram}; null otherwise. */
+    private static List<WalkedKey> walkedKeys(List<Grouped> levels) {
+        List<WalkedKey> keys = new ArrayList<>(levels.size());
         for (Grouped g : levels) {
-            if (!g.terms || !plainColumn(g.source) || !g.keyExpr.equals(g.source.expr()) || !WALKED_TERMS_KEYS.contains(g.keyKind)) {
+            if (plainHistogram(g)) {
+                keys.add(new WalkedKey(g.source.column(), null, bucketOf(g)));
+                continue;
+            }
+            WalkedKey key = walkedKey(g.source);
+            if (!g.terms || key == null || !g.keyExpr.equals(g.source.expr()) || !WALKED_TERMS_KEYS.contains(g.keyKind)) {
                 return null;
             }
-            columns.add(g.source.column());
+            keys.add(key);
         }
-        return columns;
+        return keys;
+    }
+
+    private static List<String> columnsOf(List<WalkedKey> keys) {
+        return keys.stream().map(WalkedKey::column).toList();
     }
 
     /**
@@ -7299,43 +7776,89 @@ public class InfinoAggregationProcessor {
      * read as one ({@link #shardsFrom}), as {@link #evalChain}'s statements
      * give them, computed from the rows the search read of each table
      * ({@link #shardKeptRows}). Null, for the statements, when they were not
-     * read or lack a column, or when a level is not one
-     * {@link #walkedNestedTerms} computes.
+     * read or lack a column, or when a level is neither one
+     * {@link #walkedNestedTerms} computes nor, under all the others, a
+     * {@link #plainHistogram}. {@code counts} takes each level's
+     * {@link ParentCounts}, some when the answer is null too.
      */
     private List<List<Map<String, Object>>> walkedOverShards(List<Grouped> chain, String from, String where, List<ParentCounts> counts) {
         if (shardKeptRows == null || !from.equals(shardsFrom) || !where.equals(InfinoQueryTranslator.ALL)) {
             return null;
         }
-        List<String> columns = plainTermsColumns(chain);
-        if (columns == null) {
+        Grouped last = chain.get(chain.size() - 1);
+        boolean histogram = plainHistogram(last);
+        List<Grouped> terms = histogram ? chain.subList(0, chain.size() - 1) : chain;
+        List<WalkedKey> keys = walkedKeys(terms);
+        if (keys == null) {
             return null;
         }
-        List<WalkedLevel> levels = new ArrayList<>(chain.size());
-        Set<String> read = new HashSet<>(columns);
-        for (Grouped level : chain) {
+        List<WalkedLevel> levels = new ArrayList<>(terms.size());
+        Set<String> read = new HashSet<>(columnsOf(keys));
+        for (Grouped level : terms) {
             List<WalkedMetric> metrics = walkedMetrics(level);
             boolean zeroCounts = level.builder instanceof TermsAggregationBuilder t && t.minDocCount() == 0;
-            if (metrics == null || zeroCounts || !level.hits.isEmpty() || !countedFromRows(level)) {
+            if (metrics == null || zeroCounts || !level.hits.isEmpty() || level.minDocCount > 1 || level.terms && !countedFromRows(level)) {
                 return null;
             }
             metrics.forEach(m -> read.add(m.column()));
-            levels.add(new WalkedLevel(metrics, level.orderTemplate, level.keyKind, level.size));
+            // A shard sends every bucket of a histogram, in key order.
+            levels.add(
+                level.terms
+                    ? new WalkedLevel(metrics, level.orderTemplate, level.keyKind, level.size)
+                    : new WalkedLevel(metrics, "{key} ASC", KeyKind.LONG, Integer.MAX_VALUE)
+            );
         }
-        return keepsShardRows(read) ? termsOverShards(shardKeptRows.stream().map(KeptRows::rows).toList(), columns, levels, counts) : null;
+        List<WalkedMetric> metrics = histogram ? walkedMetrics(last) : List.of();
+        if (metrics == null) {
+            return null;
+        }
+        if (histogram) {
+            read.add(last.source.column());
+            metrics.forEach(m -> read.add(m.column()));
+        }
+        if (!keepsShardRows(read)) {
+            return null;
+        }
+        List<List<Map<String, Object>>> shards = new ArrayList<>();
+        shardKeptRows.forEach(kept -> shards.add(kept.rows()));
+        List<List<Map<String, Object>>> groups = termsOverShards(shards, keys, levels, counts);
+        if (groups == null || !histogram) {
+            return groups;
+        }
+        // A shard sends every bucket of a histogram, so the rows left of all the tables are grouped together.
+        List<List<Object>> kept = terms.isEmpty() ? List.of(List.of()) : keyTuples(groups.get(groups.size() - 1), groups.size() - 1);
+        if (kept.isEmpty()) {
+            return groups;
+        }
+        List<Map<String, Object>> rows = new ArrayList<>();
+        shards.forEach(rows::addAll);
+        List<Map<String, Object>> buckets = nestedHistogramOfRows(rows, keys, kept, last, metrics);
+        if (buckets == null) {
+            return null;
+        }
+        groups.add(buckets);
+        counts.add(new ParentCounts(Map.of(), Map.of()));
+        return groups;
     }
 
     /**
      * The figures of {@code metrics} over every row of {@code from}, as one
      * statement's row gives them, computed from the rows the search read
-     * already, of one table or of each of several. Null when it read none or
-     * one is not computed from rows.
+     * already of one table, or from the values ({@link #distinctOfValues}) or
+     * the rows of each of several. Null when neither gives them.
      */
     private Map<String, Object> walkedFigures(List<Metric> metrics, String from, String where) {
         List<WalkedMetric> walked = walkedMetrics(metrics);
-        if (shardKeptRows != null) {
+        if (shardsFrom != null) {
             boolean ofShards = walked != null && from.equals(shardsFrom) && where.equals(InfinoQueryTranslator.ALL);
-            Map<String, Object> figures = ofShards ? figuresOfShards(walked) : null;
-            if (figures == null) {
+            Map<String, Object> figures = ofShards && shardKeptRows != null ? figuresOfShards(walked) : null;
+            if (figures == null && ofShards) {
+                figures = distinctOfValues(metrics);
+            }
+            if (figures == null && ofShards && keepsShardRows(walked.stream().map(WalkedMetric::column).collect(Collectors.toSet()))) {
+                figures = figuresOfShards(walked);
+            }
+            if (figures == null && shardKeptRows != null) {
                 // Top-level metrics are evaluated last, so nothing else reads these rows.
                 releaseShardRows();
             }
@@ -7345,6 +7868,64 @@ public class InfinoAggregationProcessor {
             return null;
         }
         return figuresOfRows(keptRows.rows(), walked);
+    }
+
+    /**
+     * The distinct counts {@code metrics} are, over several tables read whole: each table's own values
+     * ({@link #valuesOf}) put together, in the place of a union that reads every row. Null
+     * for any other metric, a query that filters a table, or a table with more than
+     * {@link #MAX_GROUPS_PICKED_HERE} values, which {@link #MANY_GROUPS} then remembers.
+     */
+    private Map<String, Object> distinctOfValues(List<Metric> metrics) {
+        boolean whole = shardPlans.stream().allMatch(p -> readsTable(p) && p.query().where().equals(InfinoQueryTranslator.ALL));
+        if (!whole || !metrics.stream().allMatch(m -> m.kind == MetricKind.CARDINALITY)) {
+            return null;
+        }
+        Map<String, Object> row = new HashMap<>();
+        for (Metric m : metrics) {
+            String column = m.source.column();
+            List<Plan> having = shardPlans.stream().filter(p -> p.cols().containsKey(InfinoQueryTranslator.keyOf(column))).toList();
+            SqlType type = m.source.type();
+            if (having.stream().anyMatch(p -> MANY_GROUPS.get(Objects.hash(p.table(), column)) != null)) {
+                return null;
+            }
+            Set<Object> distinct = new HashSet<>();
+            for (List<Object> values : InfinoSearch.eachIndex(having, p -> valuesOf(p.table(), column, type))) {
+                if (values == null) {
+                    return null;
+                }
+                distinct.addAll(values);
+            }
+            row.put(m.alias + "_d", distinct.size());
+        }
+        return row;
+    }
+
+    /**
+     * Every value of a column of {@code type}: a keyword one's from its term index, any other's from the table's
+     * statistics or, where those are not exact, a grouped count. Null for a keyword column with no such index, and for
+     * more values than are read across.
+     */
+    private static List<Object> valuesOf(String table, String column, SqlType type) {
+        // The engine's value counts name their count column so, and refuse a field of that name.
+        if (InfinoNative.VALUE_COUNT.equals(column)) {
+            return null;
+        }
+        List<Map<String, Object>> groups;
+        boolean many;
+        if (type == SqlType.STRING) {
+            Map<String, Object> top = InfinoNative.valueCountsTop(table, column, MAX_GROUPS_PICKED_HERE);
+            groups = topGroups(top, column);
+            many = groups != null && asLong(top.get("groups")) > groups.size();
+        } else {
+            // One more for the rows without a value.
+            groups = topGroups(Collections.singletonMap("rows", InfinoNative.valueCounts(table, column, MAX_GROUPS_PICKED_HERE + 1)), column);
+            many = groups == null;
+        }
+        if (many) {
+            MANY_GROUPS.put(Objects.hash(table, column), Boolean.TRUE);
+        }
+        return many || groups == null ? null : groups.stream().map(group -> group.get("k0")).filter(Objects::nonNull).toList();
     }
 
     /** {@link #walkedFigures} over {@link #shardKeptRows}; null when a table's rows were not read, or lack a column. */
@@ -7364,58 +7945,66 @@ public class InfinoAggregationProcessor {
         return figuresOfRows(rows, metrics);
     }
 
+    /** The figures of {@code m} over a field no table searched maps, which no row changes; null for any other metric. */
+    private static Map<String, Object> figuresOfNoValue(Metric m) {
+        if (m.source == null || !m.source.unmappedField() || !ROW_COMPUTED_METRICS.containsValue(m.kind)) {
+            return null;
+        }
+        return figuresOfRows(List.of(), List.of(new WalkedMetric(m.kind, m.alias, m.source.column())));
+    }
+
     /** The figures of {@code metrics} over {@code rows} as one group, of no row too; null where {@link #groupsOfRows} is. */
     static Map<String, Object> figuresOfRows(List<Map<String, Object>> rows, List<WalkedMetric> metrics) {
         if (rows.isEmpty()) {
             return groupRow(null, WalkedGroup.empty(metrics), metrics);
         }
-        List<Map<String, Object>> one = groupsOfRows(rows, row -> null, true, new HashMap<>(), metrics, 0);
+        List<Map<String, Object>> one = groupsOfRows(rows, row -> null, true, HashMap::new, metrics, 0);
         return one == null ? null : one.get(0);
     }
 
-    /** How {@link #termsOverShards} counts one terms level: its metrics, its order over keys of its kind, and how many groups it keeps. */
+    /** How {@link #termsOverShards} counts one level: its metrics, its order over keys of its kind, and how many groups it keeps. */
     record WalkedLevel(List<WalkedMetric> metrics, String orderTemplate, KeyKind keyKind, int size) {}
 
     /**
-     * The groups of nested terms {@code levels}, keyed by {@code columns}, over
+     * The groups of nested terms {@code levels}, keyed by {@code keys}, over
      * the rows of several {@code shards}. As a stock shard does before the
      * reduce, each shard keeps a level's first {@code size} groups under each
      * parent; the rows of the others count in {@code keyed_total} and in no
-     * group of the level or below it. Null when {@link #termsOfRows} cannot
-     * answer as the statement would, or when a level would nest under more
-     * than {@link #MAX_PARENT_TUPLES} buckets, for the statements to refuse.
+     * group of the level or below it, and leave {@code shards}, which is
+     * changed. Null when {@link #termsOfRows} cannot
+     * answer as the statement would.
      */
     static List<List<Map<String, Object>>> termsOverShards(
         List<List<Map<String, Object>>> shards,
-        List<String> columns,
+        List<WalkedKey> keys,
         List<WalkedLevel> levels,
         List<ParentCounts> counts
     ) {
-        List<List<Map<String, Object>>> counted = new ArrayList<>(shards);
         List<List<Map<String, Object>>> out = new ArrayList<>();
         List<List<Object>> kept = List.of(List.of());
         for (int i = 0; i < levels.size() && !kept.isEmpty(); i++) {
-            if (i > 0 && kept.size() > MAX_PARENT_TUPLES) {
-                return null;
-            }
             WalkedLevel level = levels.get(i);
             Map<List<String>, Long> dropped = new HashMap<>();
             Map<List<String>, Long> errors = new HashMap<>();
-            for (int s = 0; s < counted.size(); s++) {
-                // A shard holds at most one group a row, so one with fewer rows than the level keeps sends every group.
-                if (counted.get(s).size() >= level.size()) {
-                    List<Map<String, Object>> left = withoutDroppedGroups(counted.get(s), columns.subList(0, i + 1), kept, level, dropped, errors);
-                    if (left == null) {
-                        return null;
-                    }
-                    counted.set(s, left);
+            // A shard holds at most one group a row, so one with fewer rows than the level keeps sends every group.
+            List<Integer> large = IntStream.range(0, shards.size()).filter(s -> shards.get(s).size() >= level.size()).boxed().toList();
+            List<WalkedKey> down = keys.subList(0, i + 1);
+            List<List<Object>> parents = kept;
+            List<ShardRows> cut = InfinoSearch.eachIndex(large, s -> withoutDroppedGroups(shards.get(s), down, parents, level));
+            for (int c = 0; c < cut.size(); c++) {
+                ShardRows left = cut.get(c);
+                if (left == null) {
+                    return null;
                 }
+                shards.set(large.get(c), left.rows());
+                left.dropped().forEach((parent, count) -> dropped.merge(parent, count, Long::sum));
+                left.errors().forEach((parent, count) -> errors.merge(parent, count, Long::sum));
             }
             List<Map<String, Object>> rows = new ArrayList<>();
-            counted.forEach(rows::addAll);
+            shards.forEach(rows::addAll);
             List<Map<String, Object>> groups = nestedTermsOfRows(
                 rows,
-                columns.subList(0, i + 1),
+                down,
                 kept,
                 level.metrics(),
                 level.orderTemplate(),
@@ -7427,38 +8016,31 @@ public class InfinoAggregationProcessor {
             }
             out.add(dropped.isEmpty() ? groups : withDroppedRows(groups, i, dropped));
             counts.add(new ParentCounts(Map.of(), errors));
-            kept = new ArrayList<>(groups.size());
-            for (Map<String, Object> group : groups) {
-                List<Object> tuple = new ArrayList<>(i + 1);
-                for (int j = 0; j <= i; j++) {
-                    tuple.add(group.get("k" + j));
-                }
-                kept.add(tuple);
-            }
+            kept = keyTuples(groups, i);
         }
         return out;
     }
 
+    /** One shard's rows in the groups it keeps, and by parent, the rows of the groups it drops and the count of the last it keeps of a full size. */
+    private record ShardRows(List<Map<String, Object>> rows, Map<List<String>, Long> dropped, Map<List<String>, Long> errors) {}
+
     /**
      * One shard's {@code rows} less those of the groups past {@code level}'s
-     * size under each of the parents {@code kept}, whose counts are added to
-     * {@code dropped} by parent, and the count of the last group a full size
-     * keeps to {@code errors}. Rows under no kept parent are left out too.
-     * Null when {@link #termsOfRows} is.
+     * size under each of the parents {@code kept}. Rows under no kept parent
+     * are left out too. Null when {@link #termsOfRows} is.
      */
-    private static List<Map<String, Object>> withoutDroppedGroups(
-        List<Map<String, Object>> rows,
-        List<String> columns,
-        List<List<Object>> kept,
-        WalkedLevel level,
-        Map<List<String>, Long> dropped,
-        Map<List<String>, Long> errors
-    ) {
+    private static ShardRows withoutDroppedGroups(List<Map<String, Object>> rows, List<WalkedKey> keys, List<List<Object>> kept, WalkedLevel level) {
+        Map<List<String>, Long> dropped = new HashMap<>();
+        Map<List<String>, Long> errors = new HashMap<>();
         List<SortTerm> order = sortTermsOf(level.orderTemplate(), List.of());
-        int depth = columns.size() - 1;
+        int depth = keys.size() - 1;
         List<Map<String, Object>> out = new ArrayList<>(rows.size());
-        for (Map.Entry<List<String>, List<Map<String, Object>>> parent : rowsUnder(rows, columns.subList(0, depth), kept).entrySet()) {
-            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), columns.get(depth), false, List.of());
+        Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
+        if (under == null) {
+            return null;
+        }
+        for (Map.Entry<List<String>, List<Map<String, Object>>> parent : under.entrySet()) {
+            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), keys.get(depth), false, List.of());
             if (groups == null) {
                 return null;
             }
@@ -7474,34 +8056,49 @@ public class InfinoAggregationProcessor {
                 dropped.merge(parent.getKey(), asLong(group.get("doc_count")), Long::sum);
             }
             for (Map<String, Object> row : parent.getValue()) {
-                if (!past.contains(row.get(columns.get(depth)))) {
+                if (!past.contains(keys.get(depth).of(row))) {
                     out.add(row);
                 }
             }
         }
-        return out;
+        return new ShardRows(out, dropped, errors);
     }
 
-    /** {@code rows} by which of the buckets {@code kept} each is under, keyed as {@link #tupleKey} writes it, in their order; rows under none and buckets over none left out. */
+    /** {@code rows} by which of the buckets {@code kept} each is under, keyed as {@link #tupleKey} writes it, in their order; rows under none and buckets over none left out. Null when a parent's key is {@link #UNSERVED_KEY}. */
     private static Map<List<String>, List<Map<String, Object>>> rowsUnder(
         List<Map<String, Object>> rows,
-        List<String> parentColumns,
+        List<WalkedKey> parentKeys,
         List<List<Object>> kept
     ) {
         Map<List<String>, List<Map<String, Object>>> under = new LinkedHashMap<>();
         for (List<Object> tuple : kept) {
             under.put(tupleKey(tuple), null);
         }
-        List<Object> prefix = new ArrayList<>(parentColumns.size());
+        if (parentKeys.isEmpty()) {
+            // Every row is under the one bucket of no level, when it is kept.
+            under.replaceAll((bucket, none) -> rows);
+            under.values().removeIf(List::isEmpty);
+            return under;
+        }
+        // The rows of each distinct tuple read, so its key is written once; empty for one under no bucket.
+        Map<List<Object>, Optional<List<Map<String, Object>>>> read = new HashMap<>();
+        List<Object> prefix = new ArrayList<>(parentKeys.size());
         for (Map<String, Object> row : rows) {
             prefix.clear();
-            for (String column : parentColumns) {
-                prefix.add(row.get(column));
+            for (WalkedKey key : parentKeys) {
+                Object value = key.of(row);
+                if (value == UNSERVED_KEY) {
+                    return null;
+                }
+                prefix.add(value);
             }
-            List<String> key = tupleKey(prefix);
-            if (under.containsKey(key)) {
-                under.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
+            Optional<List<Map<String, Object>>> bucket = read.get(prefix);
+            if (bucket == null) {
+                List<String> key = tupleKey(prefix);
+                bucket = under.containsKey(key) ? Optional.of(under.computeIfAbsent(key, k -> new ArrayList<>())) : Optional.empty();
+                read.put(new ArrayList<>(prefix), bucket);
             }
+            bucket.ifPresent(of -> of.add(row));
         }
         under.values().removeIf(Objects::isNull);
         return under;
@@ -7509,7 +8106,7 @@ public class InfinoAggregationProcessor {
 
     /**
      * What the window statement of a terms level below the top gives over
-     * {@code rows} (each one row's {@code columns}, the parents' first and
+     * {@code rows} (each one row's columns of {@code keys}, the parents' first and
      * the level's last, and its metrics' columns): for each parent bucket of
      * {@code kept}, in that order, the groups {@link #termsOfRows} gives over
      * the rows under it, the rows missing the level's key in none, sorted by
@@ -7523,7 +8120,7 @@ public class InfinoAggregationProcessor {
      */
     static List<Map<String, Object>> nestedTermsOfRows(
         List<Map<String, Object>> rows,
-        List<String> columns,
+        List<WalkedKey> keys,
         List<List<Object>> kept,
         List<WalkedMetric> metrics,
         String orderTemplate,
@@ -7531,15 +8128,18 @@ public class InfinoAggregationProcessor {
         int size
     ) {
         List<SortTerm> order = sortTermsOf(orderTemplate, List.of());
-        int depth = columns.size() - 1;
-        Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, columns.subList(0, depth), kept);
+        int depth = keys.size() - 1;
+        Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
+        if (under == null) {
+            return null;
+        }
         Map<List<String>, List<Object>> parents = new HashMap<>();
         for (List<Object> tuple : kept) {
             parents.put(tupleKey(tuple), tuple);
         }
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map.Entry<List<String>, List<Map<String, Object>>> entry : under.entrySet()) {
-            List<Map<String, Object>> groups = termsOfRows(entry.getValue(), columns.get(depth), false, metrics);
+            List<Map<String, Object>> groups = termsOfRows(entry.getValue(), keys.get(depth), false, metrics);
             if (groups == null) {
                 return null;
             }
@@ -7550,12 +8150,7 @@ public class InfinoAggregationProcessor {
             sortTerms(order, keyKind, groups);
             List<Object> parent = parents.get(entry.getKey());
             for (int r = 0; r < Math.min(size, groups.size()); r++) {
-                Map<String, Object> row = new HashMap<>(groups.get(r));
-                Object key = row.remove("k0");
-                for (int j = 0; j < depth; j++) {
-                    row.put("k" + j, parent.get(j));
-                }
-                row.put("k" + depth, key);
+                Map<String, Object> row = underParent(groups.get(r), parent);
                 row.put("rn", (long) (r + 1));
                 row.put("keyed_total", keyedTotal);
                 out.add(row);
@@ -7608,17 +8203,19 @@ public class InfinoAggregationProcessor {
         long minDocCount,
         int maxBuckets
     ) {
-        Function<Map<String, Object>, Object> keyOf = row -> {
-            Object value = row.get(keyColumn);
-            if (value == null) {
-                return null;
-            }
-            if (!(value instanceof Integer || value instanceof Long)) {
-                return UNSERVED_KEY;
-            }
-            return histogramKey(((Number) value).longValue(), dateKey, interval, offset);
-        };
-        List<Map<String, Object>> out = groupsOfRows(rows, keyOf, false, new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics, minDocCount);
+        return histogramOfRows(rows, keyColumn, value -> histogramKey(value, dateKey, interval, offset), metrics, minDocCount, maxBuckets);
+    }
+
+    /** As above, each row keyed by {@code bucketOf} its value: {@link #UNSERVED_KEY} for one the statement must group. */
+    private static List<Map<String, Object>> histogramOfRows(
+        List<Map<String, Object>> rows,
+        String keyColumn,
+        LongFunction<Object> bucketOf,
+        List<WalkedMetric> metrics,
+        long minDocCount,
+        int maxBuckets
+    ) {
+        List<Map<String, Object>> out = groupsOfRows(rows, new WalkedKey(keyColumn, null, bucketOf)::of, false, () -> new TreeMap<>(HISTOGRAM_KEY_ORDER), metrics, minDocCount);
         return out == null || out.size() > maxBuckets ? null : out;
     }
 
@@ -7681,8 +8278,8 @@ public class InfinoAggregationProcessor {
 
     /**
      * The groups a terms level's grouped statement gives over {@code rows}
-     * (each the {@code keyColumn} value and the metrics' columns of one row
-     * the query keeps), in no order: each value of the key column its own
+     * (each the {@code key}'s column and the metrics' columns of one row
+     * the query keeps), in no order: each value of the key its own
      * group, keyed by the value as the statement's JSON row gives it, and
      * with {@code withMissing} the rows missing a key as one more group keyed
      * null, as a GROUP BY with no presence check gives them. Null, for the
@@ -7692,18 +8289,18 @@ public class InfinoAggregationProcessor {
      */
     static List<Map<String, Object>> termsOfRows(
         List<Map<String, Object>> rows,
-        String keyColumn,
+        WalkedKey key,
         boolean withMissing,
         List<WalkedMetric> metrics
     ) {
         Function<Map<String, Object>, Object> keyOf = row -> {
-            Object value = row.get(keyColumn);
+            Object value = key.of(row);
             if (value == null || value instanceof String || value instanceof Boolean || value instanceof Integer || value instanceof Long) {
                 return value;
             }
             return UNSERVED_KEY;
         };
-        return groupsOfRows(rows, keyOf, withMissing, new HashMap<>(), metrics, 0);
+        return groupsOfRows(rows, keyOf, withMissing, HashMap::new, metrics, 0);
     }
 
     /** What a key function of {@link #groupsOfRows} returns for a row whose key it cannot give as the statement does. */
@@ -7712,23 +8309,45 @@ public class InfinoAggregationProcessor {
     /**
      * The groups of {@code rows} by {@code keyOf} (null for a row missing its
      * key, {@link #UNSERVED_KEY} for one the statement must group), in the
-     * order of {@code groups} (the map they are collected into), as a grouped
+     * order of the maps {@code groups} makes to collect them into, as a grouped
      * statement's JSON rows give them: {@code k0}, {@code doc_count} and each
      * metric's columns, a sum, least or greatest of no value null. The rows
      * missing a key are one more group keyed null with {@code withMissing},
      * in no group otherwise; groups under {@code minDocCount} are left out.
      * Null when a key is unserved, a summed or compared value is not an integer
-     * as read, or a sum passes a long.
+     * as read, or a sum passes a long. More than {@link #MAX_WALKED_ROWS} rows
+     * are grouped that many at a time, at once ({@link InfinoSearch#eachIndex}),
+     * so {@code keyOf} is called from several threads.
      */
     private static List<Map<String, Object>> groupsOfRows(
         List<Map<String, Object>> rows,
         Function<Map<String, Object>, Object> keyOf,
         boolean withMissing,
-        Map<Object, WalkedGroup> groups,
+        Supplier<Map<Object, WalkedGroup>> groups,
         List<WalkedMetric> metrics,
         long minDocCount
     ) {
-        WalkedGroups counted = new WalkedGroups(groups, metrics);
+        List<List<Map<String, Object>>> parts = new ArrayList<>();
+        for (int from = 0; from == 0 || from < rows.size(); from += MAX_WALKED_ROWS) {
+            parts.add(rows.subList(from, Math.min(from + MAX_WALKED_ROWS, rows.size())));
+        }
+        WalkedGroups all = null;
+        for (WalkedGroups part : InfinoSearch.eachIndex(parts, part -> groupedPart(part, keyOf, withMissing, new WalkedGroups(groups.get(), metrics)))) {
+            if (part == null || all != null && !all.addAll(part)) {
+                return null;
+            }
+            all = all == null ? part : all;
+        }
+        return all.rows(minDocCount);
+    }
+
+    /** {@code counted} with {@code rows} counted into it; null where {@link #groupsOfRows} is. */
+    private static WalkedGroups groupedPart(
+        List<Map<String, Object>> rows,
+        Function<Map<String, Object>, Object> keyOf,
+        boolean withMissing,
+        WalkedGroups counted
+    ) {
         for (Map<String, Object> row : rows) {
             Object key = keyOf.apply(row);
             if (key == UNSERVED_KEY) {
@@ -7741,7 +8360,7 @@ public class InfinoAggregationProcessor {
                 return null;
             }
         }
-        return counted.rows(minDocCount);
+        return counted;
     }
 
     /**
@@ -7812,6 +8431,21 @@ public class InfinoAggregationProcessor {
             return true;
         }
 
+        /** Adds the groups of other rows, which {@code other} no longer owns. False when a sum passes a long. */
+        boolean addAll(WalkedGroups other) {
+            boolean within = true;
+            for (Map.Entry<Object, WalkedGroup> entry : other.groups.entrySet()) {
+                WalkedGroup group = groups.putIfAbsent(entry.getKey(), entry.getValue());
+                within = within && (group == null || group.addAll(entry.getValue()));
+            }
+            if (missing == null) {
+                missing = other.missing;
+            } else if (other.missing != null) {
+                within = within && missing.addAll(other.missing);
+            }
+            return within;
+        }
+
         /** How many keyed groups have been counted so far. */
         int size() {
             return groups.size();
@@ -7852,6 +8486,26 @@ public class InfinoAggregationProcessor {
                 distinct.add(metrics.get(m).kind() == MetricKind.CARDINALITY ? new HashSet<>() : null);
             }
             return new WalkedGroup(figures, distinct);
+        }
+
+        /** Adds the figures and values of the same group over other rows, which may keep them. False when a sum passes a long. */
+        boolean addAll(WalkedGroup other) {
+            figures[0] += other.figures[0];
+            for (int m = 0; m < distinct.size(); m++) {
+                int at = 1 + WALKED_METRIC_FIGURES * m;
+                figures[at] += other.figures[at];
+                try {
+                    figures[at + 1] = Math.addExact(figures[at + 1], other.figures[at + 1]);
+                } catch (ArithmeticException overflow) {
+                    return false;
+                }
+                figures[at + 2] = Math.min(figures[at + 2], other.figures[at + 2]);
+                figures[at + 3] = Math.max(figures[at + 3], other.figures[at + 3]);
+                if (distinct.get(m) != null) {
+                    distinct.get(m).addAll(other.distinct.get(m));
+                }
+            }
+            return true;
         }
     }
 
@@ -8091,13 +8745,8 @@ public class InfinoAggregationProcessor {
      * leaf bucket.
      */
     private InternalAggregation evalChain(Grouped root, String from, String where, long total) {
-        List<Grouped> chain = new ArrayList<>();
-        BucketSpec cursor = root;
-        while (cursor instanceof Grouped g) {
-            chain.add(g);
-            cursor = g.child;
-        }
-        BucketSpec leafChild = cursor;
+        List<Grouped> chain = chainOf(root);
+        BucketSpec leafChild = chain.get(chain.size() - 1).child;
         for (Grouped level : chain) {
             InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
             // A histogram walkedRangeHistogram reads checks its ranges' widths itself, as it reads them.
@@ -8129,20 +8778,27 @@ public class InfinoAggregationProcessor {
                     countsByLevel.add(new ParentCounts(Map.of(), Map.of()));
                 }
                 hitsByLevel.addAll(Collections.nCopies(chain.size(), Map.of()));
-                return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, countsByLevel, total, null, from, where, List.of());
+                return fold(chain, 0, List.of(), byParent(rowsByLevel), hitsByLevel, countsByLevel, total, null, from, where, List.of());
             }
+            // The statements count every level again.
             countsByLevel.clear();
         }
         String cut = "";
         List<CutLevel> cutLevels = new ArrayList<>();
+        LevelsTogether together = levelsAhead.isEmpty() ? null : levelsAhead.get(levelInner(chain, 0, from, where, "", true));
         for (int i = 0; i < chain.size(); i++) {
             Grouped level = chain.get(i);
             List<String> aliases = new ArrayList<>();
             for (int j = 0; j <= i; j++) {
                 aliases.add("k" + j);
             }
+            int at = i;
+            List<List<Object>> parentBuckets = kept;
             // Over a value per row, a parent's bucket is the row's value in it.
-            String restriction = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
+            // Written only when asked for: groups computed from the rows need no statement.
+            Supplier<String> restriction = new CachedSupplier<>(
+                () -> parentBuckets == null ? "" : " AND " + bucketsRestriction(chain, parentBuckets, at)
+            );
             // The shards that may fill the level's shard size, all when not known
             // (null): the others keep every group and add no count error. Each table a statement reads costs it time, over a
             // hundred daily indices most of it, so only these are read to find
@@ -8152,14 +8808,15 @@ public class InfinoAggregationProcessor {
             Map<List<String>, Long> errors = perShard ? new HashMap<>() : null;
             if (dropping == null || !dropping.isEmpty()) {
                 String shards = dropping == null ? from : shardUnion(dropping);
-                dropped = droppedRows(chain, i, shards, where, restriction + cut, errors);
+                dropped = droppedRows(chain, i, shards, where, restriction.get() + cut, errors);
                 // Only a level some shard dropped groups of is cut: the engine
                 // refuses a statement with too many connectives, which a deep
                 // chain's cuts on top of a long query come to.
                 if (!dropped.isEmpty()) {
                     int depth = i;
                     // The parents' buckets only save ranking groups under others, which no row of the level is in.
-                    String under = connectives(restriction) > MAX_REPEATED_CONNECTIVES ? "" : restriction;
+                    boolean named = i == 0 || kept.size() <= MAX_PARENT_TUPLES && connectives(restriction.get()) <= MAX_REPEATED_CONNECTIVES;
+                    String under = named ? restriction.get() : "";
                     cutLevels.add(new CutLevel(i, bucket -> shardDropped(chain, depth, shards, where, under + bucket)));
                     cut += " AND " + notDropped(chain, i, shardDropped(chain, i, shards, where, under));
                 }
@@ -8173,7 +8830,10 @@ public class InfinoAggregationProcessor {
             long least = dropsUnderMinimum ? shardMinDocCount(level) : level.minDocCount;
             // Ranked by count first, no group under the minimum takes the place of one that reaches it.
             boolean minimumLast = level.orderTemplate.startsWith("doc_count DESC");
-            String inner = levelInner(chain, i, from, where, restriction + cut, level.terms || !level.metrics.isEmpty(), true, least);
+            String cuts = cut;
+            Supplier<String> inner = new CachedSupplier<>(
+                () -> levelInner(chain, at, from, where, restriction.get() + cuts, level.terms || !level.metrics.isEmpty(), true, least)
+            );
             String parents = String.join(", ", aliases.subList(0, i));
             // A terms level at min_doc_count 0 also lists the index's terms no
             // matching row holds, each with a zero count, as a stock shard's
@@ -8189,49 +8849,73 @@ public class InfinoAggregationProcessor {
             } else {
                 boolean picks = i == 0
                     && level.terms
-                    && restriction.isEmpty()
                     && cut.isEmpty()
                     && (!dropsUnderMinimum || minimumLast)
                     && !ordersByMetric(level);
                 List<Map<String, Object>> walked = null;
-                if (picks && !readAhead.containsKey(inner)) {
+                if (together == null && picks && (readAhead.isEmpty() || !readAhead.containsKey(inner.get()))) {
                     // The level's groups computed from the rows, when they can be, for
                     // pickTopTerms to pick from as from its statement's.
                     walked = walkedTerms(level, from, where, true);
+                    walked = walked == null ? listedValueCounts(level, from, where) : walked;
+                    together = walked == null ? levelsTogether(chain, from, where) : null;
                 }
                 if (walked != null) {
-                    rows = pickTopTerms(level, inner, Map.of(inner, walked), rowsOf(walked));
+                    rows = topTerms(level, walked, rowsOf(walked));
+                } else if (together != null) {
+                    rows = together.levels().get(i);
                 } else {
                     rows = i == 0 && level.terms && (!dropsUnderMinimum || minimumLast)
-                        ? pickTopTerms(level, inner, readAhead, fusedKeyedTotals.get(inner))
+                        ? pickTopTerms(level, inner.get(), readAhead, fusedKeyedTotals.get(inner.get()))
                         : null;
                 }
             }
-            if (rows == null && i == 0 && chain.size() == 1 && leafChild == null) {
-                rows = rangeCountedHistogram(level, from, where);
-                if (rows == null) {
-                    rows = walkedHistogram(level, from, where);
+            if (rows == null && i == 0 && !level.terms) {
+                boolean alone = chain.size() == 1 && leafChild == null;
+                // Rows already read, or read for the levels below too, cost nothing more to group; else counts from the index read none.
+                boolean read = keptRows != null || !alone;
+                rows = read ? walkedHistogram(chain, 0, from, where, restriction, null) : rangeCountedHistogram(level, from, where);
+                if (rows == null && !alone) {
+                    together = levelsTogether(chain, from, where);
+                    rows = together == null ? null : together.levels().get(0);
                 }
                 if (rows == null) {
+                    rows = read ? rangeCountedHistogram(level, from, where) : walkedHistogram(chain, 0, from, where, restriction, null);
+                }
+                if (rows == null && alone) {
                     rows = walkedRangeHistogram(level, from, where);
                 }
             }
-            if (rows == null && i > 0 && level.terms && cut.isEmpty() && dropped.isEmpty()) {
-                rows = walkedNestedTerms(chain, i, from, where, restriction, kept);
+            if (rows == null && i > 0 && cut.isEmpty() && dropped.isEmpty()) {
+                rows = level.terms ? walkedNestedTerms(chain, i, from, where, restriction, kept) : walkedHistogram(chain, i, from, where, restriction, kept);
             }
             if (rows == null) {
                 if (dropsUnderMinimum && !minimumLast) {
-                    rows = sqlRows(minimumRanked(level, i, inner, parents));
+                    rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), kept);
                 } else if (level.terms) {
                     String partition = i == 0 ? "" : "PARTITION BY " + parents + " ";
                     // keyed_total: the rows with a value under this parent, so what the
                     // window drops is counted exactly, without the field-less rows.
                     String sql = "SELECT * FROM (SELECT t.*, ROW_NUMBER() OVER (" + partition + "ORDER BY " + level.order("k" + i) + ") AS rn, SUM(doc_count) OVER ("
-                        + partition.trim() + ") AS keyed_total FROM (" + inner + ") t) WHERE rn <= " + level.size + " ORDER BY " + (i == 0 ? "rn" : parents + ", rn");
-                    rows = sqlRows(sql);
+                        + partition.trim() + ") AS keyed_total FROM (" + inner.get() + ") t) WHERE rn <= " + level.size + " ORDER BY " + (i == 0 ? "rn" : parents + ", rn");
+                    rows = levelRows(level, sql, kept);
                 } else {
-                    rows = boundedByMaxBuckets(inner, aliases, InfinoSearch.maxBuckets());
+                    try {
+                        rows = boundedByMaxBuckets(inner.get(), aliases, InfinoSearch.maxBuckets());
+                    } catch (MultiBucketConsumerService.TooManyBucketsException e) {
+                        // Groups under buckets that were not kept do not count: read again without them, where a statement can name the buckets.
+                        String exact = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
+                        if (exact.equals(restriction.get()) || connectives(where + exact + cut) >= InfinoNative.MAX_CONNECTIVES) {
+                            throw e;
+                        }
+                        rows = boundedByMaxBuckets(levelInner(chain, i, from, where, exact + cut, !level.metrics.isEmpty()), aliases, InfinoSearch.maxBuckets());
+                    }
                 }
+            }
+            if (i > 0 && chain.subList(0, i).stream().anyMatch(parent -> !parent.terms)) {
+                Set<List<String>> parentKeys = new HashSet<>();
+                kept.forEach(bucket -> parentKeys.add(tupleKey(bucket)));
+                rows = rows.stream().filter(row -> parentKeys.contains(parentKey(row, at))).toList();
             }
             if (!dropped.isEmpty()) {
                 rows = withDroppedRows(rows, i, dropped);
@@ -8242,31 +8926,28 @@ public class InfinoAggregationProcessor {
             }
             countsByLevel.add(new ParentCounts(dropped, errors));
             if (zeroCounts) {
-                rows = withZeroCountTerms(level, rows, total == 0 ? null : inner);
+                rows = withZeroCountTerms(level, rows, total == 0 ? null : inner.get());
             }
             rowsByLevel.add(rows);
-            kept = new ArrayList<>();
-            for (Map<String, Object> row : rows) {
-                List<Object> tuple = new ArrayList<>();
-                for (int j = 0; j <= i; j++) {
-                    tuple.add(row.get("k" + j));
-                }
-                kept.add(tuple);
-            }
+            kept = keyTuples(rows, i);
             hitsByLevel.add(levelHits(chain, i, kept, from, where));
-            // The histograms of the level's HDR metrics, for its own buckets when
-            // they are few enough to name, else under the parents' it was read under
-            // and over the rows with the level's key: a metric script stock never
-            // runs on a row in no bucket may fail on it.
-            String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
-                ? " AND " + tupleRestriction(chain, kept, i + 1, true, null, null)
-                : restriction + " AND " + presence(level.keyExpr, level.source);
-            readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
+            if (level.metrics.stream().anyMatch(m -> m.hdr() || m.perValue())) {
+                // The histograms of the level's HDR metrics, for its own buckets when
+                // they are few enough to name, else under the parents' it was read under
+                // and over the rows with the level's key: a metric script stock never
+                // runs on a row in no bucket may fail on it.
+                String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
+                    ? " AND " + bucketsRestriction(chain, kept, i + 1)
+                    : restriction.get() + " AND " + presence(level.keyExpr, level.source);
+                readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
+            }
             if (rows.isEmpty()) {
                 break;
             }
-            if (i + 1 < chain.size() && kept.size() > MAX_PARENT_TUPLES) {
-                throw new Unsupported("aggregation [" + chain.get(i + 1).name() + "] would nest under " + kept.size() + " buckets; at most " + MAX_PARENT_TUPLES + " are served");
+            if (i + 1 < chain.size() && kept.size() > InfinoSearch.maxBuckets()) {
+                throw new Unsupported(
+                    "aggregation [" + chain.get(i + 1).name() + "] would nest under " + kept.size() + " buckets; at most " + InfinoSearch.maxBuckets() + " are served"
+                );
             }
         }
         while (rowsByLevel.size() < chain.size()) {
@@ -8285,7 +8966,134 @@ public class InfinoAggregationProcessor {
         if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
             prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, leafWhere);
         }
-        return fold(chain, 0, List.of(), rowsByLevel, hitsByLevel, countsByLevel, total, leafChild, from, leafWhere, cutByBucket);
+        return fold(chain, 0, List.of(), byParent(rowsByLevel), hitsByLevel, countsByLevel, total, leafChild, from, leafWhere, cutByBucket);
+    }
+
+    /**
+     * The rows of the statement {@code sql} of terms level {@code level} under the buckets {@code kept}. A few parents bound them;
+     * under more than {@link #MAX_PARENT_TUPLES} the level is refused past the most buckets a request may build.
+     */
+    private static List<Map<String, Object>> levelRows(Grouped level, String sql, List<List<Object>> kept) {
+        if (kept == null || kept.size() <= MAX_PARENT_TUPLES) {
+            return sqlRows(sql);
+        }
+        int most = InfinoSearch.maxBuckets();
+        List<Map<String, Object>> rows = sqlRows(sql + " LIMIT " + (most + 1L));
+        if (rows.size() > most) {
+            throw new Unsupported("aggregation [" + level.name() + "] would read more than " + most + " groups under " + kept.size() + " buckets");
+        }
+        return rows;
+    }
+
+    /** {@code root} and the grouped levels under it, each the only child of the one before. */
+    private static List<Grouped> chainOf(Grouped root) {
+        List<Grouped> chain = new ArrayList<>();
+        for (BucketSpec level = root; level instanceof Grouped g; level = g.child) {
+            chain.add(g);
+        }
+        return chain;
+    }
+
+    /** The buckets of every level of a chain, and the rows its statement grouped, those missing a key too. */
+    private record LevelsTogether(List<List<Map<String, Object>>> levels, long rows) {}
+
+    /**
+     * The groups of every level of {@code chain}, terms levels and histograms, from the
+     * statement of the last one alone: its groups add up to those of the levels above. Null, for a
+     * statement a level, when a level's groups are not its rows' alone, when one above the last has
+     * metrics, when the last has any not of a plain column (a script may fail on a row stock puts
+     * in no bucket), and when there are more than {@link #MAX_WALKED_ROWS} groups.
+     */
+    private LevelsTogether levelsTogether(List<Grouped> chain, String from, String where) {
+        int last = chain.size() - 1;
+        if (last == 0 || cutsPerShard(from)) {
+            return null;
+        }
+        if (walkedKeys(chain) == null) {
+            return null;
+        }
+        for (Grouped level : chain) {
+            if (level.filtering != null
+                || level.within != null
+                || level.minDocCount > 1
+                || level.terms && sortTermsOf(level.orderTemplate, level.metrics) == null
+                || (level != chain.get(last) && !level.metrics.isEmpty())) {
+                return null;
+            }
+        }
+        for (Metric m : chain.get(last).metrics) {
+            if (m.source == null || !plainColumn(m.source) || m.hdr() || m.perValue()) {
+                return null;
+            }
+        }
+        // By its keys and its condition without the values, so a search that differs in those alone is not read in vain again.
+        int read = Objects.hash(from, levelKeyCols(chain, last), LITERAL.matcher(where).replaceAll("?"));
+        if (MANY_GROUPS.get(read) != null) {
+            return null;
+        }
+        // A row missing the key of a level still counts in the buckets above it.
+        String inner = levelInner(chain, last, from, where, "", false);
+        List<Map<String, Object>> groups = sqlRows(inner + " LIMIT " + (MAX_WALKED_ROWS + 1));
+        if (groups.size() > MAX_WALKED_ROWS) {
+            MANY_GROUPS.put(read, Boolean.TRUE);
+            return null;
+        }
+        List<List<Map<String, Object>>> levels = new ArrayList<>(chain.size());
+        List<List<Object>> kept = List.of(List.of());
+        for (int i = 0; i <= last; i++) {
+            List<Map<String, Object>> rows = levelOfGroups(chain.get(i), i, groups, kept, i == last);
+            if (rows == null || rows.size() > InfinoSearch.maxBuckets()) {
+                return null;
+            }
+            levels.add(rows);
+            kept = keyTuples(rows, i);
+        }
+        return new LevelsTogether(levels, rowsOf(groups));
+    }
+
+    /**
+     * The buckets of {@code level}, the {@code i}th of its chain, under each of {@code kept}, from the
+     * {@code groups} of the chain's last level: added up by its key, or as they are when it is the {@code last}.
+     */
+    private static List<Map<String, Object>> levelOfGroups(
+        Grouped level,
+        int i,
+        List<Map<String, Object>> groups,
+        List<List<Object>> kept,
+        boolean last
+    ) {
+        Map<List<String>, Map<String, Map<String, Object>>> under = new HashMap<>();
+        kept.forEach(parent -> under.put(tupleKey(parent), new LinkedHashMap<>()));
+        for (Map<String, Object> group : groups) {
+            List<Object> parent = new ArrayList<>(i);
+            for (int j = 0; j < i; j++) {
+                parent.add(group.get("k" + j));
+            }
+            Object key = group.get("k" + i);
+            Map<String, Map<String, Object>> buckets = under.get(tupleKey(parent));
+            if (key == null || buckets == null) {
+                continue;
+            }
+            Map<String, Object> bucket = last ? new HashMap<>(group) : Map.of("k0", key, "doc_count", asLong(group.get("doc_count")));
+            if (last) {
+                bucket.put("k0", key);
+            }
+            buckets.merge(keyString(key), bucket, (a, b) -> Map.of("k0", key, "doc_count", asLong(a.get("doc_count")) + asLong(b.get("doc_count"))));
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (List<Object> parent : kept) {
+            List<Map<String, Object>> buckets = new ArrayList<>(under.get(tupleKey(parent)).values());
+            if (level.terms) {
+                buckets = topTerms(level, buckets, rowsOf(buckets));
+                if (buckets == null) {
+                    return null;
+                }
+            } else {
+                buckets.sort(Comparator.comparingDouble(bucket -> asDouble(bucket.get("k0"), Double.NaN)));
+            }
+            buckets.forEach(bucket -> out.add(underParent(bucket, parent)));
+        }
+        return out;
     }
 
     /**
@@ -8538,6 +9346,9 @@ public class InfinoAggregationProcessor {
 
     /** Whether terms level {@code level}'s order reads one of its metrics, not only its count and key. */
     private static boolean ordersByMetric(Grouped level) {
+        if (level.metrics.isEmpty()) {
+            return false;
+        }
         for (String term : level.orderTemplate.split(", ")) {
             String by = term.split(" ")[0];
             if (!by.equals("doc_count") && !by.equals("{key}")) {
@@ -9277,18 +10088,25 @@ public class InfinoAggregationProcessor {
                 return fusedTotal;
             }
         }
-        List<Map<String, Object>> groups;
+        List<Map<String, Object>> groups = null;
         boolean walked = false;
-        if (readsValueCounts(level, q)) {
+        boolean counts = readsValueCounts(level, q);
+        if (counts) {
             Long topTotal = topValueCounts(level, q, picked);
             if (topTotal != null) {
                 return topTotal;
             }
             groups = valueCounts(level, q);
-        } else {
+        }
+        if (!counts || groups == null && level.source.column() == null) {
             groups = walkedTerms(level, q.from(), q.where(), false);
             walked = groups != null;
             if (!walked) {
+                LevelsTogether together = levelsTogether(chainOf(level), q.from(), q.where());
+                if (together != null) {
+                    levelsAhead.put(picked, together);
+                    return together.rows();
+                }
                 groups = sqlRows(levelInner(chain, 0, q.from(), q.where(), "", false) + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 2));
             }
         }
@@ -9415,6 +10233,33 @@ public class InfinoAggregationProcessor {
         if (spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
             filteredValueCounts(level, q, levelInner(List.of(level), 0, q.from(), q.where(), "", true));
         }
+    }
+
+    /**
+     * {@link #topValueCounts}, or {@link #valueCounts} where that does not
+     * apply, for a lone top terms level of a request whose total is already
+     * known: its groups would otherwise be computed from every row of the
+     * table. Nothing where those rows are read already.
+     */
+    private void countedTopTerms(Spec spec, Translation q) {
+        if (keptRows == null && readsCounts(spec, q)) {
+            Grouped level = (Grouped) spec;
+            String picked = levelInner(List.of(level), 0, q.from(), q.where(), "", true);
+            List<Map<String, Object>> groups = topValueCounts(level, q, picked) == null ? valueCounts(level, q) : null;
+            if (groups != null) {
+                readAhead.put(picked, groups.stream().filter(group -> group.get("k0") != null).toList());
+            }
+        }
+    }
+
+    /** Whether {@code spec} is a lone terms level whose groups the index counts, with no row read. */
+    private boolean readsCounts(Spec spec, Translation q) {
+        return spec instanceof Grouped level
+            && level.child == null
+            && level.hits.isEmpty()
+            && level.filtering == null
+            && picksTopTerms(level)
+            && readsValueCounts(level, q);
     }
 
     /**
@@ -9546,37 +10391,48 @@ public class InfinoAggregationProcessor {
     /**
      * Whether a top terms level's groups are the table's value counts: a
      * request that does not filter the table, over a column no document gives
-     * several values (the counts are the column's own, not its list's), with
-     * no metrics.
+     * several values (the counts are the column's own, not its list's), a
+     * missing value standing in or not, with no metrics.
      */
     private static boolean readsValueCounts(Grouped level, Translation q) {
         return q.principal() == null
             && InfinoQueryTranslator.ALL.equals(q.where())
-            && level.source.column() != null
+            && countedKey(level.source) != null
             && !level.source.multi()
             && level.metrics.isEmpty();
     }
 
+    /** The column whose value counts are {@code source}'s, and what stands in for a missing value; null for any other source. */
+    private static WalkedKey countedKey(Source source) {
+        return source.column() == null ? source.withStandIn() : new WalkedKey(source.column(), null);
+    }
+
     /**
      * A top terms level's groups over the whole table, the rows missing its
-     * key among them, as its GROUP BY would return them, by a direct call
+     * key among them or with its stand-in's, as its GROUP BY would return them, by a direct call
      * instead of a statement (see {@link #readsValueCounts}): the engine reads
      * them from the table's statistics when those count every row exactly,
      * and runs the grouped count otherwise. Null when there are more than are
      * picked here, the missing key's group aside.
      */
     private static List<Map<String, Object>> valueCounts(Grouped level, Translation q) {
-        List<Map<String, Object>> counts = InfinoNative.valueCounts(q.table(), level.source.column(), MAX_GROUPS_PICKED_HERE + 1);
-        if (counts == null) {
+        WalkedKey key = countedKey(level.source);
+        List<Map<String, Object>> rows = narrowValueCounts(q.table(), key.column(), MAX_GROUPS_PICKED_HERE + 1);
+        if (rows == null) {
+            return null;
+        }
+        Map<Object, Long> counts = new HashMap<>();
+        rows.forEach(row -> counts.merge(key.of(row), asLong(row.get(InfinoNative.VALUE_COUNT)), Long::sum));
+        if (counts.size() > MAX_GROUPS_PICKED_HERE + (counts.containsKey(null) ? 1 : 0)) {
             return null;
         }
         List<Map<String, Object>> groups = new ArrayList<>(counts.size());
-        for (Map<String, Object> row : counts) {
+        counts.forEach((value, count) -> {
             Map<String, Object> group = new HashMap<>();
-            group.put("k0", row.get(level.source.column()));
-            group.put("doc_count", row.get(InfinoNative.VALUE_COUNT));
+            group.put("k0", value);
+            group.put("doc_count", count);
             groups.add(group);
-        }
+        });
         return groups;
     }
 
@@ -9599,8 +10455,7 @@ public class InfinoAggregationProcessor {
         Map<String, List<Map<String, Object>>> readAhead,
         Long fusedKeyedTotal
     ) {
-        List<SortTerm> order = sortTermsOf(level.orderTemplate, level.metrics);
-        if (order == null) {
+        if (sortTermsOf(level.orderTemplate, level.metrics) == null) {
             return null;
         }
         // The groups the request total was read from, when it was read from
@@ -9611,18 +10466,29 @@ public class InfinoAggregationProcessor {
             if (read == null) {
                 return null;
             }
-            groups = new ArrayList<>(read);
+            groups = read;
         } else if (MANY_GROUPS.get(inner.hashCode()) != null) {
             return null;
         } else {
-            groups = new ArrayList<>(sqlRows(inner + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 1)));
+            groups = sqlRows(inner + " LIMIT " + (MAX_GROUPS_PICKED_HERE + 1));
             if (groups.size() > MAX_GROUPS_PICKED_HERE) {
                 MANY_GROUPS.put(inner.hashCode(), Boolean.TRUE);
             }
         }
-        if (groups.size() > MAX_GROUPS_PICKED_HERE && fusedKeyedTotal == null) {
+        return topTerms(level, groups, fusedKeyedTotal);
+    }
+
+    /**
+     * {@link #pickTopTerms} from the level's {@code groups}. With no
+     * {@code fusedKeyedTotal}, keyed_total is the rows of these groups, and
+     * more of them than are worth picking here are null.
+     */
+    private static List<Map<String, Object>> topTerms(Grouped level, List<Map<String, Object>> groups, Long fusedKeyedTotal) {
+        List<SortTerm> order = sortTermsOf(level.orderTemplate, level.metrics);
+        if (order == null || groups.size() > MAX_GROUPS_PICKED_HERE && fusedKeyedTotal == null) {
             return null;
         }
+        groups = new ArrayList<>(groups);
         long keyedTotal = 0;
         for (Map<String, Object> group : groups) {
             keyedTotal += asLong(group.get("doc_count"));
@@ -9646,6 +10512,18 @@ public class InfinoAggregationProcessor {
      */
     record SortTerm(boolean byCount, MetricPath by, boolean asc) {}
 
+    /** The terms of an order that read no metric, as {@link #orderClause} writes them. */
+    private static final Map<String, SortTerm> COUNT_AND_KEY_TERMS = Map.of(
+        "doc_count DESC",
+        new SortTerm(true, null, false),
+        "doc_count ASC",
+        new SortTerm(true, null, true),
+        "{key} ASC",
+        new SortTerm(false, null, true),
+        "{key} DESC",
+        new SortTerm(false, null, false)
+    );
+
     /**
      * A top terms level's order ({@link Grouped#orderTemplate}) as the terms
      * it is sorted by here, or null when it reads anything else. Each term is
@@ -9654,11 +10532,7 @@ public class InfinoAggregationProcessor {
      * sorts by its value ({@link #orderTerm}).
      */
     static List<SortTerm> sortTermsOf(String orderTemplate, List<Metric> metrics) {
-        Map<String, SortTerm> known = new LinkedHashMap<>();
-        known.put("doc_count DESC", new SortTerm(true, null, false));
-        known.put("doc_count ASC", new SortTerm(true, null, true));
-        known.put("{key} ASC", new SortTerm(false, null, true));
-        known.put("{key} DESC", new SortTerm(false, null, false));
+        Map<String, SortTerm> known = metrics.isEmpty() ? COUNT_AND_KEY_TERMS : new LinkedHashMap<>(COUNT_AND_KEY_TERMS);
         for (MetricPath p : metricPaths(metrics)) {
             for (boolean asc : new boolean[] { true, false }) {
                 known.putIfAbsent(sortTerm(p, asc), new SortTerm(false, p, asc));
@@ -9695,6 +10569,9 @@ public class InfinoAggregationProcessor {
      * aggregation does: NaN, an empty average, last in either direction.
      */
     private static void sortTerms(List<SortTerm> order, KeyKind keyKind, List<Map<String, Object>> groups) {
+        if (groups.size() < 2) {
+            return;
+        }
         record Keyed(Map<String, Object> group, long count, Comparable<Object> key, double[] values) {}
         Comparator<Keyed> by = null;
         List<MetricPath> paths = new ArrayList<>();
@@ -9768,7 +10645,9 @@ public class InfinoAggregationProcessor {
             keyCols.add(chain.get(j).keyExpr + " AS k" + j);
             aliases.add("k" + j);
         }
-        String restriction = tupleRestriction(chain, kept, i + 1, true, null, null);
+        String restriction = bucketsRestriction(chain, kept, i + 1);
+        Set<String> asked = new HashSet<>();
+        kept.forEach(bucket -> asked.add(keyString(bucket)));
         for (int h = 0; h < level.hits.size(); h++) {
             TopHits th = level.hits.get(h);
             List<String> cols = new ArrayList<>(aliases);
@@ -9783,7 +10662,11 @@ public class InfinoAggregationProcessor {
                 for (int j = 0; j <= i; j++) {
                     tuple.add(row.get("k" + j));
                 }
-                List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(keyString(tuple), k -> new ArrayList<>());
+                String keys = keyString(tuple);
+                if (!asked.contains(keys)) {
+                    continue;
+                }
+                List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(keys, k -> new ArrayList<>());
                 while (perSpec.size() < level.hits.size()) {
                     perSpec.add(new ArrayList<>());
                 }
@@ -9876,6 +10759,46 @@ public class InfinoAggregationProcessor {
         return "(" + String.join(" OR ", ors) + ")";
     }
 
+    /**
+     * A condition that every row in the buckets {@code kept} of the first {@code count} levels of
+     * {@code chain} meets, and maybe rows of other buckets, for the caller to leave out. A histogram's
+     * buckets are not named: it keeps most or all of them, and hundreds of ranges are slow to check and
+     * pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, so
+     * there {@link #tupleRestriction} names the buckets when they are few.
+     */
+    private static String bucketsRestriction(List<Grouped> chain, List<List<Object>> kept, int count) {
+        List<Integer> named = new ArrayList<>(count);
+        List<String> conditions = new ArrayList<>();
+        boolean exact = true;
+        for (int j = 0; j < count; j++) {
+            Grouped level = chain.get(j);
+            if (level.terms) {
+                named.add(j);
+                exact &= conditions.isEmpty();
+                continue;
+            }
+            conditions.add(presence(level.keyExpr, level.source));
+            if (level.within != null) {
+                conditions.add(level.within);
+            }
+        }
+        if (named.size() == count) {
+            return tupleRestriction(chain, kept, count, true, null, null);
+        }
+        if (!exact) {
+            String each = tupleRestriction(chain, kept, count, true, null, null);
+            if (connectives(each) <= MAX_REPEATED_CONNECTIVES) {
+                return each;
+            }
+        }
+        if (!named.isEmpty()) {
+            Set<List<Object>> tuples = new LinkedHashSet<>();
+            kept.forEach(bucket -> tuples.add(named.stream().<Object>map(bucket::get).collect(Collectors.toList())));
+            conditions.add(tupleRestriction(named.stream().map(chain::get).toList(), List.copyOf(tuples), named.size(), true, null, null));
+        }
+        return "(" + String.join(" AND ", conditions) + ")";
+    }
+
     /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */
     private static boolean negativeLead(List<Grouped> chain, List<Object> keys, int lead, int level) {
         return level > 1 && chain.get(lead).keyKind == KeyKind.LONG && asLong(keys.get(lead)) < 0;
@@ -9902,12 +10825,24 @@ public class InfinoAggregationProcessor {
         return column;
     }
 
+    /** The rows of each level by the keys of the bucket they are under ({@link #parentKey}), in their order. */
+    private static List<Map<List<String>, List<Map<String, Object>>>> byParent(List<List<Map<String, Object>>> rowsByLevel) {
+        List<Map<List<String>, List<Map<String, Object>>>> out = new ArrayList<>(rowsByLevel.size());
+        for (List<Map<String, Object>> rows : rowsByLevel) {
+            Map<List<String>, List<Map<String, Object>>> under = new HashMap<>();
+            int depth = out.size();
+            rows.forEach(row -> under.computeIfAbsent(parentKey(row, depth), parent -> new ArrayList<>()).add(row));
+            out.add(under);
+        }
+        return out;
+    }
+
     /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}. */
     private InternalAggregation fold(
         List<Grouped> chain,
         int depth,
         List<Object> prefix,
-        List<List<Map<String, Object>>> rowsByLevel,
+        List<Map<List<String>, List<Map<String, Object>>>> rowsByLevel,
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel,
         List<ParentCounts> countsByLevel,
         long parentTotal,
@@ -9917,15 +10852,9 @@ public class InfinoAggregationProcessor {
         List<CutLevel> cutByBucket
     ) {
         Grouped level = chain.get(depth);
-        List<Map<String, Object>> rows = new ArrayList<>();
-        for (Map<String, Object> row : rowsByLevel.get(depth)) {
-            if (hasPrefix(row, prefix)) {
-                rows.add(row);
-            }
-        }
         String keyAlias = "k" + depth;
         List<String> parent = tupleKey(prefix);
-        return level.build(rows, keyAlias, row -> {
+        return level.build(rowsByLevel.get(depth).getOrDefault(parent, List.of()), keyAlias, row -> {
             List<Object> keys = new ArrayList<>(prefix);
             keys.add(row.get(keyAlias));
             long docCount = asLong(row.get("doc_count"));
@@ -9988,26 +10917,6 @@ public class InfinoAggregationProcessor {
             return d == Math.rint(d) && d >= -0x1p63 && d < 0x1p63 ? Long.toString((long) d) : Double.toString(d);
         }
         return key.toString();
-    }
-
-    private static boolean hasPrefix(Map<String, Object> row, List<Object> prefix) {
-        for (int j = 0; j < prefix.size(); j++) {
-            if (!sameKey(row.get("k" + j), prefix.get(j))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean sameKey(Object a, Object b) {
-        if (a == null || b == null) {
-            return a == b;
-        }
-        if (a instanceof Number x && b instanceof Number y) {
-            // Integral keys as themselves: longs past 2^53 can round to one double.
-            return Significant.isIntegral(x) && Significant.isIntegral(y) ? x.longValue() == y.longValue() : x.doubleValue() == y.doubleValue();
-        }
-        return a.toString().equals(b.toString());
     }
 
     // ---- values ----
