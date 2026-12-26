@@ -53,7 +53,8 @@ final class InfinoIncludeExclude {
     /**
      * The most characters a pattern may stand for once its repetitions are
      * written out ({@code (a{100}){100}} stands for 10000), a class counting
-     * as one character per range it keeps ({@code \W} as five): the engine
+     * as one character per range it keeps ({@code \W} as five) and an
+     * interval as the states Lucene builds for it: the engine
      * compiles each repetition as a copy, and past this its compiled pattern
      * nears the engine's size limit.
      */
@@ -258,22 +259,25 @@ final class InfinoIncludeExclude {
      * for once its repetitions are written out, whether it can match nothing,
      * and the pairs it joins ({@link #MAX_PAIRS}).
      */
-    private record Extent(long size, boolean empty, long pairs) {}
+    record Extent(long size, boolean empty, long pairs) {}
 
     /** The {@link Extent} of {@code e}, part of {@code pattern}; refused past {@link #MAX_EXPANDED_SIZE} or {@link #MAX_PAIRS}. */
-    private static Extent extent(RegExp e, String pattern) {
+    static Extent extent(RegExp e, String pattern) {
         Extent out = switch (e.kind) {
             case REGEXP_UNION -> {
+                // Both sides stand side by side, and either may be the one matched.
                 Extent a = extent(e.exp1, pattern);
                 Extent b = extent(e.exp2, pattern);
                 yield new Extent(a.size + b.size, a.empty || b.empty, a.pairs + b.pairs);
             }
             case REGEXP_CONCATENATION -> {
+                // Each end of the first is joined to the second, and to all after it where both can match nothing.
                 Extent a = extent(e.exp1, pattern);
                 Extent b = extent(e.exp2, pattern);
                 yield new Extent(a.size + b.size, a.empty && b.empty, a.pairs + b.pairs + (a.empty && b.empty ? a.size * b.size : 0));
             }
             case REGEXP_INTERSECTION -> {
+                // Lucene walks both sides in step, a state for every pair of theirs, and a string must match both.
                 Extent a = extent(e.exp1, pattern);
                 Extent b = extent(e.exp2, pattern);
                 yield new Extent(a.size * b.size, a.empty && b.empty, a.pairs + b.pairs);
@@ -285,11 +289,14 @@ final class InfinoIncludeExclude {
             case REGEXP_REPEAT_MIN -> repeated(extent(e.exp1, pattern), e.min, e.min + 1L, pattern);
             case REGEXP_REPEAT_MINMAX -> repeated(extent(e.exp1, pattern), e.min, e.max, pattern);
             case REGEXP_COMPLEMENT, REGEXP_DEPRECATED_COMPLEMENT -> {
+                // The same automaton with what it accepts swapped, so it matches nothing just where the part does not.
                 Extent a = extent(e.exp1, pattern);
                 yield new Extent(a.size, !a.empty, a.pairs);
             }
             case REGEXP_STRING -> new Extent(e.s.codePointCount(0, e.s.length()), e.s.isEmpty(), 0);
             case REGEXP_ANYSTRING -> new Extent(1, true, 0);
+            // About a hundred states for nine digits: few enough to build one and count them.
+            case REGEXP_INTERVAL -> new Extent(e.toAutomaton().getNumStates(), false, 0);
             default -> new Extent(1, false, 0);
         };
         checkSize(out.size, pattern);

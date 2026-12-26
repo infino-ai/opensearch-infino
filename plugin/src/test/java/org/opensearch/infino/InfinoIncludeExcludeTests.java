@@ -245,12 +245,12 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
     /** Short patterns whose automaton would take a node's heap are refused before Lucene builds one; long plain ones are served. */
     public void testAPatternTooLargeToBuildIsRefusedUnbuilt() {
-        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "<1-9>(a{1000}){1000}", "(a{0,100}b?){1000}", "(){1000000}", "(){1000000,}")) {
+        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "a{200}&a{200}", "<1-9>(a{1000}){1000}", "(<1-999999999>){1000}", "(a{0,100}b?){1000}", "(){1000000}", "(){1000000,}")) {
             Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
             assertTrue(refused.getMessage(), refused.getMessage().contains("once its repetitions are written out"));
             expectThrows(Unsupported.class, () -> filter(Map.of("exclude", pattern), KeyType.KEYWORD));
         }
-        for (String pattern : List.of("(a?){5000}", "((a|b)?c?){3000}", "(x(a?){900}){10}")) {
+        for (String pattern : List.of("(a?){5000}", "((a|b)?c?){3000}", "(x(a?){900}){10}", "(a?&b?){1001}", "(<1-999999999>?){100}")) {
             Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
             assertTrue(refused.getMessage(), refused.getMessage().contains("can match nothing"));
         }
@@ -266,6 +266,19 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         // As long as an index lets a pattern be by default, both ways.
         String names = "service-" + "a|service-".repeat(98) + "b";
         assertNotNull(filter(Map.of("include", names, "exclude", names.replace("b", "c")), KeyType.KEYWORD).test());
+    }
+
+    /** Whether a part can match nothing, which decides what its repetition costs, is what its automaton says. */
+    public void testWhatCanMatchNothingIsReadAsLuceneReadsIt() {
+        // A Lucene that reads ~ as a plain character by default still has the complement behind a flag of its own.
+        int flags = lucene("~a", "b") ? RegExp.ALL : RegExp.ALL | 0x10000;
+        for (String pattern : List.of("~a", "~(a?)", "a?&b?", "a?&b", "a&b", "a?|b", "a|b", "a?b?", "a?b", "[^a]", "<0-9>", "<1-20>?", "@", "()", "(~a){2}")) {
+            RegExp parsed = new RegExp(pattern, flags);
+            boolean matchesNothing = Operations.run(Operations.determinize(parsed.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT), "");
+            assertEquals(pattern, matchesNothing, InfinoIncludeExclude.extent(parsed, pattern).empty());
+        }
+        expectThrows(Unsupported.class, () -> InfinoIncludeExclude.extent(new RegExp("(~a){1001}", flags), "(~a){1001}"));
+        assertEquals(0, InfinoIncludeExclude.extent(new RegExp("(~(a?)){1001}", flags), "(~(a?)){1001}").pairs());
     }
 
     /**
