@@ -8840,16 +8840,18 @@ final class InfinoQueryTranslator {
                 bounds.add(" IS NOT NULL");
             }
         }
+        // An exclusive lower date bound rounds up (gt 2026-10-24 means after that day).
+        Long from = typed.isTimestamp() && r.from() != null ? dateBoundMillis(r.from(), format, !r.includeLower(), zone, nowMillis) : null;
+        Long to = typed.isTimestamp() && r.to() != null ? dateBoundMillis(r.to(), format, r.includeUpper(), zone, nowMillis) : null;
         if (rounded == null && r.from() != null) {
-            // An exclusive lower date bound rounds up (gt 2026-10-24 means after that day).
-            String lit = typed.isTimestamp() ? dateBound(r.from(), format, !r.includeLower(), zone) : scalar(typed, r.from(), false);
+            String lit = from != null ? instantLiteral(from) : scalar(typed, r.from(), false);
             if (lit == null) {
                 return null;
             }
             bounds.add((r.includeLower() ? " >= " : " > ") + lit);
         }
         if (rounded == null && r.to() != null) {
-            String lit = typed.isTimestamp() ? dateBound(r.to(), format, r.includeUpper(), zone) : scalar(typed, r.to(), false);
+            String lit = to != null ? instantLiteral(to) : scalar(typed, r.to(), false);
             if (lit == null) {
                 return null;
             }
@@ -8858,11 +8860,9 @@ final class InfinoQueryTranslator {
         if (bounds.isEmpty()) {
             return ALL;
         }
-        if (typed.isTimestamp() && !c.isList() && r.from() != null && r.to() != null) {
+        if (!c.isList() && from != null && to != null && Math.max(from, to) < Long.MAX_VALUE) {
             // A bound rounded up ends in .999: past it (gt) starts a millisecond later, through it (lte) ends a millisecond later.
-            long from = epochMillis(bounds.get(0)) + (r.includeLower() ? 0 : 1);
-            long until = epochMillis(bounds.get(1)) + (r.includeUpper() ? 1 : 0);
-            span = new Span(c.name(), from, until);
+            span = new Span(c.name(), from + (r.includeLower() ? 0 : 1), to + (r.includeUpper() ? 1 : 0));
         }
         return anyValue(c, v -> {
             List<String> parts = new ArrayList<>(bounds.size());
@@ -8894,12 +8894,6 @@ final class InfinoQueryTranslator {
             : upper == null ? " >= '" + lower + "'"
             : " BETWEEN '" + lower + "' AND '" + upper + "'";
         return anyValue(c, v -> "(" + InfinoIp.key(v) + test + ")");
-    }
-
-    /** The epoch milliseconds of a bound {@link #range} wrote: a comparison and a quoted ISO instant. */
-    private static long epochMillis(String bound) {
-        int open = bound.indexOf('\'');
-        return Instant.parse(bound.substring(open + 1, bound.lastIndexOf('\''))).toEpochMilli();
     }
 
     private String like(String field, String pattern) {
@@ -9074,14 +9068,6 @@ final class InfinoQueryTranslator {
         } catch (NumberFormatException e) {
             return null;
         }
-    }
-
-    /**
-     * A range's date bound as {@link #dateLiteral}; a bound {@code format} cannot read is refused
-     * as OpenSearch refuses it, rather than matching nothing.
-     */
-    private String dateBound(Object value, String format, boolean roundUp, ZoneId zone) {
-        return instantLiteral(dateBoundMillis(value, format, roundUp, zone, nowMillis));
     }
 
     /**
