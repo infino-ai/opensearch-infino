@@ -2617,6 +2617,7 @@ public final class InfinoNative {
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
                 forgetMapping(name);
+                InfinoAggregationProcessor.forgetTable(name);
                 // Its count is left behind for a lookup still reading it (DROPPED_FORGOTTEN).
                 COLUMNS_FORGOTTEN.computeIfPresent(name, (key, at) -> {
                     DROPPED_FORGOTTEN.accumulateAndGet(at, Math::max);

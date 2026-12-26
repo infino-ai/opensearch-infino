@@ -6577,6 +6577,17 @@ public class InfinoAggregationProcessor {
             || b.getSubAggregations().stream().anyMatch(InfinoAggregationProcessor::listsEmptyTerms);
     }
 
+    /** Forgets how large the rows of {@code table} were, once it is dropped: a table built again by that name may hold other rows. */
+    static void forgetTable(String table) {
+        forgetTable(table, WIDE_COLUMNS);
+        forgetTable(table, ROWS_READ);
+        forgetTable(table, KEPT_TOO_MUCH);
+    }
+
+    private static <V> void forgetTable(String table, Cache<String, V> remembered) {
+        remembered.keysSnapshot().stream().filter(key -> key.startsWith(table + "\u0000")).forEach(remembered::invalidate);
+    }
+
     /** Whether this search recently read more rows than one search may keep. */
     static boolean keptTooMuch(Collection<AggregationBuilder> builders, Plan plan) {
         return KEPT_TOO_MUCH.get(keptKey(builders, plan)) != null;

@@ -485,6 +485,43 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         }
     }
 
+    /** What is remembered of a table's rows goes with the table: one built again by its name is read afresh, and no other table is forgotten. */
+    public void testATableBuiltAgainIsNotTakenForTheOneDropped() {
+        String table = "over_several_rebuilt";
+        Index index = new Index(table, "_na_");
+        String mapping = "{\"properties\":{\"body\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}";
+        List<AggregationBuilder> aggs = List.of(
+            AggregationBuilders.terms("n").field("n").subAggregation(AggregationBuilders.cardinality("c").field("body"))
+        );
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.rangeQuery("n").gte(0));
+        aggs.forEach(source::aggregation);
+        int rows = 4_000;
+        // Together past what is read of one table.
+        String filler = "x".repeat(InfinoAggregationProcessor.MAX_WALKED_BYTES / rows);
+        try {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, mapping);
+            index(table, IntStream.range(0, rows).mapToObj(i -> "{\"n\":" + i % USERS + ",\"body\":\"" + i + filler + "\"}").toList());
+            searchTables(List.of(index), source);
+            InfinoSearch.Plan plan = InfinoSearch.plan(table, source, 0);
+            InfinoSearch.Plan other = InfinoSearch.plan(WITH, source, 0);
+            InfinoAggregationProcessor.rememberKeptTooMuch(aggs, plan);
+            InfinoAggregationProcessor.rememberKeptTooMuch(aggs, other);
+            assertTrue(statementsOf(() -> searchTables(List.of(index), source)).stream().noneMatch(InfinoAggregationOverSeveralTests::readsRows));
+
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, mapping);
+            index(table, IntStream.range(0, rows).mapToObj(i -> "{\"n\":" + i % USERS + ",\"body\":\"" + i + "\"}").toList());
+            assertFalse(InfinoAggregationProcessor.keptTooMuch(aggs, plan));
+            assertTrue(InfinoAggregationProcessor.keptTooMuch(aggs, other));
+            List<String> again = statementsOf(() -> searchTables(List.of(index), source));
+            assertTrue(again.toString(), again.stream().anyMatch(InfinoAggregationOverSeveralTests::readsRows));
+        } finally {
+            InfinoNative.dropTable(table);
+            InfinoAggregationProcessor.forgetTable(WITH);
+        }
+    }
+
     /** When the rows of several indices pass what a search may keep, the next search does not read them again. */
     public void testRowsPastWhatASearchKeepsAreNotReadAgain() {
         int rows = InfinoAggregationProcessor.MAX_WALKED_ROWS;
