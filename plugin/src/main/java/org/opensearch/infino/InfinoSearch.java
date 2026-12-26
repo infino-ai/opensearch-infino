@@ -1326,25 +1326,26 @@ public final class InfinoSearch {
             inStatement[0] = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
             return rows;
         }
-        if (splitsMissingTail(plan)) {
+        Plan paged = pastBothZeros(plan);
+        if (splitsMissingTail(paged)) {
             // The rows past a present first sort value come first; the
             // rows missing it follow them all, so they are read only
             // when the first part leaves the page short.
             rows = InfinoNative.sqlRows(
-                hitStatement(plan, fetch, seqNoAndPrimaryTerm, Keyset.PRESENT, RANK_WINDOW, selectsSource(plan, fetch, Keyset.PRESENT, withSource))
+                hitStatement(paged, fetch, seqNoAndPrimaryTerm, Keyset.PRESENT, RANK_WINDOW, selectsSource(paged, fetch, Keyset.PRESENT, withSource))
             );
-            sourced = sourceInSortedStatement(plan, fetch, Keyset.PRESENT) ? rows.size() : 0;
+            sourced = sourceInSortedStatement(paged, fetch, Keyset.PRESENT) ? rows.size() : 0;
             if (rows.size() < fetch) {
                 rows = new ArrayList<>(rows);
                 rows.addAll(
                     InfinoNative.sqlRows(
-                        hitStatement(plan, fetch - rows.size(), seqNoAndPrimaryTerm, Keyset.MISSING, RANK_WINDOW, selectsSource(plan, fetch, Keyset.MISSING, withSource))
+                        hitStatement(paged, fetch - rows.size(), seqNoAndPrimaryTerm, Keyset.MISSING, RANK_WINDOW, selectsSource(paged, fetch, Keyset.MISSING, withSource))
                     )
                 );
             }
         } else {
-            rows = windowedRows(plan, fetch, seqNoAndPrimaryTerm, selectsSource(plan, fetch, Keyset.WHOLE, withSource));
-            sourced = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
+            rows = windowedRows(paged, fetch, seqNoAndPrimaryTerm, selectsSource(paged, fetch, Keyset.WHOLE, withSource));
+            sourced = sourceInSortedStatement(paged, fetch, Keyset.WHOLE) ? rows.size() : 0;
         }
         inStatement[0] = sourced;
         return rows;
@@ -2329,16 +2330,54 @@ public final class InfinoSearch {
     }
 
     /**
+     * {@code plan} resumed after both zeros when its search_after is the first
+     * one alone and no row of the table holds the other: the rows left are
+     * then one range, which the range index reads without the rest.
+     */
+    private static Plan pastBothZeros(Plan plan) {
+        Object[] after = plan.searchAfter();
+        if (after == null || after.length != 1 || !otherZeroFollows(plan.sorts().get(0), after[0]) || !InfinoAggregationProcessor.asksTable(plan)) {
+            return plan;
+        }
+        SortSpec s = plan.sorts().get(0);
+        if (!s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name()))) {
+            return plan;
+        }
+        Object other = s.desc() ? -0.0 : 0.0;
+        List<Map<String, Object>> nearest = InfinoNative.sqlRows(
+            "SELECT " + s.expr() + " FROM " + plan.query().from() + " WHERE " + s.expr() + (s.desc() ? " >= 0 ORDER BY " : " <= 0 ORDER BY ") + s.expr()
+                + (s.desc() ? " ASC" : " DESC") + " NULLS LAST LIMIT 1"
+        );
+        if (!nearest.isEmpty() && other.equals(((Number) nearest.get(0).get(s.name())).doubleValue())) {
+            return plan;
+        }
+        return new Plan(
+            plan.table(), plan.cols(), plan.query(), plan.sorts(), plan.vector(), plan.postWhere(), plan.collapse(), new Object[] { other },
+            plan.scriptFields(), plan.access(), plan.nowMillis(), plan.required()
+        );
+    }
+
+    /** Whether the other zero comes after {@code value}, a zero, in the order of {@code s}, which puts -0.0 before 0.0. */
+    private static boolean otherZeroFollows(SortSpec s, Object value) {
+        if (s.type() != SqlType.FLOAT || value == null) {
+            return false;
+        }
+        Double after = SortSpec.floating(value, false);
+        return after != null && after == 0 && Double.compare(after, 0) < 0 != s.desc();
+    }
+
+    /**
      * Whether {@code part} of {@code plan}'s rows adds at most a range on the
      * first sort's column: the whole of a page with no search_after, or the
      * present part of one after the first sort's value alone
-     * ({@code s < v}). A search_after that also carries the row id adds an
+     * ({@code s < v}), unless that is a zero with the other zero still to
+     * come. A search_after that also carries the row id adds an
      * {@code OR} of the two ({@link #keysetPredicate}), and the rows missing
      * the value are in no range index.
      */
     private static boolean keysetIsARange(Plan plan, Keyset part) {
         Object[] after = plan.searchAfter();
-        return part == Keyset.WHOLE ? after == null : part == Keyset.PRESENT && after != null && after.length == 1;
+        return part == Keyset.WHOLE ? after == null : part == Keyset.PRESENT && after != null && after.length == 1 && !otherZeroFollows(plan.sorts().get(0), after[0]);
     }
 
     /**
@@ -3087,8 +3126,18 @@ public final class InfinoSearch {
                     throw new IllegalArgumentException("[infino] search_after value [" + value + "] is not a " + s.type().name().toLowerCase(Locale.ROOT));
                 }
                 String past = col + (s.desc() ? " < " : " > ") + lit;
-                strict = s.nullsFirst() || i == 0 && part == Keyset.PRESENT ? past : "(" + past + " OR " + col + " IS NULL)";
                 same = col + " = " + lit;
+                if (s.type() == SqlType.FLOAT && Double.parseDouble(value.toString()) == 0) {
+                    // The order puts -0.0 before 0.0, which a comparison takes as equal: dividing by them tells them apart.
+                    boolean negative = Double.compare(Double.parseDouble(value.toString()), 0) < 0;
+                    String negatives = "(" + same + " AND 1 / CAST(" + col + " AS DOUBLE) < 0)";
+                    String positives = "(" + same + " AND 1 / CAST(" + col + " AS DOUBLE) > 0)";
+                    same = negative ? negatives : positives;
+                    if (otherZeroFollows(s, value)) {
+                        past = "(" + past + " OR " + (s.desc() ? negatives : positives) + ")";
+                    }
+                }
+                strict = s.nullsFirst() || i == 0 && part == Keyset.PRESENT ? past : "(" + past + " OR " + col + " IS NULL)";
             }
             List<String> conj = new ArrayList<>(equal);
             conj.add(strict);

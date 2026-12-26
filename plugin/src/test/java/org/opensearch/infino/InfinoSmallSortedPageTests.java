@@ -258,10 +258,36 @@ public class InfinoSmallSortedPageTests extends OpenSearchTestCase {
     public void testNumberedAndScrolledPagesAreTheSame() {
         index(TABLE, 0, 40);
         for (int i = 0; i < 20; i++) {
-            SearchSourceBuilder source = randomSearch(List.of("k", "i", "t", "n", "b")).size(60);
+            SearchSourceBuilder source = randomSearch(List.of("k", "i", "d", "f", "t", "n", "b")).size(60);
             List<String> page = ids(search(List.of(TABLE), source));
             assertEquals(page, ids(search(List.of(TABLE), source.shallowCopy().version(true).seqNoAndPrimaryTerm(true))));
             assertEquals(source.toString(), page, scrolled(source.shallowCopy().size(randomFrom(7, 60))));
+        }
+    }
+
+    public void testPagesAfterAZeroHoldEveryRowOnce() {
+        String[] ids = new String[24];
+        String[] docs = new String[24];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = "a" + i;
+            String zero = new String[] { "-0.0", "0.0", "-1", "1.5" }[i % 4];
+            docs[i] = i > 20 ? "{}" : "{\"d\":" + zero + ",\"f\":" + zero + "}";
+        }
+        assertEquals(List.of(), InfinoNative.indexBatch(TABLE, ids, docs, ids.length).failed());
+        for (String field : List.of("d", "f")) {
+            for (SortOrder order : SortOrder.values()) {
+                for (String missing : List.of("_first", "_last")) {
+                    SearchSourceBuilder source = new SearchSourceBuilder().sort(SortBuilders.fieldSort(field).order(order).missing(missing)).sort("_id");
+                    List<String> whole = ids(search(List.of(TABLE), source.shallowCopy().size(ids.length)));
+                    List<String> walked = new ArrayList<>();
+                    SearchHit[] page = search(List.of(TABLE), source.shallowCopy().size(5)).getHits().getHits();
+                    while (page.length > 0 && walked.size() <= ids.length) {
+                        Arrays.stream(page).forEach(h -> walked.add(h.getId()));
+                        page = search(List.of(TABLE), source.shallowCopy().size(5).searchAfter(page[page.length - 1].getSortValues())).getHits().getHits();
+                    }
+                    assertEquals(field + " " + order + " missing " + missing, whole, walked);
+                }
+            }
         }
     }
 
