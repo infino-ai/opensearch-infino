@@ -21,6 +21,8 @@ import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.bucket.SingleBucketAggregation;
 import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.filter.Filters;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.range.Range;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Cardinality;
@@ -46,24 +48,24 @@ public class InfinoFilterAggregationMultiValuedTests extends OpenSearchTestCase 
         super.setUp();
         InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
         String mapping = "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"g\":{\"type\":\"keyword\"},\"n\":{\"type\":\"integer\"},"
-            + "\"m\":{\"type\":\"long\"},\"body\":{\"type\":\"text\"}}}";
+            + "\"m\":{\"type\":\"long\"},\"d\":{\"type\":\"date\"},\"body\":{\"type\":\"text\"}}}";
         for (String t : List.of(A, B)) {
             InfinoNative.dropTable(t);
             InfinoNative.ensureTable(t, mapping);
         }
         String[] docs = {
-            "{\"k\":\"b\",\"g\":\"x\",\"n\":0,\"m\":1,\"body\":\"red\"}",
-            "{\"k\":[\"a\",\"bc\"],\"g\":\"y\",\"n\":1,\"m\":[2,30],\"body\":\"blue\"}",
-            "{\"k\":\"c\",\"g\":\"x\",\"n\":2,\"m\":3,\"body\":\"red\"}",
-            "{\"g\":\"y\",\"n\":3,\"m\":4,\"body\":\"red\"}",
-            "{\"k\":[\"a\",\"b2\",\"b\"],\"g\":\"x\",\"n\":4,\"m\":5,\"body\":\"red\"}" };
+            "{\"k\":\"b\",\"g\":\"x\",\"n\":0,\"d\":\"2024-01-01\",\"m\":1,\"body\":\"red\"}",
+            "{\"k\":[\"a\",\"bc\"],\"g\":\"y\",\"n\":1,\"d\":\"2024-01-01\",\"m\":[2,30],\"body\":\"blue\"}",
+            "{\"k\":\"c\",\"g\":\"x\",\"n\":2,\"d\":\"2024-01-02\",\"m\":3,\"body\":\"red\"}",
+            "{\"g\":\"y\",\"n\":3,\"d\":\"2024-01-04\",\"m\":4,\"body\":\"red\"}",
+            "{\"k\":[\"a\",\"b2\",\"b\"],\"g\":\"x\",\"n\":4,\"d\":\"2024-01-04\",\"m\":5,\"body\":\"red\"}" };
         String[] ids = { "0", "1", "2", "3", "4" };
         InfinoNative.indexBatch(A, ids, docs, docs.length);
         // The same ids, of which only document 2 has a value under the prefix.
         String[] other = {
-            "{\"k\":\"c\",\"g\":\"x\",\"n\":10}",
-            "{\"k\":\"c\",\"g\":\"x\",\"n\":10}",
-            "{\"k\":[\"a\",\"b\"],\"g\":\"z\",\"n\":100}" };
+            "{\"k\":\"c\",\"g\":\"x\",\"n\":10,\"d\":\"2024-01-02\"}",
+            "{\"k\":\"c\",\"g\":\"x\",\"n\":10,\"d\":\"2024-01-02\"}",
+            "{\"k\":[\"a\",\"b\"],\"g\":\"z\",\"n\":100,\"d\":\"2024-01-04\"}" };
         InfinoNative.indexBatch(B, new String[] { "0", "1", "2" }, other, other.length);
     }
 
@@ -123,9 +125,11 @@ public class InfinoFilterAggregationMultiValuedTests extends OpenSearchTestCase 
             QueryBuilders.matchAllQuery(),
             List.of(A, B),
             AggregationBuilders.filter("f", PREFIX_B),
+            AggregationBuilders.filters("fs", PREFIX_B),
             AggregationBuilders.cardinality("c").field("g")
         );
         assertEquals(4, ((SingleBucketAggregation) out.get("f")).getDocCount());
+        assertEquals(4, ((Filters) out.get("fs")).getBuckets().get(0).getDocCount());
     }
 
     public void testUnderATextQueryAndBesideATextClause() {
@@ -225,6 +229,16 @@ public class InfinoFilterAggregationMultiValuedTests extends OpenSearchTestCase 
             AggregationBuilders.filter("nn", QueryBuilders.boolQuery().mustNot(b)).subAggregation(AggregationBuilders.filter("f", QueryBuilders.rangeQuery("n").gte(3))),
             AggregationBuilders.terms("msm").field("g").subAggregation(AggregationBuilders.filter("f", QueryBuilders.boolQuery().should(b)
                 .should(a).should(QueryBuilders.termQuery("n", 0)).minimumShouldMatch(2))),
+            AggregationBuilders.filters("fs", b),
+            AggregationBuilders.filters("fo", b, a).otherBucket(true).subAggregation(AggregationBuilders.sum("s").field("n")),
+            // A cardinality makes a search of several indices read them as one.
+            AggregationBuilders.filters("fc", b, a).subAggregation(AggregationBuilders.cardinality("c").field("g")),
+            AggregationBuilders.terms("fu").field("g").subAggregation(AggregationBuilders.filters("fs", b, a)),
+            AggregationBuilders.filters("ff", a).subAggregation(AggregationBuilders.filter("f", b)),
+            AggregationBuilders.dateHistogram("d").field("d").calendarInterval(DateHistogramInterval.DAY).minDocCount(0)
+                .subAggregation(AggregationBuilders.filter("f", b).subAggregation(AggregationBuilders.sum("s").field("n"))),
+            AggregationBuilders.filter("fd", b)
+                .subAggregation(AggregationBuilders.dateHistogram("d").field("d").calendarInterval(DateHistogramInterval.DAY)),
             AggregationBuilders.terms("two").field("g").subAggregation(AggregationBuilders.filter("f", b)).subAggregation(AggregationBuilders.filter("e", a)),
         };
     }
