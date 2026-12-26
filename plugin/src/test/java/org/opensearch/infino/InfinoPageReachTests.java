@@ -259,6 +259,6 @@ public class InfinoPageReachTests extends OpenSearchTestCase {
             Loggers.removeAppender(logger, statements);
             Loggers.setLevel(logger, was);
         }
-        return (int) statements.sql.stream().filter(sql -> sql.contains(" ORDER BY ")).count();
+        return (int) statements.sql.stream().filter(sql -> sql.matches("(?s).*SELECT \"?osid\\b.*")).count();
     }
 }

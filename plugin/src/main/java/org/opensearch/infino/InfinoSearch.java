@@ -106,6 +106,7 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Answers one {@code _search} for one Infino-backed index from its table,
@@ -1318,9 +1319,13 @@ public final class InfinoSearch {
             return InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, wantsSource(source)));
         }
         boolean withSource = wantsSource(source);
-        List<Map<String, Object>> rows;
+        List<Map<String, Object>> rows = seqNoAndPrimaryTerm ? null : smallTablePage(plan, fetch, selectsSource(plan, fetch, Keyset.WHOLE, withSource));
         // The leading rows that carry their sources from the hit statement.
         int sourced;
+        if (rows != null) {
+            inStatement[0] = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
+            return rows;
+        }
         if (splitsMissingTail(plan)) {
             // The rows past a present first sort value come first; the
             // rows missing it follow them all, so they are read only
@@ -1343,6 +1348,65 @@ public final class InfinoSearch {
         }
         inStatement[0] = sourced;
         return rows;
+    }
+
+    /**
+     * The page's rows from a table with no more rows than the page reads,
+     * put in the page's order here: every row the query keeps is on the page,
+     * and the engine reads them without planning a statement when they need no
+     * order. Null for a page that needs another read.
+     */
+    private static List<Map<String, Object>> smallTablePage(Plan plan, int fetch, boolean withSource) {
+        if (!sortsByColumns(plan)
+            || !InfinoAggregationProcessor.asksTable(plan)
+            || InfinoQueryTranslator.readsTextIndex(plan.hitWhere())
+            || InfinoQueryTranslator.joinsById(plan.hitWhere())) {
+            return null;
+        }
+        Long tableRows = InfinoNative.countFromIndex(plan.table(), InfinoQueryTranslator.ALL);
+        // The engine plans a statement over more rows than this, ordered or not.
+        if (tableRows == null || tableRows > Math.min(fetch, InfinoAggregationProcessor.MAX_WALKED_ROWS)) {
+            return null;
+        }
+        Set<String> columns = new LinkedHashSet<>(List.of(InfinoQueryTranslator.OSID));
+        if (withSource) {
+            columns.add(InfinoQueryTranslator.SOURCE);
+        }
+        plan.sorts().forEach(s -> columns.add(s.name()));
+        List<Map<String, Object>> rows = InfinoNative.sqlRows(
+            "SELECT "
+                + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", "))
+                + " FROM "
+                + plan.query().from()
+                + " WHERE "
+                + plan.hitWhere()
+                + " LIMIT "
+                + (fetch + 1L)
+        );
+        // Rows added since the count: a page they do not all fit on is the statement's to cut.
+        return rows.size() > fetch ? null : inOrder(rows, plan.sorts());
+    }
+
+    /** Whether {@code plan}'s page is a first page in the order of its table's own columns, with no collapse and no script field. */
+    static boolean sortsByColumns(Plan plan) {
+        return plan.searchAfter() == null
+            && plan.collapse() == null
+            && plan.scriptFields().isEmpty()
+            && !plan.sorts().isEmpty()
+            && plan.sorts().stream().allMatch(s -> s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name())));
+    }
+
+    /** {@code rows} as a statement orders them by {@code sorts}, each a column the rows hold. */
+    static List<Map<String, Object>> inOrder(List<Map<String, Object>> rows, List<SortSpec> sorts) {
+        return rows.stream().sorted((a, b) -> {
+            for (SortSpec s : sorts) {
+                int c = compareInSort(s, a.get(s.name()), b.get(s.name()));
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return 0;
+        }).toList();
     }
 
     /**
@@ -4982,49 +5046,48 @@ public final class InfinoSearch {
     }
 
     /** Hits by their sort values in the plan's order: field and script sorts alike, each in its direction. */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
     private static Comparator<SearchHit> bySortValues(List<SortSpec> sorts) {
-        List<Boolean> desc = new ArrayList<>();
-        List<Boolean> nullsFirst = new ArrayList<>();
-        List<Boolean> ip = new ArrayList<>();
-        for (SortSpec s : sorts) {
-            desc.add(s.desc());
-            nullsFirst.add(s.nullsFirst());
-            ip.add(s.ip());
-        }
         return (a, b) -> {
             Object[] va = a.getSortValues();
             Object[] vb = b.getSortValues();
-            for (int i = 0; i < Math.min(va.length, vb.length); i++) {
-                if (va[i] == null || vb[i] == null) {
-                    // Missing values where each index's own statement orders them
-                    // (NULLS LAST, or NULLS FIRST under missing: _first): never turned
-                    // by a descending sort.
-                    int nulls = va[i] == null ? (vb[i] == null ? 0 : 1) : -1;
-                    if (i < nullsFirst.size() && nullsFirst.get(i)) {
-                        nulls = -nulls;
-                    }
-                    if (nulls != 0) {
-                        return nulls;
-                    }
-                    continue;
-                }
-                int c;
-                if (i < ip.size() && ip.get(i)) {
-                    // Addresses in stock's order, by their 16-byte form, not their text.
-                    c = InfinoIp.encoded(va[i]).compareTo(InfinoIp.encoded(vb[i]));
-                } else if (va[i] instanceof Comparable ca && vb[i].getClass() == va[i].getClass()) {
-                    c = ca.compareTo(vb[i]);
-                } else if (va[i] instanceof Number na && vb[i] instanceof Number nb) {
-                    c = Double.compare(na.doubleValue(), nb.doubleValue());
-                } else {
-                    c = String.valueOf(va[i]).compareTo(String.valueOf(vb[i]));
-                }
+            for (int i = 0; i < Math.min(sorts.size(), Math.min(va.length, vb.length)); i++) {
+                int c = compareInSort(sorts.get(i), va[i], vb[i]);
                 if (c != 0) {
-                    return i < desc.size() && desc.get(i) ? -c : c;
+                    return c;
                 }
             }
             return 0;
         };
+    }
+
+    /**
+     * Two rows' values for {@code sort}, in its direction, as the engine's
+     * statement orders them. Missing values go where the statement puts them
+     * (NULLS LAST, or NULLS FIRST under {@code missing: _first}), in either
+     * direction.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static int compareInSort(SortSpec sort, Object a, Object b) {
+        if (a == null || b == null) {
+            int nulls = a == b ? 0 : a == null ? 1 : -1;
+            return sort.nullsFirst() ? -nulls : nulls;
+        }
+        int c;
+        if (sort.ip()) {
+            // Addresses in stock's order, by their 16-byte form, not their text.
+            c = InfinoIp.encoded(a).compareTo(InfinoIp.encoded(b));
+        } else if (a instanceof String sa && b instanceof String sb) {
+            // A row id is handed over as its digits.
+            c = sort.name().equals(InfinoSql.ROW_ID) ? Integer.compare(sa.length(), sb.length()) : 0;
+            c = c == 0 ? compareUtf8(sa, sb) : c;
+        } else if (a instanceof Comparable ca && b.getClass() == a.getClass()) {
+            c = ca.compareTo(b);
+        } else if (a instanceof Number na && b instanceof Number nb) {
+            // A whole double is handed over as a whole number, and -0.0 sorts before 0.
+            c = a instanceof Double || b instanceof Double ? Double.compare(na.doubleValue(), nb.doubleValue()) : compareExactly(na, nb);
+        } else {
+            c = String.valueOf(a).compareTo(String.valueOf(b));
+        }
+        return sort.desc() ? -c : c;
     }
 }

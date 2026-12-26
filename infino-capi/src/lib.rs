@@ -11364,6 +11364,12 @@ fn push_text(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// Whether `value` is the zero that sorts before 0: written `-0`, a JSON
+/// reader takes it for a whole number and drops its sign.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
 /// Writes the value at `r` of `col` as JSON.
 fn push_cell(out: &mut String, col: &dyn Array, r: usize) {
     if col.is_null(r) {
@@ -11379,8 +11385,14 @@ fn push_cell(out: &mut String, col: &dyn Array, r: usize) {
     } else if let Some(a) = any.downcast_ref::<UInt64Array>() {
         &a.value(r)
     } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+        if is_negative_zero(a.value(r)) {
+            return out.push_str("-0.0");
+        }
         &a.value(r)
     } else if let Some(a) = any.downcast_ref::<Float32Array>() {
+        if is_negative_zero(a.value(r).into()) {
+            return out.push_str("-0.0");
+        }
         &a.value(r)
     } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
         &a.value(r)
@@ -18080,6 +18092,14 @@ mod tests {
             conform(json!(i64::MAX), &DataType::Int64).expect("held"),
             json!(i64::MAX)
         );
+    }
+
+    #[test]
+    fn a_negative_zero_is_written_as_no_whole_number() {
+        let mut out = String::new();
+        push_cell(&mut out, &Float64Array::from(vec![-0.0]), 0);
+        push_list(&mut out, &Float32Array::from(vec![-0.0, 0.0, -1.0]));
+        assert_eq!(out, "-0.0[-0.0,0,-1]");
     }
 
     /// A `float`, `half_float` or `scaled_float` field holds each value as

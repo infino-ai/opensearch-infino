@@ -7897,11 +7897,11 @@ public class InfinoAggregationProcessor {
     /**
      * {@code value} as the JSON row of a statement types it: the engine
      * writes an integral double with no fraction, which is read back as an
-     * Integer, or a Long past one; any other as a Double. Null for an integral
-     * value past a long.
+     * Integer, or a Long past one; any other, -0.0 included, as a Double. Null
+     * for an integral value past a long.
      */
     static Object jsonNumber(double value) {
-        if (value != Math.rint(value) || Double.isInfinite(value)) {
+        if (value != Math.rint(value) || Double.isInfinite(value) || Double.valueOf(value).equals(-0.0)) {
             return value;
         }
         if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
