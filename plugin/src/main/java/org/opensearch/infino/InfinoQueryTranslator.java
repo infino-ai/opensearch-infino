@@ -8995,7 +8995,8 @@ final class InfinoQueryTranslator {
         return switch (type) {
             case STRING -> literal(value.toString());
             case BOOL -> Boolean.parseBoolean(value.toString()) ? "true" : "false";
-            case INT, FLOAT -> number(value);
+            case INT -> wholeNumber(value);
+            case FLOAT -> number(value);
             case DATE -> new InfinoQueryTranslator(Map.of(), "", nowMillis, false).dateLiteral(
                 value,
                 value instanceof Number ? null : dateFormat,
@@ -9021,11 +9022,7 @@ final class InfinoQueryTranslator {
                 return kept == null ? null : number(kept);
             }
             if (wholeNumbers(c)) {
-                // Every digit of a long, which a double keeps only up to 2^53 (a 17 to 19 digit id).
-                BigDecimal d = value instanceof Number n && !(n instanceof Double) && !(n instanceof Float) ? new BigDecimal(n.toString()) : decimal(value.toString());
-                if (d != null && d.stripTrailingZeros().scale() <= 0 && fitsLong(d)) {
-                    return d.toBigInteger().toString();
-                }
+                return wholeNumber(value);
             }
             return number(value);
         }
@@ -9033,6 +9030,12 @@ final class InfinoQueryTranslator {
             return dateLiteral(value, c.dateFormat(), roundUp, null);
         }
         return null;
+    }
+
+    /** {@code value} for a column of longs with every digit, which a double keeps only up to 2^53 (a 17 to 19 digit id). */
+    private static String wholeNumber(Object value) {
+        BigDecimal d = value instanceof Number n && !(n instanceof Double) && !(n instanceof Float) ? new BigDecimal(n.toString()) : decimal(value.toString());
+        return d != null && d.stripTrailingZeros().scale() <= 0 && fitsLong(d) ? d.toBigInteger().toString() : number(value);
     }
 
     /** Whether a number column holds whole numbers: a long, integer, short or byte field's, not a double's or a scaled one's. */

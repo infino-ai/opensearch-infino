@@ -2995,6 +2995,7 @@ public final class InfinoSearch {
                 // An ip field's address is compared by its key, as the sort orders it.
                 String lit = s.name().equals(InfinoSql.ROW_ID) ? rowIdLiteral(value)
                     : s.ip() ? InfinoIp.keyLiteral(value)
+                    : s.type() == SqlType.INT ? longCursor(value, now)
                     : InfinoQueryTranslator.literalForType(s.type(), value, now, sorted == null ? null : sorted.dateFormat());
                 if (lit == null) {
                     throw new IllegalArgumentException("[infino] search_after value [" + value + "] is not a " + s.type().name().toLowerCase(Locale.ROOT));
@@ -3009,6 +3010,15 @@ public final class InfinoSearch {
             equal.add(same);
         }
         return "(" + String.join(" OR ", alternatives) + ")";
+    }
+
+    /** {@code value} as OpenSearch reads a cursor on a long, its fraction dropped; null when it is no number. */
+    private static String longCursor(Object value, long now) {
+        try {
+            return Long.toString(value instanceof Number n ? n.longValue() : DocValueFormat.RAW.parseLong(value.toString(), false, () -> now));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**
