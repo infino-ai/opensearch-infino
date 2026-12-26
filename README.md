@@ -362,6 +362,8 @@ Where `match_phrase_prefix` differs from stock:
 - The words never match across two values of an array, as with the default `position_increment_gap` of 100. The mapping's `position_increment_gap` is not read, so with a gap of 0, `dash bo` does not match `["my dash", "board games"]`, where stock does.
 - Some hits are missed where Lucene starts a word and the table cannot tell: a word written right after a Chinese, Japanese or Thai letter with no space between (`漢dash`), right after a soft hyphen, a zero-width joiner or a combining mark that follows a space, or a number right after a letter outside ASCII and a `.`, `'` or `,` (`é.10`). Stock finds these hits. The table reads such a place as inside a word, so it misses them rather than adding hits elsewhere.
 
+On a `double` field `-0.0` and `0.0` are one value, in queries and in aggregations. Stock keeps them apart.
+
 Where `term`, `terms`, `prefix`, `wildcard`, `regexp` and `simple_query_string` differ from stock:
 
 - A text field is read as if its analyzer lowercases, whatever `analyzer` the field is mapped with. Without `case_insensitive`, a `prefix` or `wildcard` value with an uppercase letter matches nothing on a text field. On a field mapped with `whitespace`, `{"prefix": {"w": "Logs"}}` does not match `Logstash pipeline`, where stock does.

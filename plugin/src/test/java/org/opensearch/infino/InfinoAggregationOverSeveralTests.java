@@ -39,6 +39,7 @@ import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
@@ -57,6 +58,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -993,6 +995,52 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         double alone = median(WITH);
         assertEquals(alone, median(WITHOUT, WITH), 0);
         assertEquals(alone, median(WITH, WITHOUT), 0);
+    }
+
+    /** A field named as a column of the plugin's own (a hit's score, its source) is read like any other. */
+    public void testAFieldNamedLikeAnOwnColumnIsReadFromEveryIndex() {
+        String mapping = "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"score\":{\"type\":\"long\"},\"source\":{\"type\":\"keyword\"}}}";
+        List<String> tables = List.of("over_several_own_a", "over_several_own_b");
+        try {
+            for (String table : tables) {
+                InfinoNative.dropTable(table);
+                InfinoNative.ensureTable(table, mapping);
+                index(table, List.of("{\"kind\":\"x\",\"score\":3,\"source\":\"s\"}", "{\"kind\":\"x\",\"score\":4,\"source\":\"t\"}"));
+            }
+            String[] both = tables.toArray(new String[0]);
+            // The percentiles read the indices as one.
+            AggregationBuilder median = AggregationBuilders.percentiles("m").field("score").percentiles(50);
+            Terms kinds = over(AggregationBuilders.terms("k").field("kind").subAggregation(AggregationBuilders.sum("s").field("score")).subAggregation(median), both).get("k");
+            assertEquals(14, ((Sum) kinds.getBuckets().get(0).getAggregations().get("s")).getValue(), 0);
+            for (String field : List.of("score", "source")) {
+                Terms values = over(AggregationBuilders.terms("k").field(field).subAggregation(AggregationBuilders.cardinality("c").field("kind")), both).get("k");
+                assertEquals(field, List.of(2L, 2L), values.getBuckets().stream().map(Terms.Bucket::getDocCount).toList());
+            }
+        } finally {
+            tables.forEach(InfinoNative::dropTable);
+        }
+    }
+
+    /** One date past what nanoseconds hold (1677 to 2262) leaves the buckets of the others, and its own, as they are. */
+    public void testADateHistogramTakesAnyDate() {
+        String table = "over_several_far_dates";
+        try {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"at\":{\"type\":\"date\"}}}");
+            index(table, List.of("{\"at\":\"1600-01-01\"}", "{\"at\":\"2024-01-01\"}", "{\"at\":\"9999-12-31\"}"));
+            Supplier<DateHistogramAggregationBuilder> dates = () -> AggregationBuilders.dateHistogram("d").field("at").minDocCount(1);
+            for (AggregationBuilder agg : List.of(
+                dates.get().fixedInterval(DateHistogramInterval.DAY),
+                dates.get().fixedInterval(DateHistogramInterval.minutes(30)),
+                dates.get().calendarInterval(DateHistogramInterval.DAY),
+                dates.get().fixedInterval(DateHistogramInterval.DAY).timeZone(ZoneId.of("Asia/Kolkata"))
+            )) {
+                Histogram days = over(agg, table, WITHOUT).get("d");
+                assertEquals(agg.toString(), 3, days.getBuckets().size());
+            }
+        } finally {
+            InfinoNative.dropTable(table);
+        }
     }
 
     public void testAFieldMappedAsDifferentKindsIsRefused() {
