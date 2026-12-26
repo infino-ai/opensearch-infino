@@ -385,15 +385,16 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
 
         Collection<AggregationBuilder> builders = InfinoSearch.builders(source);
         // A cardinality or percentiles result is built from the engine's exact
-        // values, and the coordinating node cannot merge such results from the
-        // shards' parts: when the search reaches more shards than this one, the
+        // values, and a minimum count holds for the shards' counts together:
+        // the coordinating node cannot merge either from the shards' parts. When
+        // the search reaches more shards than this one, the
         // coordinating node answers each such aggregation once, over every
         // reached shard's table (see InfinoExactAggregation), and this shard
         // gives where its rows are in its place.
         boolean atCoordinator = carried.exactAtCoordinator();
         List<AggregationBuilder> here = new ArrayList<>();
         for (AggregationBuilder b : builders) {
-            if (!atCoordinator || !InfinoAggregationProcessor.needsExactValues(List.of(b))) {
+            if (!atCoordinator || !InfinoAggregationProcessor.answeredOnce(List.of(b))) {
                 here.add(b);
             }
         }

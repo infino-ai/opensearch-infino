@@ -306,7 +306,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         DateHistogramAggregationBuilder dh = new DateHistogramAggregationBuilder("h").field("ts")
             .calendarInterval(DateHistogramInterval.DAY)
             .hardBounds(new org.opensearch.search.aggregations.bucket.histogram.LongBounds("2016-01-02T06:00:00Z", "2016-01-04T06:00:00Z"));
-        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         long min = Instant.parse("2016-01-02T06:00:00Z").toEpochMilli();
         // A bucket is kept before the upper bound, as stock keeps it: the day holding the bound is the last.
         long until = Instant.parse("2016-01-05T00:00:00Z").toEpochMilli();
@@ -319,7 +319,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         );
         assertFalse("the key itself carries no bound", g.keyExpr.contains(max));
         DateHistogramAggregationBuilder unbounded = new DateHistogramAggregationBuilder("h").field("ts").calendarInterval(DateHistogramInterval.DAY);
-        assertNull(Grouped.dateHistogram(unbounded, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW).within);
+        assertNull(Grouped.dateHistogram(unbounded, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW).within);
     }
 
     public void testWhatTheColumnsCannotAnswerIsRefused() {
@@ -337,7 +337,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
     }
 
     public void testAHistogramReadsAValuePerIntervalOfEachRange() {
-        Grouped g = Grouped.histogram(new HistogramAggregationBuilder("h").field("r").interval(200000), columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.histogram(new HistogramAggregationBuilder("h").field("r").interval(200000), columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         assertTrue(g.source.multi());
         assertEquals("floor(((\"r\") - 0.0) / 200000.0) * 200000.0 + 0.0", g.keyExpr);
         String relation = InfinoAggregationProcessor.valuesRelation("\"" + TABLE + "\"", List.of(g.source));
@@ -356,7 +356,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
      */
     public void testARangeHistogramReadsOnlyTheColumnsNamed() {
         HistogramAggregationBuilder h = new HistogramAggregationBuilder("h").field("r").interval(200000);
-        Grouped g = Grouped.histogram(h, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.histogram(h, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         String from = "\"" + TABLE + "\"";
         List<String> keys = List.of(g.keyExpr + " AS k0");
         Set<String> names = columns(false).keySet();
@@ -366,7 +366,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         assertFalse(sql, sql.contains("\"d.from\""));
         // A date range's key casts to a timestamp type whose literal quotes its zone: no column is named there.
         HistogramAggregationBuilder days = new HistogramAggregationBuilder("d").field("span").interval(86400000);
-        Grouped dates = Grouped.histogram(days, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped dates = Grouped.histogram(days, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         assertTrue(dates.keyExpr, dates.keyExpr.contains("\"UTC\""));
         assertEquals(
             Set.of("osid", "n", "span.from", "span.to"),
@@ -378,7 +378,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
             Set.copyOf(InfinoAggregationProcessor.readColumns(from, keys, "\"n\" = 'a \"b\" c'", List.of(g.source), names))
         );
         // A document with several ranges keeps them in lists, which are read too.
-        Grouped multi = Grouped.histogram(h, columns(true), MULTI_TABLE, List.of(MULTI_TABLE), Leaves.NONE, null, NOW);
+        Grouped multi = Grouped.histogram(h, columns(true), MULTI_TABLE, List.of(MULTI_TABLE), Leaves.NONE, null, false, NOW);
         assertEquals(
             Set.of("osid", "r.from", "r.to", "r.from[]", "r.to[]"),
             Set.copyOf(
@@ -395,7 +395,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
 
     public void testHardBoundsCutEachRangeBeforeItIsRead() {
         HistogramAggregationBuilder h = new HistogramAggregationBuilder("h").field("r").interval(1).hardBounds(new org.opensearch.search.aggregations.bucket.histogram.DoubleBounds(0.0, 20.0));
-        Grouped g = Grouped.histogram(h, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.histogram(h, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         String relation = InfinoAggregationProcessor.valuesRelation("\"" + TABLE + "\"", List.of(g.source));
         assertTrue(relation, relation.contains("GREATEST(CAST(\"value_layer_0_low\" AS DOUBLE), 0.0)"));
         assertTrue(relation, relation.contains("LEAST(CAST(\"value_layer_0_high\" AS DOUBLE), 20.0)"));
@@ -406,7 +406,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
 
     public void testADateHistogramReadsADateRangeAtItsNarrowestBucket() {
         DateHistogramAggregationBuilder dh = new DateHistogramAggregationBuilder("h").field("span").calendarInterval(DateHistogramInterval.MONTH);
-        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         String relation = InfinoAggregationProcessor.valuesRelation("\"" + TABLE + "\"", List.of(g.source));
         // A month is at least 28 days.
         assertTrue(relation, relation.contains(" / " + (28 * 86_400_000.0) + ")"));
@@ -417,7 +417,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         // A numeric range field has no dates to bucket.
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> Grouped.dateHistogram(new DateHistogramAggregationBuilder("h").field("r").calendarInterval(DateHistogramInterval.MONTH), columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW)
+            () -> Grouped.dateHistogram(new DateHistogramAggregationBuilder("h").field("r").calendarInterval(DateHistogramInterval.MONTH), columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW)
         );
         assertTrue(e.getMessage(), e.getMessage().contains("needs a date value, [r] is of type [long_range]"));
     }
@@ -428,7 +428,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
         DateHistogramAggregationBuilder dh = new DateHistogramAggregationBuilder("h").field("span")
             .calendarInterval(DateHistogramInterval.MONTH)
             .hardBounds(new org.opensearch.search.aggregations.bucket.histogram.LongBounds("2015-06-01", "2016-06-01"));
-        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, NOW);
+        Grouped g = Grouped.dateHistogram(dh, columns(false), TABLE, List.of(TABLE), Leaves.NONE, null, false, NOW);
         long june = Instant.parse("2015-06-01T00:00:00Z").toEpochMilli();
         long upper = Instant.parse("2016-06-01T00:00:00Z").toEpochMilli();
         String relation = InfinoAggregationProcessor.valuesRelation("\"" + TABLE + "\"", List.of(g.source));

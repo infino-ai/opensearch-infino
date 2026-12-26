@@ -1,0 +1,413 @@
+# A minimum document count applies to the documents of every index a search
+# reads together. x, the histogram's bucket at 0 and the first day are each
+# held once by either index, so a minimum of 2 keeps them. On stock indices,
+# in proxy mode and in shard mode, the same answer. A shard minimum count still
+# applies to each index (the stock indices keep off concurrent segment search,
+# which would ignore it).
+---
+setup:
+  - do:
+      indices.create:
+        index: mdc_luc_0
+        body:
+          settings: { index.infino.enabled: false, index.search.concurrent_segment_search.mode: none, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      indices.create:
+        index: mdc_luc_1
+        body:
+          settings: { index.infino.enabled: false, index.search.concurrent_segment_search.mode: none, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      indices.create:
+        index: mdc_px_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      indices.create:
+        index: mdc_px_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      indices.create:
+        index: mdc_def_0
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      indices.create:
+        index: mdc_def_1
+        body:
+          settings: { index.infino.enabled: true, index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { k: { type: keyword }, v: { type: long }, at: { type: date } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mdc_luc_0, _id: "0" }
+          - { k: x, v: 5, at: "2024-01-01" }
+          - index: { _index: mdc_luc_0, _id: "1" }
+          - { k: y, v: 15, at: "2024-01-02" }
+          - index: { _index: mdc_luc_1, _id: "0" }
+          - { k: x, v: 6, at: "2024-01-01" }
+          - index: { _index: mdc_luc_1, _id: "1" }
+          - { k: z, v: 25, at: "2024-01-03" }
+          - index: { _index: mdc_px_0, _id: "0" }
+          - { k: x, v: 5, at: "2024-01-01" }
+          - index: { _index: mdc_px_0, _id: "1" }
+          - { k: y, v: 15, at: "2024-01-02" }
+          - index: { _index: mdc_px_1, _id: "0" }
+          - { k: x, v: 6, at: "2024-01-01" }
+          - index: { _index: mdc_px_1, _id: "1" }
+          - { k: z, v: 25, at: "2024-01-03" }
+          - index: { _index: mdc_def_0, _id: "0" }
+          - { k: x, v: 5, at: "2024-01-01" }
+          - index: { _index: mdc_def_0, _id: "1" }
+          - { k: y, v: 15, at: "2024-01-02" }
+          - index: { _index: mdc_def_1, _id: "0" }
+          - { k: x, v: 6, at: "2024-01-01" }
+          - index: { _index: mdc_def_1, _id: "1" }
+          - { k: z, v: 25, at: "2024-01-03" }
+
+---
+teardown:
+  - do:
+      indices.delete:
+        index: mdc_*
+        ignore: 404
+
+---
+"A minimum document count applies over several indices together, stock":
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 0.0 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 1704067200000 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { k: { terms: { field: k }, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.k.buckets: 3 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - length: { aggregations.k.buckets.0.g.buckets: 1 }
+  - match: { aggregations.k.buckets.0.g.buckets.0.doc_count: 2 }
+  - length: { aggregations.k.buckets.1.g.buckets: 0 }
+  - length: { aggregations.k.buckets.2.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 3 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2, shard_min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+
+---
+"A minimum document count applies over several indices together, proxy mode":
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 0.0 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 1704067200000 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { k: { terms: { field: k }, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.k.buckets: 3 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - length: { aggregations.k.buckets.0.g.buckets: 1 }
+  - match: { aggregations.k.buckets.0.g.buckets.0.doc_count: 2 }
+  - length: { aggregations.k.buckets.1.g.buckets: 0 }
+  - length: { aggregations.k.buckets.2.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 3 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2, shard_min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+
+---
+"A minimum document count applies over several indices together, shard mode":
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: x }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 0.0 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: 1704067200000 }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { k: { terms: { field: k }, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.k.buckets: 3 }
+  - match: { aggregations.k.buckets.0.key: x }
+  - length: { aggregations.k.buckets.0.g.buckets: 1 }
+  - match: { aggregations.k.buckets.0.g.buckets.0.doc_count: 2 }
+  - length: { aggregations.k.buckets.1.g.buckets: 0 }
+  - length: { aggregations.k.buckets.2.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 3 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2, shard_min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+
+---
+"A search of one shard-mode index leaves nothing in the request cache that a search of several would answer short from":
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { terms: { field: k, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { date_histogram: { field: at, fixed_interval: 1d, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { filter: { match_all: {} }, aggs: { h: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.g.h.buckets: 0 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { filter: { match_all: {} }, aggs: { h: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.g.h.buckets: 1 }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { filter: { match_all: {} }, aggs: { h: { histogram: { field: v, interval: 10, min_doc_count: 2 } } } } } }
+  - length: { aggregations.g.h.buckets: 0 }
+
+---
+"Groups a shard cuts under a minimum document count are counted as other, stock":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mdc_luc_0 }
+          - { k: p }
+          - index: { _index: mdc_luc_0 }
+          - { k: p }
+          - index: { _index: mdc_luc_0 }
+          - { k: p }
+          - index: { _index: mdc_luc_0 }
+          - { k: q }
+  - do:
+      search:
+        index: mdc_luc_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: mdc_luc_*
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 4 }
+  - match: { aggregations.g.doc_count_error_upper_bound: 4 }
+  # No group reaches the minimum: only those past the shard size are other.
+  - do:
+      search:
+        index: mdc_luc_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 9 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+
+---
+"Groups a shard cuts under a minimum document count are counted as other, proxy mode":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mdc_px_0 }
+          - { k: p }
+          - index: { _index: mdc_px_0 }
+          - { k: p }
+          - index: { _index: mdc_px_0 }
+          - { k: p }
+          - index: { _index: mdc_px_0 }
+          - { k: q }
+  - do:
+      search:
+        index: mdc_px_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: mdc_px_*
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 4 }
+  - match: { aggregations.g.doc_count_error_upper_bound: 4 }
+  # No group reaches the minimum: only those past the shard size are other.
+  - do:
+      search:
+        index: mdc_px_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 9 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+
+---
+"Groups a shard cuts under a minimum document count are counted as other, shard mode":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mdc_def_0 }
+          - { k: p }
+          - index: { _index: mdc_def_0 }
+          - { k: p }
+          - index: { _index: mdc_def_0 }
+          - { k: p }
+          - index: { _index: mdc_def_0 }
+          - { k: q }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 3 }
+  - match: { aggregations.g.sum_other_doc_count: 4 }
+  - match: { aggregations.g.doc_count_error_upper_bound: 4 }
+  # No group reaches the minimum: only those past the shard size are other.
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, min_doc_count: 9 } } } }
+  - length: { aggregations.g.buckets: 0 }
+  - match: { aggregations.g.sum_other_doc_count: 3 }
+
+---
+"A search of several shard-mode indices leaves nothing in the request cache that a search of one would answer short from":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: mdc_def_0 }
+          - { k: p }
+          - index: { _index: mdc_def_0 }
+          - { k: p }
+  - do:
+      search:
+        index: mdc_def_*
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, order: { _count: asc }, min_doc_count: 2 } } } }
+  - do:
+      search:
+        index: mdc_def_0
+        body: { size: 0, aggs: { g: { terms: { field: k, size: 1, shard_size: 1, order: { _count: asc }, min_doc_count: 2 } } } }
+  - length: { aggregations.g.buckets: 1 }
+  - match: { aggregations.g.buckets.0.key: p }
+  - match: { aggregations.g.buckets.0.doc_count: 2 }

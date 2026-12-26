@@ -10,6 +10,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchPhaseExecutionException;
+import org.opensearch.action.search.SearchPhaseName;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
@@ -33,6 +34,7 @@ import org.opensearch.index.query.Rewriteable;
 import org.opensearch.indices.IndicesService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.search.SearchService;
+import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
@@ -228,14 +230,14 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                 listener.onFailure(e);
                 return;
             }
-            // A cardinality or percentiles aggregation over more than one shard is
+            // A cardinality, a percentiles or a minimum count over more than one shard is
             // answered here, once, over every reached shard's table (see
             // InfinoExactAggregation): the search is recorded for it, with what the
             // user may see of each index, read now under the user's own identity,
             // and what an alias filter keeps of it.
             boolean exactAtCoordinator = reachedShardCount(clusters, names, state, search, concrete) > 1
                 && written.aggregations() != null
-                && InfinoAggregationProcessor.needsExactValues(written.aggregations().getAggregatorFactories());
+                && InfinoAggregationProcessor.answeredOnce(written.aggregations().getAggregatorFactories());
             // The shards' hits carry the id their table breaks ties on after the
             // request's own sort values; the client is handed the request's only,
             // as stock hands them, and so is each page of a scroll it opens.
@@ -436,7 +438,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
      * keeps for a Lucene index ({@code size: 0}, no scroll, not profiled,
      * not asked to skip it), with no hits to fetch, whose answer depends on
      * nothing but the shard's rows. The routed copy's id ties a shard's hits
-     * to its fetch phase and a cardinality or percentiles aggregation over
+     * to its fetch phase and a cardinality, percentiles or minimum count over
      * several shards to the search recorded for it. So none of these may be
      * in play: an exact aggregation answered here, a {@code now} this check
      * sees (the shard catches the rest), a script or a random score, a
@@ -544,8 +546,15 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             listener.onResponse(cast);
         } catch (Exception e) {
             log.debug("[infino] search over {} failed: {}", infino, e.getMessage());
-            listener.onFailure(e);
+            listener.onFailure(asSearchFailure(e));
         }
+    }
+
+    /** Too many buckets as the cause of the search's failure, as stock reports it; any other {@code e} unchanged. */
+    static Exception asSearchFailure(Exception e) {
+        return e instanceof MultiBucketConsumerService.TooManyBucketsException
+            ? new SearchPhaseExecutionException(SearchPhaseName.FETCH.getName(), "", e, ShardSearchFailure.EMPTY_ARRAY)
+            : e;
     }
 
     /**

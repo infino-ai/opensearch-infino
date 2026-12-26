@@ -158,7 +158,8 @@ final class InfinoAggregationWire {
         int shardSize,
         long minDocCount,
         long otherDocCount,
-        List<DoubleBucket> buckets
+        List<DoubleBucket> buckets,
+        long docCountError
     ) {
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             // InternalAggregation.writeTo
@@ -170,7 +171,7 @@ final class InfinoAggregationWire {
             out.writeVInt(requiredSize);
             out.writeVLong(minDocCount);
             // InternalMappedTerms.writeTermTypeInfoTo
-            out.writeZLong(0L); // doc count error
+            out.writeZLong(docCountError);
             out.writeNamedWriteable(DocValueFormat.RAW);
             out.writeVInt(shardSize);
             out.writeBoolean(false); // show term doc count error

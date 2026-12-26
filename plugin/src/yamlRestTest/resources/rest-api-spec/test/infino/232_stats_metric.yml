@@ -301,3 +301,116 @@ teardown:
         body: { size: 0, query: { term: { k: none } }, aggs: { s: { stats: { field: v } } } }
   - match: { hits.total.value: 0 }
   - match: { aggregations.s: { count: 0, min: null, max: null, avg: null, sum: 0.0 } }
+
+---
+"Terms under a date_histogram ordered by a sum or a max keep the buckets stock keeps, not the one with no values":
+  # One terms level a search: levels beside each other are each picked from their own groups.
+  # The cardinality has the two indices read as one, each ranking its own buckets first.
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { sum: { field: v } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { max: { field: v } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: a }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { sum: { field: v } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { max: { field: v } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: a }
+  - do:
+      search:
+        index: "stm_def,stm_def2"
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { sum: { field: v } }, u: { cardinality: { field: k } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - match: { aggregations.d.buckets.0.t.buckets.0.m.value: 20.0 }
+  - do:
+      search:
+        index: "stm_def,stm_def2"
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { max: { field: v } }, u: { cardinality: { field: k } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: b }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.m.value: 9.0 }
+
+---
+"Terms under a date_histogram ordered by the latest date":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, order: { m: desc } }, aggs: { m: { max: { field: t } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, order: { m: asc } }, aggs: { m: { max: { field: t } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, order: { m: desc } }, aggs: { m: { max: { field: t } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, order: { m: asc } }, aggs: { m: { max: { field: t } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: "stm_def,stm_def2"
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: desc } }, aggs: { m: { max: { field: t } }, u: { cardinality: { field: k } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: c }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+  - do:
+      search:
+        index: "stm_def,stm_def2"
+        body: { size: 0, aggs: { d: { date_histogram: { field: t, fixed_interval: 1d }, aggs: { t: { terms: { field: k, size: 2, shard_size: 2, order: { m: asc } }, aggs: { m: { max: { field: t } }, u: { cardinality: { field: k } } } } } } } }
+  - match: { aggregations.d.buckets.0.t.buckets.0.key: a }
+  - match: { aggregations.d.buckets.0.t.buckets.1.key: b }
+
+---
+"Terms at min_doc_count 0 ordered by a metric rank the terms no matching document holds as stock does":
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, query: { range: { v: { gte: 8 } } }, aggs: { t: { terms: { field: k, min_doc_count: 0, order: { m: desc } }, aggs: { m: { sum: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: c }
+  - do:
+      search:
+        index: stm_luc
+        body: { size: 0, query: { range: { v: { gte: 8 } } }, aggs: { t: { terms: { field: k, min_doc_count: 0, order: { m: asc } }, aggs: { m: { max: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: c }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: b }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, query: { range: { v: { gte: 8 } } }, aggs: { t: { terms: { field: k, min_doc_count: 0, order: { m: desc } }, aggs: { m: { sum: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: b }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: c }
+  - do:
+      search:
+        index: stm_px
+        body: { size: 0, query: { range: { v: { gte: 8 } } }, aggs: { t: { terms: { field: k, min_doc_count: 0, order: { m: asc } }, aggs: { m: { max: { field: v } } } } } }
+  - match: { aggregations.t.buckets.0.key: c }
+  - match: { aggregations.t.buckets.1.key: a }
+  - match: { aggregations.t.buckets.2.key: b }

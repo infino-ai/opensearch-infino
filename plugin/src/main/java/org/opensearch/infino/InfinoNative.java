@@ -3507,6 +3507,13 @@ public final class InfinoNative {
         return out;
     }
 
+    private static final String QUERY_TOO_LARGE = "[infino] query too large for the table";
+
+    /** Whether {@code e} is {@link #tooManyConnectives}'s refusal. */
+    static boolean isTooManyConnectives(InfinoException e) {
+        return e.getMessage() != null && e.getMessage().startsWith(QUERY_TOO_LARGE);
+    }
+
     /**
      * {@code e} as a 400 naming the limit when the engine refused the
      * statement for its count of AND / OR connectives, which a query past
@@ -3520,7 +3527,7 @@ public final class InfinoNative {
             return e;
         }
         return new InfinoException(
-            "[infino] query too large for the table: written as SQL it has more than "
+            QUERY_TOO_LARGE + ": written as SQL it has more than "
                 + MAX_CONNECTIVES
                 + " AND/OR connectives, the engine's limit per statement; use terms queries or fewer clauses",
             RestStatus.BAD_REQUEST
