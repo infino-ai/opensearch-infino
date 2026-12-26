@@ -494,7 +494,7 @@ No OpenSearch checkout is needed: the plugin builds against the release named by
 | Path | |
 |---|---|
 | `plugin/` | The OpenSearch plugin (`org.opensearch.infino`): the engine and query phase of shard mode, the bulk, search and get filters of proxy mode, the query translator, aggregations, the batching writer, kNN and hybrid queries, and the SQL route. |
-| `infino-capi/` | The native bridge, a Rust `cdylib` over the `infino` crate: JSON in, JSON out, with every document checked against the declared columns. |
+| `infino-capi/` | The native bridge, a Rust `cdylib` over the `infino` crate: JSON in, JSON or columns out, with every document checked against the declared columns. |
 | `scripts/` | `build.sh`, `run.sh` (install into a distribution and start a node), `check-all.sh`, and `smoke-image.sh` (run an image and check that the plugin serves it). |
 | `docker/` | The image's Dockerfile and entrypoint, for Docker Compose and the published images. |
 | `.github/workflows/` | `ci.yml`, the check every pull request passes, and `release.yml`, which publishes a release from a `vX.Y.Z` tag. |

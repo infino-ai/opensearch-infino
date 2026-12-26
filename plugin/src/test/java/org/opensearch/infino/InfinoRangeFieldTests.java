@@ -385,7 +385,7 @@ public class InfinoRangeFieldTests extends OpenSearchTestCase {
                 InfinoAggregationProcessor.readColumns(
                     "\"" + MULTI_TABLE + "\"",
                     List.of(multi.keyExpr + " AS k0"),
-                    "1=1",
+                    "TRUE",
                     List.of(multi.source),
                     columns(true).keySet()
                 )

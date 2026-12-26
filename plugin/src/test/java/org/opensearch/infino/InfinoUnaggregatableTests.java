@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
@@ -34,8 +35,10 @@ public class InfinoUnaggregatableTests extends OpenSearchTestCase {
         Map.of("properties", Map.of("ip", Map.of("type", "text")))
     );
 
+    private static final MappingMetadata MAPPING = new MappingMetadata("_doc", Map.of("properties", PROPERTIES));
+
     private static String why(SearchSourceBuilder source) {
-        return InfinoSearchChecks.unaggregatable(source, PROPERTIES);
+        return InfinoSearchChecks.unaggregatable(InfinoSearchChecks.fieldReads(source), MAPPING);
     }
 
     public void testATextFieldWithoutFielddataFailsAtAnyDepth() {
@@ -52,6 +55,24 @@ public class InfinoUnaggregatableTests extends OpenSearchTestCase {
             new SearchSourceBuilder().aggregation(new CompositeAggregationBuilder("c", List.of(new TermsValuesSourceBuilder("s").field("service"))))
         );
         assertTrue(composite, composite.contains("set fielddata=true on [service]"));
+    }
+
+    /** One field read by two types of aggregation is two reads: each type takes fields of its own. */
+    public void testAFieldIsLookedUpOnceForEachTypeThatReadsIt() {
+        assertEquals(
+            List.of(
+                new InfinoSearchChecks.FieldRead("host", "terms"),
+                new InfinoSearchChecks.FieldRead("status", "sum"),
+                new InfinoSearchChecks.FieldRead("status", "avg")
+            ),
+            List.copyOf(
+                InfinoSearchChecks.fieldReads(
+                    new SearchSourceBuilder().aggregation(
+                        AggregationBuilders.terms("t").field("host").subAggregation(AggregationBuilders.sum("s").field("status"))
+                    ).aggregation(AggregationBuilders.sum("total").field("status")).aggregation(AggregationBuilders.avg("a").field("status"))
+                )
+            )
+        );
     }
 
     public void testAnAliasNamesItsTarget() {
@@ -82,5 +103,15 @@ public class InfinoUnaggregatableTests extends OpenSearchTestCase {
             "Field [host] of type [keyword] is not supported for aggregation [date_histogram]",
             why(new SearchSourceBuilder().aggregation(AggregationBuilders.dateHistogram("h").field("host")))
         );
+    }
+
+    /** What a mapping refuses is kept by the mapping: a second search is told the same, and an index mapped another way its own. */
+    public void testEachMappingKeepsItsOwnAnswers() {
+        SearchSourceBuilder source = new SearchSourceBuilder().aggregation(AggregationBuilders.avg("a").field("host"));
+        assertEquals("Field [host] of type [keyword] is not supported for aggregation [avg]", why(source));
+        assertEquals(why(source), why(source));
+        MappingMetadata numbers = new MappingMetadata("_doc", Map.of("properties", Map.of("host", Map.of("type", "long"))));
+        assertNull(InfinoSearchChecks.unaggregatable(InfinoSearchChecks.fieldReads(source), numbers));
+        assertNull(InfinoSearchChecks.unaggregatable(InfinoSearchChecks.fieldReads(source), null));
     }
 }

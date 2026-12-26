@@ -492,13 +492,14 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             InfinoTables tables = InfinoPlugin.tables();
             // Each index's table, named and declared on the first ask and kept for
             // the request: the alias filters, the cache key and each index's plan all
-            // ask, and a search over many indices would otherwise look each index up
-            // in the list and declare its table again for every ask.
+            // ask, and a search over many indices would otherwise declare its table
+            // again for every ask.
+            Map<Index, IndexMetadata> metadataOf = new HashMap<>();
+            for (int i = 0; i < infino.size(); i++) {
+                metadataOf.put(infino.get(i), metadata.get(i));
+            }
             Map<Index, String> tablesOf = new ConcurrentHashMap<>();
-            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(
-                index,
-                i -> tables.ensure(metadata.get(infino.indexOf(i)))
-            );
+            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(index, i -> tables.ensure(metadataOf.get(i)));
             // Each index is read under what the security plugin lets this user see
             // of it, and what a filtering alias the request reached it through keeps.
             long now = System.currentTimeMillis();

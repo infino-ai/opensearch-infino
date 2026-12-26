@@ -11,6 +11,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -23,10 +24,8 @@ public class InfinoEachIndexTests extends OpenSearchTestCase {
     private static final List<Index> INDICES = List.of(new Index("a", "_na_"), new Index("b", "_na_"), new Index("c", "_na_"));
 
     private <T> T withPool(Function<ThreadPool, T> body) {
-        ThreadPool pool = new TestThreadPool(
-            getTestName(),
-            InfinoPlugin.searchPool(Settings.builder().put("thread_pool." + InfinoPlugin.SEARCH_POOL + ".size", INDICES.size()).build())
-        );
+        Settings settings = Settings.builder().put("thread_pool." + InfinoPlugin.SEARCH_POOL + ".size", INDICES.size()).build();
+        ThreadPool pool = new TestThreadPool(getTestName(), settings, InfinoPlugin.searchPool(settings));
         try {
             InfinoServices.bind(null, pool);
             return body.apply(pool);
@@ -138,11 +137,90 @@ public class InfinoEachIndexTests extends OpenSearchTestCase {
         assertEquals(List.of("the-request", "the-request", "the-request"), seen);
     }
 
+    /** A search does not wait for a pool other searches hold: the calling thread reads every index. */
+    public void testTheCallerReadsEveryIndexWhileThePoolIsBusy() {
+        Thread caller = Thread.currentThread();
+        List<Boolean> onCaller = withPool(pool -> {
+            CountDownLatch busy = new CountDownLatch(INDICES.size());
+            CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < INDICES.size(); i++) {
+                pool.executor(InfinoPlugin.SEARCH_POOL).execute(() -> {
+                    busy.countDown();
+                    awaitQuietly(release);
+                });
+            }
+            awaitQuietly(busy);
+            try {
+                return InfinoSearch.eachIndex(INDICES, index -> Thread.currentThread() == caller);
+            } finally {
+                release.countDown();
+            }
+        });
+        assertEquals(List.of(true, true, true), onCaller);
+    }
+
+    /** A search whose readers a full queue turns away reads every index itself. */
+    public void testTheCallerReadsEveryIndexWhenTheQueueIsFull() {
+        String prefix = "thread_pool." + InfinoPlugin.SEARCH_POOL;
+        Settings settings = Settings.builder().put(prefix + ".size", 1).put(prefix + ".queue_size", 1).build();
+        ThreadPool pool = new TestThreadPool(getTestName(), settings, InfinoPlugin.searchPool(settings));
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            InfinoServices.bind(null, pool);
+            for (int i = 0; i < 2; i++) {
+                pool.executor(InfinoPlugin.SEARCH_POOL).execute(() -> awaitQuietly(release));
+            }
+            assertEquals(List.of("a", "b", "c"), InfinoSearch.eachIndex(INDICES, Index::getName));
+        } finally {
+            release.countDown();
+            InfinoServices.bind(null, null);
+            terminate(pool);
+        }
+    }
+
+    /** A task still queued when its search is answered keeps none of the answers in memory. */
+    public void testAQueuedReaderKeepsNoAnswer() {
+        withPool(pool -> {
+            int threads = pool.info(InfinoPlugin.SEARCH_POOL).getMax();
+            CountDownLatch busy = new CountDownLatch(threads);
+            CountDownLatch release = new CountDownLatch(1);
+            for (int i = 0; i < threads; i++) {
+                pool.executor(InfinoPlugin.SEARCH_POOL).execute(() -> {
+                    busy.countDown();
+                    awaitQuietly(release);
+                });
+            }
+            awaitQuietly(busy);
+            try {
+                WeakReference<byte[]> answer = new WeakReference<>(
+                    InfinoSearch.eachIndex(INDICES, index -> new byte[1 << 20]).get(0)
+                );
+                for (int i = 0; i < 5 && answer.get() != null; i++) {
+                    System.gc();
+                    sleepQuietly(50);
+                }
+                assertNull("the queued readers hold the answers", answer.get());
+            } finally {
+                release.countDown();
+            }
+            return null;
+        });
+    }
+
     /** With no thread pool bound, the indices are read in turn on the calling thread. */
     public void testInTurnWithoutAPool() {
         InfinoServices.bind(null, null);
         Thread caller = Thread.currentThread();
         assertEquals(List.of(true, true, true), InfinoSearch.eachIndex(INDICES, index -> Thread.currentThread() == caller));
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
     }
 
     private static void sleepQuietly(long millis) {

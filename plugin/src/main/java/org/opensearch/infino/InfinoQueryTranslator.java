@@ -245,7 +245,7 @@ final class InfinoQueryTranslator {
     /** {@link #groupKey} tag of clauses that are a term on each of the same columns, read as one IN list of tuples. */
     private static final String TUPLE_GROUP = "tuple";
     /** Predicate that keeps every row. */
-    static final String ALL = "1=1";
+    static final String ALL = "TRUE";
     /** Predicate that keeps no row. */
     static final String NONE = "1=0";
     /**
@@ -2248,7 +2248,7 @@ final class InfinoQueryTranslator {
         String under = field + ".";
         // OpenSearch's own field-pattern matcher, named in full: this class's Regex is a query node.
         boolean pattern = c == null && org.opensearch.common.regex.Regex.isSimpleMatchPattern(field);
-        for (Column sub : cols.values()) {
+        for (Column sub : pattern || InfinoNative.holdsUnder(cols, field) ? cols.values() : List.<Column>of()) {
             String name = sub.name();
             if (name.equals(OSID) || name.equals(SOURCE) || name.equals(SEQ) || name.equals(VER) || name.equals(IGNORED)) {
                 continue;

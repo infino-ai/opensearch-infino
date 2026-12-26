@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
@@ -11,6 +12,8 @@ import org.opensearch.search.SearchHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.SortOrder;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -23,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.IntStream;
 
 /**
  * A search over several indices reads each index's page without its hits'
@@ -185,6 +189,31 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         }
     }
 
+    /** Many hits of one index, filled on several threads, carry what a page that fills its own hits in turn gives them, from one read of their sources. */
+    public void testManyHitsFilledTogetherAreThoseFilledInTurn() {
+        int docs = 95;
+        String[] ids = IntStream.range(0, docs).mapToObj(i -> "m" + i).toArray(String[]::new);
+        String[] sources = IntStream.range(0, docs).mapToObj(i -> "{\"kind\":\"keep\",\"n\":" + (100 + i) + "}").toArray(String[]::new);
+        assertEquals(docs, InfinoNative.indexBatch(TABLE, ids, sources, docs).ok());
+        SearchSourceBuilder source = sortedBySourceId().size(docs);
+        InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
+        List<SearchHit> inTurn = InfinoSearch.page(INDEX, plan, source, true, true, false, 0, false).hits();
+        InfinoSearch.Page deferred = InfinoSearch.page(INDEX, plan, source, true, true, false, 0, true);
+        lookups.clear();
+        ThreadPool pool = new TestThreadPool(getTestName(), InfinoPlugin.searchPool(Settings.EMPTY));
+        InfinoServices.bind(null, pool);
+        try {
+            SearchHit[] kept = deferred.hits().toArray(SearchHit[]::new);
+            assertTrue(InfinoSearch.fillChosen(List.of(INDEX), List.of(deferred), new SearchHits(kept, null, Float.NaN)));
+        } finally {
+            InfinoServices.bind(null, null);
+            terminate(pool);
+        }
+        assertEquals("the sources are read at once", 1, lookups.size());
+        assertEquals(docs, inTurn.size());
+        assertEquals(inTurn, deferred.hits());
+    }
+
     /** A page none of whose hits the merge keeps reads no source. */
     public void testAPageWithNoKeptHitReadsNoSource() {
         SearchSourceBuilder source = sortedBySourceId();
@@ -219,8 +248,8 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
                     String table = (String) args[1];
                     assertEquals(0, InfinoNative.deleteOsids(table, new String[] { ((String[]) args[2])[0] }, 1));
                 }
-            } else if ("infino_sql".equals(method.getName())) {
-                statements.add((String) args[1]);
+            } else if (method.getName().startsWith("infino_sql") && args.length > 1 && args[1] instanceof String sql) {
+                statements.add(sql);
             }
             try {
                 return method.invoke(real, args);

@@ -120,6 +120,26 @@ public class InfinoIpOrderTests extends OpenSearchTestCase {
         return new BytesRef(InetAddressPoint.encode(InetAddresses.forString(address)));
     }
 
+    /** Every text gives the bytes stock reads, or fails as stock does. */
+    public void testTextIsReadAsStockReadsIt() {
+        List<String> texts = new ArrayList<>(List.of("0.0.0.0", "255.255.255.255", "1.2.3", "1.2.3.4.5", "1.2.3.4.", ".1.2.3.4", "1..2.3", "", ".", "256.1.1.1"));
+        texts.addAll(List.of("01.2.3.4", "1.2.3.00", "1.2.3.4 ", "-1.2.3.4", "1.2.3.a", "4294967296.1.1.1", "::1", "::ffff:1.2.3.4", "2001:db8::1", "\u0661.2.3.4"));
+        for (int i = 0; i < 1_000; i++) {
+            texts.add(randomIntBetween(0, 300) + "." + randomIntBetween(0, 300) + "." + randomIntBetween(0, 255) + "." + randomIntBetween(0, 255));
+            texts.add(NetworkAddress.format(randomIp(randomBoolean())));
+        }
+        for (String text : texts) {
+            BytesRef expected;
+            try {
+                expected = encoded(text);
+            } catch (IllegalArgumentException e) {
+                assertEquals(text, e.getMessage(), expectThrows(IllegalArgumentException.class, () -> InfinoIp.encoded(text)).getMessage());
+                continue;
+            }
+            assertEquals(text, expected, InfinoIp.encoded(text));
+        }
+    }
+
     /** An address as stock prints it. */
     private static String shown(String address) {
         return NetworkAddress.format(InetAddresses.forString(address));

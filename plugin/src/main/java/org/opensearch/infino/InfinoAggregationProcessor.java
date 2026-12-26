@@ -1362,9 +1362,7 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The one type every branch of a union reads each column as. The engine
-     * types a correlated subquery's reference to a union by its first branch,
-     * so a comparison there fails when the branches differ. It is the tables'
+     * The one type every branch of a union reads each column as: the tables'
      * own type where they agree, so only a missing column's null takes it.
      * A column of different kinds of value is left out.
      * {@code searched}: whether each branch reads its rows through a search.
@@ -3319,6 +3317,8 @@ public class InfinoAggregationProcessor {
         final InfinoAccess access;
         /** The {@code copy_to} targets its hits read: the doc values a hit shows of a target hold the copies. */
         final InfinoSearch.CopyTargets copies;
+        /** The table its hits are read from; null over several. */
+        final String table;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -3328,7 +3328,8 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
             InfinoAccess access,
-            InfinoSearch.CopyTargets copies
+            InfinoSearch.CopyTargets copies,
+            String table
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -3340,6 +3341,7 @@ public class InfinoAggregationProcessor {
             this.cols = cols;
             this.access = access;
             this.copies = copies;
+            this.table = table;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -3370,7 +3372,8 @@ public class InfinoAggregationProcessor {
                 fetchFields,
                 cols,
                 access,
-                InfinoSearch.CopyTargets.of(table, docValueFields, fetchFields, cols)
+                InfinoSearch.CopyTargets.of(table, docValueFields, fetchFields, cols),
+                table
             );
         }
 
@@ -3423,7 +3426,8 @@ public class InfinoAggregationProcessor {
                 copies,
                 rows,
                 bucketCount,
-                index
+                index,
+                table
             );
         }
 
@@ -6411,7 +6415,7 @@ public class InfinoAggregationProcessor {
         }
         long lo;
         long until;
-        boolean unfiltered = "1=1".equals(where);
+        boolean unfiltered = InfinoQueryTranslator.ALL.equals(where);
         if (unfiltered) {
             List<Map<String, Object>> ends = sqlRows("SELECT MIN(" + column + ") AS lo, MAX(" + column + ") AS hi FROM " + from);
             if (ends.isEmpty() || ends.get(0).get("lo") == null || ends.get(0).get("hi") == null) {
@@ -6651,7 +6655,7 @@ public class InfinoAggregationProcessor {
      */
     static Long countWithNoStatement(Plan plan) {
         String where = plan.query().where();
-        if (!readsTable(plan) || InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where)) {
+        if (!asksTable(plan)) {
             return null;
         }
         // Asked first: over many tables, a narrow query is ruled out of most.
@@ -6659,6 +6663,11 @@ public class InfinoAggregationProcessor {
             return 0L;
         }
         return InfinoNative.countFromIndex(plan.table(), where);
+    }
+
+    /** Whether the engine may answer for {@code plan}'s query from what it keeps of the table: a condition on columns alone. */
+    static boolean asksTable(Plan plan) {
+        return readsTable(plan) && !InfinoNative.hosted() && !InfinoQueryTranslator.readsTextIndex(plan.query().where());
     }
 
     /**
@@ -7082,11 +7091,12 @@ public class InfinoAggregationProcessor {
         }
         long left = MAX_WALKED_BYTES;
         try {
-            List<Map<String, Object>> rows = pageRows(columns, where);
-            if (rows == null || rows.isEmpty()) {
-                return rows == null ? null : NO_ROWS;
+            InfinoRow.Page page = pageRows(columns, where);
+            if (page == null || page.rows().isEmpty()) {
+                return page == null ? null : NO_ROWS;
             }
-            long bytes = InfinoRowMemory.bytesOf(rows);
+            List<Map<String, Object>> rows = page.rows();
+            long bytes = page.bytes();
             if (!memory.charge(bytes - left)) {
                 return null;
             }
@@ -7103,17 +7113,17 @@ public class InfinoAggregationProcessor {
     }
 
     /** {@link #page}'s rows as the engine reads them. */
-    private List<Map<String, Object>> pageRows(Set<String> columns, String where) {
-        List<Map<String, Object>> rows = InfinoNative.sqlRowsWithin(
+    private InfinoRow.Page pageRows(Set<String> columns, String where) {
+        InfinoRow.Page page = InfinoNative.sqlRowsWithin(
             "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
             MAX_WALKED_BYTES
         );
-        if (rows == null) {
+        if (page == null) {
             WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
             return null;
         }
         // Rows added since the count can take the table past the bound, and this page then misses some.
-        return rows.size() > MAX_WALKED_ROWS ? null : rows;
+        return page.rows().size() > MAX_WALKED_ROWS ? null : page;
     }
 
     /**

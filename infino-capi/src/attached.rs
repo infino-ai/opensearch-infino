@@ -517,7 +517,7 @@ pub(crate) fn hits_json(batches: &[RecordBatch], with_source: bool) -> String {
             }
             if let Some(score) = score {
                 out.push_str(",\"score\":");
-                out.push_str(&crate::cell_json(score.as_ref(), r));
+                crate::push_cell(&mut out, score.as_ref(), r);
             }
             out.push('}');
         }

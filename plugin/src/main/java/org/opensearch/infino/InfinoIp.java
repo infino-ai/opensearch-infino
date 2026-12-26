@@ -219,7 +219,32 @@ final class InfinoIp {
     }
 
     private static byte[] bytesOf(Object value) {
-        return InetAddressPoint.encode(InetAddresses.forString(text(value)));
+        String text = text(value);
+        byte[] plain = ipv4(text);
+        return plain != null ? plain : InetAddressPoint.encode(InetAddresses.forString(text));
+    }
+
+    /** The 16-byte form of four plain decimal numbers with dots between; null for any other text, valid address or not. */
+    private static byte[] ipv4(String text) {
+        byte[] out = new byte[InetAddressPoint.BYTES];
+        out[10] = out[11] = (byte) 0xff;
+        int part = 12;
+        int number = 0;
+        int digits = 0;
+        for (int i = 0; i <= text.length(); i++) {
+            char c = i == text.length() ? '.' : text.charAt(i);
+            if (c == '.' && digits > 0 && part < out.length) {
+                out[part++] = (byte) number;
+                number = 0;
+                digits = 0;
+            } else if (c >= '0' && c <= '9' && (digits == 0 || number > 0) && number * 10 + c - '0' <= 255) {
+                number = number * 10 + c - '0';
+                digits++;
+            } else {
+                return null;
+            }
+        }
+        return part == out.length ? out : null;
     }
 
     private static String text(Object value) {

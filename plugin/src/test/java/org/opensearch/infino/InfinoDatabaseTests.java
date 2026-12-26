@@ -267,6 +267,12 @@ public class InfinoDatabaseTests extends OpenSearchTestCase {
         assertThat(e.getMessage(), containsString("not Infino-backed"));
     }
 
+    /** Each character the engine takes in no table name becomes one '_', one outside the basic plane too. */
+    public void testATableIsNamedAfterItsIndex() {
+        assertEquals("os_web-logs_2024-01-01", InfinoNative.tableFor("web-logs_2024-01-01"));
+        assertEquals("os__security_a_b_", InfinoNative.tableFor(".security+a\u00e9b\ud83d\ude00"));
+    }
+
     /** A table is in the database its index names; a statement runs in the one database its tables are in. */
     public void testAStatementRunsInTheDatabaseOfItsTables() {
         String theirs = InfinoNative.tableFor("tenant-logs", existing(DATABASE, true));

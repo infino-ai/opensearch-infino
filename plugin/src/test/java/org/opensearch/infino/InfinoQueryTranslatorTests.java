@@ -88,7 +88,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     }
 
     public void testMatchAllAndFilters() {
-        assertEquals("1=1", translate(QueryBuilders.matchAllQuery()).where());
+        assertEquals("TRUE", translate(QueryBuilders.matchAllQuery()).where());
         assertEquals("\"level\" = 'error'", translate(QueryBuilders.termQuery("level", "error")).where());
         assertEquals("\"host.name\" = 'n1'", translate(QueryBuilders.termQuery("host.name.keyword", "n1")).where());
         assertEquals("\"status\" IN (200, 204)", translate(QueryBuilders.termsQuery("status", java.util.List.of(200, 204))).where());
@@ -199,7 +199,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
 
     public void testTextClauseBecomesTheSource() {
         Translation t = translate(QueryBuilders.matchQuery("message", "disk full"));
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
         assertEquals("token_match('os_logs_0', 'message', 'disk full', 'or')", t.from());
         assertEquals("bm25_search('os_logs_0', 'message', 'disk full', 10, 'or')", t.rankedFrom(10));
 
@@ -299,7 +299,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testASortedPagesPlainWordsAreAPredicateOnTheTable() {
         String plain = sortedHitsOf(translate(QueryBuilders.matchQuery("message", "error timeout")));
-        assertTrue(plain, plain.contains(" FROM \"os_logs_0\" WHERE (1=1) AND text_match(\"message\", 'error timeout', 'or') ORDER BY "));
+        assertTrue(plain, plain.contains(" FROM \"os_logs_0\" WHERE (TRUE) AND text_match(\"message\", 'error timeout', 'or') ORDER BY "));
         assertFalse(plain, plain.contains("token_match("));
         String phrase = sortedHitsOf(translate(QueryBuilders.matchPhraseQuery("message", "error timeout")));
         assertTrue(phrase, phrase.contains(" FROM token_match("));
@@ -309,7 +309,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // The sort weighs every row it keeps; its statement selects ids and sort
         // values only, and the page's sources are read by id afterwards.
         String sorted = sortedHits(null);
-        assertTrue(sorted, sorted.startsWith("SELECT osid, \"status\" AS \"status\" FROM \"os_logs_0\" WHERE 1=1 ORDER BY "));
+        assertTrue(sorted, sorted.startsWith("SELECT osid, \"status\" AS \"status\" FROM \"os_logs_0\" WHERE TRUE ORDER BY "));
         assertFalse(sorted, sorted.contains("source"));
         // A collapse keeps the first row of each value through a window, whose rows carry their sources.
         String collapsed = sortedHits(columns().get("level"));
@@ -338,7 +338,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(InfinoSearch.sourceInSortedStatement(plan, 10, whole));
         assertTrue(InfinoSearch.selectsSource(plan, 10, whole, true));
         String sql = InfinoSearch.hitStatement(plan, 10, false, whole, 10_000, InfinoSearch.selectsSource(plan, 10, whole, true));
-        assertTrue(sql, sql.startsWith("SELECT osid, source, \"status\" AS \"status\", \"_id\" AS \"_id\" FROM \"os_logs_0\" WHERE 1=1 ORDER BY "));
+        assertTrue(sql, sql.startsWith("SELECT osid, source, \"status\" AS \"status\", \"_id\" AS \"_id\" FROM \"os_logs_0\" WHERE TRUE ORDER BY "));
         // A page whose hits need no source selects none.
         assertFalse(InfinoSearch.selectsSource(plan, 10, whole, false));
         String bare = InfinoSearch.hitStatement(plan, 10, false, whole, 10_000, InfinoSearch.selectsSource(plan, 10, whole, false));
@@ -841,7 +841,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertFalse(present, present.contains("\"status\" IS NULL"));
         assertTrue(present, present.endsWith("ORDER BY \"status\" DESC NULLS LAST, \"_id\" ASC NULLS LAST LIMIT 10"));
         String missing = InfinoSearch.hitStatement(plan, 3, false, InfinoSearch.Keyset.MISSING);
-        assertTrue(missing, missing.contains("WHERE (1=1) AND \"status\" IS NULL ORDER BY "));
+        assertTrue(missing, missing.contains("WHERE (TRUE) AND \"status\" IS NULL ORDER BY "));
         assertTrue(missing, missing.endsWith(" LIMIT 3"));
         // After a missing first value only the deeper sorts decide, and a
         // collapse ranks a value's rows across both parts: one statement each.
@@ -881,14 +881,14 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String sorted = InfinoSearch.hitStatement(plan, 1, false);
         String unsorted = InfinoSearch.unsortedStatement(plan, 1, false, true);
         // Plain words are a text_match on the table in both: rows in the page's order, each checked.
-        assertEquals("SELECT osid, source FROM \"os_logs_0\" WHERE (1=1) AND text_match(\"message\", 'disk', 'or') LIMIT 1", unsorted);
-        assertTrue(sorted, sorted.contains(" FROM \"os_logs_0\" WHERE (1=1) AND text_match(\"message\", 'disk', 'or') ORDER BY "));
+        assertEquals("SELECT osid, source FROM \"os_logs_0\" WHERE (TRUE) AND text_match(\"message\", 'disk', 'or') LIMIT 1", unsorted);
+        assertTrue(sorted, sorted.contains(" FROM \"os_logs_0\" WHERE (TRUE) AND text_match(\"message\", 'disk', 'or') ORDER BY "));
         assertEquals(
-            "SELECT osid, source, osseq FROM \"os_logs_0\" WHERE 1=1 LIMIT 5",
+            "SELECT osid, source, osseq FROM \"os_logs_0\" WHERE TRUE LIMIT 5",
             InfinoSearch.unsortedStatement(afterPlan(null, null), 5, true, true)
         );
         // A hit that neither returns its source nor reads fields from it does not read it.
-        assertEquals("SELECT osid, osseq FROM \"os_logs_0\" WHERE 1=1 LIMIT 5", InfinoSearch.unsortedStatement(afterPlan(null, null), 5, true, false));
+        assertEquals("SELECT osid, osseq FROM \"os_logs_0\" WHERE TRUE LIMIT 5", InfinoSearch.unsortedStatement(afterPlan(null, null), 5, true, false));
     }
 
     public void testAPageWithNoOrderLeavesTheOrderToTheEngine() {
@@ -928,7 +928,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertTrue(phrase, phrase.startsWith("SELECT osid, source FROM token_match("));
         assertTrue(phrase, phrase.endsWith(byRowId));
         assertEquals(
-            "SELECT osid, source FROM \"os_logs_0\" WHERE (1=1) AND text_match(\"message\", 'disk', 'or') LIMIT 10",
+            "SELECT osid, source FROM \"os_logs_0\" WHERE (TRUE) AND text_match(\"message\", 'disk', 'or') LIMIT 10",
             unsortedHits(QueryBuilders.matchQuery("message", "disk"), columns())
         );
         assertEquals("SELECT osid, source FROM \"os_logs_0\" WHERE \"level\" = 'error' LIMIT 10", unsortedHits(QueryBuilders.termQuery("level", "error"), columns()));
@@ -1140,12 +1140,12 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .filter(QueryBuilders.rangeQuery("status").gte(500));
         assertEquals(
             "SELECT osid, source, score FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') "
-                + "WHERE (1=1 AND \"level\" = 'error' AND (\"status\" >= 500)) ORDER BY score DESC, \"_id\" ASC LIMIT 10",
+                + "WHERE (TRUE AND \"level\" = 'error' AND (\"status\" >= 500)) ORDER BY score DESC, \"_id\" ASC LIMIT 10",
             hits(translate(b), null, 10)
         );
         // No filter: the page, as before.
         assertEquals(
-            "SELECT osid, source, score FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE 1=1 ORDER BY score DESC, \"_id\" ASC LIMIT 10",
+            "SELECT osid, source, score FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE TRUE ORDER BY score DESC, \"_id\" ASC LIMIT 10",
             hits(translate(QueryBuilders.matchQuery("message", "disk")), null, 10)
         );
         // Every filter shape the translator writes over the table's columns (a
@@ -1261,7 +1261,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String filteredSql = hits(filtered, null, 10);
         assertTrue(
             filteredSql,
-            filteredSql.contains("\"fields\":[\"message\",\"title\"]}]', 10, 'or') WHERE ((\"status\" >= 500) AND 1=1) ORDER BY score DESC")
+            filteredSql.contains("\"fields\":[\"message\",\"title\"]}]', 10, 'or') WHERE ((\"status\" >= 500) AND TRUE) ORDER BY score DESC")
         );
 
         // Forms read otherwise are left unranked, as before.
@@ -2702,7 +2702,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      * matched nothing and a query string searched the text fields alone.
      */
     public void testAQueryNamingNoFieldSearchesEveryField() {
-        assertEquals("1=1", translate(QueryBuilders.queryStringQuery("*")).where());
+        assertEquals("TRUE", translate(QueryBuilders.queryStringQuery("*")).where());
         // Discover's search bar: a multi_match naming no field.
         assertEquals(DISK_ON_EVERY_FIELD, translate(QueryBuilders.multiMatchQuery("disk").lenient(true)).where());
         assertEquals(DISK_ON_EVERY_FIELD, translate(QueryBuilders.multiMatchQuery("disk")).where());
@@ -3335,7 +3335,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // A group of terms stays one engine query; a prohibited field clause is a NOT.
         Translation t = translate(QueryBuilders.queryStringQuery("(disk OR cache) AND NOT level:info").defaultField("message"));
         assertEquals("token_match('os_logs_0', 'message', 'disk cache', 'or')", t.from());
-        assertEquals("(1=1 AND NOT COALESCE((\"level\" = 'info'), FALSE))", t.where());
+        assertEquals("(TRUE AND NOT COALESCE((\"level\" = 'info'), FALSE))", t.where());
         // Ranges and comparisons, with date math on a date column.
         assertEquals("(\"status\" >= 200 AND \"status\" <= 299)", translate(QueryBuilders.queryStringQuery("status:[200 TO 299]")).where());
         assertEquals("(\"status\" > 499)", translate(QueryBuilders.queryStringQuery("status:>499")).where());
@@ -3385,7 +3385,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .must(QueryBuilders.matchQuery("message", "full").operator(org.opensearch.index.query.Operator.AND));
         Translation t = translate(b);
         assertEquals("token_match('os_logs_0', 'message', 'disk full', 'and')", t.from());
-        assertEquals("(1=1 AND 1=1)", t.where());
+        assertEquals("(TRUE AND TRUE)", t.where());
     }
 
     public void testPatternsOnTextColumnsMatchTerms() {
@@ -3631,7 +3631,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND),
             simple("disk + !!!").defaultOperator(Operator.AND)
         );
-        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("-")).where());
+        assertEquals("(NOT COALESCE((TRUE), FALSE))", translate(simple("-")).where());
         // Under OR, a -term beside a word leaves no ranked clause: the hits are not ranked (README).
         assertNull(translate(simple("disk -full")).principal());
     }
@@ -3666,7 +3666,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals(translate(QueryBuilders.termQuery("level", "#")).where(), translate(onLevel("#")).where());
         assertEquals(translate(QueryBuilders.termQuery("level", "/")).where(), translate(onLevel("/")).where());
         // On a text field alone it still matches nothing.
-        assertEquals("(NOT COALESCE((1=1), FALSE))", translate(simple("#")).where());
+        assertEquals("(NOT COALESCE((TRUE), FALSE))", translate(simple("#")).where());
         // Over a text and a keyword field, # stays a required clause on the keyword one.
         String both = translate(QueryBuilders.simpleQueryStringQuery("disk + #").field("message").field("level").defaultOperator(Operator.AND)).where();
         assertTrue(both, both.contains("\"level\" = '#'"));
@@ -3703,8 +3703,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         String prohibited = String.valueOf(noRowMatches(messageAndLevel("disk -%").defaultOperator(Operator.AND)));
         assertTrue(prohibited, prohibited.contains("column=message, query=+disk, mode=or]"));
         assertFalse(prohibited, prohibited.contains("%"));
-        assertEquals("1=1", noRowMatches(messageAndLevel("-%")).where());
-        assertEquals("1=1", noRowMatches(messageAndLevel("*")).where());
+        assertEquals("TRUE", noRowMatches(messageAndLevel("-%")).where());
+        assertEquals("TRUE", noRowMatches(messageAndLevel("*")).where());
         // On the text field alone it is still dropped.
         assertSameTranslation(QueryBuilders.queryStringQuery("disk").defaultField("message").defaultOperator(Operator.AND), simple("disk + %").defaultOperator(Operator.AND));
     }
@@ -3815,8 +3815,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("1=0", translate(simple("")).where());
         assertEquals("1=0", translate(simple("   ")).where());
         assertEquals(translate(QueryBuilders.prefixQuery("level", "*:")).where(), translate(onLevel("*:*")).where());
-        assertEquals("1=1", translate(simple("*")).where());
-        assertEquals("1=1", translate(QueryBuilders.queryStringQuery("*:*").defaultField("message")).where());
+        assertEquals("TRUE", translate(simple("*")).where());
+        assertEquals("TRUE", translate(QueryBuilders.queryStringQuery("*:*").defaultField("message")).where());
     }
 
     private static SimpleQueryStringBuilder onLevel(String q) {
@@ -4065,8 +4065,8 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // A plain word is the engine's text_match, as the translator writes it into the predicate.
         String match = "text_match(\"message\", 'disk', 'or')";
         // The band without the term's share, and the band with it: the match's ten best in each.
-        assertTrue(sql, sql.contains("FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE (((1=1 OR \"level\" = 'error'))) AND " + bonus + " < 0.5"));
-        assertTrue(sql, sql.contains("FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE (((1=1 OR \"level\" = 'error'))) AND " + bonus + " >= 0.5"));
+        assertTrue(sql, sql.contains("FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE (((TRUE OR \"level\" = 'error'))) AND " + bonus + " < 0.5"));
+        assertTrue(sql, sql.contains("FROM bm25_search('os_logs_0', 'message', 'disk', 10, 'or') WHERE (((TRUE OR \"level\" = 'error'))) AND " + bonus + " >= 0.5"));
         // The hits the match misses, by the term's share.
         assertTrue(sql, sql.contains("WHERE (((1=0 OR \"level\" = 'error'))) AND NOT COALESCE((" + match + "), FALSE) ORDER BY infino_bonus DESC, infino_row ASC LIMIT 10"));
         assertTrue(sql, sql.startsWith("SELECT osid, source, infino_bm25 + infino_bonus AS score FROM ("));
@@ -4903,7 +4903,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     /** Every document has an _id, _index, _seq_no and _version; _routing is the routed ones, kept by a shard-mode table only. */
     public void testExistsOnAMetadataField() {
         for (String field : new String[] { "_id", "_index", "_seq_no", "_version" }) {
-            assertEquals("1=1", translate(QueryBuilders.existsQuery(field)).where());
+            assertEquals("TRUE", translate(QueryBuilders.existsQuery(field)).where());
         }
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> translate(QueryBuilders.existsQuery("_routing")));
         assertEquals("[infino] exists on [_routing] is not served: the table keeps no routing values", e.getMessage());
@@ -4972,7 +4972,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         // No word: zero_terms_query decides, none by default.
         assertEquals("1=0", translate(QueryBuilders.matchPhrasePrefixQuery("message", "-- !")).where());
         assertEquals(
-            "1=1",
+            "TRUE",
             translate(QueryBuilders.matchPhrasePrefixQuery("message", "").zeroTermsQuery(ZeroTermsQuery.ALL)).where()
         );
         // An unmapped field matches nothing; the standard analyzer named is the one read anyway.
@@ -5292,14 +5292,14 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             InfinoSearch.SortSpec.rowId()
         );
         String sql = InfinoSearch.hitStatement(sortedPlan(translate(QueryBuilders.matchAllQuery()), asc, new Object[] { constant, 200, "5" }), 10, false);
-        assertTrue(sql, sql.contains("((1=0) OR (1=1 AND (\"status\" > 200 OR \"status\" IS NULL))"));
+        assertTrue(sql, sql.contains("((1=0) OR (TRUE AND (\"status\" > 200 OR \"status\" IS NULL))"));
         java.util.List<InfinoSearch.SortSpec> desc = java.util.List.of(
             InfinoSearch.SortSpec.score(true),
             InfinoSearch.SortSpec.of(columns().get("status"), false),
             InfinoSearch.SortSpec.rowId()
         );
         sql = InfinoSearch.hitStatement(sortedPlan(translate(QueryBuilders.matchAllQuery()), desc, new Object[] { constant + 1, 200, "5" }), 10, false);
-        assertTrue(sql, sql.contains("((1=1) OR (1=0 AND "));
+        assertTrue(sql, sql.contains("((TRUE) OR (1=0 AND "));
     }
 
     public void testEveryRowSortedOnAColumnIsTheEnginesSortedSearch() {
@@ -5394,7 +5394,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             hits(a, null, 10),
             hits(a, null, 10).contains(
                 "'[{\"query\":\"disk\",\"fields\":[\"message\"]},{\"query\":\"full\",\"fields\":[\"title\"]}]', 10, 'or')"
-                    + " WHERE (text_match(\"message\", 'disk', 'or')) AND ((1=1 AND text_match(\"title\", 'full', 'or')))"
+                    + " WHERE (text_match(\"message\", 'disk', 'or')) AND ((TRUE AND text_match(\"title\", 'full', 'or')))"
             )
         );
 
@@ -5411,7 +5411,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             .must(QueryBuilders.matchQuery("title", "full error").operator(Operator.AND));
         Translation al = InfinoQueryTranslator.translate(all, cols, TABLE, NOW, InfinoQueryTranslatorTests::aRowMatches);
         assertEquals(List.of(clause("message", "disk"), clause("title", "full error")), al.scoring().across().clauses());
-        assertTrue(hits(al, null, 10), hits(al, null, 10).contains("AND ((1=1 AND text_match(\"title\", 'full error', 'and')))"));
+        assertTrue(hits(al, null, 10), hits(al, null, 10).contains("AND ((TRUE AND text_match(\"title\", 'full error', 'and')))"));
 
         // An optional match scores where it matches; only the principal keeps the rows.
         BoolQueryBuilder optional = QueryBuilders.boolQuery().must(QueryBuilders.matchQuery("message", "disk")).should(QueryBuilders.matchQuery("title", "full"));
@@ -5710,7 +5710,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testFuzzyMatchReadsEachWordWithinItsEdits() {
         Translation t = translate(QueryBuilders.matchQuery("message", "dsk").fuzziness(Fuzziness.AUTO));
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
         assertEquals(messageSearch("dsk~1", "or"), t.from());
         assertEquals("bm25_search('os_logs_0', 'message', 'dsk~1', 10, 'or')", t.rankedFrom(10));
         assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.matchQuery("message", "connexion").fuzziness(Fuzziness.AUTO)).from());
@@ -5757,7 +5757,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
         assertEquals("(text_match(\"message\", 'ab', 'and') AND " + messageSubquery("dsk~1", "and") + ")", t.where());
         t = translate(QueryBuilders.matchQuery("message", "dsk").operator(Operator.AND).fuzziness(Fuzziness.AUTO));
         assertEquals(messageSearch("dsk~1", "and"), t.from());
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
     }
 
     /**
@@ -5912,7 +5912,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testFuzzyQuery() {
         Translation t = translate(QueryBuilders.fuzzyQuery("message", "dsk"));
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
         assertEquals(messageSearch("dsk~1", "or"), t.from());
         assertEquals(messageSearch("disks~2", "or"), translate(QueryBuilders.fuzzyQuery("message", "disks").fuzziness(Fuzziness.TWO)).from());
         // Within no edits it is the word itself.
@@ -5966,7 +5966,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
      */
     public void testMatchPhraseSlop() {
         Translation t = translate(QueryBuilders.matchPhraseQuery("message", "failed order").slop(2));
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
         assertEquals(messageSearch("\"failed order\"~2", "and"), t.from());
         assertEquals(messageSearch("\"failed order\"", "and"), translate(QueryBuilders.matchPhraseQuery("message", "failed order")).from());
         assertEquals(messageSearch("\"failed order\"~10", "and"), translate(QueryBuilders.matchPhraseQuery("message", "failed order").slop(10)).from());
@@ -6043,7 +6043,7 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
     public void testQueryStringFuzzyTerm() {
         Translation t = translate(QueryBuilders.queryStringQuery("dsk~1").defaultField("message"));
         assertEquals(messageSearch("dsk~1", "or"), t.from());
-        assertEquals("1=1", t.where());
+        assertEquals("TRUE", t.where());
         assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("message:dsk~1")).from());
         assertEquals(messageSearch("dsk~1", "or"), translate(QueryBuilders.queryStringQuery("dsk~").defaultField("message")).from());
         assertEquals(messageSearch("connexion~2", "or"), translate(QueryBuilders.queryStringQuery("connexion~").defaultField("message")).from());
