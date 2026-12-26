@@ -1351,10 +1351,9 @@ public final class InfinoSearch {
     }
 
     /**
-     * The page's rows from a table with no more rows than the page reads,
-     * put in the page's order here: every row the query keeps is on the page,
-     * and the engine reads them without planning a statement when they need no
-     * order. Null for a page that needs another read.
+     * Every row the query keeps of a table of few rows, put in the page's
+     * order here: the engine reads them without planning a statement when they
+     * need no order. Null for a page that needs another read.
      */
     private static List<Map<String, Object>> smallTablePage(Plan plan, int fetch, boolean withSource) {
         if (!sortsByColumns(plan)
@@ -1364,8 +1363,9 @@ public final class InfinoSearch {
             return null;
         }
         Long tableRows = InfinoNative.countFromIndex(plan.table(), InfinoQueryTranslator.ALL);
-        // The engine plans a statement over more rows than this, ordered or not.
-        if (tableRows == null || tableRows > Math.min(fetch, InfinoAggregationProcessor.MAX_WALKED_ROWS)) {
+        // A source is read only for a row on the page, and the engine plans any statement over more than MAX_WALKED_ROWS.
+        int most = Math.min(withSource ? fetch : Math.max(fetch, MAX_SMALL_TABLE_ROWS), InfinoAggregationProcessor.MAX_WALKED_ROWS);
+        if (tableRows == null || tableRows > most) {
             return null;
         }
         Set<String> columns = new LinkedHashSet<>(List.of(InfinoQueryTranslator.OSID));
@@ -1373,7 +1373,7 @@ public final class InfinoSearch {
             columns.add(InfinoQueryTranslator.SOURCE);
         }
         plan.sorts().forEach(s -> columns.add(s.name()));
-        List<Map<String, Object>> rows = InfinoNative.sqlRows(
+        InfinoRow.Page read = InfinoNative.sqlRowsWithin(
             "SELECT "
                 + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", "))
                 + " FROM "
@@ -1381,10 +1381,15 @@ public final class InfinoSearch {
                 + " WHERE "
                 + plan.hitWhere()
                 + " LIMIT "
-                + (fetch + 1L)
+                + (most + 1),
+            // A KiB a row, more for a page's sources.
+            withSource ? InfinoAggregationProcessor.MAX_WALKED_BYTES : most << 10
         );
-        // Rows added since the count: a page they do not all fit on is the statement's to cut.
-        return rows.size() > fetch ? null : inOrder(rows, plan.sorts());
+        // Rows added since the count can pass the limit, and this read then misses some.
+        if (read == null || read.rows().size() > most) {
+            return null;
+        }
+        return inOrder(read.rows(), plan.sorts());
     }
 
     /** Whether {@code plan}'s page is a first page in the order of its table's own columns, with no collapse and no script field. */
@@ -1680,7 +1685,8 @@ public final class InfinoSearch {
                 );
                 rows = read.rows();
                 counted = read.total();
-                shortPage = chosen[0] < fetch && shortPageIsTotal(plan);
+                // More rows than the page asked for are every row the query keeps (smallTablePage).
+                shortPage = chosen[0] != fetch && shortPageIsTotal(plan);
             }
         } catch (RuntimeException | Error e) {
             // A page that fails waits out its count rather than leave it running past the request.
@@ -1699,7 +1705,7 @@ public final class InfinoSearch {
             // Already counting: it is not left running past the request.
             total = besideTotal(InfinoServices.await(beside), rows.size());
         } else if (exact && shortPage) {
-            total = rows.size();
+            total = chosen[0] > fetch ? chosen[0] : rows.size();
         } else if (exact) {
             total = total(plan, cap);
         } else {
@@ -2271,6 +2277,9 @@ public final class InfinoSearch {
     static boolean sourcesById(Plan plan) {
         return plan.collapse() == null && (!plan.sorts().isEmpty() || rankedInWindow(plan));
     }
+
+    /** Most rows of a table read in full to sort them here: past about this many, reading them costs more than planning a statement. */
+    static final int MAX_SMALL_TABLE_ROWS = 1024;
 
     /** Most rows a sorted page reads with their sources in its hit statement ({@link #sourceInSortedStatement}). */
     static final int SORTED_SOURCE_ROWS = 100;

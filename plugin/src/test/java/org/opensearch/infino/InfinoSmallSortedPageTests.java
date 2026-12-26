@@ -28,7 +28,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** A sorted page that holds every row of a small table is put in order here, as the engine's statement orders it. */
+/** A sorted page of a small table is put in order here, as the engine's statement orders it. */
 public class InfinoSmallSortedPageTests extends OpenSearchTestCase {
     private static final String TABLE = "small_sorted_page";
     private static final String OTHER = "small_sorted_page_other";
@@ -114,8 +114,12 @@ public class InfinoSmallSortedPageTests extends OpenSearchTestCase {
     }
 
     private static SearchResponse search(List<String> tables, SearchSourceBuilder source) {
+        return search(tables, source, InfinoAccess.NONE);
+    }
+
+    private static SearchResponse search(List<String> tables, SearchSourceBuilder source, InfinoAccess access) {
         List<Index> indices = tables.stream().map(t -> new Index(t, "_na_")).toList();
-        return InfinoSearch.search(indices, Index::getName, i -> InfinoAccess.NONE, source, true, null, System.nanoTime());
+        return InfinoSearch.search(indices, Index::getName, i -> access, source, true, null, System.nanoTime());
     }
 
     private static List<String> ids(SearchResponse response) {
@@ -149,20 +153,97 @@ public class InfinoSmallSortedPageTests extends OpenSearchTestCase {
         // Some rows in a second file, and some replaced.
         index(TABLE, between(0, rows), between(1, 10));
         for (int i = 0; i < 60; i++) {
-            SearchSourceBuilder source = randomSearch().size(between(50, 200));
-            assertEquals(source.toString(), ordered(source, 200), ids(search(List.of(TABLE), source)));
+            SearchSourceBuilder source = randomSearch().size(between(1, 100));
+            List<String> page = ordered(source, 100).stream().limit(source.size()).toList();
+            assertEquals(source.toString(), page, ids(search(List.of(TABLE), source)));
             SearchSourceBuilder counted = source.shallowCopy().aggregation(AggregationBuilders.terms("k").field("k").size(100));
             SearchResponse response = search(List.of(TABLE), counted);
-            assertEquals(counted.toString(), ordered(source, 200), ids(response));
+            assertEquals(counted.toString(), page, ids(response));
         }
     }
 
-    public void testOnlyAPageThatHoldsTheWholeTableIsReadWithNoOrder() {
-        index(TABLE, 0, 20);
-        SearchSourceBuilder source = new SearchSourceBuilder().sort("l").sort("k", SortOrder.DESC);
-        assertFalse(statements(() -> search(List.of(TABLE), source.size(20))).stream().anyMatch(s -> s.contains("ORDER BY")));
-        assertTrue(statements(() -> search(List.of(TABLE), source.size(19))).stream().anyMatch(s -> s.contains("ORDER BY")));
+    public void testATableOfFewRowsIsReadWithNoOrder() {
+        index(TABLE, 0, InfinoSearch.MAX_SMALL_TABLE_ROWS);
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("i").sort("k", SortOrder.DESC).size(19);
+        assertFalse(statements(() -> search(List.of(TABLE), source)).stream().anyMatch(s -> s.contains("ORDER BY")));
         assertEquals(ordered(source, 19), ids(search(List.of(TABLE), source)));
+        index(TABLE, InfinoSearch.MAX_SMALL_TABLE_ROWS, 1);
+        assertTrue(statements(() -> search(List.of(TABLE), source)).stream().anyMatch(s -> s.contains("ORDER BY")));
+        assertEquals(ordered(source, 19), ids(search(List.of(TABLE), source)));
+    }
+
+    /** A page that asks for versions is read by the ordered statement: hits and total are the same but for those. */
+    public void testAnyWindowOfASmallTableHasTheStatementsHitsAndTotal() {
+        index(TABLE, 0, 300);
+        InfinoAccess ruled = new InfinoAccess(List.of(QueryBuilders.rangeQuery("i").lt(2)), null, null);
+        for (int i = 0; i < 60; i++) {
+            SearchSourceBuilder source = randomSearch().from(between(0, 320)).size(between(1, 60)).trackTotalHits(randomBoolean());
+            if (randomBoolean()) {
+                source.postFilter(QueryBuilders.termsQuery("k", "a", "é", "漢"));
+            }
+            InfinoAccess access = randomFrom(InfinoAccess.NONE, ruled);
+            SearchResponse planned = search(List.of(TABLE), source.shallowCopy().version(true), access);
+            SearchResponse small = search(List.of(TABLE), source, access);
+            assertEquals(source.toString(), window(List.of(TABLE), source, access), shown(small));
+            assertEquals(source.toString(), planned.getHits().getTotalHits(), small.getHits().getTotalHits());
+        }
+    }
+
+    /** A page's total under any limit, over one table or two, with or without aggregations, is the planned page's. */
+    public void testAnyLimitOnTheTotalReportsWhatThePlannedPageDoes() {
+        index(TABLE, 0, 300);
+        index(TABLE, 100, 50);
+        index(OTHER, 0, 40);
+        for (int i = 0; i < 120; i++) {
+            SearchSourceBuilder source = randomSearch().from(between(0, 20)).size(between(1, 60)).trackTotalHitsUpTo(randomFrom(1, 5, 60, 299, 300, 10_000));
+            if (randomBoolean()) {
+                source.terminateAfter(1000);
+            }
+            if (randomBoolean()) {
+                source.postFilter(QueryBuilders.termsQuery("k", "a", "\u00e9"));
+            }
+            if (randomBoolean()) {
+                source.aggregation(AggregationBuilders.terms("k").field("k").size(100));
+            }
+            List<String> tables = randomBoolean() ? List.of(TABLE) : List.of(TABLE, OTHER);
+            SearchResponse planned = search(tables, source.shallowCopy().version(true));
+            SearchResponse small = search(tables, source);
+            assertEquals(source.toString(), window(tables, source, InfinoAccess.NONE), shown(small));
+            assertEquals(source.toString(), planned.getHits().getTotalHits(), small.getHits().getTotalHits());
+            assertEquals(source.toString(), planned.isTerminatedEarly(), small.isTerminatedEarly());
+        }
+    }
+
+    /** The hits of {@code source}'s page, cut here from the ordered statement's over every row: a limited sort over more rows can drop one of -0.0. */
+    private static List<String> window(List<String> tables, SearchSourceBuilder source, InfinoAccess access) {
+        List<String> all = shown(search(tables, source.shallowCopy().from(0).size(1_000).version(true), access));
+        return all.stream().skip(source.from()).limit(source.size()).toList();
+    }
+
+    private static List<String> shown(SearchResponse response) {
+        return Arrays.stream(response.getHits().getHits()).map(h -> h.getId() + " " + Arrays.toString(h.getSortValues()) + " " + h.getSourceAsString()).toList();
+    }
+
+    public void testTheRowsReadToBeSortedAreTheTotal() {
+        index(TABLE, 0, 300);
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("i").sort("k").size(5).query(QueryBuilders.termQuery("b", true));
+        List<String> read = statements(() -> search(List.of(TABLE), source));
+        assertFalse(read.toString(), read.stream().anyMatch(s -> s.contains("COUNT(*)")));
+    }
+
+    public void testRowsWithLongValuesAreOrderedByTheEngine() {
+        int length = 30_000;
+        int rows = (InfinoSearch.MAX_SMALL_TABLE_ROWS << 10) / length + 1;
+        String[] ids = new String[rows];
+        String[] docs = new String[rows];
+        for (int i = 0; i < rows; i++) {
+            ids[i] = "a" + i;
+            docs[i] = "{\"k\":\"" + randomAlphaOfLength(length) + "\"}";
+        }
+        assertEquals(List.of(), InfinoNative.indexBatch(TABLE, ids, docs, rows).failed());
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("k").size(5);
+        assertTrue(statements(() -> search(List.of(TABLE), source)).stream().anyMatch(s -> s.contains("ORDER BY")));
+        assertEquals(ordered(source, 5), ids(search(List.of(TABLE), source)));
     }
 
     public void testATablePastTheEnginesWalkIsOrderedByTheEngine() {
