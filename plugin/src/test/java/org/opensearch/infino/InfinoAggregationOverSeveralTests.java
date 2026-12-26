@@ -15,6 +15,7 @@ import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
+import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
@@ -40,7 +41,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.UnaryOperator;
 
 /**
  * Cardinality and percentiles over several tables read as one, as a search
@@ -374,28 +374,97 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         );
     }
 
-    /** A union casts a column its branches read as different types of one kind, and no other. */
-    public void testAUnionCastsOnlyWhatItsBranchesReadAsDifferentTypes() {
+    /** A column has the tables' own type where they agree, one that holds the values of all where they do not, and none over different kinds. */
+    public void testAUnionReadsAColumnAsOneType() {
         String millis = "Timestamp(ms, \"UTC\")";
         Map<String, Column> a = Map.of(
             "at", readAs("at", "ts", "Timestamp(µs)", "Timestamp(µs)"),
-            "day", readAs("day", "ts", millis, millis),
-            "n", readAs("n", "i64", "Int64", "Int64"),
+            "day", readAs("day", "ts", "Timestamp(ns)", "Timestamp(ns)"),
             "small", readAs("small", "i64", "Int32", "Int32"),
+            "big", readAs("big", "i64", "UInt64", "UInt64"),
             "code", readAs("code", "i64", "Int64", "Int64"),
             "indexed", readAs("indexed", "str", "LargeUtf8", "LargeUtf8"),
-            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8")
+            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8"),
+            "viewed", new Column("viewed", "str", false, false)
         );
+        // b lacks day, and the bridge does not say what a reads viewed as.
         Map<String, Column> b = Map.of(
             "at", readAs("at", "ts", millis, millis),
             "small", readAs("small", "i64", "Int64", "Int64"),
+            "big", readAs("big", "i64", "Int64", "Int64"),
             "code", readAs("code", "str", "LargeUtf8", "LargeUtf8"),
             "indexed", readAs("indexed", "str", "LargeUtf8", "LargeUtf8"),
-            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8")
+            "plain", readAs("plain", "str", "Utf8View", "LargeUtf8"),
+            "viewed", readAs("viewed", "str", "Utf8View", "LargeUtf8")
         );
-        // b lacks day and n, whose missing values are of the type a reads.
-        assertEquals(Set.of("at", "small"), InfinoAggregationProcessor.castsToOneType(a, List.of(a, b), Set.of(), List.of(false, false)).keySet());
-        assertEquals(Set.of("at", "small", "plain"), InfinoAggregationProcessor.castsToOneType(a, List.of(a, b), Set.of(), List.of(true, false)).keySet());
+        Map<String, String> types =
+            Map.of("at", millis, "day", "Timestamp(ns)", "small", "Int64", "big", "Decimal128(20, 0)", "indexed", "LargeUtf8", "plain", "Utf8View", "viewed", "Utf8View");
+        assertEquals(types, InfinoAggregationProcessor.unionTypes(a, List.of(a, b), Set.of(), List.of(false, false)));
+        assertEquals("\"indexed\"", InfinoAggregationProcessor.readAs(a.get("indexed"), "LargeUtf8", false, a.get("indexed")));
+        assertEquals("arrow_cast(NULL, 'Timestamp(ns)')", InfinoAggregationProcessor.readAs(null, "Timestamp(ns)", false, a.get("day")));
+        // Only the branch read through a search is cast.
+        assertEquals("Utf8View", InfinoAggregationProcessor.unionTypes(a, List.of(a, b), Set.of(), List.of(true, false)).get("plain"));
+        assertEquals("arrow_cast(\"plain\", 'Utf8View')", InfinoAggregationProcessor.readAs(a.get("plain"), "Utf8View", true, a.get("plain")));
+        assertEquals("\"plain\"", InfinoAggregationProcessor.readAs(b.get("plain"), "Utf8View", false, a.get("plain")));
+    }
+
+    /** The null that stands in for a missing column is of the type the union gives the others. */
+    public void testAMissingColumnsNullIsOfTheTypeItIsSaidToBe() {
+        for (SqlType type : List.of(SqlType.STRING, SqlType.BOOL, SqlType.INT, SqlType.FLOAT, SqlType.DATE)) {
+            String missing = InfinoAggregationProcessor.Source.unmapped("f", type).expr();
+            assertEquals(InfinoAggregationProcessor.Source.arrowType(type), InfinoNative.sqlRows("SELECT arrow_typeof(" + missing + ") AS t").get(0).get("t"));
+        }
+    }
+
+    /**
+     * The engine cannot compare a union's column with the first table's own
+     * where the tables store it as different types, of any kind; it can once
+     * the union reads it as one.
+     */
+    public void testAComparisonNeedsOneTypeForEveryKind() {
+        String[][] stored = {
+            { "str", "LargeUtf8", "Utf8View", "('a'), ('a'), ('b')" },
+            { "i64", "Int32", "Int64", "(1), (1), (2)" },
+            { "i64", "UInt64", "Int64", "(1), (1), (2)" },
+            { "f64", "Float32", "Float64", "(1.5), (1.5), (2.5)" },
+            { "ts", "Timestamp(µs)", "Timestamp(ms, \"UTC\")", "('2024-01-01'), ('2024-01-01'), ('2024-01-02')" },
+            { "ts", "Date32", "Timestamp(ms, \"UTC\")", "('2024-01-01'), ('2024-01-01'), ('2024-01-02')" } };
+        for (String[] s : stored) {
+            Column first = readAs("f", s[0], s[1], s[1]);
+            Column second = readAs("f", s[0], s[2], s[2]);
+            String type = InfinoAggregationProcessor.unionTypes(Map.of("f", first), List.of(Map.of("f", first), Map.of("f", second)), Set.of(), List.of(false, false)).get("f");
+            String apart = afterDropping(s[3], "arrow_cast(v, '" + s[1] + "')", "arrow_cast(v, '" + s[2] + "')", "f", "f");
+            Exception e = expectThrows(RuntimeException.class, () -> InfinoNative.sqlRows(apart));
+            assertTrue(s[1] + ": " + e.getMessage(), e.getMessage().contains("Invalid comparison operation"));
+            String together = afterDropping(
+                s[3],
+                "arrow_cast(v, '" + s[1] + "')",
+                "arrow_cast(v, '" + s[2] + "')",
+                InfinoAggregationProcessor.readAs(first, type, false, first),
+                InfinoAggregationProcessor.readAs(second, type, false, second)
+            );
+            // The first table's second key is left out, as the group its shard dropped.
+            assertEquals(s[1], List.of(1L, 4L), InfinoNative.sqlRows(together).stream().map(row -> ((Number) row.get("n")).longValue()).toList());
+        }
+    }
+
+    /** Counts of the keys of two tables' rows, read as {@code firstRead} and {@code secondRead}, without the keys past the first table's top one. */
+    private static String afterDropping(String values, String first, String second, String firstRead, String secondRead) {
+        String one = "SELECT 0 AS s, " + firstRead + " AS f FROM (SELECT " + first + " AS f FROM (VALUES " + values + ") AS t(v))";
+        String other = "SELECT 1 AS s, " + secondRead + " AS f FROM (SELECT " + second + " AS f FROM (VALUES " + values + ") AS t(v))";
+        return "SELECT f, COUNT(*) AS n FROM (" + one + " UNION ALL " + other + ") u WHERE NOT EXISTS (SELECT 1 FROM (SELECT k, shard FROM"
+            + " (SELECT k, shard, ROW_NUMBER() OVER (PARTITION BY shard ORDER BY n DESC) AS place FROM (SELECT f AS k, s AS shard, COUNT(*) AS n FROM ("
+            + one + ") GROUP BY 1, 2)) WHERE place > 1) dropped WHERE dropped.shard = s AND dropped.k IS NOT DISTINCT FROM f) GROUP BY f ORDER BY n";
+    }
+
+    /** An unsigned value past the signed limit is read whole beside a signed column. */
+    public void testAnUnsignedColumnBesideASignedOneKeepsItsValues() {
+        Column big = readAs("f", "i64", "UInt64", "UInt64");
+        String read = InfinoAggregationProcessor.readAs(big, "Decimal128(20, 0)", false, big);
+        assertEquals(
+            "18446744073709551615",
+            String.valueOf(InfinoNative.sqlRows("SELECT " + read + " AS v FROM (SELECT arrow_cast('18446744073709551615', 'UInt64') AS f)").get(0).get("v"))
+        );
     }
 
     private static Column readAs(String name, String type, String table, String search) {
@@ -404,14 +473,13 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
 
     /** A date finer than a millisecond is cut down to one, before 1970 too. */
     public void testAUnionsDateCastRoundsDown() {
-        Column at = readAs("at", "ts", "Timestamp(µs)", "Timestamp(µs)");
-        UnaryOperator<String> cast = InfinoAggregationProcessor.castsToOneType(Map.of("at", at), List.of(Map.of("at", at), Map.of()), Set.of(), List.of(false, false))
-            .get("at");
+        Column at = readAs("d", "ts", "Timestamp(µs)", "Timestamp(µs)");
+        String millis = InfinoAggregationProcessor.readAs(at, "Timestamp(ms, \"UTC\")", false, at);
         for (String[] date : new String[][] {
             { "arrow_cast('1969-12-31T23:59:59.999500', 'Timestamp(µs)')", "-1" },
             { "arrow_cast('1970-01-01T00:00:00.001500', 'Timestamp(ns)')", "1" },
             { "arrow_cast('1969-12-31', 'Date32')", "-86400000" } }) {
-            List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT arrow_cast(" + cast.apply("d") + ", 'Int64') AS ms FROM (VALUES (" + date[0] + "), (NULL)) AS t(d) WHERE d IS NOT NULL");
+            List<Map<String, Object>> rows = InfinoNative.sqlRows("SELECT arrow_cast(" + millis + ", 'Int64') AS ms FROM (VALUES (" + date[0] + "), (NULL)) AS t(d) WHERE d IS NOT NULL");
             assertEquals(date[0], date[1], String.valueOf(rows.get(0).get("ms")));
         }
     }
