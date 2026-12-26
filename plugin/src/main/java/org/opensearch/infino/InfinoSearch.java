@@ -2278,7 +2278,7 @@ public final class InfinoSearch {
         return plan.collapse() == null && (!plan.sorts().isEmpty() || rankedInWindow(plan));
     }
 
-    /** Most rows of a table read in full to sort them here: past about this many, reading them costs more than planning a statement. */
+    /** Most rows of a table read in full to sort or count them here: past about this many, reading them costs more than planning a statement. */
     static final int MAX_SMALL_TABLE_ROWS = 1024;
 
     /** Most rows a sorted page reads with their sources in its hit statement ({@link #sourceInSortedStatement}). */
@@ -4208,50 +4208,68 @@ public final class InfinoSearch {
     }
 
     /**
-     * The number of rows the request matches, or {@code cap} when it matches at
-     * least that many. A predicate that reads the token index is counted under
-     * a LIMIT, so the scan stops at the cap instead of matching every row: from
-     * the token index itself when it is filters and one OR of plain-words text
-     * clauses ({@link InfinoQueryTranslator#textCountStatement}). A condition
-     * on the table's columns keeps the engine's count when the engine answers
-     * it from a range index ({@link InfinoNative#countFromIndex}); under a cap,
-     * any other is 0 with no statement when the table's statistics rule out
-     * every row ({@link InfinoNative#mayMatch}), and is otherwise counted under
-     * the same LIMIT.
+     * The number of rows the request matches; a statement stops counting at
+     * {@code cap}, a count from an index may pass it. A predicate that reads
+     * the token index is counted from that index itself when it is filters and
+     * one OR of plain-words text clauses
+     * ({@link InfinoQueryTranslator#textCountStatement}). A condition on the
+     * table's columns plans no statement when a range index counts it, the
+     * table's statistics rule every row out, or the table has few rows
+     * ({@link #countWithoutPlan}).
      */
     static long count(String table, Translation q, long cap) {
-        if (cap != Long.MAX_VALUE && q.principal() == null) {
-            if (InfinoQueryTranslator.readsTextIndex(q.where())) {
-                String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), q.where(), cap);
-                if (fromIndex != null) {
-                    return firstCount(InfinoNative.sqlRows(fromIndex));
-                }
-            } else {
-                // One interval of a range-indexed column: the engine counts it from the index, with no statement.
-                Long indexed = InfinoNative.countFromIndex(table, q.where());
-                if (indexed != null) {
-                    return indexed;
-                }
-                // The table's statistics rule every row out, as the statement's scan would before
-                // reading a file: no statement is planned. A search over many daily indices asks this
-                // of each, and most hold no row of a narrow query.
-                if (!InfinoQueryTranslator.ALL.equals(q.where()) && !InfinoNative.mayMatch(table, q.where())) {
-                    return 0;
-                }
-            }
-            return firstCount(
-                InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + q.where() + " LIMIT " + cap + ") capped")
-            );
-        }
-        if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
+        String where = q.where();
+        if (q.principal() != null) {
             // A bare text query: the engine counts its matches without materializing them.
-            return InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode());
+            return InfinoQueryTranslator.ALL.equals(where)
+                ? InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode())
+                : firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + where));
         }
-        if (q.principal() == null) {
-            // A condition on the table's columns: the engine counts a range from its range index, with no statement.
-            return InfinoNative.countWhere(table, List.of(q.where()))[0];
+        if (!InfinoQueryTranslator.readsTextIndex(where)) {
+            Long unplanned = countWithoutPlan(table, q);
+            if (unplanned != null) {
+                return unplanned;
+            }
+        } else if (cap != Long.MAX_VALUE) {
+            String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), where, cap);
+            if (fromIndex != null) {
+                return firstCount(InfinoNative.sqlRows(fromIndex));
+            }
         }
-        return firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + q.where()));
+        if (cap == Long.MAX_VALUE) {
+            return InfinoNative.countWhere(table, List.of(where))[0];
+        }
+        return firstCount(
+            InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + where + " LIMIT " + cap + ") capped")
+        );
+    }
+
+    /**
+     * The rows a condition on the table's columns keeps, where no statement
+     * need be planned: from a range index, none by the table's statistics, or
+     * by reading the row ids of a table of few rows. Null otherwise.
+     */
+    private static Long countWithoutPlan(String table, Translation q) {
+        String where = q.where();
+        Long indexed = InfinoNative.countFromIndex(table, where);
+        if (indexed != null || InfinoQueryTranslator.ALL.equals(where)) {
+            return indexed;
+        }
+        if (!InfinoNative.mayMatch(table, where)) {
+            return 0L;
+        }
+        if (InfinoNative.hosted() || !q.from().equals(InfinoQueryTranslator.quoteIdent(table)) || InfinoQueryTranslator.joinsById(where)) {
+            return null;
+        }
+        Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
+        if (tableRows == null || tableRows > MAX_SMALL_TABLE_ROWS) {
+            return null;
+        }
+        int rows = InfinoNative.sqlRows(
+            "SELECT " + InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " FROM " + q.from() + " WHERE " + where + " LIMIT " + (MAX_SMALL_TABLE_ROWS + 1)
+        ).size();
+        // Rows added since the table's count can pass the limit, and this read then misses some.
+        return rows > MAX_SMALL_TABLE_ROWS ? null : (long) rows;
     }
 
     /** The count {@code c} of a {@code SELECT COUNT(*) AS c} statement's rows; 0 for none. */

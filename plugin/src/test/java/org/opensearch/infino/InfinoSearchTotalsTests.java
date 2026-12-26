@@ -10,6 +10,8 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoSearch.CountedRows;
 import org.opensearch.search.builder.SearchSourceBuilder;
@@ -256,6 +258,58 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
         } finally {
             InfinoNative.dropTable(table);
         }
+    }
+
+    /** A table of few rows is counted by its rows' ids, each count the one the engine's statement gives. */
+    public void testATableOfFewRowsIsCountedByItsRows() {
+        String table = "totals_few_rows";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"}}}");
+        try {
+            int rows = InfinoSearch.MAX_SMALL_TABLE_ROWS;
+            // Two files.
+            indexFewRows(table, 0, rows - 50);
+            indexFewRows(table, rows - 50, 50);
+            List<QueryBuilder> clauses = List.of(
+                QueryBuilders.termQuery("k", "a"),
+                QueryBuilders.termsQuery("k", "b", "c"),
+                QueryBuilders.rangeQuery("n").gte(0),
+                QueryBuilders.rangeQuery("d").lt(0.5),
+                QueryBuilders.existsQuery("k"),
+                QueryBuilders.termQuery("k", "none")
+            );
+            for (int i = 0; i < 60; i++) {
+                BoolQueryBuilder query = QueryBuilders.boolQuery().filter(randomFrom(clauses));
+                BoolQueryBuilder other = randomBoolean() ? query.mustNot(randomFrom(clauses)) : query.should(randomFrom(clauses)).should(randomFrom(clauses)).minimumShouldMatch(1);
+                InfinoSearch.Plan plan = InfinoSearch.plan(table, new SearchSourceBuilder().query(other), 0);
+                String where = plan.query().where();
+                long expected = ((Number) InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + table + " WHERE " + where).get(0).get("c")).longValue();
+                assertEquals(where, expected, InfinoSearch.count(table, plan.query()));
+                // A count from an index may pass its cap.
+                assertEquals(where, Math.min(expected, 7), Math.min(7, InfinoSearch.count(table, plan.query(), 7)));
+                assertEquals(where, expected, InfinoSearch.count(table, plan.query(), CAP));
+            }
+            InfinoSearch.Plan several = InfinoSearch.plan(
+                table,
+                new SearchSourceBuilder().query(QueryBuilders.boolQuery().filter(clauses.get(0)).filter(clauses.get(2))),
+                0
+            );
+            assertEquals(1, statementsOf(() -> InfinoSearch.count(table, several.query())).size());
+            indexFewRows(table, rows, 1);
+            assertEquals(List.of(), statementsOf(() -> InfinoSearch.count(table, several.query())));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    private static void indexFewRows(String table, int from, int count) {
+        String[] ids = new String[count];
+        String[] docs = new String[count];
+        for (int i = 0; i < count; i++) {
+            ids[i] = "r" + (from + i);
+            docs[i] = rarely() ? "{}" : "{\"k\":\"" + randomFrom("a", "b", "c") + "\",\"n\":" + between(-5, 5) + ",\"d\":" + randomDouble() + "}";
+        }
+        assertEquals(count, InfinoNative.indexBatch(table, ids, docs, count).ok());
     }
 
     /** The SQL statements {@link InfinoNative} runs while {@code body} runs. */
