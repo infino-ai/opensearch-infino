@@ -222,6 +222,8 @@ On local or bucket storage, upgrading to this version is one way for any index t
 - **No downgrade.** Once a table has moved, plugin 1.0.0 and earlier cannot open it.
 - **Upgrade every node together.** In a rolling upgrade, a node still on the earlier version cannot load a table an upgraded node has written. Unlike the fence tokens below, nothing holds this off until every node is upgraded.
 
+**A keyword array moves a table to a newer format.** Once a document gave a `keyword` field several values, builds on an engine before 1.4.1 can still read the table but refuse to write documents with such arrays to it.
+
 **Fence tokens move a table to a newer format.** Writes carry fence tokens, so a writer that another node has replaced cannot commit late. The first time a node takes a table over, the table's manifest list moves to major 6, which engines before 0.13.11 ([infino-ai/infino#1590](https://github.com/infino-ai/infino/pull/1590)) cannot read.
 
 - **When it happens.** Not while a node of an earlier version is in the cluster: until then writes carry no token, and a replaced writer is not cut off, as before. Once every node runs this version, each table's writer takes it over within seconds, even if nobody writes to the index. In shard mode the same holds for each shard's own table. From then on, a node takes a table over as soon as it becomes its writer, which includes starting up. A node tells the others its version with the node attribute `infino_fence`. A node without the plugin has no such attribute and holds this off too; each node logs a warning that names the nodes it waits for.
