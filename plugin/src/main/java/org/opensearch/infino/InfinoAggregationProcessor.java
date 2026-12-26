@@ -825,7 +825,8 @@ public class InfinoAggregationProcessor {
             c.similarity(),
             c.otherSimilarity(),
             c.ranged(),
-            null
+            null,
+            c.readAs()
         );
     }
 
@@ -1242,19 +1243,81 @@ public class InfinoAggregationProcessor {
         for (String name : doubles) {
             all.put(name, asDouble(all.get(name)));
         }
+        List<Boolean> searched = plans.stream().map(p -> p.query().principal() != null).toList();
+        Map<String, String> types = unionTypes(all, each, doubles, searched);
         List<String> branches = new ArrayList<>();
         for (int i = 0; i < plans.size(); i++) {
             List<String> select = new ArrayList<>();
             select.add(i + " AS " + quoteIdent(SHARD_COLUMN));
             select.add(literal(indices.get(i)) + " AS " + quoteIdent(INDEX_COLUMN));
             for (String name : all.keySet()) {
-                String held = doubles.contains(name) ? "CAST(" + quoteIdent(name) + " AS DOUBLE)" : quoteIdent(name);
-                select.add((each.get(i).containsKey(name) ? held : nullOf(all.get(name))) + " AS " + quoteIdent(name));
+                select.add(readAs(each.get(i).get(name), types.get(name), searched.get(i), all.get(name)) + " AS " + quoteIdent(name));
             }
             Translation q = plans.get(i).query();
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
         }
         return branches;
+    }
+
+    /**
+     * The one type every branch of a union reads each column as. The engine
+     * types a correlated subquery's reference to a union by its first branch,
+     * so a comparison there fails when the branches differ. It is the tables'
+     * own type where they agree, so only a missing column's null takes it.
+     * A column of different kinds of value is left out.
+     * {@code searched}: whether each branch reads its rows through a search.
+     */
+    static Map<String, String> unionTypes(
+        Map<String, Column> all,
+        List<Map<String, Column>> each,
+        Set<String> doubles,
+        List<Boolean> searched
+    ) {
+        Map<String, String> out = new HashMap<>();
+        for (Map.Entry<String, Column> e : all.entrySet()) {
+            String name = e.getKey();
+            SqlType kind = InfinoScriptTranslator.typeOf(e.getValue());
+            if (kind == SqlType.UNKNOWN) {
+                continue;
+            }
+            boolean oneKind = true;
+            Set<String> types = new HashSet<>();
+            for (int i = 0; i < each.size(); i++) {
+                Column held = each.get(i).get(name);
+                if (held != null) {
+                    oneKind &= held.type().equals(e.getValue().type());
+                    // Null, a column whose type is not known, counts as one more type.
+                    types.add(readType(held, searched.get(i)));
+                }
+            }
+            if (doubles.contains(name)) {
+                out.put(name, Source.arrowType(SqlType.FLOAT));
+            } else if (oneKind) {
+                String only = types.size() == 1 ? types.iterator().next() : null;
+                // The engine reads an unsigned column beside a signed one as this decimal, which holds the values of both.
+                out.put(name, only != null ? only : types.contains("UInt64") ? "Decimal128(20, 0)" : Source.arrowType(kind));
+            }
+        }
+        return out;
+    }
+
+    /** The type a statement reads {@code c} as, through a search or from its table; null when the bridge does not say. */
+    private static String readType(Column c, boolean searched) {
+        InfinoNative.ReadAs readAs = c.readAs();
+        return readAs == null ? null : searched ? readAs.search() : readAs.table();
+    }
+
+    /** What a branch of a union selects for {@code column}: {@code held}, the table's own, as {@code type}, or a null of it where the table lacks it. */
+    static String readAs(Column held, String type, boolean searched, Column column) {
+        if (held == null) {
+            return type == null ? nullOf(column) : Source.typed("NULL", type);
+        }
+        String value = quoteIdent(held.name());
+        if (type == null || type.equals(readType(held, searched))) {
+            return value;
+        }
+        // A cast alone rounds a date before 1970 up.
+        return Source.typed(held.isTimestamp() ? "date_trunc('millisecond', " + value + ")" : value, type);
     }
 
     /** {@code branches} ({@link #unionBranches}) read as one relation. */
@@ -2309,13 +2372,23 @@ public class InfinoAggregationProcessor {
 
         /** No value, of {@code type}: what an unmapped field reads. */
         private static String nothing(SqlType type) {
+            return typed("NULL", arrowType(type));
+        }
+
+        /** The engine's type for a value of {@code type}. */
+        static String arrowType(SqlType type) {
             return switch (type) {
-                case DATE -> "arrow_cast(NULL, '" + UNMAPPED_DATE_TYPE + "')";
-                case STRING -> "CAST(NULL AS VARCHAR)";
-                case BOOL -> "CAST(NULL AS BOOLEAN)";
-                case INT -> "CAST(NULL AS BIGINT)";
-                default -> "CAST(NULL AS DOUBLE)";
+                case DATE -> UNMAPPED_DATE_TYPE;
+                case STRING -> "Utf8View";
+                case BOOL -> "Boolean";
+                case INT -> "Int64";
+                default -> "Float64";
             };
+        }
+
+        /** {@code value} as the engine's {@code type}. */
+        static String typed(String value, String type) {
+            return "arrow_cast(" + value + ", '" + type + "')";
         }
 
         private static final String UNMAPPED = " (unmapped)";

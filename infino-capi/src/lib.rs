@@ -4159,11 +4159,21 @@ fn is_text_index(column: &str, index: &Option<ColumnIndex>) -> bool {
     }
 }
 
-/// Columns of a table as JSON `[{"name","type","elem","fts","vector","range"}]`,
+/// The types a statement reads a column as: from the table, whose scan views
+/// a string no term index covers, and from a search, which reads it as stored.
+fn read_as(dt: &DataType, index: &Option<ColumnIndex>) -> Value {
+    let viewed = matches!(dt, DataType::Utf8 | DataType::LargeUtf8)
+        && !matches!(index, Some(ColumnIndex::Fts { .. }));
+    let table = if viewed { &DataType::Utf8View } else { dt };
+    json!({"table": table.to_string(), "search": dt.to_string()})
+}
+
+/// Columns of a table as JSON `[{"name","type","elem","fts","vector","range","read_as"}]`,
 /// type in {i64,f64,bool,str,ts,vec,list,other}, `elem` a list column's
 /// element type (null for any other), `range` whether the column has a range
-/// index (a numeric or date field mapped `"index": false` has none). `""` if
-/// the table is absent.
+/// index (a numeric or date field mapped `"index": false` has none), `read_as`
+/// the types a statement reads it as ([`read_as`]; absent on a column an
+/// attached table's view adds). `""` if the table is absent.
 #[no_mangle]
 pub unsafe extern "C" fn infino_columns(h: *mut Bridge, name: *const c_char) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
@@ -4202,6 +4212,7 @@ pub unsafe extern "C" fn infino_columns(h: *mut Bridge, name: *const c_char) -> 
                                     && conn.attached_text(name, &f.name)),
                             "vector": matches!(f.index, Some(ColumnIndex::Vector { .. })),
                             "range": matches!(f.index, Some(ColumnIndex::Range)),
+                            "read_as": read_as(&f.data_type, &f.index),
                         })
                     })
                     .collect();
@@ -14279,6 +14290,50 @@ mod tests {
         assert_eq!(range("added"), true);
         assert_eq!(range("unread"), false);
         assert_eq!(range("level"), false);
+        close(h);
+    }
+
+    /// The columns say the types the engine reads them as, from the table and
+    /// from a search.
+    #[test]
+    fn the_columns_say_the_types_they_are_read_as() {
+        let h = open_logs();
+        let out = ensure(
+            h,
+            r#"{"properties":{"tag":{"type":"keyword"},"plain":{"type":"keyword","index":false},"host":{"type":"ip"},"ok":{"type":"boolean"}}}"#,
+        );
+        assert!(!out.contains("error"), "{out}");
+        index(h, &[("1", r#"{"message":"disk"}"#)]);
+        let cols = columns(h);
+        for name in [
+            "message",
+            "tag",
+            "plain",
+            "host",
+            "ok",
+            "status",
+            "@timestamp",
+        ] {
+            let said = &cols
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cc| cc["name"] == name)
+                .unwrap_or_else(|| panic!("no column {name} in {cols}"))["read_as"];
+            for (way, from) in [
+                ("table", "\"logs\""),
+                ("search", "token_match('logs', 'message', 'disk')"),
+            ] {
+                let read = sql(
+                    h,
+                    &format!("SELECT arrow_typeof(\"{name}\") AS t FROM {from}"),
+                );
+                assert_eq!(
+                    read[0]["t"], said[way],
+                    "{name} read from the {way}: {read}"
+                );
+            }
+        }
         close(h);
     }
 
