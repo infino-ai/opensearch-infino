@@ -53,11 +53,21 @@ final class InfinoIncludeExclude {
     /**
      * The most characters a pattern may stand for once its repetitions are
      * written out ({@code (a{100}){100}} stands for 10000), a class counting
-     * as one character per range it keeps ({@code \W} as five): the engine
+     * as one character per range it keeps ({@code \W} as five) and an
+     * interval as the states Lucene builds for it: the engine
      * compiles each repetition as a copy, and past this its compiled pattern
      * nears the engine's size limit.
      */
     static final long MAX_EXPANDED_SIZE = 10_000;
+
+    /**
+     * The most pairs of a pattern's characters Lucene may have to join: every
+     * two under a repetition of something that can match nothing
+     * ({@code (a?){1000}} joins each {@code a} to all after it), and every
+     * character of an include with every one of its exclude. Each takes tens
+     * of bytes of heap, so this keeps a pattern to tens of megabytes.
+     */
+    static final long MAX_PAIRS = 1_000_000;
 
     /** How much work Lucene may spend determinizing a pattern's automaton, as stock's include spends. */
     private static final int DETERMINIZE_WORK_LIMIT = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
@@ -218,14 +228,103 @@ final class InfinoIncludeExclude {
     /**
      * Stock's automaton for an include and exclude pattern, as its
      * {@code IncludeExclude} builds it: the include (every string when there
-     * is none) less the exclude, determinized.
+     * is none) less the exclude, determinized. Refuses what {@link #checkPatterns} does.
      */
     static Automaton stockAutomaton(String include, String exclude) {
+        checkPatterns(include, exclude);
         Automaton a = include == null ? Automata.makeAnyString() : new RegExp(include).toAutomaton();
         if (exclude != null) {
             a = Operations.minus(a, new RegExp(exclude).toAutomaton(), DETERMINIZE_WORK_LIMIT);
         }
         return a.isDeterministic() ? a : Operations.determinize(a, DETERMINIZE_WORK_LIMIT);
+    }
+
+    /**
+     * Refuses an include and exclude too large to build, from their parsed
+     * form: a short pattern can take all of a node's heap. One Lucene cannot
+     * parse fails with Lucene's own error.
+     */
+    static void checkPatterns(String include, String exclude) {
+        RegExp in = include == null ? null : new RegExp(include);
+        RegExp out = exclude == null ? null : new RegExp(exclude);
+        long inSize = in == null ? 0 : extent(in, include).size();
+        long outSize = out == null ? 0 : extent(out, exclude).size();
+        if (inSize * outSize > MAX_PAIRS) {
+            throw new Unsupported("the regular expressions [" + include + "] and [" + exclude + "] are too large to read together, which is not served");
+        }
+    }
+
+    /**
+     * How large a parsed pattern's automaton may get: the characters it stands
+     * for once its repetitions are written out, whether it can match nothing,
+     * and the pairs it joins ({@link #MAX_PAIRS}).
+     */
+    record Extent(long size, boolean empty, long pairs) {}
+
+    /** The {@link Extent} of {@code e}, part of {@code pattern}; refused past {@link #MAX_EXPANDED_SIZE} or {@link #MAX_PAIRS}. */
+    static Extent extent(RegExp e, String pattern) {
+        Extent out = switch (e.kind) {
+            case REGEXP_UNION -> {
+                // Both sides stand side by side, and either may be the one matched.
+                Extent a = extent(e.exp1, pattern);
+                Extent b = extent(e.exp2, pattern);
+                yield new Extent(a.size + b.size, a.empty || b.empty, a.pairs + b.pairs);
+            }
+            case REGEXP_CONCATENATION -> {
+                // Each end of the first is joined to the second, and to all after it where both can match nothing.
+                Extent a = extent(e.exp1, pattern);
+                Extent b = extent(e.exp2, pattern);
+                yield new Extent(a.size + b.size, a.empty && b.empty, a.pairs + b.pairs + (a.empty && b.empty ? a.size * b.size : 0));
+            }
+            case REGEXP_INTERSECTION -> {
+                // Lucene walks both sides in step, a state for every pair of theirs, and a string must match both.
+                Extent a = extent(e.exp1, pattern);
+                Extent b = extent(e.exp2, pattern);
+                yield new Extent(a.size * b.size, a.empty && b.empty, a.pairs + b.pairs);
+            }
+            case REGEXP_OPTIONAL, REGEXP_REPEAT -> {
+                Extent a = extent(e.exp1, pattern);
+                yield new Extent(a.size, true, a.pairs);
+            }
+            case REGEXP_REPEAT_MIN -> repeated(extent(e.exp1, pattern), e.min, e.min + 1L, pattern);
+            case REGEXP_REPEAT_MINMAX -> repeated(extent(e.exp1, pattern), e.min, e.max, pattern);
+            case REGEXP_COMPLEMENT, REGEXP_DEPRECATED_COMPLEMENT -> {
+                // The same automaton with what it accepts swapped, so it matches nothing just where the part does not.
+                Extent a = extent(e.exp1, pattern);
+                yield new Extent(a.size, !a.empty, a.pairs);
+            }
+            case REGEXP_STRING -> new Extent(e.s.codePointCount(0, e.s.length()), e.s.isEmpty(), 0);
+            case REGEXP_ANYSTRING -> new Extent(1, true, 0);
+            // About a hundred states for nine digits: few enough to build one and count them.
+            case REGEXP_INTERVAL -> new Extent(e.toAutomaton().getNumStates(), false, 0);
+            default -> new Extent(1, false, 0);
+        };
+        checkSize(out.size, pattern);
+        if (out.pairs > MAX_PAIRS) {
+            throw new Unsupported("the regular expression [" + pattern + "] repeats a part that can match nothing too many times, which is not served");
+        }
+        return out;
+    }
+
+    /** {@code copies} of {@code a}, at least {@code min} of them matched. */
+    private static Extent repeated(Extent a, int min, long copies, String pattern) {
+        // Lucene copies even a part that stands for nothing, so the count is bounded too.
+        long size = Math.max(a.size, 1) * copies;
+        checkSize(size, pattern);
+        return new Extent(size, a.empty || min == 0, a.pairs * copies + (a.empty ? size * size : 0));
+    }
+
+    /** Refuses {@code pattern} when {@code size}, of a part of it, is past {@link #MAX_EXPANDED_SIZE}. */
+    private static void checkSize(long size, String pattern) {
+        if (size > MAX_EXPANDED_SIZE) {
+            throw new Unsupported(
+                "the regular expression ["
+                    + pattern
+                    + "] stands for more than "
+                    + MAX_EXPANDED_SIZE
+                    + " characters once its repetitions are written out, which is not served"
+            );
+        }
     }
 
     /** Whether two automata accept the same strings. */
@@ -463,7 +562,7 @@ final class InfinoIncludeExclude {
                     }
                     // Checked before the automaton is built: the engine writes {n,} as n copies and a star, {n,m} as m copies.
                     long size = e.size() * (m == -1 ? n + 1L : m);
-                    checkSize(size);
+                    checkSize(size, s);
                     Automaton a = m == -1 ? Operations.repeat(e.automaton(), n) : Operations.repeat(e.automaton(), n, m);
                     e = node("(?:" + e.re() + "){" + n + (m == n ? "" : m == -1 ? "," : "," + m) + "}", a, size);
                 }
@@ -483,26 +582,14 @@ final class InfinoIncludeExclude {
             String digits = s.substring(start, pos);
             // Compared as text first: a count past an int is past the limit too.
             if (digits.length() > Long.toString(MAX_EXPANDED_SIZE).length() || Integer.parseInt(digits) > MAX_EXPANDED_SIZE) {
-                checkSize(MAX_EXPANDED_SIZE + 1);
+                checkSize(MAX_EXPANDED_SIZE + 1, s);
             }
             return Integer.parseInt(digits);
         }
 
-        private void checkSize(long size) {
-            if (size > MAX_EXPANDED_SIZE) {
-                throw new Unsupported(
-                    "the regular expression ["
-                        + s
-                        + "] stands for more than "
-                        + MAX_EXPANDED_SIZE
-                        + " characters once its repetitions are written out, which is not served"
-                );
-            }
-        }
-
         /** A construct, its size checked against {@link #MAX_EXPANDED_SIZE}. */
         private Node node(String re, Automaton automaton, long size) {
-            checkSize(size);
+            checkSize(size, s);
             return new Node(re, automaton, size);
         }
 

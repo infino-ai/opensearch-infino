@@ -353,6 +353,8 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
 
     /** Terms levels under others are grouped from the rows as by the statement: counts, order, metrics and what the size leaves out. */
     public void testNestedTermsAreGroupedFromTheRowsAsByTheStatement() {
+        // A cardinality's sketch is read back through the plugin's registry, as on a node.
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
         withTable(() -> {
             index(
                 200,
@@ -363,7 +365,11 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             for (int size : new int[] { 1, 2, 10 }) {
                 isTheStatementsAnswer(
                     AggregationBuilders.terms("a").field("tag").subAggregation(
-                        AggregationBuilders.terms("b").field("ip").size(size).subAggregation(AggregationBuilders.sum("s").field("n"))
+                        AggregationBuilders.terms("b")
+                            .field("ip")
+                            .size(size)
+                            .subAggregation(AggregationBuilders.sum("s").field("n"))
+                            .subAggregation(AggregationBuilders.cardinality("d").field("n"))
                     )
                 );
                 isTheStatementsAnswer(

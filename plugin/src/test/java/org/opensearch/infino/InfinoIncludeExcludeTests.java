@@ -9,6 +9,12 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.Version;
 import org.opensearch.common.network.InetAddresses;
 import org.opensearch.infino.InfinoAggregationProcessor.Unsupported;
 import org.opensearch.infino.InfinoIncludeExclude.KeyFilter;
@@ -237,6 +243,44 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertTrue(Pattern.compile(InfinoIncludeExclude.anchored("\\W{2000}")).matcher("-".repeat(2000)).matches());
     }
 
+    /** Short patterns whose automaton would take a node's heap are refused before Lucene builds one; long plain ones are served. */
+    public void testAPatternTooLargeToBuildIsRefusedUnbuilt() {
+        for (String pattern : List.of("(a{1000}){1000}", "x&(a{1000}){1000}", "a{200}&a{200}", "<1-9>(a{1000}){1000}", "(<1-999999999>){1000}", "(a{0,100}b?){1000}", "(){1000000}", "(){1000000,}")) {
+            Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("once its repetitions are written out"));
+            expectThrows(Unsupported.class, () -> filter(Map.of("exclude", pattern), KeyType.KEYWORD));
+        }
+        for (String pattern : List.of("(a?){5000}", "((a|b)?c?){3000}", "(x(a?){900}){10}", "(a?&b?){1001}", "(<1-999999999>?){100}")) {
+            Unsupported refused = expectThrows(Unsupported.class, () -> filter(Map.of("include", pattern), KeyType.KEYWORD));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("can match nothing"));
+        }
+        Unsupported both = expectThrows(
+            Unsupported.class,
+            () -> filter(Map.of("include", "(a*b){2500}", "exclude", "(b*a){2500}"), KeyType.KEYWORD)
+        );
+        assertTrue(both.getMessage(), both.getMessage().contains("together"));
+
+        for (String pattern : List.of("a{9900}", "a{0,3000}", "x.{0,3000}y", "(a?){300}", "(ab?c?){3000}")) {
+            assertNotNull(pattern, filter(Map.of("include", pattern), KeyType.KEYWORD).test());
+        }
+        // As long as an index lets a pattern be by default, both ways.
+        String names = "service-" + "a|service-".repeat(98) + "b";
+        assertNotNull(filter(Map.of("include", names, "exclude", names.replace("b", "c")), KeyType.KEYWORD).test());
+    }
+
+    /** Whether a part can match nothing, which decides what its repetition costs, is what its automaton says. */
+    public void testWhatCanMatchNothingIsReadAsLuceneReadsIt() {
+        // A Lucene that reads ~ as a plain character by default still has the complement behind a flag of its own.
+        int flags = lucene("~a", "b") ? RegExp.ALL : RegExp.ALL | 0x10000;
+        for (String pattern : List.of("~a", "~(a?)", "a?&b?", "a?&b", "a&b", "a?|b", "a|b", "a?b?", "a?b", "[^a]", "<0-9>", "<1-20>?", "@", "()", "(~a){2}")) {
+            RegExp parsed = new RegExp(pattern, flags);
+            boolean matchesNothing = Operations.run(Operations.determinize(parsed.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT), "");
+            assertEquals(pattern, matchesNothing, InfinoIncludeExclude.extent(parsed, pattern).empty());
+        }
+        expectThrows(Unsupported.class, () -> InfinoIncludeExclude.extent(new RegExp("(~a){1001}", flags), "(~a){1001}"));
+        assertEquals(0, InfinoIncludeExclude.extent(new RegExp("(~(a?)){1001}", flags), "(~(a?)){1001}").pairs());
+    }
+
     /**
      * A pattern is served only where this release's Lucene reads it as the
      * translation does. Two readings changed between Lucene releases the
@@ -401,5 +445,29 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertTrue(regexOnIp.getMessage(), regexOnIp.getMessage().contains("cannot support regular expression style include/exclude"));
         expectThrows(AggregationExecutionException.class, () -> test(Map.of("include", "1.*"), KeyType.LONG));
         expectThrows(Unsupported.class, () -> test(Map.of("include", List.of("2020-01-01")), KeyType.DATE));
+    }
+
+    public void testASearchIsRefusedBeforeStockBuildsItsLargePattern() throws Exception {
+        IndexMetadata index = IndexMetadata.builder("i")
+            .settings(Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("{\"properties\":{\"tag\":{\"type\":\"keyword\"}}}")
+            .build();
+        String large = "((a{1000}){1000}){1000}";
+        String tooLong = "b".repeat(1001);
+        for (String[] pair : new String[][] { { large, null }, { null, large }, { large, tooLong } }) {
+            Unsupported e = expectThrows(Unsupported.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("once its repetitions are written out"));
+        }
+        // Past index.max_regex_length, the refusal is stock's own.
+        for (String[] pair : new String[][] { { tooLong, null }, { null, tooLong }, { tooLong, large } }) {
+            Exception e = expectThrows(IllegalArgumentException.class, () -> InfinoSearchChecks.check(termsOverTag(pair[0], pair[1]), List.of(index), true));
+            assertTrue(e.getMessage(), e.getMessage().contains("The length of regex [1001]"));
+        }
+    }
+
+    private static SearchSourceBuilder termsOverTag(String include, String exclude) {
+        return new SearchSourceBuilder().aggregation(AggregationBuilders.terms("t").field("tag").includeExclude(new IncludeExclude(include, exclude)));
     }
 }

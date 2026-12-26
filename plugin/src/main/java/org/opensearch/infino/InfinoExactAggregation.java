@@ -187,7 +187,9 @@ final class InfinoExactAggregation extends InternalAggregation {
             indices.add(new Index(p.index(), p.indexUuid()));
             accesses.add(access);
         }
-        return answers(builder, indices, plans, accesses, null, null);
+        try (InfinoRowMemory memory = new InfinoRowMemory()) {
+            return answers(builder, indices, plans, accesses, null, null, null, memory);
+        }
     }
 
     /** {@code builders} over the rows of every plan read as one ({@link InfinoAggregationProcessor#evaluateOver}). */
@@ -197,7 +199,9 @@ final class InfinoExactAggregation extends InternalAggregation {
         List<InfinoSearch.Plan> plans,
         List<InfinoAccess> accesses,
         Long total,
-        List<Long> rows
+        List<Long> rows,
+        List<InfinoAggregationProcessor.KeptRows> kept,
+        InfinoRowMemory memory
     ) {
         List<String> names = indices.stream().map(Index::getName).toList();
         if (Set.copyOf(names).size() > 1) {
@@ -208,7 +212,7 @@ final class InfinoExactAggregation extends InternalAggregation {
                 }
             }
         }
-        return new InfinoAggregationProcessor(indices.get(0)).evaluateOver(builders, plans.get(0), plans, names, total, rows).aggregations();
+        return new InfinoAggregationProcessor(indices.get(0)).evaluateOver(builders, plans.get(0), plans, names, total, rows, kept, memory).aggregations();
     }
 
     /**
@@ -222,10 +226,12 @@ final class InfinoExactAggregation extends InternalAggregation {
         List<InfinoSearch.Plan> plans,
         List<InfinoAccess> accesses,
         Long total,
-        List<Long> rows
+        List<Long> rows,
+        List<InfinoAggregationProcessor.KeptRows> kept,
+        InfinoRowMemory memory
     ) {
         try {
-            return List.of(overAll(List.of(builder), indices, plans, accesses, total, rows).get(builder.getName()));
+            return List.of(overAll(List.of(builder), indices, plans, accesses, total, rows, kept, memory).get(builder.getName()));
         } catch (InfinoAggregationProcessor.Unsupported | OpenSearchSecurityException e) {
             if (InfinoAggregationProcessor.needsExactValues(List.of(builder))) {
                 throw e;
