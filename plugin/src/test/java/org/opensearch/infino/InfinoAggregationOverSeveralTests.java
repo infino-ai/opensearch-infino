@@ -11,17 +11,23 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
+import org.opensearch.core.indices.breaker.AllCircuitBreakerStats;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.indices.breaker.CircuitBreakerStats;
+import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.ExistsQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoNative.Column;
@@ -442,7 +448,8 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
         withBreaker(tight, () -> searched[0] = searchWith(indices, source));
         assertEquals(expected, answerOf(searched[0]));
-        assertThat(tight.getTrippedCount(), greaterThan(0L));
+        assertThat(tight.most, greaterThan(0L));
+        assertEquals("a search that is answered counts no trip", 0, tight.getTrippedCount());
         assertEquals(0, tight.getUsed());
 
         // A search that fails once rows are read.
@@ -453,6 +460,29 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         withBreaker(failed, () -> expectThrows(IllegalArgumentException.class, () -> searchWith(indices, failing)));
         assertThat(failed.most, greaterThan(0L));
         assertEquals(0, failed.getUsed());
+    }
+
+    /** Where the node's breakers have no room left for the rows, the statements answer and neither the request breaker nor the parent counts a trip. */
+    public void testRowsWithNoRoomInTheNodesBreakersCountNoTrip() {
+        List<Index> indices = List.of(new Index("over_several_a", "_na_"), new Index("over_several_b", "_na_"));
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+            .aggregation(AggregationBuilders.terms("t").field("user").subAggregation(AggregationBuilders.cardinality("c").field("latency")));
+        String expected = answerOf(searchWith(indices, source));
+        for (String limited : List.of("indices.breaker.total.limit", "indices.breaker.request.limit")) {
+            Settings settings = Settings.builder().put("indices.breaker.total.use_real_memory", false).put(limited, "1mb").build();
+            CircuitBreakerService node = new HierarchyCircuitBreakerService(
+                settings,
+                List.of(),
+                new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+            );
+            withBreakers(node, () -> {
+                List<String> statements = statementsOf(() -> assertEquals(expected, answerOf(searchWith(indices, source))));
+                assertTrue(statements.toString(), statements.stream().noneMatch(InfinoAggregationOverSeveralTests::readsRows));
+            });
+            for (CircuitBreakerStats breaker : node.stats().getAllStats()) {
+                assertEquals(limited + " " + breaker.getName(), 0, breaker.getTrippedCount());
+            }
+        }
     }
 
     /** When the rows of several indices pass what a search may keep, the next search does not read them again. */
@@ -805,12 +835,29 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     }
 
     private static void withBreaker(CircuitBreaker breaker, Runnable body) {
-        CircuitBreaker was = InfinoServices.requestBreaker();
-        InfinoServices.requestBreaker(breaker);
+        withBreakers(new NoneCircuitBreakerService() {
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return breaker;
+            }
+
+            @Override
+            public AllCircuitBreakerStats stats() {
+                return new AllCircuitBreakerStats(
+                    new CircuitBreakerStats[] {
+                        new CircuitBreakerStats(CircuitBreaker.REQUEST, breaker.getLimit(), breaker.getUsed(), breaker.getOverhead(), breaker.getTrippedCount()) }
+                );
+            }
+        }, body);
+    }
+
+    private static void withBreakers(CircuitBreakerService service, Runnable body) {
+        CircuitBreakerService was = InfinoServices.breakers();
+        InfinoServices.breakers(service);
         try {
             body.run();
         } finally {
-            InfinoServices.requestBreaker(was);
+            InfinoServices.breakers(was);
         }
     }
 
@@ -845,6 +892,16 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         @Override
         public synchronized long getUsed() {
             return used;
+        }
+
+        @Override
+        public long getLimit() {
+            return limit;
+        }
+
+        @Override
+        public double getOverhead() {
+            return 1.0;
         }
 
         @Override

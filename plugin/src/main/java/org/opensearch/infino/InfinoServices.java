@@ -16,9 +16,9 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
-import org.opensearch.core.common.breaker.CircuitBreaker;
-import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.indices.IndicesService;
 import org.opensearch.ingest.IngestService;
@@ -58,7 +58,7 @@ public final class InfinoServices extends AbstractLifecycleComponent {
     private static volatile IndexScopedSettings indexScopedSettings;
     private static volatile TransportService transportService;
     private static volatile IndicesService indicesService;
-    private static volatile CircuitBreaker requestBreaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST);
+    private static volatile CircuitBreakerService breakers = new NoneCircuitBreakerService();
     private static volatile MappingUpdatedAction mappingUpdatedAction;
     private static volatile RepositoriesService repositoriesService;
 
@@ -92,7 +92,7 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         InfinoServices.transportService = injector.getInstance(TransportService.class);
         // The shards on this node, whose shard request cache an account switch clears (see InfinoRequestCache).
         InfinoServices.indicesService = injector.getInstance(IndicesService.class);
-        InfinoServices.requestBreaker = indicesService.getCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST);
+        InfinoServices.breakers = indicesService.getCircuitBreakerService();
         // How a shard sends the mapping its dynamic fields add, which a proxy-mode write sends too (see InfinoDynamicMapping).
         InfinoServices.mappingUpdatedAction = injector.getInstance(MappingUpdatedAction.class);
         // The snapshot repositories, whose snapshots a restore of an Infino-backed index is checked against (see InfinoSnapshotActionFilter).
@@ -157,14 +157,14 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         return indicesService;
     }
 
-    /** The node's request circuit breaker; before the services are injected, one that never trips. */
-    static CircuitBreaker requestBreaker() {
-        return requestBreaker;
+    /** The node's circuit breakers; before the services are injected, ones that never trip. */
+    static CircuitBreakerService breakers() {
+        return breakers;
     }
 
-    /** For tests: {@code breaker} in place of the node's. */
-    static void requestBreaker(CircuitBreaker breaker) {
-        requestBreaker = breaker;
+    /** For tests: {@code service} in place of the node's. */
+    static void breakers(CircuitBreakerService service) {
+        breakers = service;
     }
 
     /** The node's sender of dynamic mapping updates, or null before the services are injected. */

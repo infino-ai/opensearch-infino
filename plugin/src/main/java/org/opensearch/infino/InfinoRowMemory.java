@@ -6,6 +6,8 @@ package org.opensearch.infino;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.indices.breaker.CircuitBreakerStats;
 
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -28,13 +30,17 @@ final class InfinoRowMemory implements Releasable {
     /** The highest character Java stores in one byte; a string with any higher one stores every character in two. */
     private static final char LAST_ONE_BYTE_CHAR = 0xFF;
 
-    private final CircuitBreaker breaker = InfinoServices.requestBreaker();
+    private final CircuitBreakerService breakers = InfinoServices.breakers();
+    private final CircuitBreaker breaker = breakers.getBreaker(CircuitBreaker.REQUEST);
     private final AtomicLong charged = new AtomicLong();
     private final AtomicLong kept = new AtomicLong();
 
     /** Charges {@code bytes} (gives them back when negative); false, charging nothing, when the breaker has no room. */
     boolean charge(long bytes) {
         if (bytes > 0) {
+            if (!hasRoom(bytes)) {
+                return false;
+            }
             try {
                 breaker.addEstimateBytesAndMaybeBreak(bytes, "<infino_aggregation_rows>");
             } catch (CircuitBreakingException e) {
@@ -44,6 +50,20 @@ final class InfinoRowMemory implements Releasable {
             breaker.addWithoutBreaking(bytes);
         }
         charged.addAndGet(bytes);
+        return true;
+    }
+
+    /**
+     * Whether the request breaker and the parent breaker over all of them have {@code bytes} free. A breaker counts
+     * each charge it refuses as a trip, and a search answered by statements instead should count none.
+     */
+    private boolean hasRoom(long bytes) {
+        for (CircuitBreakerStats s : breakers.stats().getAllStats()) {
+            boolean charged = CircuitBreaker.REQUEST.equals(s.getName()) || CircuitBreaker.PARENT.equals(s.getName());
+            if (charged && s.getLimit() >= 0 && (s.getEstimated() + bytes) * s.getOverhead() > s.getLimit()) {
+                return false;
+            }
+        }
         return true;
     }
 
