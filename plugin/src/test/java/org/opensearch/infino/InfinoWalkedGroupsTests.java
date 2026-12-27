@@ -884,13 +884,29 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             long[] at = { 1730606400000L, 1730611000000L, 1730611800000L, 1730613000000L, 1730615300000L, 1730615400000L, 1730620800000L };
             index(at.length, i -> "\"at\":" + at[i] + ",\"n\":5");
             DateHistogramAggregationBuilder dates = dates("America/New_York").fixedInterval(DateHistogramInterval.minutes(90)).offset(-60_000);
-            Map<Long, Long> counts = new TreeMap<>();
-            assertTrue(walks(() -> {
-                MultiBucketsAggregation answer = evaluate(dates, KEPT).get("a");
-                answer.getBuckets().forEach(b -> counts.put(((ZonedDateTime) b.getKey()).toInstant().toEpochMilli(), b.getDocCount()));
-            }));
-            assertEquals(Map.of(1730606340000L, 2L, 1730611740000L, 3L, 1730615340000L, 1L, 1730620740000L, 1L), counts);
+            Map<Long, Long> stock = Map.of(1730606340000L, 2L, 1730611740000L, 3L, 1730615340000L, 1L, 1730620740000L, 1L);
+            assertTrue(walks(() -> assertEquals(stock, countsOf(dates))));
         });
+    }
+
+    /** The date half an hour's clock change happens at is in the hour before it, as a row's value and as a hard bound. */
+    public void testADateHistogramWhereTheClocksSkipHalfAnHour() {
+        withTable(() -> {
+            long hour = 1791037800000L;
+            long change = 1791041400000L;
+            index(3, i -> "\"at\":" + (change + (i - 1) * 60_000L) + ",\"n\":5");
+            DateHistogramAggregationBuilder hours = dates("Australia/Lord_Howe").calendarInterval(DateHistogramInterval.HOUR);
+            assertTrue(walks(() -> assertEquals(Map.of(hour, 3L), countsOf(hours))));
+            hours.hardBounds(new LongBounds(hour, change + 1));
+            assertEquals(Map.of(hour, 3L), countsOf(hours));
+        });
+    }
+
+    private static Map<Long, Long> countsOf(DateHistogramAggregationBuilder dates) {
+        MultiBucketsAggregation answer = evaluate(dates, KEPT).get("a");
+        Map<Long, Long> counts = new TreeMap<>();
+        answer.getBuckets().forEach(b -> counts.put(((ZonedDateTime) b.getKey()).toInstant().toEpochMilli(), b.getDocCount()));
+        return counts;
     }
 
     /** A date before 1970 or a hard bound leaves a date histogram to the statement. */

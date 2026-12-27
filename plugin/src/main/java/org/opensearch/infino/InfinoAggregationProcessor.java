@@ -3977,7 +3977,6 @@ public class InfinoAggregationProcessor {
                 // skip the files that hold no value inside it: a key is never above its value, and
                 // a value is below the bucket after its key's, so every row the bounds keep passes it.
                 boolean plain = c.column() != null && c.isTimestamp() && !c.multi() && dh.missing() == null;
-                Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
                 if (hardMin != null) {
                     if (plain) {
                         inside.add(c.expr() + " >= " + timestampLiteral(hardMin));
@@ -3986,7 +3985,7 @@ public class InfinoAggregationProcessor {
                 }
                 if (hardMax != null) {
                     if (plain) {
-                        inside.add(c.expr() + " < " + timestampLiteral(prepared.nextRoundingValue(prepared.round(hardMax - 1))));
+                        inside.add(c.expr() + " < " + timestampLiteral(expr.rounding().prepareForUnknown().nextRoundingValue(expr.rounding().round(hardMax - 1))));
                     }
                     inside.add(expr.keyExpr() + " < " + timestampLiteral(hardMax));
                 }
@@ -4002,8 +4001,7 @@ public class InfinoAggregationProcessor {
                 if (min == null && max == null) {
                     throw new Unsupported("aggregation [" + dh.getName() + "] gives extended_bounds as dates; epoch milliseconds are served");
                 }
-                Rounding.Prepared prepared = expr.rounding().prepareForUnknown();
-                bounds = new LongBounds(min == null ? null : prepared.round(min), max == null ? null : prepared.round(max));
+                bounds = new LongBounds(min == null ? null : expr.rounding().round(min), max == null ? null : expr.rounding().round(max));
             }
             if (dh.order() != null && !reduceSorts(dh.order(), dh)) {
                 throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
@@ -6579,7 +6577,7 @@ public class InfinoAggregationProcessor {
         if (s.rounding() == null || s.missingBucket() || !s.source().expr().equals(column)) {
             return null;
         }
-        DateBuckets buckets = DateBuckets.of(s.rounding().prepareForUnknown(), span.fromMillis(), span.untilMillis(), MAX_COUNTED_DATE_BUCKETS);
+        DateBuckets buckets = DateBuckets.of(s.rounding(), span.fromMillis(), span.untilMillis(), MAX_COUNTED_DATE_BUCKETS);
         if (buckets == null) {
             return null;
         }
@@ -6707,7 +6705,7 @@ public class InfinoAggregationProcessor {
             lo = span.fromMillis();
             until = span.untilMillis();
         }
-        DateBuckets buckets = DateBuckets.of(level.date.rounding().prepareForUnknown(), lo, until, MAX_DENSE_COUNTED_BUCKETS);
+        DateBuckets buckets = DateBuckets.of(level.date.rounding(), lo, until, MAX_DENSE_COUNTED_BUCKETS);
         if (buckets == null) {
             return null;
         }
@@ -6819,9 +6817,11 @@ public class InfinoAggregationProcessor {
         if (under == null) {
             return null;
         }
+        LongFunction<Object> bucketOf = bucketOf(level);
         List<Map<String, Object>> out = new ArrayList<>();
         for (List<Object> parent : kept) {
-            List<Map<String, Object>> groups = histogramOfRows(under.getOrDefault(tupleKey(parent), List.of()), level, metrics);
+            List<Map<String, Object>> held = under.getOrDefault(tupleKey(parent), List.of());
+            List<Map<String, Object>> groups = histogramOfRows(held, level.source.column(), bucketOf, metrics, level.minDocCount, InfinoSearch.maxBuckets());
             if (groups == null || out.size() + groups.size() > InfinoSearch.maxBuckets()) {
                 return null;
             }
@@ -6864,11 +6864,6 @@ public class InfinoAggregationProcessor {
             && (level.source.isTimestamp() || level.date == null && level.source.type() == SqlType.INT);
     }
 
-    /** The groups of {@code level}, a {@link #plainHistogram}, over {@code rows}. */
-    private static List<Map<String, Object>> histogramOfRows(List<Map<String, Object>> rows, Grouped level, List<WalkedMetric> metrics) {
-        return histogramOfRows(rows, level.source.column(), bucketOf(level), metrics, level.minDocCount, InfinoSearch.maxBuckets());
-    }
-
     /** The key of the bucket of {@code level}, a {@link #plainHistogram}, a value is in; {@link #UNSERVED_KEY} for one the statement must group. */
     private static LongFunction<Object> bucketOf(Grouped level) {
         if (level.date == null) {
@@ -6876,8 +6871,9 @@ public class InfinoAggregationProcessor {
             boolean dateKey = level.source.isTimestamp();
             return value -> histogramKey(value, dateKey, h.interval(), h.offset());
         }
-        Rounding.Prepared rounding = level.date.rounding().prepareForUnknown();
-        return at -> at < 0 ? UNSERVED_KEY : rounding.round(at);
+        // For unknown dates it can give a bucket months away where a zone's clocks move by part of an hour.
+        Rounding.Prepared rounding = level.date.rounding().prepare(0, LAST_ROUNDED);
+        return at -> at < 0 || at > LAST_ROUNDED ? UNSERVED_KEY : rounding.round(at);
     }
 
     /**
@@ -8386,6 +8382,9 @@ public class InfinoAggregationProcessor {
     /** What a key function of {@link #groupsOfRows} returns for a row whose key it cannot give as the statement does. */
     private static final Object UNSERVED_KEY = new Object();
 
+    /** The last date {@link #bucketOf} gives a bucket, the end of 2099: a zone's clock changes are read up to it. */
+    private static final long LAST_ROUNDED = Instant.parse("2100-01-01T00:00:00Z").toEpochMilli() - 1;
+
     /**
      * The groups of {@code rows} by {@code keyOf} (null for a row missing its
      * key, {@link #UNSERVED_KEY} for one the statement must group), in the
@@ -8673,11 +8672,12 @@ public class InfinoAggregationProcessor {
      */
     record DateBuckets(List<Long> starts, List<Long> ends, List<Long> los, List<Long> his) {
         /** The buckets {@code rounding} makes; null when it does not advance, or past {@code max} buckets. */
-        static DateBuckets of(Rounding.Prepared rounding, long from, long until, int max) {
+        static DateBuckets of(Rounding rounding, long from, long until, int max) {
             DateBuckets b = new DateBuckets(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+            Rounding.Prepared steps = rounding.prepareForUnknown();
             long start = rounding.round(from);
             while (start < until) {
-                long next = rounding.nextRoundingValue(start);
+                long next = steps.nextRoundingValue(start);
                 if (next <= start || b.starts.size() == max) {
                     return null;
                 }
