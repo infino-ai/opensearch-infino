@@ -34,8 +34,10 @@ import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.range.Range;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Cardinality;
+import org.opensearch.search.aggregations.metrics.Percentiles;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
@@ -52,9 +54,12 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /** What is under a level's buckets is read for all of them together, and is what each bucket's documents give alone. */
 public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
@@ -73,11 +78,12 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"span\":{\"type\":\"integer_range\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"span\":{\"type\":\"integer_range\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
+            + ",\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
             + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
@@ -129,8 +135,12 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         cases.put("terms that lists the ones with no row", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").minDocCount(0).size(20))));
         cases.put("ranges a document is in by any of its values", List.of(InfinoAggregationUnderGroupsTests::numbers));
         cases.put("significant terms", List.of(() -> filters().subAggregation(AggregationBuilders.significantTerms("odd").field("tag"))));
+        cases.put("conditions on a field that is only a list", List.of(
+            () -> AggregationBuilders.filter("one", QueryBuilders.termQuery("only list", "o1")).subAggregation(AggregationBuilders.terms("tags").field("tag")),
+            () -> AggregationBuilders.filter("not", QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("only list", "o1", "o3"))).subAggregation(AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC))
+        ));
         cases.forEach((name, under) -> {
-            for (String field : List.of("few", "tag", "several")) {
+            for (String field : List.of("few", "tag", "several", "only list", "zero")) {
                 AggregationBuilder level = AggregationBuilders.terms("level").field(field).size(20);
                 MultiBucketsAggregation buckets = search(QueryBuilders.matchAllQuery(), with(level, under)).get("level");
                 assertFalse(buckets.getBuckets().isEmpty());
@@ -141,6 +151,73 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                 }
             }
         });
+    }
+
+    /** The query's own condition on a field that is only a list holds beside the levels that read its values. */
+    public void testAQueryOnAFieldThatIsOnlyAList() {
+        AggregationBuilder level = AggregationBuilders.terms("level").field("only list").order(BucketOrder.key(true)).subAggregation(numbers());
+        Terms found = search(QueryBuilders.termQuery("only list", "o3"), level).get("level");
+        Map<String, Long> held = new TreeMap<>();
+        IntStream.range(0, ROWS).filter(i -> i % 5 == 3).forEach(i -> Stream.of("o" + i % 2, "o3").distinct().forEach(value -> held.merge(value, 1L, Long::sum)));
+        assertEquals(held.toString(), found.getBuckets().stream().collect(Collectors.toMap(Terms.Bucket::getKeyAsString, Terms.Bucket::getDocCount, Long::sum, TreeMap::new)).toString());
+    }
+
+    /** What each bucket is given stays its own where halves overlap, and is whole where a bucket is read alone. */
+    public void testNoRowIsLostOrGivenTwiceInParts() {
+        Supplier<AggregationBuilder> low = () -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(101))
+            .subAggregation(AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()));
+        for (AggregationBuilder level : List.of(
+            AggregationBuilders.terms("level").field("same").subAggregation(low.get()),
+            AggregationBuilders.histogram("level").field("few").interval(1).subAggregation(AggregationBuilders.terms("tags").field("tag").size(20).subAggregation(low.get()))
+        )) {
+            String whole = shown(search(QueryBuilders.matchAllQuery(), level));
+            withMaxBuckets(100, () -> assertEquals(whole, shown(search(QueryBuilders.matchAllQuery(), level))));
+        }
+    }
+
+    /** Dates in and out of the range nanoseconds hold are significant terms side by side. */
+    public void testSignificantDatesFarApart() {
+        String table = "under_groups_far";
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"at\":{\"type\":\"date\"},\"n\":{\"type\":\"long\"}}}");
+            String[] ids = IntStream.range(0, 12).mapToObj(Integer::toString).toArray(String[]::new);
+            String[] docs = IntStream.range(0, 12).mapToObj(i -> "{\"at\":" + (i > 5 ? 0 : i % 2 == 0 ? START : -14_831_769_600_000L) + ",\"n\":" + (i > 5 ? 2 : 1) + "}").toArray(String[]::new);
+            assertEquals(12, InfinoNative.indexBatch(table, ids, docs, 12).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("n", 1)).aggregation(AggregationBuilders.significantTerms("odd").field("at").minDocCount(1));
+            SignificantTerms odd = search(List.of(table), source).get("odd");
+            assertEquals(2, odd.getBuckets().size());
+            odd.getBuckets().forEach(bucket -> assertEquals(3, bucket.getSupersetDf()));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** Buckets whose keys would read alike put together keep what is their own. */
+    public void testKeysWithControlCharactersStayApart() {
+        String table = "under_groups_control";
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"a\":{\"type\":\"keyword\"},\"b\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+            String[] docs = { "{\"a\":\"x\\u0001y\",\"b\":\"z\",\"n\":1}", "{\"a\":\"x\",\"b\":\"y\\u0001z\",\"n\":2}" };
+            assertEquals(2, InfinoNative.indexBatch(table, new String[] { "0", "1" }, docs, 2).ok());
+            AggregationBuilder level = AggregationBuilders.terms("a").field("a").subAggregation(
+                AggregationBuilders.terms("b").field("b").subAggregation(
+                    AggregationBuilders.filter("all", QueryBuilders.existsQuery("n"))
+                        .subAggregation(AggregationBuilders.topHits("top"))
+                        .subAggregation(AggregationBuilders.percentiles("p").field("n").percentiles(100).percentilesConfig(new PercentilesConfig.Hdr()))
+                )
+            );
+            Terms found = search(List.of(table), new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery()).aggregation(level)).get("a");
+            for (Terms.Bucket bucket : found.getBuckets()) {
+                Filter all = ((Terms) bucket.getAggregations().get("b")).getBuckets().get(0).getAggregations().get("all");
+                int row = bucket.getKeyAsString().equals("x") ? 1 : 0;
+                assertEquals(List.of(Integer.toString(row)), ids((TopHits) all.getAggregations().get("top")));
+                assertEquals(row + 1, ((Percentiles) all.getAggregations().get("p")).percentile(100), 0.01);
+            }
+        } finally {
+            InfinoNative.dropTable(table);
+        }
     }
 
     /** A range's buckets are counted in one statement, however many it has. */

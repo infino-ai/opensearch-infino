@@ -272,7 +272,6 @@ public class InfinoAggregationProcessor {
     /** Hits one top_hits may ask for per bucket; past this the rows belong in a search. */
     private static final int MAX_TOP_HITS = 100;
     /** Separator of a key tuple's string form, chosen so no key contains it. */
-    private static final char KEY_SEPARATOR = '\u0001';
     /** Stand-in for a missing key in a tuple's string form. */
     private static final String NULL_KEY = "\u0000";
     /** The column of {@link #unionOf} naming which shard's table a row came from. */
@@ -2631,14 +2630,16 @@ public class InfinoAggregationProcessor {
         /**
          * This source for a level over {@code child}: read under a name of its
          * own where levels under it read the same field's several values, so a
-         * row holds a value for each level, not one for all of them.
+         * row holds a value for each level, not one for all of them. A field
+         * whose only column is its list always has one: conditions read the list.
          */
         Source above(BucketSpec child, Map<String, Column> cols) {
             int others = 0;
             for (BucketSpec b = child; b instanceof Grouped g; b = g.child) {
                 others += readsValuesOf(g.source) ? 1 : 0;
             }
-            return apart(others, cols);
+            boolean onlyList = multi() && values.own() == null && values.samples() == null && !values.derived();
+            return apart(onlyList ? others + 1 : others, cols);
         }
 
         /** Whether this and {@code other} read the several values of one field. */
@@ -5943,11 +5944,11 @@ public class InfinoAggregationProcessor {
      */
     private static void attachHistograms(Metric m, List<Map<String, Object>> rows, List<Map<String, Object>> counts, int n) {
         String bucket = "k" + n;
-        Map<String, DoubleHistogram> byKeys = new HashMap<>();
-        Set<String> asked = new HashSet<>();
-        rows.forEach(row -> asked.add(keyString(keysOf(row, n))));
+        Map<List<String>, DoubleHistogram> byKeys = new HashMap<>();
+        Set<List<String>> asked = new HashSet<>();
+        rows.forEach(row -> asked.add(tupleKey(keysOf(row, n))));
         for (Map<String, Object> r : counts) {
-            String keys = keyString(keysOf(r, n));
+            List<String> keys = tupleKey(keysOf(r, n));
             if (r.get(bucket) == null || !asked.contains(keys)) {
                 continue;
             }
@@ -5955,7 +5956,7 @@ public class InfinoAggregationProcessor {
                 .recordValueWithCount(asDouble(r.get(bucket), Double.NaN), asLong(r.get("doc_count")));
         }
         for (Map<String, Object> row : rows) {
-            DoubleHistogram h = byKeys.get(keyString(keysOf(row, n)));
+            DoubleHistogram h = byKeys.get(tupleKey(keysOf(row, n)));
             if (h != null) {
                 row.put(m.alias + HISTOGRAM, h);
             }
@@ -6026,12 +6027,12 @@ public class InfinoAggregationProcessor {
             cols.add("MIN(" + at + ") AS " + m.alias + "_mn");
             cols.add("MAX(" + at + ") AS " + m.alias + "_mx");
             cols.add("COUNT(*) AS " + m.alias + "_c");
-            Map<String, Map<String, Object>> byKeys = new HashMap<>();
+            Map<List<String>, Map<String, Object>> byKeys = new HashMap<>();
             for (Map<String, Object> r : read.apply(in -> "SELECT " + String.join(", ", cols) + joined.apply(in) + (n == 0 ? "" : " GROUP BY " + positions))) {
-                byKeys.put(keyString(keysOf(r, n)), r);
+                byKeys.put(tupleKey(keysOf(r, n)), r);
             }
             for (Map<String, Object> row : rows) {
-                Map<String, Object> figures = byKeys.get(keyString(keysOf(row, n)));
+                Map<String, Object> figures = byKeys.get(tupleKey(keysOf(row, n)));
                 if (figures != null) {
                     for (Map.Entry<String, Object> e : figures.entrySet()) {
                         if (e.getKey().startsWith(m.alias + "_")) {
@@ -6319,7 +6320,7 @@ public class InfinoAggregationProcessor {
                     for (Map<String, Object> row : b.terms()) {
                         String term = keyString(row.get("k0"));
                         if (!background.containsKey(term)) {
-                            unread.putIfAbsent(term, Grouped.keyLiteral(s.keyKind, row.get("k0")));
+                            unread.putIfAbsent(term, listedLiteral(s.keyKind, row.get("k0")));
                         }
                     }
                 }
@@ -6423,7 +6424,7 @@ public class InfinoAggregationProcessor {
             List<Integer> picked = new ArrayList<>(worstFirst);
             picked.sort(best);
             for (int i : picked) {
-                unread.putIfAbsent(terms.get(i).term(), Grouped.keyLiteral(s.keyKind, terms.get(i).key()));
+                unread.putIfAbsent(terms.get(i).term(), listedLiteral(s.keyKind, terms.get(i).key()));
             }
             return;
         }
@@ -6431,7 +6432,7 @@ public class InfinoAggregationProcessor {
         for (int i : left) {
             // Not below: a term that could tie the last kept one may sort before it by key.
             if (!(terms.get(i).bound() < kept)) {
-                unread.putIfAbsent(terms.get(i).term(), Grouped.keyLiteral(s.keyKind, terms.get(i).key()));
+                unread.putIfAbsent(terms.get(i).term(), listedLiteral(s.keyKind, terms.get(i).key()));
             }
         }
     }
@@ -8714,7 +8715,16 @@ public class InfinoAggregationProcessor {
      * epoch value as a millisecond timestamp reads any instant the same.
      */
     private static String dateLiteral(long millis) {
-        return millis > NANOS_MIN_MILLIS && millis < NANOS_MAX_MILLIS ? literal(Instant.ofEpochMilli(millis).toString()) : "arrow_cast(" + millis + ", " + UTC_MILLIS + ")";
+        return millis > NANOS_MIN_MILLIS && millis < NANOS_MAX_MILLIS ? literal(Instant.ofEpochMilli(millis).toString()) : epochLiteral(millis);
+    }
+
+    private static String epochLiteral(long millis) {
+        return "arrow_cast(" + millis + ", " + UTC_MILLIS + ")";
+    }
+
+    /** A key in an IN list, which takes its dates in one form: only the epoch value reads them all. */
+    private static String listedLiteral(KeyKind kind, Object key) {
+        return kind == KeyKind.DATE ? epochLiteral(asLong(key)) : Grouped.keyLiteral(kind, key);
     }
 
     /**
@@ -8811,7 +8821,7 @@ public class InfinoAggregationProcessor {
         }
 
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
-        List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
+        List<Map<List<String>, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
         List<ParentCounts> countsByLevel = new ArrayList<>();
         for (int i = 0; i < start; i++) {
             rowsByLevel.add(List.of());
@@ -9111,7 +9121,7 @@ public class InfinoAggregationProcessor {
             counted = rowsUnder(chain, parents.kept, "", in -> groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
         }
         List<Map<List<String>, Map<String, Object>>> rows = new ArrayList<>();
-        List<Map<String, List<List<Map<String, Object>>>>> hits = new ArrayList<>();
+        List<Map<List<String>, List<List<Map<String, Object>>>>> hits = new ArrayList<>();
         List<BiFunction<List<Object>, Long, List<InternalAggregation>>> under = new ArrayList<>();
         // Parents with no row in a bucket share one answer, the one over no rows.
         List<Supplier<List<InternalAggregation>>> underNone = new ArrayList<>();
@@ -9149,7 +9159,7 @@ public class InfinoAggregationProcessor {
                 Map<String, Object> row = rows.get(i).getOrDefault(parent, Map.of());
                 long docCount = asLong(row.get("doc_count"));
                 own.add(row);
-                topHits.add(builtHits(e.hits, hits.get(i).get(keyString(keys)), docCount));
+                topHits.add(builtHits(e.hits, hits.get(i).get(tupleKey(keys)), docCount));
                 children.add(row.isEmpty() ? underNone.get(i).get() : under.get(i) == null ? List.of() : under.get(i).apply(keys, docCount));
             }
             return e.build(own, topHits, children);
@@ -10850,7 +10860,7 @@ public class InfinoAggregationProcessor {
      * time. Keyed by the bucket's key tuple, one row list per top_hits in
      * spec order.
      */
-    private static Map<String, List<List<Map<String, Object>>>> levelHits(
+    private static Map<List<String>, List<List<Map<String, Object>>>> levelHits(
         List<Grouped> chain,
         int i,
         List<TopHits> hits,
@@ -10858,7 +10868,7 @@ public class InfinoAggregationProcessor {
         String from,
         String where
     ) {
-        Map<String, List<List<Map<String, Object>>>> out = new HashMap<>();
+        Map<List<String>, List<List<Map<String, Object>>>> out = new HashMap<>();
         if (hits.isEmpty() || kept.isEmpty()) {
             return out;
         }
@@ -10874,7 +10884,8 @@ public class InfinoAggregationProcessor {
         List<Source> multi = levelMultiKeys(chain, i);
         List<String> aliases = new ArrayList<>();
         for (int j = 0; j <= i; j++) {
-            keyExprs.add(chain.get(j).keyExpr);
+            // Groups hold -0.0 and 0.0 as one key, where a window parts them.
+            keyExprs.add(chain.get(j).keyKind == KeyKind.DOUBLE ? "(" + chain.get(j).keyExpr + ") + 0.0" : chain.get(j).keyExpr);
             aliases.add("k" + j);
         }
         for (int h = 0; h < hits.size(); h++) {
@@ -10888,9 +10899,9 @@ public class InfinoAggregationProcessor {
             }
             String ranked = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
                 + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")";
-            String first = ") WHERE hit_rank <= " + th.fetch() + " ORDER BY " + String.join(", ", aliases) + ", hit_rank";
+            String first = ") WHERE hit_rank <= " + th.fetch() + " ORDER BY hit_rank";
             for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, "", in -> ranked + in + first)) {
-                List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(keyString(keysOf(row, i + 1)), k -> new ArrayList<>());
+                List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(tupleKey(keysOf(row, i + 1)), k -> new ArrayList<>());
                 while (perSpec.size() < hits.size()) {
                     perSpec.add(new ArrayList<>());
                 }
@@ -11082,7 +11093,7 @@ public class InfinoAggregationProcessor {
         int depth,
         List<Object> prefix,
         List<Map<List<String>, List<Map<String, Object>>>> rowsByLevel,
-        List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel,
+        List<Map<List<String>, List<List<Map<String, Object>>>>> hitsByLevel,
         List<ParentCounts> countsByLevel,
         long parentTotal,
         BiFunction<List<Object>, Long, List<InternalAggregation>> underLeaf
@@ -11099,7 +11110,7 @@ public class InfinoAggregationProcessor {
             // thousands of buckets otherwise build both for nothing.
             List<InternalAggregation> topHits = level.hits.isEmpty()
                 ? List.of()
-                : builtHits(level.hits, hitsByLevel.get(depth).get(keyString(keys)), docCount);
+                : builtHits(level.hits, hitsByLevel.get(depth).get(tupleKey(keys)), docCount);
             List<InternalAggregation> nested = List.of();
             if (depth + 1 < chain.size()) {
                 nested = List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, countsByLevel, docCount, underLeaf));
@@ -11108,18 +11119,6 @@ public class InfinoAggregationProcessor {
             }
             return level.subs(row, topHits, nested);
         }, parentTotal, countsByLevel.get(depth).other().getOrDefault(parent, 0L), countsByLevel.get(depth).error(parent));
-    }
-
-    /** A key tuple as one string, so tuples from two statements over the same expressions meet. */
-    private static String keyString(List<Object> tuple) {
-        StringBuilder sb = new StringBuilder();
-        for (Object key : tuple) {
-            if (sb.length() > 0) {
-                sb.append(KEY_SEPARATOR);
-            }
-            sb.append(keyString(key));
-        }
-        return sb.toString();
     }
 
     /** A key tuple as each key's {@link #keyString}, apart, so no key's text can run into the next's. */
