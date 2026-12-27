@@ -18,6 +18,7 @@ import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
@@ -334,6 +335,42 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             }
             assertEquals(name + " under " + source.get().name(), statements[0], statements[1]);
         }));
+    }
+
+    /** A page's buckets are named in a list for each set of keys they miss, however many buckets there are. */
+    public void testBucketsMissingKeysAreNamedInLists() {
+        InfinoSqlStatements ran = new InfinoSqlStatements();
+        AggregationBuilder page = new CompositeAggregationBuilder("level", List.of(
+            new TermsValuesSourceBuilder("tag").field("tag").missingBucket(true),
+            new TermsValuesSourceBuilder("sometimes").field("sometimes").missingBucket(true).order(SortOrder.DESC),
+            new TermsValuesSourceBuilder("many").field("many")
+        )).size(5_000).subAggregation(AggregationBuilders.terms("few").field("few").subAggregation(numbers()));
+        withStatements(ran, () -> assertTrue(search(QueryBuilders.rangeQuery("n").gte(0), page).<CompositeAggregation>get("level").getBuckets().size() > 1_000));
+        ran.sql.forEach(sql -> assertTrue(sql, InfinoAggregationProcessor.connectives(sql) < 40));
+    }
+
+    /** Each bucket of a page whose sources miss keys together or apart holds what its own documents give. */
+    public void testBucketsMissingSeveralKeysHoldWhatTheirDocumentsGive() {
+        AggregationBuilder page = new CompositeAggregationBuilder("level", List.of(
+            new TermsValuesSourceBuilder("tag").field("tag").missingBucket(true),
+            new TermsValuesSourceBuilder("sometimes").field("sometimes").missingBucket(true),
+            new TermsValuesSourceBuilder("few").field("few")
+        )).size(1_000).subAggregation(AggregationBuilders.terms("same").field("same").subAggregation(numbers()));
+        int[] seen = new int[4];
+        for (CompositeAggregation.Bucket bucket : search(QueryBuilders.matchAllQuery(), page).<CompositeAggregation>get("level").getBuckets()) {
+            BoolQueryBuilder own = QueryBuilders.boolQuery();
+            bucket.getKey().forEach((field, key) -> {
+                if (key == null) {
+                    own.mustNot(QueryBuilders.existsQuery(field));
+                } else {
+                    own.filter(QueryBuilders.termQuery(field, key));
+                }
+            });
+            seen[(bucket.getKey().get("tag") == null ? 1 : 0) + (bucket.getKey().get("sometimes") == null ? 2 : 0)]++;
+            SearchSourceBuilder alone = new SearchSourceBuilder().size(0).query(own).aggregation(AggregationBuilders.terms("same").field("same").subAggregation(numbers()));
+            assertEquals(bucket.getKeyAsString(), shown(aggregations(alone)), shown((Aggregations) bucket.getAggregations()));
+        }
+        assertTrue(Arrays.toString(seen), Arrays.stream(seen).allMatch(count -> count > 1));
     }
 
     /** A source of a composite, and the documents of its bucket with a key. */

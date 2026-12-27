@@ -10955,8 +10955,9 @@ public class InfinoAggregationProcessor {
      * levels keep: a deep nesting keeps many, and the engine refuses a
      * statement past a fixed count of connectives. Each key's own list lets
      * the engine skip the files that hold none of that key's values, which it
-     * cannot read off the row-value list. A tuple with a missing key, or under a
-     * level whose bucket is a range, is {@code (k0 = a AND k1 = b)} in an
+     * cannot read off the row-value list. The tuples missing the same keys are a
+     * list of their other keys beside {@code k0 IS NULL}. A tuple under a
+     * level whose bucket is a range is {@code (k0 = a AND k1 = b)} in an
      * OR beside the list. The engine's planner reads a row value by its first
      * element alone, which must be a column or a literal, so the row value is
      * led by a level whose key is a column ({@link #leadLevel}), both sides in
@@ -10965,6 +10966,27 @@ public class InfinoAggregationProcessor {
      * literal, so a tuple whose leading key is one keeps its own predicate.
      */
     private static String tupleRestriction(List<Grouped> chain, List<List<Object>> kept, int level, boolean perValue, String from, String where) {
+        if (kept.size() > 1 && kept.stream().anyMatch(tuple -> tuple.subList(0, level).contains(null))) {
+            Map<List<Integer>, List<List<Object>>> byHeld = new LinkedHashMap<>();
+            for (List<Object> tuple : kept) {
+                List<Integer> held = IntStream.range(0, level).filter(j -> tuple.get(j) != null).boxed().toList();
+                byHeld.computeIfAbsent(held, k -> new ArrayList<>()).add(held.stream().map(tuple::get).toList());
+            }
+            List<String> alike = new ArrayList<>(byHeld.size());
+            byHeld.forEach((held, tuples) -> {
+                List<String> ands = new ArrayList<>();
+                for (int j = 0; j < level; j++) {
+                    if (!held.contains(j)) {
+                        ands.add(perValue ? chain.get(j).rowPredicate(null) : chain.get(j).docPredicate(null, from, where));
+                    }
+                }
+                if (!held.isEmpty()) {
+                    ands.add(tupleRestriction(held.stream().map(chain::get).toList(), tuples, held.size(), perValue, from, where));
+                }
+                alike.add("(" + String.join(" AND ", ands) + ")");
+            });
+            return "(" + String.join(" OR ", alike) + ")";
+        }
         boolean listed = kept.size() > 1;
         for (int j = 0; j < level && listed; j++) {
             listed = chain.get(j).keyedByEquality(perValue);
