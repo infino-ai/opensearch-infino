@@ -50,7 +50,7 @@ final class InfinoRangeField {
     private static final String UTC_MILLIS = "'Timestamp(Millisecond, Some(\"UTC\"))'";
 
     /** The greatest whole number a double holds exactly, with every whole number below it: 2^53. */
-    private static final long EXACT_DOUBLE_INTEGER = 1L << 53;
+    static final long EXACT_DOUBLE_INTEGER = 1L << 53;
 
     /** The greatest finite double: what the table keeps a float or double range's missing bound as. */
     private static final double DOUBLE_LIMIT = Double.MAX_VALUE;

@@ -167,15 +167,69 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
 
     /** What each bucket is given stays its own where halves overlap, and is whole where a bucket is read alone. */
     public void testNoRowIsLostOrGivenTwiceInParts() {
-        Supplier<AggregationBuilder> low = () -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(101))
+        Supplier<AggregationBuilder> all = () -> AggregationBuilders.filter("all", QueryBuilders.rangeQuery("n").lt(101))
             .subAggregation(AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()));
-        for (AggregationBuilder level : List.of(
-            AggregationBuilders.terms("level").field("same").subAggregation(low.get()),
-            AggregationBuilders.histogram("level").field("few").interval(1).subAggregation(AggregationBuilders.terms("tags").field("tag").size(20).subAggregation(low.get()))
-        )) {
-            String whole = shown(search(QueryBuilders.matchAllQuery(), level));
-            withMaxBuckets(100, () -> assertEquals(whole, shown(search(QueryBuilders.matchAllQuery(), level))));
+        // More hits asked for than a bucket has documents, so one given twice shows.
+        AggregationBuilder low = AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(5))
+            .subAggregation(AggregationBuilders.topHits("top").size(9).sort("at", SortOrder.DESC));
+        Map<AggregationBuilder, Integer> limits = Map.of(
+            AggregationBuilders.terms("level").field("few").subAggregation(all.get()), 50,
+            AggregationBuilders.histogram("level").field("few").interval(1).subAggregation(AggregationBuilders.terms("tags").field("tag").size(20).subAggregation(all.get())), 70,
+            AggregationBuilders.terms("level").field("tag").size(20).subAggregation(AggregationBuilders.histogram("many").field("many").interval(20).subAggregation(low)), 200
+        );
+        limits.forEach((level, most) -> {
+            InfinoSqlStatements once = new InfinoSqlStatements();
+            InfinoSqlStatements parts = new InfinoSqlStatements();
+            String[] whole = new String[1];
+            withStatements(once, () -> whole[0] = shown(search(QueryBuilders.matchAllQuery(), level)));
+            withStatements(parts, () -> withMaxBuckets(most, () -> assertEquals(whole[0], shown(search(QueryBuilders.matchAllQuery(), level)))));
+            assertTrue(once.sql.size() + " statements, in parts " + parts.sql.size(), parts.sql.size() > once.sql.size());
+        });
+    }
+
+    /** Top hits come in their order under two levels that both hold -0.0 and 0.0 as one bucket. */
+    public void testTopHitsUnderTwoLevelsOfBothZeros() {
+        String table = "under_groups_zeros";
+        int rows = 400;
+        String[] zeros = { "-0.0", "0.0", "1.5", "2.5" };
+        String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+        String[] docs = IntStream.range(0, rows).mapToObj(i -> "{\"v\":" + zeros[i / 4 % 2] + ",\"w\":" + zeros[i % 4] + ",\"i\":" + i + "}").toArray(String[]::new);
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"v\":{\"type\":\"double\"},\"w\":{\"type\":\"double\"},\"i\":{\"type\":\"long\"}}}");
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, docs, rows).ok());
+            Supplier<AggregationBuilder> top = () -> AggregationBuilders.topHits("top").size(3).sort("i", SortOrder.DESC);
+            for (boolean filtered : new boolean[] { false, true }) {
+                AggregationBuilder inner = AggregationBuilders.terms("w").field("w").subAggregation(
+                    filtered ? AggregationBuilders.filter("all", QueryBuilders.existsQuery("i")).subAggregation(top.get()) : top.get()
+                );
+                Terms outer = search(List.of(table), new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("v").field("v").subAggregation(inner))).get("v");
+                assertEquals(1, outer.getBuckets().size());
+                List<? extends Terms.Bucket> buckets = outer.getBuckets().get(0).getAggregations().<Terms>get("w").getBuckets();
+                assertEquals(3, buckets.size());
+                for (Terms.Bucket bucket : buckets) {
+                    double key = bucket.getKeyAsNumber().doubleValue();
+                    Aggregations of = filtered ? bucket.getAggregations().<Filter>get("all").getAggregations() : bucket.getAggregations();
+                    List<String> last = IntStream.range(0, rows).map(i -> rows - 1 - i).filter(i -> Double.parseDouble(zeros[i % 4]) == key).limit(3).mapToObj(Integer::toString).toList();
+                    assertEquals(filtered + " " + key, last, ids(of.<TopHits>get("top")));
+                }
+            }
+        } finally {
+            InfinoNative.dropTable(table);
         }
+    }
+
+    /** A small answer over a field that is only a list is read once for the levels side by side. */
+    public void testLevelsSideBySideOverAFieldThatIsOnlyAList() {
+        InfinoSqlStatements ran = new InfinoSqlStatements();
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("many", 3))
+            .aggregation(AggregationBuilders.terms("list").field("only list"))
+            .aggregation(AggregationBuilders.terms("tags").field("tag"));
+        withStatements(ran, () -> {
+            Terms list = aggregations(source).get("list");
+            assertEquals(Map.of("o1", 26L, "o3", 26L), list.getBuckets().stream().collect(Collectors.toMap(Terms.Bucket::getKeyAsString, Terms.Bucket::getDocCount)));
+        });
+        assertEquals(ran.sql.toString(), 1, ran.sql.size());
     }
 
     /** Dates in and out of the range nanoseconds hold are significant terms side by side. */

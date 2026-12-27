@@ -273,7 +273,6 @@ public class InfinoAggregationProcessor {
     private static final int DEFAULT_TOP_HITS_SIZE = 3;
     /** Hits one top_hits may ask for per bucket; past this the rows belong in a search. */
     private static final int MAX_TOP_HITS = 100;
-    /** Separator of a key tuple's string form, chosen so no key contains it. */
     /** Stand-in for a missing key in a tuple's string form. */
     private static final String NULL_KEY = "\u0000";
     /** The column of {@link #unionOf} naming which shard's table a row came from. */
@@ -7651,10 +7650,9 @@ public class InfinoAggregationProcessor {
             || values.samples() != null
             || values.derived()
             || values.table() == null
-            || source.column() == null
             || source.masked()
             || source.onlyWhere() != null
-            || !source.expr().equals(InfinoQueryTranslator.quoteIdent(source.column()))
+            || (source.column() == null ? values.own() != null : !source.expr().equals(InfinoQueryTranslator.quoteIdent(source.column())))
             || !values.list().startsWith("\"")
             || !values.list().endsWith("\"")) {
             return null;
@@ -8593,16 +8591,13 @@ public class InfinoAggregationProcessor {
         if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
             return (int) value;
         }
-        if (Math.abs(value) <= MAX_EXACT_DOUBLE) {
+        if (Math.abs(value) <= InfinoRangeField.EXACT_DOUBLE_INTEGER) {
             return (long) value;
         }
         // The engine writes the fewest digits that tell a double from others, which past 2^53 are not its exact value.
         BigInteger digits = new BigDecimal(Double.toString(value)).toBigInteger();
         return digits.bitLength() < Long.SIZE ? digits.longValue() : null;
     }
-
-    /** 2^53: every whole double up to it is written digit for digit. */
-    private static final double MAX_EXACT_DOUBLE = 0x1p53;
 
     /** {@code value} as the JSON row of a statement types an integer: an Integer where one holds it, else a Long. */
     static Object jsonInteger(long value) {
@@ -10888,8 +10883,7 @@ public class InfinoAggregationProcessor {
         List<Source> multi = levelMultiKeys(chain, i);
         List<String> aliases = new ArrayList<>();
         for (int j = 0; j <= i; j++) {
-            // Groups hold -0.0 and 0.0 as one key, where a window parts them.
-            keyExprs.add(chain.get(j).keyKind == KeyKind.DOUBLE ? "(" + chain.get(j).keyExpr + ") + 0.0" : chain.get(j).keyExpr);
+            keyExprs.add(partitionKey(chain.get(j), chain.get(j).keyExpr));
             aliases.add("k" + j);
         }
         for (int h = 0; h < hits.size(); h++) {
@@ -11132,6 +11126,11 @@ public class InfinoAggregationProcessor {
             out.add(keyString(key));
         }
         return out;
+    }
+
+    /** {@code key} with -0.0 as 0.0, as groups hold it; without a literal zero, for which the engine may put a column equal to it. */
+    private static String partitionKey(Grouped level, String key) {
+        return level.keyKind == KeyKind.DOUBLE ? "(" + key + ") + ((" + key + ") - (" + key + "))" : key;
     }
 
     private static String keyString(Object key) {
