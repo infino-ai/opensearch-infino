@@ -2286,15 +2286,43 @@ public class InfinoAggregationProcessor {
                         );
                     }
                     Source source = sql.type() == SqlType.LIST ? Source.ofList(sql, label, cols, table) : new Source(sql.expr(), sql.type(), label, null);
-                    return withMissing(b, source, now);
+                    return withMissing(b, whereFieldHasValue(b.getName(), source, readsRepeatOnce(b), c, cols, table), now);
                 }
                 Sql sql = InfinoScriptTranslator.translate(b.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
-                return withMissing(b, new Source(sql.expr(), sql.type(), label, null), now);
+                return withMissing(b, whereFieldHasValue(b.getName(), new Source(sql.expr(), sql.type(), label, null), readsRepeatOnce(b), c, cols, table), now);
             }
             if (c == null) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a field or a script");
             }
             return withMissing(b, Source.of(c, cols, table), InfinoQueryTranslator.isIp(c), now);
+        }
+
+        /**
+         * {@code script} as stock runs one beside the field {@code c}: once for each value the field has, so never on a document
+         * without one. A field of several values gives the script's value as many times, which only an aggregation that reads a
+         * repeat as one value ({@code repeatOnce}) can take from a single run, and only of a script that reads no {@code _value}.
+         */
+        private static Source whereFieldHasValue(String aggregation, Source script, boolean repeatOnce, Column c, Map<String, Column> cols, String table) {
+            if (c == null) {
+                return script;
+            }
+            Source field = Source.of(c, cols, table);
+            if (field.multi() && (!repeatOnce || script.label().matches("(?s).*\\b_value\\b.*"))) {
+                throw new Unsupported("aggregation [" + aggregation + "] with a script beside " + field.label() + ", which documents give several values, is not served");
+            }
+            return script.where("NOT " + field.noValue());
+        }
+
+        /** Whether {@code b} answers alike when a document gives it one value several times. */
+        private static boolean readsRepeatOnce(ValuesSourceAggregationBuilder<?> b) {
+            return b instanceof MinAggregationBuilder
+                || b instanceof MaxAggregationBuilder
+                || b instanceof CardinalityAggregationBuilder
+                || b instanceof MissingAggregationBuilder
+                || b instanceof TermsAggregationBuilder
+                || b instanceof SignificantTermsAggregationBuilder
+                || b instanceof HistogramAggregationBuilder
+                || b instanceof RangeAggregationBuilder;
         }
 
         /**
@@ -5350,7 +5378,7 @@ public class InfinoAggregationProcessor {
                 // A script reads values themselves, so it sees no masked column, the value script's included.
                 Column valueColumn = column != null && column.masked() ? null : column;
                 Sql sql = InfinoScriptTranslator.translate(s.script(), InfinoAccess.scriptColumns(cols), valueColumn, now);
-                c = new Source(sql.expr(), sql.type(), "script [" + s.script().getIdOrCode() + "]", null);
+                c = Spec.whereFieldHasValue(agg, new Source(sql.expr(), sql.type(), "script [" + s.script().getIdOrCode() + "]", null), false, column, cols, table);
             } else if (column != null) {
                 c = Source.of(column, cols, table);
             } else {

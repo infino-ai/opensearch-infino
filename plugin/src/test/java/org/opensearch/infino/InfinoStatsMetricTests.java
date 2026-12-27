@@ -15,10 +15,16 @@ import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
+import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregation;
+import org.opensearch.search.aggregations.bucket.composite.HistogramValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.filter.Filter;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.missing.Missing;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Avg;
+import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.Max;
 import org.opensearch.search.aggregations.metrics.Min;
 import org.opensearch.search.aggregations.metrics.Stats;
@@ -29,8 +35,10 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * The {@code stats} metric read through the engine: its count, least,
@@ -228,6 +236,44 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").subAggregation(AggregationBuilders.stats("s").field("n")));
         assertStats(t.getBucketByKey("a").getAggregations().get("s"), 3, 1, 9, 13);
         assertStats(t.getBucketByKey("b").getAggregations().get("s"), 2, 4, 4, 8);
+    }
+
+    /** A script beside a field runs once for each value of the field: never on a document without one, and where it has several only for what reads a repeated value as one. */
+    public void testAScriptBesideAFieldNeedsItsValue() {
+        index(TABLE, List.of("{\"l\":7,\"g\":\"a\"}", "{\"l\":8,\"g\":\"a\"}", "{\"l\":9}", "{\"n\":[1,2],\"l\":4}"));
+        Script other = new Script("doc['l'].value");
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("g").script(other)), 2, 7, 8, 15);
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("g").script(other).missing(5)), 4, 5, 8, 25);
+        Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").script(other));
+        assertEquals(List.of("7", "8"), t.getBuckets().stream().map(Terms.Bucket::getKeyAsString).sorted().toList());
+        CompositeAggregation c = (CompositeAggregation) run(AggregationBuilders.composite("c", List.of(new TermsValuesSourceBuilder("k").field("g").script(other).missingBucket(true))));
+        assertEquals("{null=2, 7=1, 8=1}", c.getBuckets().stream().collect(Collectors.toMap(b -> String.valueOf(b.getKey().get("k")), b -> b.getDocCount(), (x, y) -> x, LinkedHashMap::new)).toString());
+        for (AggregationBuilder several : List.of(
+            AggregationBuilders.sum("s").field("n").script(other),
+            AggregationBuilders.max("s").field("n").script(new Script("_value + 1")),
+            AggregationBuilders.composite("s", List.of(new HistogramValuesSourceBuilder("k").field("n").script(other).interval(1)))
+        )) {
+            InfinoAggregationProcessor.Unsupported e = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> run(several));
+            assertTrue(e.getMessage(), e.getMessage().contains("with a script beside [n]"));
+        }
+        // Two documents have the field, one of them several times.
+        index(TABLE, List.of("{\"n\":3,\"l\":6}"));
+        assertEquals(6, ((Max) run(AggregationBuilders.max("m").field("n").script(other))).getValue(), 0);
+        assertEquals(4, ((Min) run(AggregationBuilders.min("m").field("n").script(other))).getValue(), 0);
+        assertEquals(2, ((Cardinality) run(AggregationBuilders.cardinality("m").field("n").script(other))).getValue());
+        for (AggregationBuilder once : List.of(
+            AggregationBuilders.terms("b").field("n").script(other),
+            AggregationBuilders.histogram("b").field("n").script(other).interval(2).minDocCount(1),
+            AggregationBuilders.range("b").field("n").script(other).addRange(4, 5).addRange(6, 7)
+        )) {
+            assertEquals(once.getName(), List.of(1L, 1L), ((MultiBucketsAggregation) run(once)).getBuckets().stream().map(MultiBucketsAggregation.Bucket::getDocCount).toList());
+        }
+        assertEquals(3, ((Missing) run(AggregationBuilders.missing("m").field("n").script(other))).getDocCount());
+        // Another field's name may hold the word a script reads the field's own value by.
+        InfinoNative.dropTable(TABLE);
+        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"n\":{\"type\":\"long\"},\"n_value\":{\"type\":\"long\"}}}");
+        index(TABLE, List.of("{\"n\":[1,2],\"n_value\":4}"));
+        assertEquals(4, ((Max) run(AggregationBuilders.max("m").field("n").script(new Script("doc['n_value'].value")))).getValue(), 0);
     }
 
     /** A missing value stands in for a document that gives none, and a script's values are read as a field's are. */
