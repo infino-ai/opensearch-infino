@@ -11,6 +11,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.PriorityQueue;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchParseException;
@@ -1406,7 +1407,7 @@ public final class InfinoSearch {
     static List<Map<String, Object>> inOrder(List<Map<String, Object>> rows, List<SortSpec> sorts) {
         return rows.stream().sorted((a, b) -> {
             for (SortSpec s : sorts) {
-                int c = compareInSort(s, a.get(s.name()), b.get(s.name()));
+                int c = compareInSort(s, a.get(s.name()), s, b.get(s.name()));
                 if (c != 0) {
                     return c;
                 }
@@ -4566,7 +4567,7 @@ public final class InfinoSearch {
         List<Long> readRows = new ArrayList<>();
         // Those rows themselves, in the same order; null for an index whose rows were not read.
         List<InfinoAggregationProcessor.KeptRows> readKept = new ArrayList<>();
-        List<SortSpec> sorts = List.of();
+        Map<String, List<SortSpec>> sorts = new HashMap<>();
         boolean terminatedEarly = false;
         // Each index is read on its own (its plan, page and aggregations), all
         // at once (eachIndex), and their answers are then taken in the order
@@ -4711,7 +4712,7 @@ public final class InfinoSearch {
                 readRows.add(answer.counted() == null ? 0L : answer.counted().total());
                 readKept.add(answer.kept());
             }
-            sorts = answer.plan().sorts();
+            sorts.put(index.getName(), answer.plan().sorts());
             if (answer.counted() != null) {
                 aggs.add(answer.counted().aggregations());
                 if (reads.contains(index)) {
@@ -5058,45 +5059,76 @@ public final class InfinoSearch {
     private static SearchHits merge(
         List<Page> pages,
         SearchSourceBuilder source,
-        List<SortSpec> sorts,
+        Map<String, List<SortSpec>> sorts,
         TotalHits fixedTotal,
         List<String> collapsedOn
     ) {
         long total = 0;
         boolean exact = true;
         float maxScore = Float.NaN;
-        List<SearchHit> all = new ArrayList<>();
-        Map<SearchHit, Object> collapseValues = new IdentityHashMap<>();
-        for (int i = 0; i < pages.size(); i++) {
-            Page p = pages.get(i);
-            if (collapsedOn != null) {
-                for (SearchHit h : p.hits()) {
-                    collapseValues.put(h, InfinoQueryPhaseSearcher.collapseValue(h, collapsedOn.get(i)));
-                }
-            }
+        for (Page p : pages) {
             total += p.total();
             exact &= p.exact();
-            all.addAll(p.hits());
             if (!Float.isNaN(p.maxScore())) {
                 maxScore = Float.isNaN(maxScore) ? p.maxScore() : Math.max(maxScore, p.maxScore());
             }
         }
-        if (pages.size() > 1) {
-            boolean sorted = all.stream().anyMatch(h -> h.getSortValues().length > 0);
-            Comparator<SearchHit> byScore = sortsByScoreAscending(source)
-                ? Comparator.comparing(SearchHit::getScore)
-                : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
-            all.sort(sorted ? bySortValues(sorts) : byScore);
-            if (collapsedOn != null) {
-                Set<Object> shown = new HashSet<>();
-                all.removeIf(h -> !shown.add(collapseValues.get(h)));
-            }
-        }
+        boolean sorted = pages.stream().flatMap(p -> p.hits().stream()).anyMatch(h -> h.getSortValues().length > 0);
+        Comparator<SearchHit> byScore = sortsByScoreAscending(source)
+            ? Comparator.comparing(SearchHit::getScore)
+            : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
         int from = Math.max(0, source.from());
         int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
-        all = all.subList(Math.min(from, all.size()), Math.min(all.size(), from + size));
+        List<SearchHit> all = firstHits(pages, sorted ? bySortValues(sorts) : byScore, from + size, collapsedOn);
+        all = all.subList(Math.min(from, all.size()), all.size());
         TotalHits totalHits = fixedTotal != null ? fixedTotal : reported(total, exact, source);
         return new SearchHits(all.toArray(new SearchHit[0]), totalHits, maxScore);
+    }
+
+    /** One page's next hit in a merge of pages. */
+    private record NextHit(int page, List<SearchHit> hits, int at) {
+        SearchHit hit() {
+            return hits.get(at);
+        }
+    }
+
+    /**
+     * The first {@code most} hits of {@code pages} in {@code order}, compared as Lucene's TopDocs.merge
+     * compares them: each page in that order, then only the next hit of each, a tie going to the earlier page.
+     * Only the first hit of a collapse value is taken ({@code collapsedOn}, null without a collapse).
+     */
+    private static List<SearchHit> firstHits(List<Page> pages, Comparator<SearchHit> order, int most, List<String> collapsedOn) {
+        Comparator<NextHit> byHit = Comparator.comparing(NextHit::hit, order).thenComparingInt(NextHit::page);
+        PriorityQueue<NextHit> next = new PriorityQueue<>(pages.size()) {
+            @Override
+            protected boolean lessThan(NextHit a, NextHit b) {
+                return byHit.compare(a, b) < 0;
+            }
+        };
+        for (int i = 0; i < pages.size(); i++) {
+            List<SearchHit> hits = pages.get(i).hits();
+            if (!hits.isEmpty()) {
+                // A hit's sort values can tie where its row's did not: a missing number stands as the largest or the least one.
+                next.add(new NextHit(i, pages.size() == 1 ? hits : hits.stream().sorted(order).toList(), 0));
+            }
+        }
+        Set<Object> shown = new HashSet<>();
+        List<SearchHit> out = new ArrayList<>();
+        while (out.size() < most && next.size() > 0) {
+            NextHit first = next.top();
+            if (collapsedOn == null || shown.add(InfinoQueryPhaseSearcher.collapseValue(first.hit(), collapsedOn.get(first.page())))) {
+                out.add(first.hit());
+                if (out.size() == most) {
+                    break; // the queue compares hits past the page when it moves on
+                }
+            }
+            if (first.at() + 1 < first.hits().size()) {
+                next.updateTop(new NextHit(first.page(), first.hits(), first.at() + 1));
+            } else {
+                next.pop();
+            }
+        }
+        return out;
     }
 
     /**
@@ -5121,13 +5153,20 @@ public final class InfinoSearch {
         return new TotalHits(total, exact ? TotalHits.Relation.EQUAL_TO : TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
     }
 
-    /** Hits by their sort values in the plan's order: field and script sorts alike, each in its direction. */
-    private static Comparator<SearchHit> bySortValues(List<SortSpec> sorts) {
+    /** Orders hits by their sort values, each read by its own index's sort; refuses text against a number, which have no order. */
+    private static Comparator<SearchHit> bySortValues(Map<String, List<SortSpec>> sorts) {
         return (a, b) -> {
             Object[] va = a.getSortValues();
             Object[] vb = b.getSortValues();
-            for (int i = 0; i < Math.min(sorts.size(), Math.min(va.length, vb.length)); i++) {
-                int c = compareInSort(sorts.get(i), va[i], vb[i]);
+            List<SortSpec> sa = sorts.get(a.getIndex());
+            List<SortSpec> sb = sorts.get(b.getIndex());
+            for (int i = 0; i < Math.min(sa.size(), Math.min(va.length, vb.length)); i++) {
+                if (va[i] != null && vb[i] != null && va[i] instanceof String != vb[i] instanceof String) {
+                    throw new IllegalArgumentException(
+                        "[infino] sort " + (i + 1) + " reads text in one of [" + a.getIndex() + "] and [" + b.getIndex() + "] and a number in the other; map its field alike in both"
+                    );
+                }
+                int c = compareInSort(sa.get(i), va[i], sb.get(i), vb[i]);
                 if (c != 0) {
                     return c;
                 }
@@ -5136,34 +5175,45 @@ public final class InfinoSearch {
         };
     }
 
+    /** What an index sorts a string by: an address's 16 bytes, or a text's UTF-8. */
+    private static BytesRef sortBytes(SortSpec sort, Object value) {
+        return sort.ip() ? InfinoIp.encoded(value) : new BytesRef((String) value);
+    }
+
     /**
      * Two rows' values for {@code sort}, in its direction, as the engine's
-     * statement orders them. Missing values go where the statement puts them
-     * (NULLS LAST, or NULLS FIRST under {@code missing: _first}), in either
-     * direction.
+     * statement orders them. {@code other} is the same sort in the second
+     * row's index, which may map its field differently. Missing values go
+     * where the statement puts them (NULLS LAST, or NULLS FIRST under {@code
+     * missing: _first}), in either direction.
      */
     @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static int compareInSort(SortSpec sort, Object a, Object b) {
+    private static int compareInSort(SortSpec sort, Object a, SortSpec other, Object b) {
         if (a == null || b == null) {
             int nulls = a == b ? 0 : a == null ? 1 : -1;
             return sort.nullsFirst() ? -nulls : nulls;
         }
         int c;
-        if (sort.ip()) {
+        if (sort.ip() || other.ip()) {
             // Addresses in stock's order, by their 16-byte form, not their text.
-            c = InfinoIp.encoded(a).compareTo(InfinoIp.encoded(b));
+            c = sortBytes(sort, a).compareTo(sortBytes(other, b));
         } else if (a instanceof String sa && b instanceof String sb) {
             // A row id is handed over as its digits.
             c = sort.name().equals(InfinoSql.ROW_ID) ? Integer.compare(sa.length(), sb.length()) : 0;
             c = c == 0 ? compareUtf8(sa, sb) : c;
         } else if (a instanceof Comparable ca && b.getClass() == a.getClass()) {
             c = ca.compareTo(b);
-        } else if (a instanceof Number na && b instanceof Number nb) {
-            // A whole double is handed over as a whole number, and -0.0 sorts before 0.
-            c = a instanceof Double || b instanceof Double ? Double.compare(na.doubleValue(), nb.doubleValue()) : compareExactly(na, nb);
         } else {
-            c = String.valueOf(a).compareTo(String.valueOf(b));
+            // A whole double is handed over as a whole number, and -0.0 sorts before 0.
+            Number na = sortNumber(a);
+            Number nb = sortNumber(b);
+            c = a instanceof Double || b instanceof Double ? Double.compare(na.doubleValue(), nb.doubleValue()) : compareExactly(na, nb);
         }
         return sort.desc() ? -c : c;
+    }
+
+    /** The number a value sorts as beside numbers: true is 1 and false is 0, as stock sorts a boolean. */
+    private static Number sortNumber(Object value) {
+        return value instanceof Boolean b ? (Number) (b ? 1 : 0) : (Number) value;
     }
 }

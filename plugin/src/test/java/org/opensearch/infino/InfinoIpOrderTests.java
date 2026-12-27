@@ -8,18 +8,25 @@ import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.common.network.InetAddresses;
 import org.opensearch.common.network.NetworkAddress;
+import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.RangeQueryBuilder;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.SortOrder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * An ip field's addresses, read through the engine, in the order stock
@@ -106,6 +113,53 @@ public class InfinoIpOrderTests extends OpenSearchTestCase {
         sources.add("{}");
         int n = ids.size();
         assertEquals(n, InfinoNative.indexBatch(table, ids.toArray(new String[0]), sources.toArray(new String[0]), n).ok());
+    }
+
+    /** A sort over indices compares each one's values by the bytes it sorts them by, whichever index is named last. */
+    public void testASortOverIndicesReadsEachAsItsIndexMapsIt() {
+        Map<String, String> mappings = Map.of("ip", "{\"type\":\"ip\"}", "keyword", "{\"type\":\"keyword\"}", "none", "{\"type\":\"keyword\"}");
+        Map<String, Index> indices = new TreeMap<>();
+        try {
+            for (Map.Entry<String, String> mapping : mappings.entrySet()) {
+                String kind = mapping.getKey();
+                Index index = new Index("ip_order_as_" + kind, "_na_");
+                indices.put(kind, index);
+                InfinoNative.dropTable(index.getName());
+                String field = kind.equals("none") ? "other" : "addr";
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"" + field + "\":" + mapping.getValue() + "}}");
+                String[] ids = IntStream.range(0, ADDRESSES.size()).mapToObj(i -> kind + i).toArray(String[]::new);
+                String[] sources = ADDRESSES.stream().map(a -> kind.equals("none") ? "{}" : "{\"addr\":\"" + a + "\"}").toArray(String[]::new);
+                assertEquals(ids.length, InfinoNative.indexBatch(index.getName(), ids, sources, ids.length).ok());
+            }
+            for (List<String> kinds : List.of(List.of("ip", "none"), List.of("ip", "keyword"), List.of("ip", "keyword", "none"))) {
+                for (SortOrder order : SortOrder.values()) {
+                    Map<String, BytesRef> values = new HashMap<>();
+                    for (int i = 0; i < ADDRESSES.size(); i++) {
+                        values.put("ip" + i, encoded(ADDRESSES.get(i)));
+                        if (kinds.contains("keyword")) {
+                            values.put("keyword" + i, new BytesRef(ADDRESSES.get(i)));
+                        }
+                    }
+                    Comparator<BytesRef> byBytes = order == SortOrder.DESC ? Comparator.reverseOrder() : Comparator.naturalOrder();
+                    List<BytesRef> expected = values.values().stream().sorted(byBytes).toList();
+                    List<Index> named = new ArrayList<>(kinds.stream().map(indices::get).toList());
+                    for (int turn = 0; turn < named.size(); turn++) {
+                        Collections.rotate(named, 1);
+                        SearchSourceBuilder source = new SearchSourceBuilder().size(100)
+                            .sort(new FieldSortBuilder("addr").order(order).unmappedType("keyword"));
+                        SearchHit[] hits = InfinoSearch.search(named, Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+                            .response()
+                            .getHits()
+                            .getHits();
+                        assertEquals(kinds.size() * ADDRESSES.size(), hits.length);
+                        List<BytesRef> read = Arrays.stream(hits).limit(expected.size()).map(h -> values.get(h.getId())).toList();
+                        assertEquals(named + " " + order, expected, read);
+                    }
+                }
+            }
+        } finally {
+            indices.values().forEach(index -> InfinoNative.dropTable(index.getName()));
+        }
     }
 
     @Override

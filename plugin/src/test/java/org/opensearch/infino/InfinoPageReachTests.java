@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.hamcrest.Matchers.containsString;
+
 /** A sorted page over several indices reads only those that can put a row on it ({@link InfinoPageReach}). */
 public class InfinoPageReachTests extends OpenSearchTestCase {
 
@@ -203,6 +205,68 @@ public class InfinoPageReachTests extends OpenSearchTestCase {
         }
     }
 
+    /** Text has no order among numbers, so a sort that meets both is refused, whichever index is named first. */
+    public void testASortOverTextAndNumbersIsRefused() {
+        index(0, MAPPING, List.of("{\"k\":\"1a\"}", "{\"k\":\"10\"}"));
+        index(1, "{\"properties\":{\"k\":{\"type\":\"long\"}}}", List.of("{\"k\":9}", "{\"k\":10}"));
+        index(2, "{\"properties\":{\"k\":{\"type\":\"ip\"}}}", List.of("{\"k\":\"10.0.0.1\"}"));
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("k");
+        for (List<Integer> tables : List.of(List.of(0, 1), List.of(1, 0), List.of(1, 2), List.of(2, 1), List.of(0, 2, 1))) {
+            IllegalArgumentException refused = expectThrows(IllegalArgumentException.class, () -> search(tables, source));
+            assertThat(refused.getMessage(), containsString("reads text in one of"));
+        }
+    }
+
+    /** Text and numbers under a second sort are refused only where the first one ties. */
+    public void testALaterSortOverTextAndNumbersIsReadOnlyOnATie() {
+        index(0, MAPPING, List.of("{\"n\":1,\"k\":\"a\"}", "{\"n\":3,\"k\":\"b\"}"));
+        index(1, "{\"properties\":{\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"long\"}}}", List.of("{\"n\":2,\"k\":5}", "{\"n\":4,\"k\":6}"));
+        index(2, "{\"properties\":{\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"long\"}}}", List.of("{\"n\":3,\"k\":7}"));
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("n").sort("k");
+        assertEquals(List.of("0-0", "1-0", "0-1", "1-1"), ids(search(List.of(0, 1), source)));
+        IllegalArgumentException refused = expectThrows(IllegalArgumentException.class, () -> search(List.of(0, 2), source));
+        assertThat(refused.getMessage(), containsString("sort 2 reads text in one of"));
+    }
+
+    /** A tie of text and a number past the page is not read, so it refuses nothing. */
+    public void testATiePastThePageIsNotRead() {
+        index(0, MAPPING, List.of("{\"n\":1,\"k\":\"a\"}", "{\"n\":2,\"k\":\"b\"}", "{\"n\":9,\"k\":\"c\"}"));
+        index(1, "{\"properties\":{\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"long\"}}}", List.of("{\"n\":3,\"k\":5}", "{\"n\":4,\"k\":6}", "{\"n\":9,\"k\":7}"));
+        SearchSourceBuilder source = new SearchSourceBuilder().sort("n").sort("k");
+        assertEquals(List.of("0-0", "0-1", "1-0"), ids(search(List.of(0, 1), source.shallowCopy().size(3))));
+        expectThrows(IllegalArgumentException.class, () -> search(List.of(0, 1), source.shallowCopy().size(6)));
+    }
+
+    /** Text and a number tie on 6, and the page is full before the merge compares them. Tracking scores has every index read its page. */
+    public void testAMergeComparesOnlyTheHitsItNeeds() {
+        String text = "{\"properties\":{\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"keyword\"}}}";
+        String number = "{\"properties\":{\"n\":{\"type\":\"long\"},\"k\":{\"type\":\"long\"}}}";
+        index(0, number, List.of("{\"n\":1}", "{\"n\":2}", "{\"n\":3}"));
+        index(1, number, List.of("{\"n\":4}"));
+        index(2, number, List.of("{\"n\":5}"));
+        index(3, text, List.of("{\"n\":6,\"k\":\"a\"}"));
+        index(4, number, List.of("{\"n\":6,\"k\":1}"));
+        assertEquals(List.of("0-0", "0-1"), ids(search(List.of(0, 1, 2, 3, 4), new SearchSourceBuilder().sort("n").sort("k").size(2).trackScores(true))));
+    }
+
+    /** A document with no number sorts as if it held the largest one, so the next sort decides between the two. */
+    public void testAMissingNumberTiesWithTheLargest() {
+        String mapping = "{\"properties\":{\"i\":{\"type\":\"integer\"},\"k\":{\"type\":\"keyword\"}}}";
+        index(0, mapping, List.of("{\"i\":2147483647,\"k\":\"z\"}", "{\"k\":\"a\"}"));
+        index(1, mapping, List.of("{\"i\":1}"));
+        assertEquals(List.of("1-0", "0-1", "0-0"), ids(search(List.of(0, 1), new SearchSourceBuilder().sort("i").sort("k"))));
+    }
+
+    /** True sorts as 1 and false as 0 beside the numbers of another index. */
+    public void testBooleansSortAmongNumbers() {
+        index(0, "{\"properties\":{\"n\":{\"type\":\"boolean\"}}}", List.of("{\"n\":true}", "{\"n\":false}"));
+        index(1, MAPPING, List.of("{\"n\":-1}", "{\"n\":2}"));
+        for (List<Integer> tables : List.of(List.of(0, 1), List.of(1, 0))) {
+            assertEquals(List.of("1-0", "0-1", "0-0", "1-1"), ids(search(tables, new SearchSourceBuilder().sort("n"))));
+            assertEquals(List.of("1-1", "0-0", "0-1", "1-0"), ids(search(tables, new SearchSourceBuilder().sort("n", SortOrder.DESC))));
+        }
+    }
+
     /** A keyword's values are found whole wherever a document gives them: alone, in a list, empty, or as long as Lucene takes. */
     public void testAKeywordIsFoundInAListAsItIsAlone() {
         String longest = "x".repeat(32_766);
@@ -223,8 +287,16 @@ public class InfinoPageReachTests extends OpenSearchTestCase {
         return Arrays.stream(hits.getHits()).map(h -> h.getIndex() + " " + h.getId() + " " + Arrays.toString(h.getSortValues())).collect(Collectors.toList());
     }
 
+    private static List<String> ids(SearchHits hits) {
+        return Arrays.stream(hits.getHits()).map(SearchHit::getId).toList();
+    }
+
     private SearchHits search(SearchSourceBuilder source) {
-        return InfinoSearch.search(indices, Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+        return search(IntStream.range(0, TABLES).boxed().toList(), source);
+    }
+
+    private SearchHits search(List<Integer> tables, SearchSourceBuilder source) {
+        return InfinoSearch.search(tables.stream().map(indices::get).toList(), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
             .response()
             .getHits();
     }
