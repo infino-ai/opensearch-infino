@@ -1474,8 +1474,16 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                     + "\"buckets\":[{\"key\":7,\"doc_count\":2}]}}]}}}",
                 aggregationsOf(List.of(a, b), new SearchSourceBuilder().size(0).aggregation(h.subAggregation(AggregationBuilders.terms("t").field("v"))))
             );
+            // What is under the buckets that reach it is read without the many others.
+            index(b.getName(), rows.subList(0, most));
+            Histogram reached = InfinoSearch.search(List.of(a, b), Index::getName, index -> InfinoAccess.NONE, new SearchSourceBuilder().size(0).aggregation(h), null, null, null, true, null, System.nanoTime())
+                .response()
+                .getAggregations()
+                .get("h");
+            assertEquals(most, reached.getBuckets().size());
+            reached.getBuckets().forEach(bucket -> assertEquals(bucket.getDocCount(), ((Terms) bucket.getAggregations().get("t")).getBuckets().get(0).getDocCount()));
             // Buckets that do reach it are still limited.
-            index(b.getName(), rows.subList(0, most + 1));
+            index(b.getName(), rows.subList(most, tooMany));
             Exception e = expectThrows(
                 MultiBucketConsumerService.TooManyBucketsException.class,
                 () -> aggregationsOf(List.of(a, b), new SearchSourceBuilder().size(0).aggregation(h))

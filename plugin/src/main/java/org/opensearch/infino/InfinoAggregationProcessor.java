@@ -4813,6 +4813,27 @@ public class InfinoAggregationProcessor {
         }
 
         /**
+         * A condition that every row in the buckets keyed {@code keys} meets, from the least key to the most, and maybe rows of
+         * buckets between or beside them. A number is compared itself where it can be, so its rounding is worked out only once a row.
+         */
+        String rowsAround(List<Object> keys) {
+            List<Object> present = keys.stream().filter(Objects::nonNull).sorted(Comparator.comparing(key -> sortKey(keyKind, key))).toList();
+            if (present.isEmpty()) {
+                return rowPredicate(null);
+            }
+            Object first = present.get(0);
+            Object last = present.get(present.size() - 1);
+            String around;
+            if (hist != null && !source.multi()) {
+                String number = histNumber(source, "(" + source.expr() + ")");
+                around = "(" + number + " >= " + (asDouble(first, 0.0) - hist.interval()) + " AND " + number + " <= " + (asDouble(last, 0.0) + 2 * hist.interval()) + ")";
+            } else {
+                around = rowsBetween(first, last);
+            }
+            return present.size() == keys.size() ? around : "(" + rowPredicate(null) + " OR " + around + ")";
+        }
+
+        /**
          * Whether a bucket of this level is the rows whose key equals the
          * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
          * {@link #docPredicate} for a field each document gives one value), so
@@ -5499,10 +5520,10 @@ public class InfinoAggregationProcessor {
 
         /**
          * This source as a level of {@code composite}, for what is under its buckets to be read together. A bucket is named by its
-         * key, but dates and doubles are read by the range they span, as a histogram's are, unless a missing key is a bucket too.
+         * key, but dates and doubles are read by the range they span, as a histogram's are.
          */
         Grouped level(AggregationBuilder composite) {
-            boolean named = missingBucket || keyKind != KeyKind.DATE && keyKind != KeyKind.DOUBLE;
+            boolean named = keyKind != KeyKind.DATE && keyKind != KeyKind.DOUBLE;
             DateKey date = rounding == null ? null : new DateKey(rounding, null, false, 0);
             return new Grouped(composite, Leaves.NONE, null, source, keyExpr, keyKind, named, Integer.MAX_VALUE, 1, "{key} ASC", format, date, null, null, null);
         }
@@ -6501,18 +6522,16 @@ public class InfinoAggregationProcessor {
         if (kept.isEmpty()) {
             return c.build(rows, topHits, nested);
         }
-        // The buckets of a page are next to each other, so only the rows between them are read.
-        String page = "(" + where + ")" + histogramSpan(levels, kept, n);
         Map<List<String>, List<List<Map<String, Object>>>> hits = null;
         try {
-            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, page, levelMultiKeys(levels, n - 1), statement -> rowsUnder(levels, kept, "", statement));
-            hits = levelHits(levels, n - 1, c.hits, kept, from, page);
+            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, where, levelMultiKeys(levels, n - 1), statement -> rowsUnder(levels, kept, statement));
+            hits = levelHits(levels, n - 1, c.hits, kept, from, where);
         } catch (RuntimeException e) {
             if (!refusedTogether(e)) {
                 throw e;
             }
         }
-        var under = c.child == null ? null : childrenUnder(c.child, new Parents(levels, kept, ""), from, page);
+        var under = c.child == null ? null : childrenUnder(c.child, new Parents(levels, kept, ""), from, where);
         for (int i = 0; i < rows.size(); i++) {
             Map<String, Object> row = rows.get(i);
             List<Object> keys = kept.get(i);
@@ -9075,10 +9094,12 @@ public class InfinoAggregationProcessor {
      * is built, so a refusal there ends the request and no level above reads again for it.
      */
     private BiFunction<List<Object>, Long, List<InternalAggregation>> childrenUnder(BucketSpec child, Parents parents, String from, String where) {
+        // A single bucket is read as one of its own, which can count from the index. Over indices read as one, only a read of
+        // values serves a field of several.
+        boolean alone = parents.kept.size() == 1 && parents.chain.stream().noneMatch(level -> level.source.multi());
         List<BiFunction<List<Object>, Long, InternalAggregation>> each = new ArrayList<>();
         for (BucketSpec c : child instanceof Siblings s ? s.children : List.of(child)) {
-            // A single bucket is read as one of its own, which can count from the index.
-            BiFunction<List<Object>, Long, InternalAggregation> together = parents.kept.size() == 1 ? null : aggregationUnder(c, parents, from, where);
+            BiFunction<List<Object>, Long, InternalAggregation> together = alone ? null : aggregationUnder(c, parents, from, where);
             String kept = where + parents.cut;
             each.add(
                 together != null
@@ -9136,7 +9157,7 @@ public class InfinoAggregationProcessor {
         List<Map<String, Object>> counted = null;
         if (e.metrics.isEmpty() && e.buckets.size() > 1 && countedByFilter(e)) {
             String counts = bucketCounts(e);
-            counted = rowsUnder(chain, parents.kept, "", in -> groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
+            counted = rowsUnder(chain, parents.kept, in -> groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
         }
         List<Map<List<String>, Map<String, Object>>> rows = new ArrayList<>();
         List<Map<List<String>, List<List<Map<String, Object>>>>> hits = new ArrayList<>();
@@ -9147,9 +9168,9 @@ public class InfinoAggregationProcessor {
             String w = "(" + where + ") AND (" + e.buckets.get(i).predicate() + ")";
             List<Map<String, Object>> read;
             if (counted == null) {
-                read = rowsUnder(chain, parents.kept, "", in -> groupStatement(keyCols, e.metrics.isEmpty() ? "" : metricColumns(e.metrics), from, w + parents.cut + in, multi, ""));
+                read = rowsUnder(chain, parents.kept, in -> groupStatement(keyCols, e.metrics.isEmpty() ? "" : metricColumns(e.metrics), from, w + parents.cut + in, multi, ""));
                 List<List<Object>> holding = keyTuples(read, last);
-                readHistograms(e.metrics, read, keyCols, from, w + parents.cut, multi, statement -> rowsUnder(chain, holding, "", statement));
+                readHistograms(e.metrics, read, keyCols, from, w + parents.cut, multi, statement -> rowsUnder(chain, holding, statement));
             } else {
                 read = new ArrayList<>();
                 for (Map<String, Object> row : counted) {
@@ -9187,19 +9208,18 @@ public class InfinoAggregationProcessor {
     /**
      * The rows of {@code statement} of the buckets {@code kept}, given the condition that names them. That condition may let in
      * other buckets ({@link #bucketsRestriction}): where the rows pass the most buckets a request may build, each half of
-     * {@code kept} is read on its own, over the part of the histograms it spans ({@code span}, empty for all). A bucket alone is
-     * named exactly, so its rows are read without a limit.
+     * {@code kept} is read on its own. A bucket alone is named exactly, so its rows are read without a limit.
      */
-    private static List<Map<String, Object>> rowsUnder(List<Grouped> chain, List<List<Object>> kept, String span, UnaryOperator<String> statement) {
+    private static List<Map<String, Object>> rowsUnder(List<Grouped> chain, List<List<Object>> kept, UnaryOperator<String> statement) {
         int n = chain.size();
         int most = InfinoSearch.maxBuckets();
         String limit = kept.size() == 1 ? "" : " LIMIT " + (most + 1L);
-        List<Map<String, Object>> rows = sqlRows(statement.apply(span + " AND " + bucketsRestriction(chain, kept, n)) + limit);
+        List<Map<String, Object>> rows = sqlRows(statement.apply(" AND " + bucketsRestriction(chain, kept, n)) + limit);
         if (rows.size() > most && kept.size() > 1) {
             int middle = kept.size() / 2;
             rows = new ArrayList<>();
             for (List<List<Object>> half : List.of(kept.subList(0, middle), kept.subList(middle, kept.size()))) {
-                rows.addAll(rowsUnder(chain, half, histogramSpan(chain, half, n), statement));
+                rows.addAll(rowsUnder(chain, half, statement));
             }
             return rows;
         }
@@ -10888,7 +10908,7 @@ public class InfinoAggregationProcessor {
         if (kept.size() > MAX_PARENT_TUPLES) {
             for (int start = 0; start < kept.size(); start += MAX_PARENT_TUPLES) {
                 List<List<Object>> some = kept.subList(start, Math.min(kept.size(), start + MAX_PARENT_TUPLES));
-                out.putAll(levelHits(chain, i, hits, some, from, where + histogramSpan(chain, some, i + 1)));
+                out.putAll(levelHits(chain, i, hits, some, from, where));
             }
             return out;
         }
@@ -10912,7 +10932,7 @@ public class InfinoAggregationProcessor {
             String ranked = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
                 + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")";
             String first = ") WHERE hit_rank <= " + th.fetch() + " ORDER BY hit_rank";
-            for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, "", in -> ranked + in + first)) {
+            for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, in -> ranked + in + first)) {
                 List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(tupleKey(keysOf(row, i + 1)), k -> new ArrayList<>());
                 while (perSpec.size() < hits.size()) {
                     perSpec.add(new ArrayList<>());
@@ -11009,8 +11029,8 @@ public class InfinoAggregationProcessor {
     /**
      * A condition that every row in the buckets {@code kept} of the first {@code count} levels of
      * {@code chain} meets, and maybe rows of other buckets, for the caller to leave out. A histogram's
-     * buckets are not named: it keeps most or all of them, and hundreds of ranges are slow to check and
-     * pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, so
+     * buckets are not named, only spanned ({@link Grouped#rowsAround}): it keeps most or all of them, and
+     * hundreds of ranges are slow to check and pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, so
      * there {@link #tupleRestriction} names the buckets when they are few.
      */
     private static String bucketsRestriction(List<Grouped> chain, List<List<Object>> kept, int count) {
@@ -11024,7 +11044,8 @@ public class InfinoAggregationProcessor {
                 exact &= conditions.isEmpty();
                 continue;
             }
-            conditions.add(presence(level.keyExpr, level.source));
+            int at = j;
+            conditions.add(level.rowsAround(kept.stream().map(bucket -> bucket.get(at)).toList()));
             if (level.within != null) {
                 conditions.add(level.within);
             }
@@ -11044,21 +11065,6 @@ public class InfinoAggregationProcessor {
             conditions.add(tupleRestriction(named.stream().map(chain::get).toList(), List.copyOf(tuples), named.size(), true, null, null));
         }
         return "(" + String.join(" AND ", conditions) + ")";
-    }
-
-    /** A condition that each histogram of the first {@code count} levels is within the buckets it has in {@code kept}, from the least to the most. */
-    private static String histogramSpan(List<Grouped> chain, List<List<Object>> kept, int count) {
-        StringBuilder span = new StringBuilder();
-        for (int j = 0; j < count; j++) {
-            Grouped level = chain.get(j);
-            if (level.terms) {
-                continue;
-            }
-            int at = j;
-            List<Object> keys = kept.stream().map(bucket -> bucket.get(at)).sorted(Comparator.comparing(key -> sortKey(level.keyKind, key))).toList();
-            span.append(" AND ").append(level.rowsBetween(keys.get(0), keys.get(keys.size() - 1)));
-        }
-        return span.toString();
     }
 
     /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */

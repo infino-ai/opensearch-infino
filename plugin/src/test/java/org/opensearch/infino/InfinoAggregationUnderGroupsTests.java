@@ -21,6 +21,7 @@ import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
+import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.Aggregation;
 import org.opensearch.search.aggregations.AggregationBuilder;
@@ -47,6 +48,7 @@ import org.opensearch.search.aggregations.metrics.Percentiles;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.SortOrder;
 import org.opensearch.test.ClusterServiceUtils;
@@ -89,13 +91,15 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"},"
+            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
-            + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40) + "}").toArray(String[]::new);
+            + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40 + ",\"seldom\":" + (START + i * 60_000L))
+            + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "]}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -315,16 +319,21 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             () -> AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()),
             () -> AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC)
         ));
-        cases.forEach((name, under) -> {
+        List<Supplier<CompositeValuesSourceBuilder<?>>> sources = List.of(
+            () -> new TermsValuesSourceBuilder("many").field("many"),
+            () -> new TermsValuesSourceBuilder("seldom").field("seldom").missingBucket(true),
+            () -> new DateHistogramValuesSourceBuilder("minute").field("seldom").fixedInterval(DateHistogramInterval.MINUTE).missingBucket(true)
+        );
+        cases.forEach((name, under) -> sources.forEach(source -> {
             int[] statements = new int[2];
             for (int i = 0; i < 2; i++) {
                 InfinoSqlStatements ran = new InfinoSqlStatements();
-                AggregationBuilder page = with(new CompositeAggregationBuilder("level", List.of(new TermsValuesSourceBuilder("many").field("many"))).size(i == 0 ? FEW : MANY), under);
+                AggregationBuilder page = with(new CompositeAggregationBuilder("level", List.of(source.get())).size(i == 0 ? FEW : MANY), under);
                 withStatements(ran, () -> search(QueryBuilders.rangeQuery("n").gte(0), page));
                 statements[i] = ran.sql.size();
             }
-            assertEquals(name, statements[0], statements[1]);
-        });
+            assertEquals(name + " under " + source.get().name(), statements[0], statements[1]);
+        }));
     }
 
     /** A source of a composite, and the documents of its bucket with a key. */
@@ -350,6 +359,16 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                 : QueryBuilders.rangeQuery("sometimes").gte(key).lt(((Number) key).doubleValue() + 10)
         ));
         sources.put("at", new Keyed(() -> new TermsValuesSourceBuilder("at").field("at"), key -> QueryBuilders.termQuery("at", key)));
+        sources.put("times", new Keyed(() -> new TermsValuesSourceBuilder("times").field("times"), key -> QueryBuilders.termQuery("times", key)));
+        sources.put("sizes", new Keyed(() -> new TermsValuesSourceBuilder("sizes").field("sizes"), key -> QueryBuilders.termQuery("sizes", key)));
+        sources.put("not flag", new Keyed(
+            () -> new TermsValuesSourceBuilder("not flag").script(new Script("!doc['flag'].value")).userValuetypeHint(ValueType.BOOLEAN),
+            key -> QueryBuilders.termQuery("flag", !(Boolean) key)
+        ));
+        sources.put("minute or none", new Keyed(
+            () -> new DateHistogramValuesSourceBuilder("minute or none").field("seldom").fixedInterval(DateHistogramInterval.MINUTE).missingBucket(true),
+            key -> key == null ? QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("seldom")) : QueryBuilders.rangeQuery("seldom").gte(key).lt((Long) key + 60_000)
+        ));
         sources.put("day", new Keyed(
             () -> new DateHistogramValuesSourceBuilder("day").field("at").calendarInterval(DateHistogramInterval.DAY).timeZone(zone),
             key -> QueryBuilders.rangeQuery("at").gte(key).lt(Instant.ofEpochMilli((Long) key).atZone(zone).plusDays(1).toInstant().toEpochMilli())
@@ -376,8 +395,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         pages.add(List.of("ips", "ratio", "few"));
         for (List<String> page : pages) {
             Map<String, Object> after = null;
-            for (int read = 0; read < 2; read++) {
-                CompositeAggregationBuilder level = new CompositeAggregationBuilder("level", page.stream().<CompositeValuesSourceBuilder<?>>map(name -> sources.get(name).source().get()).toList()).size(6);
+            for (int read = 0; read < 3; read++) {
+                CompositeAggregationBuilder level = new CompositeAggregationBuilder("level", page.stream().<CompositeValuesSourceBuilder<?>>map(name -> sources.get(name).source().get()).toList()).size(read == 2 ? 1 : 6);
                 if (after != null) {
                     level.aggregateAfter(after);
                 }
@@ -389,7 +408,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                     under.forEach(a -> source.aggregation(a.get()));
                     assertEquals(page + " " + bucket.getKey(), shown(aggregations(source)), shown((Aggregations) bucket.getAggregations()));
                 }
-                assertTrue(page + " page " + read, read == 1 || !found.getBuckets().isEmpty());
+                assertTrue(page + " page " + read, read > 0 || !found.getBuckets().isEmpty());
                 after = found.afterKey();
                 if (after == null) {
                     break;
@@ -634,6 +653,15 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                     assertEquals(field, count, range.getDocCount());
                     assertEquals(field, count == 50 ? 50 : 40, ((Cardinality) range.getAggregations().get("distinct")).getValue());
                 }
+            }
+            // Only one group has a row in the filter, and it is still read by its values.
+            AggregationBuilder one = AggregationBuilders.terms("level").field("several").size(3)
+                .subAggregation(AggregationBuilders.cardinality("distinct").field("n"))
+                .subAggregation(AggregationBuilders.filter("filter", QueryBuilders.termQuery("n", 49)).subAggregation(AggregationBuilders.terms("inner").field("tag")));
+            Terms groups = search(tables, new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery()).aggregation(one)).get("level");
+            for (Terms.Bucket bucket : groups.getBuckets()) {
+                List<? extends Terms.Bucket> inner = ((Terms) ((Filter) bucket.getAggregations().get("filter")).getAggregations().get("inner")).getBuckets();
+                assertEquals(bucket.getKeyAsString(), bucket.getKeyAsString().equals("t0") ? 1 : 0, inner.size());
             }
             // The dropped rows are not told apart per document there.
             AggregationBuilder several = AggregationBuilders.terms("level").field("several").size(2).shardSize(2).subAggregation(ranges(2).subAggregation(AggregationBuilders.cardinality("distinct").field("n")));
