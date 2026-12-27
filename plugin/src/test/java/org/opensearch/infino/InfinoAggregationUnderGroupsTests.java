@@ -46,6 +46,7 @@ import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
 import org.opensearch.search.aggregations.bucket.range.Range;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
@@ -696,6 +697,17 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         for (int i = 2; i < statements.size(); i++) {
             assertTrue("statements by depth: " + statements, statements.get(i) - statements.get(i - 1) <= each + 1);
         }
+    }
+
+    /** The empty buckets start and end where stock's do: the bounds' own days, each moved by the offset. */
+    public void testExtendedBoundsOfADayWithAnOffset() {
+        AggregationBuilder days = AggregationBuilders.dateHistogram("days").field("at").calendarInterval(DateHistogramInterval.DAY).offset("+6h").minDocCount(0)
+            .extendedBounds(new LongBounds(Instant.parse("2023-11-12T03:00:00Z").toEpochMilli(), Instant.parse("2023-11-17T03:00:00Z").toEpochMilli()));
+        Histogram answer = search(QueryBuilders.rangeQuery("at").lt(START + 60 * 60_000L), days).get("days");
+        assertEquals(
+            List.of("2023-11-12T06:00Z 0", "2023-11-13T06:00Z 0", "2023-11-14T06:00Z 60", "2023-11-15T06:00Z 0", "2023-11-16T06:00Z 0", "2023-11-17T06:00Z 0"),
+            answer.getBuckets().stream().map(day -> day.getKey() + " " + day.getDocCount()).toList()
+        );
     }
 
     /** Each hour keeps the one user no other hour keeps, and what is read under it is that user's alone, not every kept user's of the hour. */

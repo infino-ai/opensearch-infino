@@ -4001,7 +4001,9 @@ public class InfinoAggregationProcessor {
                 if (min == null && max == null) {
                     throw new Unsupported("aggregation [" + dh.getName() + "] gives extended_bounds as dates; epoch milliseconds are served");
                 }
-                bounds = new LongBounds(min == null ? null : expr.rounding().round(min), max == null ? null : expr.rounding().round(max));
+                // The reduce adds the offset.
+                Rounding grid = expr.rounding().withoutOffset();
+                bounds = new LongBounds(min == null ? null : grid.round(min), max == null ? null : grid.round(max));
             }
             if (dh.order() != null && !reduceSorts(dh.order(), dh)) {
                 throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
