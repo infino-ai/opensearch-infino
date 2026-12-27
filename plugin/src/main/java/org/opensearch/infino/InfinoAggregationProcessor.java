@@ -225,10 +225,7 @@ public class InfinoAggregationProcessor {
 
     /** The alias the request's total takes when it is read beside the root metrics. */
     private static final String TOTAL_ALIAS = "request_total";
-    /**
-     * The most buckets a significant_terms level or top hits are read under at once. Under more, a
-     * grouped level's rows are read only up to the request's limit of buckets ({@link #levelRows}).
-     */
+    /** The most buckets a significant_terms level or top hits are read under at once. */
     private static final int MAX_PARENT_TUPLES = 1_000;
     /** Terms a significant_terms background reads in one IN list. */
     private static final int MAX_PREFETCHED_ROWS = MAX_TERMS_SIZE;
@@ -347,6 +344,8 @@ public class InfinoAggregationProcessor {
      */
     private static final String DROPPED_SHARD = "_infino_dropped_shard";
     private static final String DROPPED_KEY = "_infino_dropped_k";
+    /** The keys of the buckets a statement reads, listed beside it ({@link #inBuckets}). */
+    private static final String KEPT_KEY = "_infino_kept";
     /**
      * The most connectives a restriction to the parents' buckets may hold to
      * be repeated in a cut. Buckets named by a range each, as dates are, take
@@ -395,6 +394,9 @@ public class InfinoAggregationProcessor {
      * shards' rows ({@link #shardUnion}); empty over one table.
      */
     private List<String> shardBranches = List.of();
+    /** The index of each of those shards, and the columns their branches carry. */
+    private List<String> shardIndices = List.of();
+    private Set<String> shardColumns = Set.of();
     /** The union those branches make, as {@link #evaluateOver} reads it; null over one table. */
     private String shardsFrom;
     /**
@@ -854,7 +856,9 @@ public class InfinoAggregationProcessor {
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
-        shardBranches = unionBranches(shardPlans, shardIndices, columnsRead(builders, cols, plan.nowMillis()));
+        this.shardIndices = shardIndices;
+        shardColumns = columnsRead(builders, cols, plan.nowMillis());
+        shardBranches = unionBranches(shardPlans, shardIndices, shardColumns);
         String from = unionOf(shardBranches);
         shardsFrom = from;
         shardRows = rows == null || rows.size() != shardPlans.size() ? null : List.copyOf(rows);
@@ -1483,6 +1487,13 @@ public class InfinoAggregationProcessor {
         }
         // A cast alone rounds a date before 1970 up.
         return Source.typed(held.isTimestamp() ? "date_trunc('millisecond', " + value + ")" : value, type);
+    }
+
+    /** Every row the request may see of {@code shards} (null for all) of the shards read as one, whatever its query keeps. */
+    private String everyRowOf(Set<Integer> shards) {
+        List<Plan> every = shardPlans.stream().map(p -> p.searching(new Translation(p.table(), visibleRows(p), null))).toList();
+        List<String> branches = unionBranches(every, shardIndices, shardColumns);
+        return unionOf(IntStream.range(0, branches.size()).filter(s -> shards == null || shards.contains(s)).mapToObj(branches::get).toList());
     }
 
     /** {@code branches} ({@link #unionBranches}) read as one relation. */
@@ -5937,23 +5948,10 @@ public class InfinoAggregationProcessor {
         String where,
         List<Source> multi
     ) {
-        readHistograms(metrics, rows, keyCols, from, where, multi, statement -> sqlRows(statement.apply("")));
-    }
-
-    /** {@link #readHistograms} with {@code read} running each statement, given what it adds to {@code where}. */
-    private static void readHistograms(
-        List<Metric> metrics,
-        List<Map<String, Object>> rows,
-        List<String> keyCols,
-        String from,
-        String where,
-        List<Source> multi,
-        Function<UnaryOperator<String>, List<Map<String, Object>>> read
-    ) {
         if (rows.isEmpty()) {
             return;
         }
-        readValues(metrics, rows, keyCols, from, where, multi, read);
+        readValues(metrics, rows, keyCols, from, where, multi);
         int n = keyCols.size();
         String bucket = "k" + n;
         for (Metric m : metrics) {
@@ -5967,7 +5965,7 @@ public class InfinoAggregationProcessor {
             // skipped here. A condition on the value would run a metric script
             // on every row of the table, as the engine evaluates both sides of
             // an AND, and stock never runs it on a row in no bucket.
-            attachHistograms(m, rows, read.apply(in -> groupStatement(cols, "", from, where + in, multi, "")), n);
+            attachHistograms(m, rows, sqlRows(groupStatement(cols, "", from, where, multi, "")), n);
         }
     }
 
@@ -6017,8 +6015,7 @@ public class InfinoAggregationProcessor {
         List<String> keyCols,
         String from,
         String where,
-        List<Source> multi,
-        Function<UnaryOperator<String>, List<Map<String, Object>>> read
+        List<Source> multi
     ) {
         int n = keyCols.size();
         List<String> key = documentKey(from);
@@ -6031,7 +6028,7 @@ public class InfinoAggregationProcessor {
             keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
             positions.append(j == 0 ? "" : ", ").append(j + 1);
         }
-        UnaryOperator<String> documents = in -> bucketDocuments(key, keyCols, multi.isEmpty() ? from : valuesRelation(from, multi) + " " + VALUE_ROWS, where + in);
+        String documents = bucketDocuments(key, keyCols, multi.isEmpty() ? from : valuesRelation(from, multi) + " " + VALUE_ROWS, where);
         for (Metric m : metrics) {
             if (!m.perValue()) {
                 continue;
@@ -6041,7 +6038,7 @@ public class InfinoAggregationProcessor {
             // A row per value, a value the document repeats on a row each time.
             String each = "SELECT " + String.join(", ", valueDocsAs) + ", unnest(" + v.each() + ") AS " + VALUE + " FROM " + own;
             String values = "SELECT * FROM (" + each + ") WHERE " + VALUE + " IS NOT NULL";
-            UnaryOperator<String> joined = in -> " FROM (" + documents.apply(in) + ") " + BUCKET_KEYS + " JOIN (" + values + ") " + DOCUMENT_VALUES + " ON "
+            String joined = " FROM (" + documents + ") " + BUCKET_KEYS + " JOIN (" + values + ") " + DOCUMENT_VALUES + " ON "
                 + sameDocument(DOCUMENT_VALUES, valueDocs, BUCKET_KEYS, docs);
             // The value as a double, a date's as its epoch milliseconds, as stock records it.
             String raw = DOCUMENT_VALUES + "." + VALUE;
@@ -6050,7 +6047,7 @@ public class InfinoAggregationProcessor {
             if (m.hdr()) {
                 cols.add(m.hdrBucket(raw) + " AS k" + n);
                 cols.add("COUNT(*) AS doc_count");
-                attachHistograms(m, rows, read.apply(in -> "SELECT " + String.join(", ", cols) + joined.apply(in) + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1)), n);
+                attachHistograms(m, rows, sqlRows("SELECT " + String.join(", ", cols) + joined + " GROUP BY " + positions + (n == 0 ? "" : ", ") + (n + 1)), n);
                 continue;
             }
             for (int i = 0; i < m.percents.length; i++) {
@@ -6064,7 +6061,7 @@ public class InfinoAggregationProcessor {
             cols.add("MAX(" + at + ") AS " + m.alias + "_mx");
             cols.add("COUNT(*) AS " + m.alias + "_c");
             Map<List<String>, Map<String, Object>> byKeys = new HashMap<>();
-            for (Map<String, Object> r : read.apply(in -> "SELECT " + String.join(", ", cols) + joined.apply(in) + (n == 0 ? "" : " GROUP BY " + positions))) {
+            for (Map<String, Object> r : sqlRows("SELECT " + String.join(", ", cols) + joined + (n == 0 ? "" : " GROUP BY " + positions))) {
                 byKeys.put(tupleKey(keysOf(r, n)), r);
             }
             for (Map<String, Object> row : rows) {
@@ -6525,7 +6522,7 @@ public class InfinoAggregationProcessor {
         }
         Map<List<String>, List<List<Map<String, Object>>>> hits = null;
         try {
-            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, where, levelMultiKeys(levels, n - 1), statement -> rowsUnder(levels, kept, statement));
+            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, where + " AND " + bucketsRestriction(levels, kept, n, true), levelMultiKeys(levels, n - 1));
             hits = levelHits(levels, n - 1, c.hits, kept, from, where);
         } catch (RuntimeException e) {
             if (!refusedTogether(e)) {
@@ -8901,7 +8898,7 @@ public class InfinoAggregationProcessor {
             // Over a value per row, a parent's bucket is the row's value in it.
             // Written only when asked for: groups computed from the rows need no statement.
             Supplier<String> restriction = new CachedSupplier<>(
-                () -> parentBuckets == null ? "" : " AND " + (parentBuckets.isEmpty() ? "FALSE" : bucketsRestriction(chain, parentBuckets, at))
+                () -> parentBuckets == null ? "" : " AND " + (parentBuckets.isEmpty() ? "FALSE" : bucketsRestriction(chain, parentBuckets, at, true))
             );
             // The shards that may fill the level's shard size, all when not known
             // (null): the others keep every group and add no count error. Each table a statement reads costs it time, over a
@@ -8996,24 +8993,17 @@ public class InfinoAggregationProcessor {
             }
             if (rows == null) {
                 if (dropsUnderMinimum && !minimumLast) {
-                    rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), mostBuckets(chain, kept, i), kept, i);
+                    rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), mostBuckets(chain, kept, i));
                 } else if (level.terms) {
                     String partition = i == 0 ? "" : "PARTITION BY " + parents + " ";
                     // keyed_total: the rows with a value under this parent, so what the
                     // window drops is counted exactly, without the field-less rows.
                     String sql = "SELECT * FROM (SELECT t.*, ROW_NUMBER() OVER (" + partition + "ORDER BY " + level.order("k" + i) + ") AS rn, SUM(doc_count) OVER ("
                         + partition.trim() + ") AS keyed_total FROM (" + inner.get() + ") t) WHERE rn <= " + level.size + " ORDER BY " + (i == 0 ? "rn" : parents + ", rn");
-                    rows = levelRows(level, sql, mostBuckets(chain, kept, i), kept, i);
+                    rows = levelRows(level, sql, mostBuckets(chain, kept, i));
                 } else {
-                    long most = mostBuckets(chain, kept, i);
-                    rows = groupsUnder(kept, i, most, limit -> keyedGroups(inner.get(), aliases, limit));
-                    if (rows.size() > most) {
-                        refusePast(most, inner.get(), aliases);
-                    }
+                    rows = boundedByMaxBuckets(inner.get(), aliases, mostBuckets(chain, kept, i));
                 }
-            }
-            if (start > 0 || i > 0 && chain.subList(0, i).stream().anyMatch(parent -> !parent.terms)) {
-                rows = rowsUnder(kept, rows, i);
             }
             if (!dropped.isEmpty()) {
                 rows = withDroppedRows(rows, i, dropped);
@@ -9038,13 +9028,9 @@ public class InfinoAggregationProcessor {
             List<List<Object>> held = keyTuples(holding, i);
             hitsByLevel.add(levelHits(chain, i, level.hits, held, from, where + cut));
             if (level.metrics.stream().anyMatch(m -> m.hdr() || m.perValue())) {
-                // The histograms of the level's HDR metrics, for its own buckets when
-                // they are few enough to name, else under the parents' it was read under
-                // and over the rows with the level's key: a metric script stock never
+                // Read over the level's own buckets alone: a metric script stock never
                 // runs on a row in no bucket may fail on it.
-                String histogramsOf = held.size() <= MAX_PARENT_TUPLES
-                    ? " AND " + bucketsRestriction(chain, held, i + 1)
-                    : restriction.get() + " AND " + presence(level.keyExpr, level.source);
+                String histogramsOf = " AND " + bucketsRestriction(chain, held, i + 1, true);
                 readHistograms(level.metrics, holding, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
             }
             if (kept.isEmpty()) {
@@ -9193,10 +9179,11 @@ public class InfinoAggregationProcessor {
         int last = chain.size() - 1;
         List<String> keyCols = levelKeyCols(chain, last);
         List<Source> multi = levelMultiKeys(chain, last);
+        String in = " AND " + bucketsRestriction(chain, parents.kept, chain.size(), true);
         List<Map<String, Object>> counted = null;
         if (e.metrics.isEmpty() && e.buckets.size() > 1 && countedByFilter(e)) {
             String counts = bucketCounts(e);
-            counted = rowsUnder(chain, parents.kept, in -> groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
+            counted = sqlRows(groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
         }
         List<Map<List<String>, Map<String, Object>>> rows = new ArrayList<>();
         List<Map<List<String>, List<List<Map<String, Object>>>>> hits = new ArrayList<>();
@@ -9207,9 +9194,8 @@ public class InfinoAggregationProcessor {
             String w = "(" + where + ") AND (" + e.buckets.get(i).predicate() + ")";
             List<Map<String, Object>> read;
             if (counted == null) {
-                read = rowsUnder(chain, parents.kept, in -> groupStatement(keyCols, e.metrics.isEmpty() ? "" : metricColumns(e.metrics), from, w + parents.cut + in, multi, ""));
-                List<List<Object>> holding = keyTuples(read, last);
-                readHistograms(e.metrics, read, keyCols, from, w + parents.cut, multi, statement -> rowsUnder(chain, holding, statement));
+                read = sqlRows(groupStatement(keyCols, e.metrics.isEmpty() ? "" : metricColumns(e.metrics), from, w + parents.cut + in, multi, ""));
+                readHistograms(e.metrics, read, keyCols, from, w + parents.cut + in, multi);
             } else {
                 read = new ArrayList<>();
                 for (Map<String, Object> row : counted) {
@@ -9244,29 +9230,6 @@ public class InfinoAggregationProcessor {
         };
     }
 
-    /**
-     * The rows of {@code statement} of the buckets {@code kept}, given the condition that names them. That condition may let in
-     * other buckets ({@link #bucketsRestriction}): where the rows pass the most buckets a request may build, each half of
-     * {@code kept} is read on its own. A bucket alone is named exactly, so its rows are read without a limit.
-     */
-    private static List<Map<String, Object>> rowsUnder(List<Grouped> chain, List<List<Object>> kept, UnaryOperator<String> statement) {
-        int n = chain.size();
-        int most = InfinoSearch.maxBuckets();
-        String limit = kept.size() == 1 ? "" : " LIMIT " + (most + 1L);
-        List<Map<String, Object>> rows = sqlRows(statement.apply(" AND " + bucketsRestriction(chain, kept, n)) + limit);
-        if (rows.size() > most && kept.size() > 1) {
-            int middle = kept.size() / 2;
-            rows = new ArrayList<>();
-            for (List<List<Object>> half : List.of(kept.subList(0, middle), kept.subList(middle, kept.size()))) {
-                rows.addAll(rowsUnder(chain, half, statement));
-            }
-            return rows;
-        }
-        Set<List<String>> asked = new HashSet<>();
-        kept.forEach(keys -> asked.add(tupleKey(keys)));
-        return rows.stream().filter(row -> asked.contains(tupleKey(keysOf(row, n)))).toList();
-    }
-
     /** Each of {@code hits} built from its rows of one bucket ({@link #levelHits}; null for a bucket with none). */
     private List<InternalAggregation> builtHits(List<TopHits> hits, List<List<Map<String, Object>>> rows, long docCount) {
         List<InternalAggregation> out = new ArrayList<>(hits.size());
@@ -9277,41 +9240,16 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The rows of the statement {@code sql} of terms level {@code level} under the buckets {@code kept}. A few parents bound them;
-     * under more than {@link #MAX_PARENT_TUPLES} the level is refused past {@code most} ({@link #mostBuckets}), or past {@link #mostWithSurplus} where it keeps a surplus itself.
+     * The rows of the statement {@code sql} of terms level {@code level}, refused past {@code most} ({@link #mostBuckets}), or past
+     * {@link #mostWithSurplus} where it keeps a surplus itself.
      */
-    private List<Map<String, Object>> levelRows(Grouped level, String sql, long most, List<List<Object>> kept, int i) {
-        if (kept == null || kept.size() <= MAX_PARENT_TUPLES) {
-            return sqlRows(sql);
-        }
-        int limit = InfinoSearch.maxBuckets();
+    private static List<Map<String, Object>> levelRows(Grouped level, String sql, long most) {
         long read = level.size > ((TermsAggregationBuilder) level.builder).size() ? mostWithSurplus() : most;
-        List<Map<String, Object>> rows = groupsUnder(kept, i, read, groups -> sqlRows(sql + " LIMIT " + (groups + 1)));
+        List<Map<String, Object>> rows = sqlRows(sql + " LIMIT " + (read + 1));
         if (rows.size() > read) {
-            refuseBuckets(limit, rows.size());
+            refuseBuckets(InfinoSearch.maxBuckets(), rows.size());
         }
         return rows;
-    }
-
-    /**
-     * The groups of level {@code i} that {@code read} gives for a limit, one more than {@code most} where there are too many. When
-     * some of those are under buckets not in {@code kept}, up to {@link #mostWithSurplus} are read, and the others left out.
-     */
-    private List<Map<String, Object>> groupsUnder(List<List<Object>> kept, int i, long most, LongFunction<List<Map<String, Object>>> read) {
-        List<Map<String, Object>> rows = read.apply(most);
-        long more = mostWithSurplus();
-        if (rows.size() <= most || more <= most || kept == null || rowsUnder(kept, rows, i).size() > most) {
-            return rows;
-        }
-        List<Map<String, Object>> all = read.apply(more);
-        if (all.size() > more) {
-            return all;
-        }
-        long bytes = InfinoRowMemory.bytesOf(all.size(), all.get(0).size());
-        memory.chargeOrBreak(bytes);
-        List<Map<String, Object>> under = rowsUnder(kept, all, i);
-        memory.charge(-bytes);
-        return under;
     }
 
     /** {@code root} and the grouped levels under it, each the only child of the one before. */
@@ -9371,7 +9309,7 @@ public class InfinoAggregationProcessor {
         List<List<Object>> kept = List.of(List.of());
         for (int i = 0; i <= last; i++) {
             List<Map<String, Object>> rows = levelOfGroups(chain.get(i), i, groups, kept, i == last);
-            if (rows == null || rows.size() > InfinoSearch.maxBuckets()) {
+            if (rows == null) {
                 return null;
             }
             levels.add(rows);
@@ -9647,13 +9585,6 @@ public class InfinoAggregationProcessor {
         return out;
     }
 
-    /** Those of {@code rows}, of level {@code i}, that are under one of the buckets {@code kept}. */
-    private static List<Map<String, Object>> rowsUnder(List<List<Object>> kept, List<Map<String, Object>> rows, int i) {
-        Set<List<String>> parents = new HashSet<>();
-        kept.forEach(bucket -> parents.add(tupleKey(bucket)));
-        return rows.stream().filter(row -> parents.contains(parentKey(row, i))).toList();
-    }
-
     /** The keys of the parent of {@code row}, a row of level {@code i}, as {@link #tupleKey} writes them. */
     private static List<String> parentKey(Map<String, Object> row, int i) {
         List<Object> parent = new ArrayList<>(i);
@@ -9757,7 +9688,7 @@ public class InfinoAggregationProcessor {
         Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
         List<Map<String, Object>> groups = new ArrayList<>(rows);
         boolean zeros = false;
-        for (Object term : indexTerms(level, inner, level.size)) {
+        for (Object term : indexTerms(level, inner, level.size, null)) {
             Map<String, Object> zero = new HashMap<>();
             zero.put("k0", term);
             zero.put("doc_count", 0L);
@@ -9774,9 +9705,9 @@ public class InfinoAggregationProcessor {
 
     /**
      * The first {@code most} terms of the index the request may see, in the level's key order, less those of {@code inner} (null for
-     * none). Terms no row holds tie on every order but the key's, so of those no more than the level's size can reach its cut.
+     * none), over several shards read as one those of {@code shards} (null for all). Terms no row holds tie on every order but the key's, so of those no more than the level's size can reach its cut.
      */
-    private List<Object> indexTerms(Grouped level, String inner, int most) {
+    private List<Object> indexTerms(Grouped level, String inner, int most, Set<Integer> shards) {
         boolean descending = false;
         for (String term : level.orderTemplate.split(", ")) {
             String[] parts = term.split(" ");
@@ -9786,7 +9717,9 @@ public class InfinoAggregationProcessor {
             }
         }
         // Only the keys: a metric over a field of several values reads figures the plain table lacks.
-        String all = levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false, level.minDocCount);
+        String all = ownTable == null
+            ? levelInner(List.of(level), 0, everyRowOf(shards), InfinoQueryTranslator.ALL, "", true, false, level.minDocCount)
+            : levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false, level.minDocCount);
         String terms = inner == null
             ? "SELECT k0 FROM (" + all + ") terms GROUP BY k0"
             : "SELECT k0 FROM (" + all + ") terms EXCEPT SELECT k0 FROM (" + inner + ") matched";
@@ -9813,56 +9746,77 @@ public class InfinoAggregationProcessor {
             return rows;
         }
         boolean zerosLast = level.orderTemplate.startsWith("doc_count DESC");
-        boolean byKey = level.orderTemplate.startsWith("{key}");
-        String key = "k" + i;
-        int read = 2 * level.size;
-        List<Object> terms = indexTerms(level, null, read);
-        List<SortTerm> order = sortTermsOf(level.orderTemplate, level.metrics);
         Map<List<String>, List<Map<String, Object>>> byParent = new HashMap<>();
         rows.forEach(row -> byParent.computeIfAbsent(parentKey(row, i), p -> new ArrayList<>()).add(row));
         Predicate<List<Object>> full = parent -> byParent.getOrDefault(tupleKey(parent), List.of()).size() >= level.size;
-        Map<List<String>, Set<String>> heldByFull = new HashMap<>();
-        List<List<Object>> asked = zerosLast || byKey ? List.of() : parents.stream().filter(full).toList();
-        while (!asked.isEmpty()) {
-            heldByFull.putAll(termsHeld(chain, i, terms, asked, from, where));
-            // A bucket holding most of the terms read needs more of them, if the index has more.
-            int known = terms.size();
-            asked = known < read ? List.of() : asked.stream().filter(parent -> known - heldByFull.getOrDefault(tupleKey(parent), Set.of()).size() < level.size).toList();
-            if (!asked.isEmpty()) {
-                read *= 4;
-                terms = indexTerms(level, null, read);
-            }
+        if (zerosLast && parents.stream().allMatch(full)) {
+            return rows;
         }
+        boolean byKey = level.orderTemplate.startsWith("{key}");
+        String key = "k" + i;
+        List<SortTerm> order = sortTermsOf(level.orderTemplate, level.metrics);
         int requested = ((TermsAggregationBuilder) level.builder).size();
         long buckets = 0;
         List<Map<String, Object>> out = new ArrayList<>();
-        for (List<Object> parent : parents) {
-            List<Map<String, Object>> groups = byParent.getOrDefault(tupleKey(parent), new ArrayList<>());
-            boolean isFull = full.test(parent);
-            if (!isFull || !zerosLast) {
-                Set<String> held = new HashSet<>(heldByFull.getOrDefault(tupleKey(parent), Set.of()));
-                groups.forEach(row -> held.add(keyString(row.get(key))));
-                List<Object> absent = terms.stream().filter(term -> !held.contains(keyString(term))).limit(level.size).toList();
-                Object keyedTotal = groups.isEmpty() ? 0L : groups.get(0).get("keyed_total");
-                absent.forEach(term -> {
-                    Map<String, Object> zero = new HashMap<>();
-                    for (int j = 0; j < i; j++) {
-                        zero.put("k" + j, parent.get(j));
-                    }
-                    zero.put(key, term);
-                    zero.put("doc_count", 0L);
-                    zero.put("keyed_total", keyedTotal);
-                    groups.add(zero);
-                });
-                sortTerms(order, level.keyKind, key, groups);
+        // A stock shard lists its own terms only, under the buckets it holds a document of.
+        for (Map.Entry<Set<Integer>, List<List<Object>>> held : parentsByShards(chain, i, parents, from, where).entrySet()) {
+            int read = 2 * level.size;
+            List<Object> terms = indexTerms(level, null, read, held.getKey());
+            Map<List<String>, Set<String>> heldByFull = new HashMap<>();
+            List<List<Object>> asked = zerosLast || byKey ? List.of() : held.getValue().stream().filter(full).toList();
+            while (!asked.isEmpty()) {
+                heldByFull.putAll(termsHeld(chain, i, terms, asked, from, where));
+                // A bucket holding most of the terms read needs more of them, if the index has more.
+                int known = terms.size();
+                asked = known < read ? List.of() : asked.stream().filter(parent -> known - heldByFull.getOrDefault(tupleKey(parent), Set.of()).size() < level.size).toList();
+                if (!asked.isEmpty()) {
+                    read *= 4;
+                    terms = indexTerms(level, null, read, held.getKey());
+                }
             }
-            out.addAll(groups.size() <= level.size ? groups : groups.subList(0, level.size));
-            // The reduce keeps, and counts, no more than the size asked for.
-            buckets += Math.min(groups.size(), requested);
-            if (buckets > InfinoSearch.maxBuckets()) {
-                new MultiBucketConsumerService.MultiBucketConsumer(InfinoSearch.maxBuckets(), new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept((int) buckets);
+            for (List<Object> parent : held.getValue()) {
+                List<Map<String, Object>> groups = byParent.getOrDefault(tupleKey(parent), new ArrayList<>());
+                if (!full.test(parent) || !zerosLast) {
+                    Set<String> shown = new HashSet<>(heldByFull.getOrDefault(tupleKey(parent), Set.of()));
+                    groups.forEach(row -> shown.add(keyString(row.get(key))));
+                    Object keyedTotal = groups.isEmpty() ? 0L : groups.get(0).get("keyed_total");
+                    terms.stream().filter(term -> !shown.contains(keyString(term))).limit(level.size).toList().forEach(term -> {
+                        Map<String, Object> zero = new HashMap<>();
+                        for (int j = 0; j < i; j++) {
+                            zero.put("k" + j, parent.get(j));
+                        }
+                        zero.put(key, term);
+                        zero.put("doc_count", 0L);
+                        zero.put("keyed_total", keyedTotal);
+                        groups.add(zero);
+                    });
+                    sortTerms(order, level.keyKind, key, groups);
+                }
+                out.addAll(groups.size() <= level.size ? groups : groups.subList(0, level.size));
+                // The reduce keeps, and counts, no more than the size asked for.
+                buckets += Math.min(groups.size(), requested);
+                if (buckets > InfinoSearch.maxBuckets()) {
+                    refuseBuckets(InfinoSearch.maxBuckets(), buckets);
+                }
             }
         }
+        return out;
+    }
+
+    /** {@code parents} by the shards read as one that hold a document of them; all under null over one table. */
+    private Map<Set<Integer>, List<List<Object>>> parentsByShards(List<Grouped> chain, int i, List<List<Object>> parents, String from, String where) {
+        Map<Set<Integer>, List<List<Object>>> out = new HashMap<>();
+        if (ownTable != null) {
+            out.put(null, parents);
+            return out;
+        }
+        List<String> keyCols = levelKeyCols(chain, i - 1);
+        keyCols.add(quoteIdent(SHARD_COLUMN) + " AS k" + i);
+        Map<List<String>, Set<Integer>> holding = new HashMap<>();
+        for (Map<String, Object> row : sqlRows(groupStatement(keyCols, "", from, where + " AND " + bucketsRestriction(chain, parents, i, true), levelMultiKeys(chain, i - 1), ""))) {
+            holding.computeIfAbsent(parentKey(row, i), parent -> new HashSet<>()).add((int) asLong(row.get("k" + i)));
+        }
+        parents.forEach(parent -> out.computeIfAbsent(holding.getOrDefault(tupleKey(parent), Set.of()), shards -> new ArrayList<>()).add(parent));
         return out;
     }
 
@@ -9874,7 +9828,8 @@ public class InfinoAggregationProcessor {
         boolean listed = level.keyKind == KeyKind.IP || level.keyKind == KeyKind.BOOL;
         String among = " AND "
             + (listed ? tupleRestriction(List.of(level), terms.stream().map(Collections::singletonList).toList(), 1, true, null, null) : level.rowsAround(terms));
-        for (Map<String, Object> row : rowsUnder(chain.subList(0, i), parents, in -> groupStatement(levelKeyCols(chain, i), "", from, where + among + in, levelMultiKeys(chain, i), ""))) {
+        String in = " AND " + bucketsRestriction(chain, parents, i, true);
+        for (Map<String, Object> row : sqlRows(groupStatement(levelKeyCols(chain, i), "", from, where + among + in, levelMultiKeys(chain, i), ""))) {
             held.computeIfAbsent(parentKey(row, i), p -> new HashSet<>()).add(keyString(row.get("k" + i)));
         }
         return held;
@@ -9906,15 +9861,6 @@ public class InfinoAggregationProcessor {
      * no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, long most) {
-        List<Map<String, Object>> keyed = keyedGroups(inner, aliases, most);
-        if (keyed.size() > most) {
-            refusePast(most, inner, aliases);
-        }
-        return keyed;
-    }
-
-    /** {@link #boundedByMaxBuckets}, giving one group more than {@code most} where there are more. */
-    private static List<Map<String, Object>> keyedGroups(String inner, List<String> aliases, long most) {
         String key = aliases.get(aliases.size() - 1);
         // The key's own NULLS LAST is not enough under a parent: (0, NULL)
         // sorts before (1, 0). The flag puts every group missing its key last.
@@ -9925,6 +9871,9 @@ public class InfinoAggregationProcessor {
             if (row.get(key) != null) {
                 keyed.add(row);
             }
+        }
+        if (keyed.size() > most) {
+            refusePast(most, inner, aliases);
         }
         return keyed;
     }
@@ -11077,6 +11026,7 @@ public class InfinoAggregationProcessor {
             }
             return out;
         }
+        String in = " AND " + bucketsRestriction(chain, kept, i + 1, false);
         List<String> keyExprs = new ArrayList<>();
         List<String> keyCols = levelKeyCols(chain, i);
         List<Source> multi = levelMultiKeys(chain, i);
@@ -11091,19 +11041,19 @@ public class InfinoAggregationProcessor {
             cols.add(InfinoQueryTranslator.OSID);
             cols.add(InfinoQueryTranslator.SOURCE);
             cols.addAll(th.rowColumns());
-            UnaryOperator<String> ranked;
+            String ranked;
             if (keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
-                ranked = in -> "SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM "
+                ranked = "SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM "
                     + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")" + in;
             } else {
                 // Two values of a document may share a bucket, which holds it once.
                 List<String> key = documentKey(from);
-                ranked = in -> "SELECT t.*, " + String.join(", ", aliases) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", aliases) + " ORDER BY " + th.order() + ") AS hit_rank FROM ("
+                ranked = "SELECT t.*, " + String.join(", ", aliases) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", aliases) + " ORDER BY " + th.order() + ") AS hit_rank FROM ("
                     + bucketDocuments(key, keyCols, valuesRelation(from, multi) + " " + VALUE_ROWS, "(" + where + ")" + in) + ") " + BUCKET_KEYS + " JOIN " + aliased(from, "t") + " ON "
                     + sameDocument("t", key, BUCKET_KEYS, documentNames(key, BUCKET_DOC));
             }
             String first = ") WHERE hit_rank <= " + th.fetch() + " ORDER BY hit_rank";
-            for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, in -> "SELECT " + String.join(", ", cols) + " FROM (" + ranked.apply(in) + first)) {
+            for (Map<String, Object> row : sqlRows("SELECT " + String.join(", ", cols) + " FROM (" + ranked + first)) {
                 List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(tupleKey(keysOf(row, i + 1)), k -> new ArrayList<>());
                 while (perSpec.size() < hits.size()) {
                     perSpec.add(new ArrayList<>());
@@ -11220,24 +11170,23 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * A condition that every row in the buckets {@code kept} of the first {@code count} levels of
-     * {@code chain} meets, and maybe rows of other buckets, for the caller to leave out. A histogram's
-     * buckets are not named, only spanned ({@link Grouped#rowsAround}): it keeps most or all of them, and
-     * hundreds of ranges are slow to check and pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, and
-     * buckets may miss different keys: there {@link #tupleRestriction} names the buckets when that takes few connectives.
+     * The rows in the buckets {@code kept} of the first {@code count} levels of {@code chain}, {@code all} of those the levels
+     * kept or a part of them. A histogram's buckets are spanned ({@link Grouped#rowsAround}), as hundreds of ranges are slow to
+     * check and pass the engine's limit of connectives. Where that lets in the rows of other buckets, {@link #inBuckets} leaves them out.
      */
-    private static String bucketsRestriction(List<Grouped> chain, List<List<Object>> kept, int count) {
+    private static String bucketsRestriction(List<Grouped> chain, List<List<Object>> kept, int count, boolean all) {
         List<Integer> named = new ArrayList<>(count);
         List<String> conditions = new ArrayList<>();
-        boolean exact = true;
+        boolean others = !all;
         for (int j = 0; j < count; j++) {
             Grouped level = chain.get(j);
             if (level.terms) {
                 named.add(j);
-                exact &= conditions.isEmpty();
+                others |= !conditions.isEmpty();
                 continue;
             }
             int at = j;
+            others |= level.minDocCount > 1 || level.builder instanceof CompositeAggregationBuilder;
             conditions.add(level.rowsAround(kept.stream().map(bucket -> bucket.get(at)).toList()));
             if (level.within != null) {
                 conditions.add(level.within);
@@ -11247,23 +11196,47 @@ public class InfinoAggregationProcessor {
         if (named.size() == count && !missing || kept.size() == 1) {
             return tupleRestriction(chain, kept, count, true, null, null);
         }
-        if (!exact || missing) {
+        if (others || missing) {
             String each = tupleRestriction(chain, kept, count, true, null, null);
             if (connectives(each) <= MAX_REPEATED_CONNECTIVES) {
                 return each;
             }
         }
-        if (missing) {
-            for (int j : named) {
-                List<List<Object>> keys = kept.stream().map(bucket -> bucket.subList(j, j + 1)).distinct().toList();
-                conditions.add(tupleRestriction(List.of(chain.get(j)), keys, 1, true, null, null));
-            }
-        } else if (!named.isEmpty()) {
-            Set<List<Object>> tuples = new LinkedHashSet<>();
-            kept.forEach(bucket -> tuples.add(named.stream().<Object>map(bucket::get).collect(Collectors.toList())));
-            conditions.add(tupleRestriction(named.stream().map(chain::get).toList(), List.copyOf(tuples), named.size(), true, null, null));
+        // Each key's own list lets the engine skip files, which it cannot by a row of several keys.
+        for (int j : named) {
+            List<List<Object>> keys = kept.stream().map(bucket -> bucket.subList(j, j + 1)).distinct().toList();
+            conditions.add(tupleRestriction(List.of(chain.get(j)), keys, 1, true, null, null));
+        }
+        if (others || named.size() > 1 || missing) {
+            conditions.add(inBuckets(chain, kept, count));
         }
         return "(" + String.join(" AND ", conditions) + ")";
+    }
+
+    /** The rows whose keys of the first {@code count} levels are those of a bucket of {@code kept}, by a join with a list of them. */
+    private static String inBuckets(List<Grouped> chain, List<List<Object>> kept, int count) {
+        List<String> names = new ArrayList<>(count);
+        List<String> same = new ArrayList<>(count);
+        for (int j = 0; j < count; j++) {
+            int at = j;
+            Grouped level = chain.get(j);
+            String name = KEPT_KEY + j;
+            names.add(name);
+            String value = level.keyKind == KeyKind.DATE ? "arrow_cast(" + name + ", " + UTC_MILLIS + ")" : name;
+            boolean missing = kept.stream().anyMatch(bucket -> bucket.get(at) == null);
+            same.add(value + (missing ? " IS NOT DISTINCT FROM " : " = ") + partitionKey(level, level.keyExpr));
+        }
+        List<String> buckets = new ArrayList<>(kept.size());
+        for (List<Object> bucket : kept) {
+            List<String> keys = new ArrayList<>(count);
+            for (int j = 0; j < count; j++) {
+                Object key = bucket.get(j);
+                KeyKind kind = chain.get(j).keyKind;
+                keys.add(key == null ? "NULL" : kind == KeyKind.DATE ? Long.toString(asLong(key)) : Grouped.keyLiteral(kind, key));
+            }
+            buckets.add("(" + String.join(", ", keys) + ")");
+        }
+        return "EXISTS (SELECT 1 FROM (VALUES " + String.join(", ", buckets) + ") AS " + KEPT_KEY + "(" + String.join(", ", names) + ") WHERE " + String.join(" AND ", same) + ")";
     }
 
     /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */

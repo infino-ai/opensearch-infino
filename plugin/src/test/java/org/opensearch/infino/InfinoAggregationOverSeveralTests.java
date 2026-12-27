@@ -1406,15 +1406,22 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"k\":{\"type\":\"keyword\"}}}");
                 index(index.getName(), documents);
             });
-            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
-                .aggregation(AggregationBuilders.terms("g").field("g").order(BucketOrder.key(true)).subAggregation(AggregationBuilders.terms("k").field("k").minDocCount(0)));
-            Terms groups = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime()).response().getAggregations().get("g");
-            List<String> found = new ArrayList<>();
-            for (Terms.Bucket group : groups.getBuckets()) {
-                Terms terms = group.getAggregations().get("k");
-                terms.getBuckets().forEach(term -> found.add(group.getKeyAsString() + " " + term.getKeyAsString() + " " + term.getDocCount()));
+            // A distinct count has the indices read as one.
+            for (boolean asOne : List.of(false, true)) {
+                TermsAggregationBuilder keys = AggregationBuilders.terms("k").field("k").minDocCount(0);
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                    .aggregation(AggregationBuilders.terms("g").field("g").order(BucketOrder.key(true)).subAggregation(asOne ? keys.subAggregation(AggregationBuilders.cardinality("c").field("g")) : keys));
+                Terms groups = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime()).response().getAggregations().get("g");
+                List<String> found = new ArrayList<>();
+                for (Terms.Bucket group : groups.getBuckets()) {
+                    Terms terms = group.getAggregations().get("k");
+                    terms.getBuckets().forEach(term -> found.add(group.getKeyAsString() + " " + term.getKeyAsString() + " " + term.getDocCount()));
+                }
+                assertEquals(List.of("x k0 1", "x k5 1", "y k1 1", "y k4 1", "z k0 1", "z k4 1", "z k1 0", "z k5 0"), found);
+                // At the top every index lists its terms, those of the documents the query leaves out too.
+                Terms all = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("g", "z")).aggregation(keys), null, null, null, true, null, System.nanoTime()).response().getAggregations().get("k");
+                assertEquals(List.of("k0 1", "k4 1", "k1 0", "k5 0"), all.getBuckets().stream().map(term -> term.getKeyAsString() + " " + term.getDocCount()).toList());
             }
-            assertEquals(List.of("x k0 1", "x k5 1", "y k1 1", "y k4 1", "z k0 1", "z k4 1", "z k1 0", "z k5 0"), found);
         } finally {
             rows.keySet().forEach(index -> InfinoNative.dropTable(index.getName()));
         }
@@ -1464,9 +1471,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 if (randomBoolean()) {
                     agg.subAggregation(AggregationBuilders.sum("s").field("v"));
                 }
-                // Zero-count terms are refused beside a cardinality over several indices.
-                boolean zeroCounts = agg instanceof TermsAggregationBuilder t && t.minDocCount() == 0;
-                if (!zeroCounts && randomIntBetween(0, 3) == 0) {
+                if (randomIntBetween(0, 3) == 0) {
                     agg.subAggregation(AggregationBuilders.cardinality("c").field("k"));
                 }
                 SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
@@ -2504,27 +2509,17 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     }
 
     /**
-     * A global bucket and a terms level at {@code min_doc_count} 0 read rows
-     * the query does not keep, which the union of several indices does not
-     * hold: beside a cardinality over several indices each is refused rather
+     * A global bucket reads rows the query does not keep, which the union of
+     * several indices does not hold: over a cardinality it is refused rather
      * than answered from the query's rows only.
      */
-    public void testAggregationsOfRowsTheQueryDropsAreRefusedOverSeveral() {
+    public void testAGlobalCardinalityIsRefusedOverSeveral() {
         InfinoAggregationProcessor.Unsupported e = expectThrows(
             InfinoAggregationProcessor.Unsupported.class,
             () -> over(AggregationBuilders.global("g").subAggregation(AggregationBuilders.cardinality("c").field("user")), WITH, WITHOUT)
         );
         assertEquals(
             "[infino] aggregation [g] of type [global] with a cardinality or percentiles under it, over several indices, is not served",
-            e.getMessage()
-        );
-        AggregationBuilder zeroCounts = AggregationBuilders.terms("t")
-            .field("user")
-            .minDocCount(0)
-            .subAggregation(AggregationBuilders.cardinality("c").field("latency"));
-        e = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> over(zeroCounts, WITH, WITHOUT));
-        assertEquals(
-            "[infino] an aggregation that reads rows the query does not keep, with an exact aggregation over several indices, is not served",
             e.getMessage()
         );
     }

@@ -246,6 +246,11 @@ public final class InfinoSearch {
             this(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, null);
         }
 
+        /** This plan over the rows of {@code query} instead of its own. */
+        Plan searching(Translation query) {
+            return new Plan(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, required);
+        }
+
         List<String> orderBy() {
             return InfinoSearch.orderBy(sorts);
         }
