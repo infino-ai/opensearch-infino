@@ -8896,11 +8896,12 @@ public class InfinoAggregationProcessor {
                 aliases.add("k" + j);
             }
             int at = i;
-            List<List<Object>> parentBuckets = kept;
+            // A term without a row holds nothing to read, so no statement names it.
+            List<List<Object>> parentBuckets = i > start && listsEmpty(chain.get(i - 1)) ? keyTuples(holding, i - 1) : kept;
             // Over a value per row, a parent's bucket is the row's value in it.
             // Written only when asked for: groups computed from the rows need no statement.
             Supplier<String> restriction = new CachedSupplier<>(
-                () -> parentBuckets == null ? "" : " AND " + bucketsRestriction(chain, parentBuckets, at)
+                () -> parentBuckets == null ? "" : " AND " + (parentBuckets.isEmpty() ? "FALSE" : bucketsRestriction(chain, parentBuckets, at))
             );
             // The shards that may fill the level's shard size, all when not known
             // (null): the others keep every group and add no count error. Each table a statement reads costs it time, over a
@@ -9868,10 +9869,11 @@ public class InfinoAggregationProcessor {
     /** Which of {@code terms}, keys of level {@code i}, the rows of each of {@code parents} hold, by {@link #tupleKey}, read for all of them at once. */
     private static Map<List<String>, Set<String>> termsHeld(List<Grouped> chain, int i, List<Object> terms, List<List<Object>> parents, String from, String where) {
         Map<List<String>, Set<String>> held = new HashMap<>();
-        if (parents.isEmpty() || terms.isEmpty()) {
-            return held;
-        }
-        String among = " AND " + tupleRestriction(List.of(chain.get(i)), terms.stream().map(Collections::singletonList).toList(), 1, true, null, null);
+        Grouped level = chain.get(i);
+        // The terms are a run of the index's in the order of their keys, which is not the order of an address's text.
+        boolean listed = level.keyKind == KeyKind.IP || level.keyKind == KeyKind.BOOL;
+        String among = " AND "
+            + (listed ? tupleRestriction(List.of(level), terms.stream().map(Collections::singletonList).toList(), 1, true, null, null) : level.rowsAround(terms));
         for (Map<String, Object> row : rowsUnder(chain.subList(0, i), parents, in -> groupStatement(levelKeyCols(chain, i), "", from, where + among + in, levelMultiKeys(chain, i), ""))) {
             held.computeIfAbsent(parentKey(row, i), p -> new HashSet<>()).add(keyString(row.get("k" + i)));
         }

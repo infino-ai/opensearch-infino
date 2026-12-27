@@ -99,14 +99,14 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
             + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"},"
-            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"}}}");
+            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"},\"number\":{\"type\":\"double\"},\"far\":{\"type\":\"date\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
             + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40 + ",\"seldom\":" + (START + i * 60_000L))
-            + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "]}").toArray(String[]::new);
+            + ",\"number\":" + i % 1500 * 0.5 + ",\"far\":" + (START + i % 1500 * 1000L) + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "]}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -178,6 +178,28 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         }
         List<Supplier<AggregationBuilder>> full = List.of(() -> empty("tags", 3, BucketOrder.count(true)));
         assertEquals(statements("few", full), statements("many", full));
+    }
+
+    /** More terms than a statement may list, of numbers and dates, are read under full groups, and those without a row are named in no statement. */
+    public void testMoreTermsThanAStatementListsWithoutARow() {
+        for (String field : List.of("far", "number")) {
+            Supplier<AggregationBuilder> least = () -> AggregationBuilders.terms("terms").field(field).size(10).shardSize(10).minDocCount(0).order(BucketOrder.count(true));
+            // The one bucket of the first holds every term, so all of them are read.
+            for (String parent : List.of("same", "few")) {
+                Terms level = search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field(parent).subAggregation(least.get())).get("level");
+                assertFalse(level.getBuckets().isEmpty());
+                for (MultiBucketsAggregation.Bucket bucket : level.getBuckets()) {
+                    SearchSourceBuilder alone = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery(parent, bucket.getKey())).aggregation(least.get());
+                    assertEquals(shown(aggregations(alone)), shown((Aggregations) bucket.getAggregations()));
+                }
+            }
+        }
+        InfinoSqlStatements ran = new InfinoSqlStatements();
+        AggregationBuilder nested = AggregationBuilders.terms("tags").field("tag").size(20).minDocCount(0).subAggregation(
+            AggregationBuilders.terms("numbers").field("number").size(500).minDocCount(0).subAggregation(AggregationBuilders.terms("flags").field("flag").minDocCount(0))
+        );
+        withStatements(ran, () -> assertEquals(13, search(QueryBuilders.termsQuery("number", new double[] { 0, 0.5, 1 }), nested).<Terms>get("tags").getBuckets().size()));
+        ran.sql.forEach(sql -> assertTrue(sql, InfinoAggregationProcessor.connectives(sql) < 60));
     }
 
     /** The limit of buckets counts the terms a group answers with, not the more it was read with. */
