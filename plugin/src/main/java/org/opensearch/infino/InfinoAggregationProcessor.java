@@ -1826,7 +1826,7 @@ public class InfinoAggregationProcessor {
         for (int j = 0; j < keyCols.size(); j++) {
             keys.add(BUCKET_KEYS + ".k" + j + " AS k" + j);
         }
-        if (keysAreValues(keyCols, metrics, multi)) {
+        if (keysAreValues(keyCols, multi)) {
             List<String> named = new ArrayList<>(keyCols);
             named.add(metrics);
             List<String> read = readColumns(from, named, where, multi, columns);
@@ -1846,13 +1846,12 @@ public class InfinoAggregationProcessor {
     /**
      * Whether a document stands once in each group of its value rows
      * ({@link #valuesRelation}) when its lists repeat no value: every key is
-     * one of its values as they are, or reads none of them, and so do the
-     * {@code metrics}. A key made from a value (a date's hour) may be the same
-     * for two of them.
+     * one of its values as they are, or reads none of them. A key made from a
+     * value (a date's hour) may be the same for two of them.
      */
-    private static boolean keysAreValues(List<String> keyCols, String metrics, List<Source> multi) {
+    private static boolean keysAreValues(List<String> keyCols, List<Source> multi) {
         for (Source s : multi) {
-            if (s.values().samples() != null || metrics.contains(s.expr())) {
+            if (s.values().samples() != null) {
                 return false;
             }
             for (int j = 0; j < keyCols.size(); j++) {
@@ -7992,10 +7991,6 @@ public class InfinoAggregationProcessor {
      * more values than are read across.
      */
     private static List<Object> valuesOf(String table, String column, SqlType type) {
-        // The engine's value counts name their count column so, and refuse a field of that name.
-        if (InfinoNative.VALUE_COUNT.equals(column)) {
-            return null;
-        }
         List<Map<String, Object>> groups;
         boolean many;
         if (type == SqlType.STRING) {
@@ -9164,10 +9159,9 @@ public class InfinoAggregationProcessor {
         );
     }
 
-    /** Whether {@code e} refuses a statement over many buckets, each of which may still be read on its own. */
+    /** Whether {@code e} refuses a statement over many buckets as too long, each of which may still be read on its own. */
     private static boolean refusedTogether(RuntimeException e) {
-        return e instanceof Unsupported
-            || e instanceof InfinoNative.InfinoException refused && InfinoNative.isTooManyConnectives(refused);
+        return e instanceof InfinoNative.InfinoException refused && InfinoNative.isTooManyConnectives(refused);
     }
 
     /**
@@ -9281,7 +9275,6 @@ public class InfinoAggregationProcessor {
         }
         for (Grouped level : chain) {
             if (level.filtering != null
-                || level.within != null
                 || level.minDocCount > 1
                 || level.terms && sortTermsOf(level.orderTemplate, level.metrics) == null
                 || (level != chain.get(last) && !level.metrics.isEmpty())) {
@@ -11042,7 +11035,7 @@ public class InfinoAggregationProcessor {
             cols.add(InfinoQueryTranslator.SOURCE);
             cols.addAll(th.rowColumns());
             String ranked;
-            if (keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
+            if (keysAreValues(keyCols, multi)) {
                 ranked = "SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM "
                     + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")" + in;
             } else {

@@ -54,7 +54,7 @@ import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.Percentiles;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
-import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
@@ -70,6 +70,8 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.IntSummaryStatistics;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -83,7 +85,6 @@ import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /** What is under a level's buckets is read for all of them together, and is what each bucket's documents give alone. */
@@ -784,30 +785,45 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         }
     }
 
-    /** A sum over the field that keys the buckets adds every value of a document, in each bucket the document is in. */
+    /** A metric over the field that keys the buckets reads every value of a document, in each bucket the document is in. */
     public void testAMetricOverTheListThatKeysItsBucketsReadsEveryValue() {
-        Terms level = search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("numbers").size(50).subAggregation(AggregationBuilders.sum("sum").field("numbers"))).get("level");
+        Terms level = search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("numbers").size(50).subAggregation(AggregationBuilders.stats("stats").field("numbers"))).get("level");
         assertEquals(31, level.getBuckets().size());
         for (Terms.Bucket bucket : level.getBuckets()) {
             int number = bucket.getKeyAsNumber().intValue();
-            Sum sum = bucket.getAggregations().get("sum");
-            assertEquals(IntStream.range(0, ROWS).filter(i -> i % 9 == number || i % 31 == number).mapToLong(i -> i % 9 + i % 31).sum(), sum.getValue(), 0);
+            Stats stats = bucket.getAggregations().get("stats");
+            IntSummaryStatistics values = IntStream.range(0, ROWS).filter(i -> i % 9 == number || i % 31 == number).flatMap(i -> IntStream.of(i % 9, i % 31)).summaryStatistics();
+            assertEquals(List.of(values.getCount(), (double) values.getMin(), (double) values.getMax(), (double) values.getSum()), List.of(stats.getCount(), stats.getMin(), stats.getMax(), stats.getSum()));
+        }
+    }
+
+    /** Top hits sorted by the field that keys the buckets sort by each document's lowest value, not by the bucket's. */
+    public void testTopHitsSortedByTheListThatKeysTheirBuckets() {
+        Terms level = search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("numbers").size(50).subAggregation(AggregationBuilders.topHits("top").size(5).sort("numbers").sort("n").sort("at"))).get("level");
+        for (Terms.Bucket bucket : level.getBuckets()) {
+            int number = bucket.getKeyAsNumber().intValue();
+            TopHits top = bucket.getAggregations().get("top");
+            assertEquals(
+                IntStream.range(0, ROWS).filter(i -> i % 9 == number || i % 31 == number).boxed()
+                    .sorted(Comparator.<Integer>comparingInt(i -> Math.min(i % 9, i % 31)).thenComparingInt(i -> i * 7 % 101).thenComparingInt(i -> i))
+                    .limit(5).map(i -> i + " " + Math.min(i % 9, i % 31)).toList(),
+                Arrays.stream(top.getHits().getHits()).map(hit -> hit.getId() + " " + hit.getSortValues()[0]).toList()
+            );
         }
     }
 
     /** A field may have the name the engine gives a count. */
     public void testAFieldNamedAsTheCountOfRows() {
         String table = "under_groups_named";
-        InfinoNative.dropTable(table);
-        try {
-            InfinoNative.ensureTable(table, "{\"properties\":{\"" + InfinoNative.VALUE_COUNT + "\":{\"type\":\"long\"},\"n\":{\"type\":\"long\"}}}");
+        for (String type : List.of("long", "keyword")) {
+            InfinoNative.dropTable(table);
+            InfinoNative.ensureTable(table, "{\"properties\":{\"" + InfinoNative.VALUE_COUNT + "\":{\"type\":\"" + type + "\"},\"n\":{\"type\":\"long\"}}}");
             String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
             assertEquals(ROWS, InfinoNative.indexBatch(table, ids, IntStream.range(0, ROWS).mapToObj(i -> "{\"" + InfinoNative.VALUE_COUNT + "\":" + i % FEW + ",\"n\":" + i + "}").toArray(String[]::new), ROWS).ok());
             Aggregations found = search(List.of(table), searching(QueryBuilders.matchAllQuery(), AggregationBuilders.cardinality("c").field(InfinoNative.VALUE_COUNT)));
             assertEquals(FEW, ((Cardinality) found.get("c")).getValue());
             Terms terms = search(List.of(table), searching(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("t").field(InfinoNative.VALUE_COUNT))).get("t");
             assertEquals(ROWS, terms.getBuckets().stream().mapToLong(Terms.Bucket::getDocCount).sum());
-        } finally {
             InfinoNative.dropTable(table);
         }
     }
@@ -1074,7 +1090,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         MultiBucketsAggregation level = search(
             QueryBuilders.matchAllQuery(),
             AggregationBuilders.histogram("level").field("span").interval(2.5).minDocCount(1)
-                .subAggregation(AggregationBuilders.filter("all", QueryBuilders.existsQuery("n")).subAggregation(AggregationBuilders.significantTerms("odd").field("same")))
+                .subAggregation(AggregationBuilders.filter("all", QueryBuilders.existsQuery("n")).subAggregation(AggregationBuilders.composite("odd", List.of(new TermsValuesSourceBuilder("same").field("same")))))
         ).get("level");
         for (MultiBucketsAggregation.Bucket bucket : level.getBuckets()) {
             double low = ((Number) bucket.getKey()).doubleValue();
@@ -1082,7 +1098,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             assertEquals(rows, bucket.getDocCount());
             Filter all = ((Aggregations) bucket.getAggregations()).get("all");
             assertEquals(rows, all.getDocCount());
-            assertThat(shown(all.getAggregations()), containsString("\"doc_count\" : " + rows + ","));
+            CompositeAggregation odd = all.getAggregations().get("odd");
+            assertEquals(rows, odd.getBuckets().get(0).getDocCount());
         }
     }
 
