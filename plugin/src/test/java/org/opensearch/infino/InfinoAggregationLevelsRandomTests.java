@@ -19,7 +19,11 @@ import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
 import org.opensearch.search.aggregations.bucket.filter.Filter;
+import org.opensearch.search.aggregations.bucket.filter.Filters;
+import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.missing.Missing;
+import org.opensearch.search.aggregations.bucket.range.Range;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.NumericMetricsAggregation;
@@ -184,7 +188,7 @@ public class InfinoAggregationLevelsRandomTests extends OpenSearchTestCase {
         for (int l = depth > 0 ? (rarely() ? 2 : randomInt(4) == 0 ? 0 : 1) : 0; l > 0; l--) {
             under.add(level(name + "l" + l, depth - 1));
         }
-        int kind = randomInt(9);
+        int kind = randomInt(12);
         Function<List<Doc>, String> below = docs -> under.stream().map(c -> c.expected().apply(docs)).collect(Collectors.joining(",", "{", "}"));
         Function<Aggregations, String> shownBelow = aggs -> under.stream().map(c -> c.shown().apply(aggs.get(c.agg().getName()))).collect(Collectors.joining(",", "{", "}"));
         if (kind == 0) {
@@ -195,6 +199,46 @@ public class InfinoAggregationLevelsRandomTests extends OpenSearchTestCase {
                 List<Doc> in = docs.stream().filter(d -> !d.of("n").isEmpty() && (int) d.of("n").get(0) >= least).toList();
                 return name + "[" + in.size() + below.apply(in) + "]";
             }, a -> name + "[" + ((Filter) a).getDocCount() + shownBelow.apply(((Filter) a).getAggregations()) + "]");
+        }
+        if (kind == 10) {
+            int to = randomIntBetween(0, 40);
+            int from = randomIntBetween(-10, 20);
+            var agg = AggregationBuilders.range(name).field("n").addUnboundedTo("low", to).addRange("mid", from, from + 15).addUnboundedFrom("high", 55);
+            under.forEach(c -> agg.subAggregation(c.agg()));
+            Function<Predicate<Integer>, Function<List<Doc>, String>> in = keeps -> docs -> {
+                List<Doc> kept = docs.stream().filter(d -> !d.of("n").isEmpty() && keeps.test((int) d.of("n").get(0))).toList();
+                return kept.size() + below.apply(kept);
+            };
+            return new Case(agg, docs -> name + new TreeMap<>(Map.of(
+                "low", in.apply(n -> n < to).apply(docs), "mid", in.apply(n -> n >= from && n < from + 15).apply(docs), "high", in.apply(n -> n >= 55).apply(docs)
+            )), a -> name + ((Range) a).getBuckets().stream().collect(Collectors.toMap(
+                Range.Bucket::getKeyAsString, b -> b.getDocCount() + shownBelow.apply((Aggregations) b.getAggregations()), (x, y) -> x, TreeMap::new)));
+        }
+        if (kind == 11) {
+            String member = "m" + randomInt(5);
+            var agg = AggregationBuilders.filters(name,
+                new FiltersAggregator.KeyedFilter("m", QueryBuilders.termQuery("multi", member)),
+                new FiltersAggregator.KeyedFilter("rare", QueryBuilders.matchQuery("message", "rare"))
+            ).otherBucket(true).otherBucketKey("other");
+            under.forEach(c -> agg.subAggregation(c.agg()));
+            Predicate<Doc> m = d -> d.of("multi").contains(member);
+            Predicate<Doc> rare = d -> d.of("message").get(0).equals("rare");
+            Function<Predicate<Doc>, Function<List<Doc>, String>> in = keeps -> docs -> {
+                List<Doc> kept = docs.stream().filter(keeps).toList();
+                return kept.size() + below.apply(kept);
+            };
+            return new Case(agg, docs -> name + new TreeMap<>(Map.of(
+                "m", in.apply(m).apply(docs), "rare", in.apply(rare).apply(docs), "other", in.apply(m.or(rare).negate()).apply(docs)
+            )), a -> name + ((Filters) a).getBuckets().stream().collect(Collectors.toMap(
+                Filters.Bucket::getKeyAsString, b -> b.getDocCount() + shownBelow.apply((Aggregations) b.getAggregations()), (x, y) -> x, TreeMap::new)));
+        }
+        if (kind == 12) {
+            AggregationBuilder agg = AggregationBuilders.missing(name).field("n");
+            under.forEach(c -> agg.subAggregation(c.agg()));
+            return new Case(agg, docs -> {
+                List<Doc> in = docs.stream().filter(d -> d.of("n").isEmpty()).toList();
+                return name + "[" + in.size() + below.apply(in) + "]";
+            }, a -> name + "[" + ((Missing) a).getDocCount() + shownBelow.apply(((Missing) a).getAggregations()) + "]");
         }
         if (kind <= 5) {
             String f = randomFrom("tag", "multi", "multi", "n", "big", "flag", "ip");

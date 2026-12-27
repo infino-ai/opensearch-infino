@@ -147,6 +147,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
@@ -6107,15 +6108,12 @@ public class InfinoAggregationProcessor {
             }
             return row;
         }
-        List<String> counts = new ArrayList<>();
+        String counts = bucketCounts(e);
         if (withTotal) {
-            counts.add(e.kind == ExplicitKind.GLOBAL ? "COUNT(*) FILTER (WHERE " + where + ") AS " + TOTAL_ALIAS : "COUNT(*) AS " + TOTAL_ALIAS);
-        }
-        for (int i = 0; i < e.buckets.size(); i++) {
-            counts.add("COUNT(*) FILTER (WHERE " + e.buckets.get(i).predicate() + ") AS " + bucketCount(i));
+            counts = (e.kind == ExplicitKind.GLOBAL ? "COUNT(*) FILTER (WHERE " + where + ") AS " + TOTAL_ALIAS : "COUNT(*) AS " + TOTAL_ALIAS) + ", " + counts;
         }
         String base = e.kind == ExplicitKind.GLOBAL ? globalWhere() : where;
-        return oneRow("SELECT " + String.join(", ", counts) + " FROM " + from + " WHERE " + base);
+        return oneRow("SELECT " + counts + " FROM " + from + " WHERE " + base);
     }
 
     /** The response of {@link #countsOnly} buckets from their {@link #explicitCounts} row. */
@@ -6133,7 +6131,16 @@ public class InfinoAggregationProcessor {
         return e.build(rows, topHits, nested);
     }
 
-    /** The column a bucket's count comes back in from {@link #explicitCounts}. */
+    /** A count of each bucket of {@code e}, as {@link #bucketCount} names it. */
+    private static String bucketCounts(Explicit e) {
+        List<String> counts = new ArrayList<>();
+        for (int i = 0; i < e.buckets.size(); i++) {
+            counts.add("COUNT(*) FILTER (WHERE " + e.buckets.get(i).predicate() + ") AS " + bucketCount(i));
+        }
+        return String.join(", ", counts);
+    }
+
+    /** The column a bucket's count comes back in from {@link #bucketCounts}. */
     private static String bucketCount(int bucket) {
         return "bucket_" + bucket;
     }
@@ -8728,9 +8735,26 @@ public class InfinoAggregationProcessor {
      * leaf bucket.
      */
     private InternalAggregation evalChain(Grouped root, String from, String where, long total) {
-        List<Grouped> chain = chainOf(root);
+        return readChain(chainOf(root), 0, null, from, where, "", total).apply(List.of(), total);
+    }
+
+    /**
+     * Reads the levels of {@code chain} from level {@code start} on, under the buckets {@code kept} of
+     * the levels before it (null for none), which leave out the rows {@code parentsCut} does (empty for none).
+     * Each level is read once for all of those buckets. The result builds level {@code start} under one
+     * bucket, given its keys and its row count.
+     */
+    private BiFunction<List<Object>, Long, InternalAggregation> readChain(
+        List<Grouped> chain,
+        int start,
+        List<List<Object>> kept,
+        String from,
+        String where,
+        String parentsCut,
+        long total
+    ) {
         BucketSpec leafChild = chain.get(chain.size() - 1).child;
-        for (Grouped level : chain) {
+        for (Grouped level : chain.subList(start, chain.size())) {
             InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
             // A histogram walkedRangeHistogram reads checks its ranges' widths itself, as it reads them.
             boolean walked = chain.size() == 1 && leafChild == null && walkableRanges(level, from) != null;
@@ -8742,7 +8766,11 @@ public class InfinoAggregationProcessor {
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
         List<ParentCounts> countsByLevel = new ArrayList<>();
-        List<List<Object>> kept = null;
+        for (int i = 0; i < start; i++) {
+            rowsByLevel.add(List.of());
+            hitsByLevel.add(Map.of());
+            countsByLevel.add(new ParentCounts(Map.of(), Map.of()));
+        }
         // Over several shards read as one, a terms level keeps on each shard
         // only its shard size of groups, as a stock shard does before the
         // reduce adds the shards' groups up, and it and every level under it
@@ -8752,7 +8780,7 @@ public class InfinoAggregationProcessor {
         // it answered other counts than the same level without one, which each
         // index or shard answers on its own.
         boolean perShard = cutsPerShard(from);
-        if (perShard && leafChild == null) {
+        if (perShard && leafChild == null && start == 0) {
             List<List<Map<String, Object>>> walked = walkedOverShards(chain, from, where, countsByLevel);
             if (walked != null) {
                 rowsByLevel.addAll(walked);
@@ -8761,15 +8789,17 @@ public class InfinoAggregationProcessor {
                     countsByLevel.add(new ParentCounts(Map.of(), Map.of()));
                 }
                 hitsByLevel.addAll(Collections.nCopies(chain.size(), Map.of()));
-                return fold(chain, 0, List.of(), byParent(rowsByLevel), hitsByLevel, countsByLevel, total, null, from, where, List.of());
+                var walkedByParent = byParent(rowsByLevel);
+                return (parent, count) -> fold(chain, 0, parent, walkedByParent, hitsByLevel, countsByLevel, count, null);
             }
             // The statements count every level again.
             countsByLevel.clear();
         }
-        String cut = "";
+        // Beside the condition, not in it: a level's own cut repeats the condition, and would nest its parents' cuts.
+        String cut = parentsCut;
         List<CutLevel> cutLevels = new ArrayList<>();
-        LevelsTogether together = levelsAhead.isEmpty() ? null : levelsAhead.get(levelInner(chain, 0, from, where, "", true));
-        for (int i = 0; i < chain.size(); i++) {
+        LevelsTogether together = start > 0 || levelsAhead.isEmpty() ? null : levelsAhead.get(levelInner(chain, 0, from, where, "", true));
+        for (int i = start; i < chain.size(); i++) {
             Grouped level = chain.get(i);
             List<String> aliases = new ArrayList<>();
             for (int j = 0; j <= i; j++) {
@@ -8895,7 +8925,7 @@ public class InfinoAggregationProcessor {
                     }
                 }
             }
-            if (i > 0 && chain.subList(0, i).stream().anyMatch(parent -> !parent.terms)) {
+            if (start > 0 || i > 0 && chain.subList(0, i).stream().anyMatch(parent -> !parent.terms)) {
                 Set<List<String>> parentKeys = new HashSet<>();
                 kept.forEach(bucket -> parentKeys.add(tupleKey(bucket)));
                 rows = rows.stream().filter(row -> parentKeys.contains(parentKey(row, at))).toList();
@@ -8913,7 +8943,7 @@ public class InfinoAggregationProcessor {
             }
             rowsByLevel.add(rows);
             kept = keyTuples(rows, i);
-            hitsByLevel.add(levelHits(chain, i, kept, from, where));
+            hitsByLevel.add(levelHits(chain, i, level.hits, kept, from, where + cut));
             if (level.metrics.stream().anyMatch(m -> m.hdr() || m.perValue())) {
                 // The histograms of the level's HDR metrics, for its own buckets when
                 // they are few enough to name, else under the parents' it was read under
@@ -8943,13 +8973,170 @@ public class InfinoAggregationProcessor {
         // the cut names one value, not the document, so there each bucket
         // leaves out the shards that dropped it instead (shardsKeeping).
         boolean multiValued = !levelMultiKeys(chain, chain.size() - 1).isEmpty();
-        String leafWhere = multiValued ? where : where + cut;
+        String leafCut = multiValued ? parentsCut : cut;
+        String leafWhere = where + leafCut;
         List<CutLevel> cutByBucket = multiValued ? cutLevels : List.of();
         // One bucket reads its own foreground, unless it was read with the parent level's groups.
         if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
             prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, leafWhere);
         }
-        return fold(chain, 0, List.of(), byParent(rowsByLevel), hitsByLevel, countsByLevel, total, leafChild, from, leafWhere, cutByBucket);
+        BiFunction<List<Object>, Long, List<InternalAggregation>> under;
+        if (leafChild == null || kept.isEmpty()) {
+            under = null;
+        } else if (cutByBucket.isEmpty() && kept.size() > 1) {
+            under = childrenUnder(leafChild, new Parents(chain, kept, leafCut), from, where);
+        } else {
+            under = (keys, count) -> evalChildren(
+                leafChild,
+                from,
+                "(" + leafWhere + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, leafWhere) + shardsKeeping(chain, cutByBucket, keys),
+                count
+            );
+        }
+        var byParent = byParent(rowsByLevel);
+        return (parent, count) -> fold(chain, start, parent, byParent, hitsByLevel, countsByLevel, count, under);
+    }
+
+    /** The buckets some levels kept, for what is under each to be read together: the levels, each bucket's keys, and the rows they leave out, as readChain's cut. */
+    private record Parents(List<Grouped> chain, List<List<Object>> kept, String cut) {}
+
+    /**
+     * What builds the aggregations of {@code child} (or each of its {@link Siblings}) under one bucket of {@code parents}, given its
+     * keys and its row count. Each is read for all of them at once where {@link #aggregationUnder} can, else a bucket at a time as it
+     * is built, so a refusal there ends the request and no level above reads again for it.
+     */
+    private BiFunction<List<Object>, Long, List<InternalAggregation>> childrenUnder(BucketSpec child, Parents parents, String from, String where) {
+        List<BiFunction<List<Object>, Long, InternalAggregation>> each = new ArrayList<>();
+        for (BucketSpec c : child instanceof Siblings s ? s.children : List.of(child)) {
+            BiFunction<List<Object>, Long, InternalAggregation> together = aggregationUnder(c, parents, from, where);
+            String kept = where + parents.cut;
+            each.add(
+                together != null
+                    ? together
+                    : (keys, count) -> evalBucket(c, from, "(" + kept + ") AND " + tupleRestriction(parents.chain, List.of(keys), keys.size(), false, from, kept), count)
+            );
+        }
+        return (keys, count) -> each.stream().map(built -> built.apply(keys, count)).toList();
+    }
+
+    /**
+     * What builds {@code child} for a bucket of {@code parents} from reads made once for all of them. Null when each bucket has to be
+     * read on its own: a significant_terms or composite, a terms level that lists the terms no row of a bucket holds, a level over a
+     * parent's own field of several values, or a statement over all of the buckets that is refused.
+     */
+    private BiFunction<List<Object>, Long, InternalAggregation> aggregationUnder(BucketSpec child, Parents parents, String from, String where) {
+        try {
+            if (child instanceof Explicit e) {
+                return e.kind == ExplicitKind.GLOBAL ? null : explicitUnder(e, parents, from, where);
+            }
+            if (!(child instanceof Grouped g) || g.builder instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+                return null;
+            }
+            List<Grouped> levels = chainOf(g);
+            if (levels.stream().anyMatch(level -> parents.chain.stream().anyMatch(parent -> level.source.readsValuesOf(parent.source)))) {
+                return null;
+            }
+            List<Grouped> chain = new ArrayList<>(parents.chain);
+            chain.addAll(levels);
+            return readChain(chain, parents.chain.size(), parents.kept, from, where, parents.cut, 0);
+        } catch (Unsupported | MultiBucketConsumerService.TooManyBucketsException e) {
+            return null;
+        } catch (InfinoNative.InfinoException e) {
+            if (InfinoNative.isTooManyConnectives(e)) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * {@link #aggregationUnder} for {@code e}, grouped by the parents' keys: a statement for each of its buckets, or one that
+     * counts every bucket of a range without metrics, whose predicates an aggregate's FILTER can carry ({@link #countsOnly}).
+     */
+    private BiFunction<List<Object>, Long, InternalAggregation> explicitUnder(Explicit e, Parents parents, String from, String where) {
+        List<Grouped> chain = parents.chain;
+        int last = chain.size() - 1;
+        List<String> keyCols = levelKeyCols(chain, last);
+        List<Source> multi = levelMultiKeys(chain, last);
+        List<Map<String, Object>> counted = null;
+        if (e.metrics.isEmpty() && e.buckets.size() > 1 && e.kind != ExplicitKind.FILTERS) {
+            String counts = bucketCounts(e);
+            counted = rowsUnder(chain, parents.kept, "", in -> groupStatement(keyCols, counts, from, "(" + where + ")" + parents.cut + in, multi, ""));
+        }
+        List<Map<List<String>, Map<String, Object>>> rows = new ArrayList<>();
+        List<Map<String, List<List<Map<String, Object>>>>> hits = new ArrayList<>();
+        List<BiFunction<List<Object>, Long, List<InternalAggregation>>> under = new ArrayList<>();
+        // Parents with no row in a bucket share one answer, the one over no rows.
+        List<Supplier<List<InternalAggregation>>> underNone = new ArrayList<>();
+        for (int i = 0; i < e.buckets.size(); i++) {
+            String w = "(" + where + ") AND (" + e.buckets.get(i).predicate() + ")";
+            List<Map<String, Object>> read;
+            if (counted == null) {
+                read = rowsUnder(chain, parents.kept, "", in -> groupStatement(keyCols, e.metrics.isEmpty() ? "" : metricColumns(e.metrics), from, w + parents.cut + in, multi, ""));
+                readHistograms(e.metrics, read, keyCols, from, w + parents.cut + " AND " + bucketsRestriction(chain, parents.kept, chain.size()), multi);
+            } else {
+                read = new ArrayList<>();
+                for (Map<String, Object> row : counted) {
+                    if (asLong(row.get(bucketCount(i))) > 0) {
+                        Map<String, Object> own = new HashMap<>(row);
+                        own.put("doc_count", row.get(bucketCount(i)));
+                        read.add(own);
+                    }
+                }
+            }
+            Map<List<String>, Map<String, Object>> byKeys = new HashMap<>();
+            read.forEach(row -> byKeys.put(tupleKey(keysOf(row, chain.size())), row));
+            rows.add(byKeys);
+            List<List<Object>> holding = keyTuples(read, last);
+            hits.add(levelHits(chain, last, e.hits, holding, from, w + parents.cut));
+            under.add(e.child == null || holding.isEmpty() ? null : childrenUnder(e.child, new Parents(chain, holding, parents.cut), from, w));
+            underNone.add(new CachedSupplier<>(() -> evalChildren(e.child, from, "(" + w + ") AND FALSE", 0)));
+        }
+        return (keys, count) -> {
+            List<String> parent = tupleKey(keys);
+            List<Map<String, Object>> own = new ArrayList<>();
+            List<List<InternalAggregation>> topHits = new ArrayList<>();
+            List<List<InternalAggregation>> children = new ArrayList<>();
+            for (int i = 0; i < e.buckets.size(); i++) {
+                Map<String, Object> row = rows.get(i).getOrDefault(parent, Map.of());
+                long docCount = asLong(row.get("doc_count"));
+                own.add(row);
+                topHits.add(builtHits(e.hits, hits.get(i).get(keyString(keys)), docCount));
+                children.add(row.isEmpty() ? underNone.get(i).get() : under.get(i) == null ? List.of() : under.get(i).apply(keys, docCount));
+            }
+            return e.build(own, topHits, children);
+        };
+    }
+
+    /**
+     * The rows of {@code statement}, one a bucket in {@code kept}, given the condition that names them. That condition may let in
+     * other buckets ({@link #bucketsRestriction}): where they pass the most a request may build, each half of {@code kept} is read
+     * on its own, over the part of the histograms it spans ({@code span}, empty for all).
+     */
+    private static List<Map<String, Object>> rowsUnder(List<Grouped> chain, List<List<Object>> kept, String span, UnaryOperator<String> statement) {
+        int n = chain.size();
+        int most = InfinoSearch.maxBuckets();
+        List<Map<String, Object>> rows = sqlRows(statement.apply(span + " AND " + bucketsRestriction(chain, kept, n)) + " LIMIT " + (most + 1L));
+        if (rows.size() > most && kept.size() > 1) {
+            int middle = kept.size() / 2;
+            rows = new ArrayList<>();
+            for (List<List<Object>> half : List.of(kept.subList(0, middle), kept.subList(middle, kept.size()))) {
+                rows.addAll(rowsUnder(chain, half, histogramSpan(chain, half, n), statement));
+            }
+            return rows;
+        }
+        Set<List<String>> asked = new HashSet<>();
+        kept.forEach(keys -> asked.add(tupleKey(keys)));
+        return rows.stream().filter(row -> asked.contains(tupleKey(keysOf(row, n)))).toList();
+    }
+
+    /** Each of {@code hits} built from its rows of one bucket ({@link #levelHits}; null for a bucket with none). */
+    private List<InternalAggregation> builtHits(List<TopHits> hits, List<List<Map<String, Object>>> rows, long docCount) {
+        List<InternalAggregation> out = new ArrayList<>(hits.size());
+        for (int h = 0; h < hits.size(); h++) {
+            out.add(hits.get(h).build(rows == null || h >= rows.size() ? List.of() : rows.get(h), docCount, index));
+        }
+        return out;
     }
 
     /**
@@ -9558,7 +9745,7 @@ public class InfinoAggregationProcessor {
                 byWhere.put(bucketWhere, fg);
                 buckets.add(new ForegroundBucket(fg, asLong(leafRows.get(t).get("doc_count"))));
             }
-            foregrounds.put(s, byWhere);
+            foregrounds.computeIfAbsent(s, level -> new HashMap<>()).putAll(byWhere);
             Map<String, Long> lower = new HashMap<>();
             if (backgroundHoldsForegrounds(s)) {
                 for (List<Map<String, Object>> fg : byTuple.values()) {
@@ -9889,7 +10076,6 @@ public class InfinoAggregationProcessor {
             byWhere.put(b.where, b.terms);
             buckets.add(new ForegroundBucket(b.terms, b.size));
         }
-        foregrounds.put(s, byWhere);
         lowerBackgrounds.put(s, lower);
         background(s, buckets, lower);
         List<FencedBucket> unproven = new ArrayList<>();
@@ -9903,6 +10089,7 @@ public class InfinoAggregationProcessor {
         if (!unproven.isEmpty()) {
             readInFull(s, chain, unproven, from, where, byWhere, lower);
         }
+        foregrounds.computeIfAbsent(s, level -> new HashMap<>()).putAll(byWhere);
         return true;
     }
 
@@ -10605,21 +10792,32 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The top hits of every bucket level {@code i} kept: one window statement
+     * The top hits {@code hits} of every bucket level {@code i} kept: one window statement
      * per top_hits, the window partitioned by the level's keys over the rows
      * of the kept buckets, the first {@code from + size} of each bucket in the
      * request's order. A document stands in the bucket of each value it gives
-     * a level's field. Keyed by the bucket's key tuple, one row list per
-     * top_hits in spec order.
+     * a level's field. Many buckets are read {@link #MAX_PARENT_TUPLES} at a
+     * time. Keyed by the bucket's key tuple, one row list per top_hits in
+     * spec order.
      */
-    private static Map<String, List<List<Map<String, Object>>>> levelHits(List<Grouped> chain, int i, List<List<Object>> kept, String from, String where) {
-        Grouped level = chain.get(i);
+    private static Map<String, List<List<Map<String, Object>>>> levelHits(
+        List<Grouped> chain,
+        int i,
+        List<TopHits> hits,
+        List<List<Object>> kept,
+        String from,
+        String where
+    ) {
         Map<String, List<List<Map<String, Object>>>> out = new HashMap<>();
-        if (level.hits.isEmpty() || kept.isEmpty()) {
+        if (hits.isEmpty() || kept.isEmpty()) {
             return out;
         }
         if (kept.size() > MAX_PARENT_TUPLES) {
-            throw new Unsupported("aggregation [" + level.hits.get(0).name() + "] would run under " + kept.size() + " buckets; at most " + MAX_PARENT_TUPLES + " are served");
+            for (int start = 0; start < kept.size(); start += MAX_PARENT_TUPLES) {
+                List<List<Object>> some = kept.subList(start, Math.min(kept.size(), start + MAX_PARENT_TUPLES));
+                out.putAll(levelHits(chain, i, hits, some, from, where + histogramSpan(chain, some, i + 1)));
+            }
+            return out;
         }
         List<String> keyExprs = new ArrayList<>();
         List<String> keyCols = levelKeyCols(chain, i);
@@ -10632,14 +10830,14 @@ public class InfinoAggregationProcessor {
         String restriction = bucketsRestriction(chain, kept, i + 1);
         Set<String> asked = new HashSet<>();
         kept.forEach(bucket -> asked.add(keyString(bucket)));
-        for (int h = 0; h < level.hits.size(); h++) {
-            TopHits th = level.hits.get(h);
+        for (int h = 0; h < hits.size(); h++) {
+            TopHits th = hits.get(h);
             List<String> cols = new ArrayList<>(aliases);
             cols.add(InfinoQueryTranslator.OSID);
             cols.add(InfinoQueryTranslator.SOURCE);
             cols.addAll(th.rowColumns());
             if (!keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
-                throw new Unsupported("top hits [" + th.name() + "] are not served under a level that rounds a field documents give several values, nor sorted by that field");
+                throw new Unsupported("top hits [" + th.name() + "] are not served under a level whose keys are not the values themselves of a field documents give several, nor sorted by that field");
             }
             String sql = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
                 + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ") AND " + restriction
@@ -10654,7 +10852,7 @@ public class InfinoAggregationProcessor {
                     continue;
                 }
                 List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(keys, k -> new ArrayList<>());
-                while (perSpec.size() < level.hits.size()) {
+                while (perSpec.size() < hits.size()) {
                     perSpec.add(new ArrayList<>());
                 }
                 perSpec.get(h).add(row);
@@ -10786,6 +10984,23 @@ public class InfinoAggregationProcessor {
         return "(" + String.join(" AND ", conditions) + ")";
     }
 
+    /** A condition that the key of each histogram of the first {@code count} levels is between the least and the most one of {@code kept}. */
+    private static String histogramSpan(List<Grouped> chain, List<List<Object>> kept, int count) {
+        StringBuilder span = new StringBuilder();
+        for (int j = 0; j < count; j++) {
+            Grouped level = chain.get(j);
+            if (level.terms) {
+                continue;
+            }
+            int at = j;
+            Comparator<Object> byKey = Comparator.comparing(key -> sortKey(level.keyKind, key));
+            List<Object> keys = kept.stream().map(bucket -> bucket.get(at)).sorted(byKey).toList();
+            span.append(" AND ").append(level.keyExpr).append(" >= ").append(Grouped.keyLiteral(level.keyKind, keys.get(0)));
+            span.append(" AND ").append(level.keyExpr).append(" <= ").append(Grouped.keyLiteral(level.keyKind, keys.get(keys.size() - 1)));
+        }
+        return span.toString();
+    }
+
     /** Whether the key {@code keys} give the leading level is a negative number, which the planner reads as a negation. */
     private static boolean negativeLead(List<Grouped> chain, List<Object> keys, int lead, int level) {
         return level > 1 && chain.get(lead).keyKind == KeyKind.LONG && asLong(keys.get(lead)) < 0;
@@ -10824,7 +11039,7 @@ public class InfinoAggregationProcessor {
         return out;
     }
 
-    /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}. */
+    /** Build level {@code depth} for the parent bucket whose keys are {@code prefix}, with what {@code underLeaf} builds under each of the last level's (null for nothing). */
     private InternalAggregation fold(
         List<Grouped> chain,
         int depth,
@@ -10833,10 +11048,7 @@ public class InfinoAggregationProcessor {
         List<Map<String, List<List<Map<String, Object>>>>> hitsByLevel,
         List<ParentCounts> countsByLevel,
         long parentTotal,
-        BucketSpec leafChild,
-        String from,
-        String where,
-        List<CutLevel> cutByBucket
+        BiFunction<List<Object>, Long, List<InternalAggregation>> underLeaf
     ) {
         Grouped level = chain.get(depth);
         String keyAlias = "k" + depth;
@@ -10845,25 +11057,18 @@ public class InfinoAggregationProcessor {
             List<Object> keys = new ArrayList<>(prefix);
             keys.add(row.get(keyAlias));
             long docCount = asLong(row.get("doc_count"));
-            List<InternalAggregation> topHits = new ArrayList<>();
             // Only a level with top hits looks its bucket's up, and only a
             // child aggregation reads the bucket's predicate: a histogram's
             // thousands of buckets otherwise build both for nothing.
-            List<List<Map<String, Object>>> hitRows = level.hits.isEmpty() ? null : hitsByLevel.get(depth).get(keyString(keys));
-            for (int h = 0; h < level.hits.size(); h++) {
-                List<Map<String, Object>> hits = hitRows == null || h >= hitRows.size() ? List.of() : hitRows.get(h);
-                topHits.add(level.hits.get(h).build(hits, docCount, index));
+            List<InternalAggregation> topHits = level.hits.isEmpty()
+                ? List.of()
+                : builtHits(level.hits, hitsByLevel.get(depth).get(keyString(keys)), docCount);
+            List<InternalAggregation> nested = List.of();
+            if (depth + 1 < chain.size()) {
+                nested = List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, countsByLevel, docCount, underLeaf));
+            } else if (underLeaf != null) {
+                nested = underLeaf.apply(keys, docCount);
             }
-            List<InternalAggregation> nested = depth + 1 < chain.size()
-                ? List.of(fold(chain, depth + 1, keys, rowsByLevel, hitsByLevel, countsByLevel, docCount, leafChild, from, where, cutByBucket))
-                : leafChild == null
-                    ? List.of()
-                    : evalChildren(
-                        leafChild,
-                        from,
-                        "(" + where + ") AND " + tupleRestriction(chain, List.of(keys), keys.size(), false, from, where) + shardsKeeping(chain, cutByBucket, keys),
-                        docCount
-                    );
             return level.subs(row, topHits, nested);
         }, parentTotal, countsByLevel.get(depth).other().getOrDefault(parent, 0L), countsByLevel.get(depth).error(parent));
     }

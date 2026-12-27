@@ -1,0 +1,345 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.opensearch.infino;
+
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.opensearch.Version;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.settings.ClusterSettings;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.core.common.Strings;
+import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.index.Index;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.Aggregation;
+import org.opensearch.search.aggregations.AggregationBuilder;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.Aggregations;
+import org.opensearch.search.aggregations.BucketOrder;
+import org.opensearch.search.aggregations.MultiBucketConsumerService;
+import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.filter.Filter;
+import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
+import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
+import org.opensearch.search.aggregations.bucket.range.Range;
+import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.metrics.Cardinality;
+import org.opensearch.search.aggregations.metrics.PercentilesConfig;
+import org.opensearch.search.aggregations.metrics.TopHits;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.sort.SortOrder;
+import org.opensearch.test.ClusterServiceUtils;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
+
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.IntPredicate;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+
+/** What is under a level's buckets is read for all of them together, and is what each bucket's documents give alone. */
+public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
+
+    private static final String TABLE = "under_groups";
+    /** More rows than are ever grouped here rather than by the engine. */
+    private static final int ROWS = InfinoAggregationProcessor.MAX_WALKED_ROWS + 1_000;
+    private static final long START = 1_700_000_040_000L;
+    private static final int FEW = 5;
+    private static final int MANY = 200;
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        InfinoNative.dropTable(TABLE);
+        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
+            + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
+            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"}}}");
+        String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
+        String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
+            + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
+            + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\"}").toArray(String[]::new);
+        assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
+    }
+
+    @Override
+    public void tearDown() throws Exception {
+        InfinoNative.dropTable(TABLE);
+        super.tearDown();
+    }
+
+    private static AggregationBuilder range() {
+        return AggregationBuilders.range("range").field("n").addUnboundedTo(30).addRange(20, 60).addUnboundedFrom(99_999);
+    }
+
+    private static AggregationBuilder filters() {
+        return AggregationBuilders.filters("filters",
+            new FiltersAggregator.KeyedFilter("tag", QueryBuilders.termQuery("tag", "t3")),
+            new FiltersAggregator.KeyedFilter("text", QueryBuilders.matchQuery("message", "rare"))
+        ).otherBucket(true);
+    }
+
+    /** What to read under a level, by name: each is read whole for every bucket. */
+    private static Map<String, List<Supplier<AggregationBuilder>>> together() {
+        Map<String, List<Supplier<AggregationBuilder>>> out = new LinkedHashMap<>();
+        out.put("a range", List.of(InfinoAggregationUnderGroupsTests::range));
+        out.put("a range with a level in it", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").size(3))));
+        out.put("filters with a metric", List.of(() -> filters().subAggregation(AggregationBuilders.avg("avg").field("n"))));
+        out.put("filters with an HDR metric", List.of(() -> filters().subAggregation(AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()))));
+        out.put("a filter in a filter", List.of(() -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(50))
+            .subAggregation(AggregationBuilders.filter("tagged", QueryBuilders.existsQuery("tag")).subAggregation(AggregationBuilders.sum("sum").field("n")))));
+        out.put("levels side by side", List.of(
+            () -> AggregationBuilders.terms("tags").field("tag").size(4),
+            () -> AggregationBuilders.histogram("n").field("n").interval(25).minDocCount(1),
+            InfinoAggregationUnderGroupsTests::range
+        ));
+        out.put("a level over a field of several values", List.of(() -> AggregationBuilders.missing("none").field("tag").subAggregation(AggregationBuilders.terms("several").field("several"))));
+        out.put("top hits", List.of(() -> range().subAggregation(AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC))));
+        return out;
+    }
+
+    /** The statements a search runs follow from its shape, not from how many buckets the data gives a level. */
+    public void testTheStatementsDoNotGrowWithTheBuckets() {
+        together().forEach((name, under) -> assertEquals(name, statements("few", under), statements("many", under)));
+    }
+
+    /** Each bucket holds what its aggregations answer over its own documents. */
+    public void testEachBucketHoldsWhatItsDocumentsGive() {
+        Map<String, List<Supplier<AggregationBuilder>>> cases = together();
+        cases.put("terms that lists the ones with no row", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").minDocCount(0).size(20))));
+        cases.put("significant terms", List.of(() -> filters().subAggregation(AggregationBuilders.significantTerms("odd").field("tag"))));
+        cases.forEach((name, under) -> {
+            for (String field : List.of("few", "tag", "several")) {
+                AggregationBuilder level = AggregationBuilders.terms("level").field(field).size(20);
+                MultiBucketsAggregation buckets = search(QueryBuilders.matchAllQuery(), with(level, under)).get("level");
+                assertFalse(buckets.getBuckets().isEmpty());
+                for (MultiBucketsAggregation.Bucket bucket : buckets.getBuckets()) {
+                    SearchSourceBuilder alone = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery(field, bucket.getKey()));
+                    under.forEach(a -> alone.aggregation(a.get()));
+                    assertEquals(name + " under " + field + " " + bucket.getKeyAsString(), shown(aggregations(alone)), shown((Aggregations) bucket.getAggregations()));
+                }
+            }
+        });
+    }
+
+    /** A range's buckets are counted in one statement, however many it has. */
+    public void testARangeIsOneStatement() {
+        assertEquals(statements("few", List.of(() -> ranges(2))), statements("few", List.of(() -> ranges(20))));
+    }
+
+    private static AggregationBuilder ranges(int buckets) {
+        RangeAggregationBuilder range = AggregationBuilders.range("ranges").field("n");
+        IntStream.range(0, buckets).forEach(i -> range.addRange(i, i + 5));
+        return range;
+    }
+
+    /** Top hits under more buckets than one statement names. */
+    public void testTopHitsUnderManyBuckets() {
+        int minutes = 3;
+        Supplier<AggregationBuilder> top = () -> AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC);
+        for (boolean alone : List.of(true, false)) {
+            AggregationBuilder at = AggregationBuilders.dateHistogram("level").field("at").fixedInterval(DateHistogramInterval.minutes(minutes)).minDocCount(1);
+            AggregationBuilder level = alone ? at : AggregationBuilders.terms("level").field("tag").size(20).subAggregation(at);
+            at.subAggregation(top.get());
+            at.subAggregation(AggregationBuilders.range("range").field("n").addUnboundedTo(50).addUnboundedFrom(50).subAggregation(top.get()));
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            Aggregations[] found = new Aggregations[1];
+            withStatements(statements, () -> found[0] = search(QueryBuilders.matchAllQuery(), level));
+            assertTrue(statements.sql.size() + " statements", statements.sql.size() < 40);
+            int buckets = 0;
+            MultiBucketsAggregation outer = found[0].get("level");
+            for (MultiBucketsAggregation.Bucket parent : alone ? List.<MultiBucketsAggregation.Bucket>of() : outer.getBuckets()) {
+                buckets += hold(((Aggregations) parent.getAggregations()).get("level"), minutes, parent.getKeyAsString());
+            }
+            buckets += alone ? hold(outer, minutes, null) : 0;
+            assertTrue(buckets + " buckets", buckets > 1_000);
+        }
+    }
+
+    /** Checks each of {@code buckets} of {@code minutes} rows, of those with {@code tag} (null for all), and says how many there are. */
+    private static int hold(MultiBucketsAggregation buckets, int minutes, String tag) {
+        for (MultiBucketsAggregation.Bucket bucket : buckets.getBuckets()) {
+            long first = (((ZonedDateTime) bucket.getKey()).toInstant().toEpochMilli() - START) / 60_000L;
+            List<Integer> rows = new ArrayList<>();
+            for (long row = first + minutes - 1; row >= first; row--) {
+                if (row >= 0 && row < ROWS && (tag == null || tag.equals(row % 11 == 0 ? null : "t" + row % 13))) {
+                    rows.add((int) row);
+                }
+            }
+            Aggregations under = (Aggregations) bucket.getAggregations();
+            assertEquals(ids(rows, row -> true), ids(under.get("top")));
+            List<? extends Range.Bucket> ranges = ((Range) under.get("range")).getBuckets();
+            assertEquals(ids(rows, row -> row * 7 % 101 < 50), ids(((Aggregations) ranges.get(0).getAggregations()).get("top")));
+            assertEquals(ids(rows, row -> row * 7 % 101 >= 50), ids(((Aggregations) ranges.get(1).getAggregations()).get("top")));
+        }
+        return buckets.getBuckets().size();
+    }
+
+    private static List<String> ids(List<Integer> rows, IntPredicate kept) {
+        return rows.stream().filter(kept::test).limit(2).map(String::valueOf).toList();
+    }
+
+    private static List<String> ids(TopHits top) {
+        return Arrays.stream(top.getHits().getHits()).map(SearchHit::getId).toList();
+    }
+
+    /** What cannot be read for all the buckets is refused once: each level above does not read again for it. */
+    public void testARefusalIsNotReadAgainByEachLevel() {
+        List<Integer> statements = new ArrayList<>();
+        for (int depth = 1; depth <= 5; depth++) {
+            AggregationBuilder inner = AggregationBuilders.histogram("rounded").field("numbers").interval(10).minDocCount(1).subAggregation(AggregationBuilders.topHits("top"));
+            for (int i = 0; i < depth; i++) {
+                inner = AggregationBuilders.filter("f" + i, QueryBuilders.rangeQuery("n").gte(i)).subAggregation(AggregationBuilders.terms("t" + i).field("few").size(2).subAggregation(inner));
+            }
+            AggregationBuilder nested = inner;
+            InfinoSqlStatements ran = new InfinoSqlStatements();
+            withStatements(ran, () -> expectThrows(RuntimeException.class, () -> search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("few").size(2).subAggregation(nested))));
+            statements.add(ran.sql.size());
+        }
+        int each = statements.get(1) - statements.get(0);
+        for (int i = 2; i < statements.size(); i++) {
+            assertTrue("statements by depth: " + statements, statements.get(i) - statements.get(i - 1) <= each + 1);
+        }
+    }
+
+    /** The groups of other buckets a statement lets in are not read without a limit. */
+    public void testManyGroupsOfOtherBucketsAreReadInParts() {
+        AggregationBuilder level = AggregationBuilders.histogram("level").field("many").interval(4).minDocCount(1)
+            .subAggregation(AggregationBuilders.terms("first").field("n").size(1).order(BucketOrder.aggregation("at", false)).subAggregation(AggregationBuilders.max("at").field("at")).subAggregation(filters()));
+        InfinoSqlStatements once = new InfinoSqlStatements();
+        InfinoSqlStatements again = new InfinoSqlStatements();
+        String[] shown = new String[2];
+        withStatements(once, () -> shown[0] = shown(search(QueryBuilders.matchAllQuery(), level)));
+        ThreadPool pool = new TestThreadPool(getTestName());
+        ClusterService clusters = ClusterServiceUtils.createClusterService(
+            pool,
+            new DiscoveryNode("node", buildNewFakeTransportAddress(), Version.CURRENT),
+            new ClusterSettings(Settings.builder().put(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey(), 300).build(), ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        try {
+            InfinoServices.bind(clusters, null);
+            withStatements(again, () -> shown[1] = shown(search(QueryBuilders.matchAllQuery(), level)));
+            assertEquals(shown[0], shown[1]);
+            assertTrue(once.sql.size() + " statements, then " + again.sql.size(), again.sql.size() > once.sql.size() && again.sql.size() < 60);
+        } finally {
+            InfinoServices.bind(null, null);
+            clusters.close();
+            terminate(pool);
+        }
+    }
+
+    /**
+     * Over two indices read as one, each keeping two terms: what is under a term leaves out the rows of the index that dropped it, as
+     * its own count does.
+     */
+    public void testWhatIsUnderATermLeavesOutTheIndexThatDroppedIt() {
+        List<String> tables = List.of("under_groups_a", "under_groups_b");
+        int[][] rows = { { 50, 30, 5 }, { 10, 40, 35 } };
+        List<String> ips = List.of("10.0.0.1", "10.0.0.2", "::1");
+        try {
+            for (int t = 0; t < 2; t++) {
+                InfinoNative.dropTable(tables.get(t));
+                InfinoNative.ensureTable(tables.get(t), "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"ip\":{\"type\":\"ip\"},\"number\":{\"type\":\"long\"},"
+                    + "\"several\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+                List<String> docs = new ArrayList<>();
+                for (int v = 0; v < 3; v++) {
+                    for (int i = 0; i < rows[t][v]; i++) {
+                        docs.add("{\"tag\":\"t" + v + "\",\"ip\":\"" + ips.get(v) + "\",\"number\":" + v + ",\"several\":[\"t" + v + "\",\"t" + v + "\"],\"n\":" + i + "}");
+                    }
+                }
+                String[] ids = IntStream.range(0, docs.size()).mapToObj(Integer::toString).toArray(String[]::new);
+                assertEquals(ids.length, InfinoNative.indexBatch(tables.get(t), ids, docs.toArray(String[]::new), ids.length).ok());
+            }
+            for (String field : List.of("tag", "ip", "number")) {
+                AggregationBuilder level = AggregationBuilders.terms("level").field(field).size(2).shardSize(2)
+                    // Read once over both indices, where each on its own cannot be added up.
+                    .subAggregation(AggregationBuilders.cardinality("distinct").field("n"))
+                    .subAggregation(AggregationBuilders.terms("inner").field("n").size(3).shardSize(3))
+                    .subAggregation(AggregationBuilders.filter("filter", QueryBuilders.rangeQuery("n").gte(0)).subAggregation(AggregationBuilders.terms("inner").field(field).size(3).shardSize(3)))
+                    .subAggregation(AggregationBuilders.range("range").field("n").addUnboundedFrom(0).addUnboundedTo(0).subAggregation(AggregationBuilders.cardinality("distinct").field("n")));
+                Terms terms = search(tables, new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery()).aggregation(level)).get("level");
+                assertEquals(field, List.of(70L, 50L), terms.getBuckets().stream().map(Terms.Bucket::getDocCount).toList());
+                for (Terms.Bucket bucket : terms.getBuckets()) {
+                    long count = bucket.getDocCount();
+                    Aggregations under = bucket.getAggregations();
+                    Filter filter = under.get("filter");
+                    Range.Bucket range = ((Range) under.get("range")).getBuckets().get(1);
+                    assertEquals(field, count, filter.getDocCount());
+                    assertEquals(field, count, ((Terms) filter.getAggregations().get("inner")).getBuckets().get(0).getDocCount());
+                    assertEquals(field, count, range.getDocCount());
+                    assertEquals(field, count == 50 ? 50 : 40, ((Cardinality) range.getAggregations().get("distinct")).getValue());
+                }
+            }
+            // The dropped rows are not told apart per document there.
+            AggregationBuilder several = AggregationBuilders.terms("level").field("several").size(2).shardSize(2).subAggregation(ranges(2).subAggregation(AggregationBuilders.cardinality("distinct").field("n")));
+            Exception refused = expectThrows(IllegalArgumentException.class, () -> search(tables, new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery()).aggregation(several)));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("[several], which documents give several values"));
+        } finally {
+            tables.forEach(InfinoNative::dropTable);
+        }
+    }
+
+    private static AggregationBuilder with(AggregationBuilder level, List<Supplier<AggregationBuilder>> under) {
+        under.forEach(a -> level.subAggregation(a.get()));
+        return level;
+    }
+
+    private static String shown(Aggregations aggregations) {
+        StringBuilder out = new StringBuilder();
+        for (Aggregation a : aggregations) {
+            out.append(Strings.toString(XContentType.JSON, (ToXContent) a, true, true)).append('\n');
+        }
+        return out.toString();
+    }
+
+    private static Aggregations search(QueryBuilder query, AggregationBuilder aggregation) {
+        return aggregations(new SearchSourceBuilder().size(0).query(query).aggregation(aggregation));
+    }
+
+    private static Aggregations aggregations(SearchSourceBuilder source) {
+        return search(List.of(TABLE), source);
+    }
+
+    private static Aggregations search(List<String> tables, SearchSourceBuilder source) {
+        return InfinoSearch.search(tables.stream().map(t -> new Index(t, "_na_")).toList(), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
+            .response()
+            .getAggregations();
+    }
+
+    private static int statements(String field, List<Supplier<AggregationBuilder>> under) {
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        withStatements(statements, () -> search(QueryBuilders.rangeQuery("n").gte(0), with(AggregationBuilders.histogram("level").field(field).interval(1), under)));
+        return statements.sql.size();
+    }
+
+    private static void withStatements(InfinoSqlStatements statements, Runnable work) {
+        Logger logger = LogManager.getLogger(InfinoNative.class);
+        Level was = logger.getLevel();
+        Loggers.addAppender(logger, statements);
+        Loggers.setLevel(logger, Level.DEBUG);
+        try {
+            work.run();
+        } finally {
+            Loggers.setLevel(logger, was);
+            Loggers.removeAppender(logger, statements);
+        }
+    }
+}
